@@ -161,6 +161,10 @@ metric_consts! {
         name: "monad.execution.triedb_worker_idle_ns",
         help: "Time execution's triedb worker spent with no request and no I/O completion to process, cumulative. Spinning while I/O is in flight counts as idle; blocking disk waits inside an upsert count as busy. It busy-polls, so CPU usage does not show this.",
     }
+    pub GAUGE_EXECUTION_TRIEDB_SQPOLL_IDLE_NS {
+        name: "monad.execution.triedb_sqpoll_idle_ns",
+        help: "Time the kernel SQPOLL thread of execution's triedb read ring spent not submitting I/O, cumulative; asleep and spinning both count. It spins for 60 s after every submission, so CPU usage does not show this. A kernel without upstream 8ac9b0d33e5c also counts other threads' system time as its work, understating this.",
+    }
 }
 
 pub fn init_triedb_update_stats_metrics() -> ExecutorMetrics {
@@ -175,11 +179,13 @@ pub fn init_triedb_update_stats_metrics() -> ExecutorMetrics {
         GAUGE_EXECUTION_FIBER_POOL_IDLE_NS,
         GAUGE_EXECUTION_FIBER_POOL_THREADS,
         GAUGE_EXECUTION_TRIEDB_WORKER_IDLE_NS,
+        GAUGE_EXECUTION_TRIEDB_SQPOLL_IDLE_NS,
     ])
 }
 
 const FIBER_POOL_THREAD_PREFIX: &str = "ftpool ";
 const TRIEDB_WORKER_THREAD: &str = "triedb rw";
+const TRIEDB_SQPOLL_THREAD: &str = "triedb sqpoll";
 
 pub fn record_thread_idle_metrics(metrics: &mut ExecutorMetrics, threads: &[ThreadIdle]) {
     let fiber_pool = || {
@@ -193,13 +199,19 @@ pub fn record_thread_idle_metrics(metrics: &mut ExecutorMetrics, threads: &[Thre
     metrics
         .gauge(GAUGE_EXECUTION_FIBER_POOL_THREADS)
         .set(fiber_pool().count() as u64);
-    metrics.gauge(GAUGE_EXECUTION_TRIEDB_WORKER_IDLE_NS).set(
+    let idle_of = |name: &str| {
         threads
             .iter()
-            .filter(|t| t.name == TRIEDB_WORKER_THREAD)
+            .filter(|t| t.name == name)
             .map(|t| t.idle_ns)
-            .sum(),
-    );
+            .sum()
+    };
+    metrics
+        .gauge(GAUGE_EXECUTION_TRIEDB_WORKER_IDLE_NS)
+        .set(idle_of(TRIEDB_WORKER_THREAD));
+    metrics
+        .gauge(GAUGE_EXECUTION_TRIEDB_SQPOLL_IDLE_NS)
+        .set(idle_of(TRIEDB_SQPOLL_THREAD));
 }
 
 // ~5 minutes at the refresh cadence, then hourly. An absent sidecar is the
@@ -663,7 +675,7 @@ mod thread_idle_metrics_tests {
     use super::{
         init_triedb_update_stats_metrics, record_thread_idle_metrics,
         GAUGE_EXECUTION_FIBER_POOL_IDLE_NS, GAUGE_EXECUTION_FIBER_POOL_THREADS,
-        GAUGE_EXECUTION_TRIEDB_WORKER_IDLE_NS,
+        GAUGE_EXECUTION_TRIEDB_SQPOLL_IDLE_NS, GAUGE_EXECUTION_TRIEDB_WORKER_IDLE_NS,
     };
 
     fn thread(name: &str, idle_ns: u64) -> ThreadIdle {
@@ -684,6 +696,7 @@ mod thread_idle_metrics_tests {
                 thread("ftpool 1", 20),
                 thread("ftpool 2", 3),
                 thread("triedb rw", 4000),
+                thread("triedb sqpoll", 600),
                 thread("unrelated", 50000),
             ],
         );
@@ -693,6 +706,10 @@ mod thread_idle_metrics_tests {
         assert_eq!(
             metrics.gauge(GAUGE_EXECUTION_TRIEDB_WORKER_IDLE_NS).get(),
             4000
+        );
+        assert_eq!(
+            metrics.gauge(GAUGE_EXECUTION_TRIEDB_SQPOLL_IDLE_NS).get(),
+            600
         );
     }
 
@@ -706,7 +723,11 @@ mod thread_idle_metrics_tests {
 
         record_thread_idle_metrics(
             &mut metrics,
-            &[thread("ftpool 0", 7), thread("triedb rw", 9)],
+            &[
+                thread("ftpool 0", 7),
+                thread("triedb rw", 9),
+                thread("triedb sqpoll", 11),
+            ],
         );
 
         let mut buffer = Vec::new();
@@ -718,6 +739,7 @@ mod thread_idle_metrics_tests {
             "monad_execution_fiber_pool_idle_ns 7",
             "monad_execution_fiber_pool_threads 1",
             "monad_execution_triedb_worker_idle_ns 9",
+            "monad_execution_triedb_sqpoll_idle_ns 11",
         ] {
             assert!(
                 scraped.lines().any(|line| line == expected),
