@@ -44,7 +44,7 @@ pub struct ValidatedHandshakeResponse {
 pub struct InitiatorState<M = ()> {
     handshake_state: handshake::HandshakeState,
     common: SessionState,
-    buffered_messages: VecDeque<(Bytes, M)>,
+    buffered_messages: VecDeque<(u8, Bytes, M)>,
     buffered_bytes: usize,
 }
 
@@ -190,9 +190,10 @@ impl<M> InitiatorState<M> {
         Some((timer, SessionTimeoutResult { terminated, rekey }))
     }
 
-    pub fn buffer_message(&mut self, message: Bytes, metadata: M) {
+    pub fn buffer_message(&mut self, protocol: u8, message: Bytes, metadata: M) {
         self.buffered_bytes = self.buffered_bytes.saturating_add(message.len());
-        self.buffered_messages.push_back((message, metadata));
+        self.buffered_messages
+            .push_back((protocol, message, metadata));
     }
 
     pub fn buffered_message_count(&self) -> usize {
@@ -209,12 +210,12 @@ pub struct MessagesToSend<M> {
 }
 
 enum MessagesToSendInner<M> {
-    Buffered(vec_deque::IntoIter<(Bytes, M)>),
+    Buffered(vec_deque::IntoIter<(u8, Bytes, M)>),
     Keepalive(iter::Once<Bytes>),
 }
 
 impl<M> MessagesToSend<M> {
-    fn new(messages: VecDeque<(Bytes, M)>) -> Self {
+    fn new(messages: VecDeque<(u8, Bytes, M)>) -> Self {
         let inner = if messages.is_empty() {
             MessagesToSendInner::Keepalive(iter::once(Bytes::new()))
         } else {
@@ -229,14 +230,14 @@ impl<M> MessagesToSend<M> {
 }
 
 impl<M> Iterator for MessagesToSend<M> {
-    type Item = (Bytes, Option<M>);
+    type Item = (u8, Bytes, Option<M>);
 
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.inner {
             MessagesToSendInner::Buffered(iter) => iter
                 .next()
-                .map(|(message, metadata)| (message, Some(metadata))),
-            MessagesToSendInner::Keepalive(iter) => iter.next().map(|message| (message, None)),
+                .map(|(protocol, message, metadata)| (protocol, message, Some(metadata))),
+            MessagesToSendInner::Keepalive(iter) => iter.next().map(|message| (0, message, None)),
         }
     }
 
