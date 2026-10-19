@@ -179,11 +179,6 @@ impl<PT: PubKey> AggregationTree<PT> {
             let cert_idx = unverified_certs.pop_front().unwrap();
             let cert = &self.nodes[cert_idx];
 
-            if cert.is_non_empty_infinity() {
-                self.collect_leaf_signatures(cert_idx, validator_mapping, &mut invalid_sig);
-                continue;
-            }
-
             match cert.verify::<SD>(validator_mapping, msg) {
                 Ok(_) => {}
                 Err(_) => {
@@ -195,6 +190,11 @@ impl<PT: PubKey> AggregationTree<PT> {
                     }
                 }
             }
+        }
+
+        // all leaves valid but cancel to infinity; only possible with colluding keys
+        if self.nodes[0].is_non_empty_infinity() && invalid_sig.is_empty() {
+            self.collect_leaf_signatures(0, validator_mapping, &mut invalid_sig);
         }
 
         if invalid_sig.is_empty() {
@@ -477,7 +477,7 @@ mod test {
     use test_case::test_case;
 
     use super::{merge_nodes, AggregationTree, BlsSignatureCollection, SignerMap};
-    use crate::{BlsAggregateSignature, BlsKeyPair, LazyBlsSignature};
+    use crate::{BlsAggregateSignature, BlsKeyPair, BlsSignature, LazyBlsSignature};
 
     type SigningDomainType = signing_domain::Vote;
     type SignatureType = NopSignature;
@@ -619,6 +619,159 @@ mod test {
             }
             err => panic!("expected InvalidSignaturesCreate, got {err:?}"),
         }
+    }
+
+    fn negate(sig: &BlsSignature) -> BlsSignature {
+        // flipping the compressed sign bit maps a point P to -P
+        let mut bytes = sig.compress();
+        bytes[0] ^= 0x20;
+        BlsSignature::uncompress(&bytes).unwrap()
+    }
+
+    fn forge_cancelling_share(sigs: &[(NodeId<PubKey>, BlsSignature)]) -> BlsSignature {
+        let mut agg = BlsAggregateSignature::infinity();
+        for (_, sig) in sigs {
+            agg.add_assign(sig).unwrap();
+        }
+        negate(&agg.as_signature())
+    }
+
+    fn validator_index(
+        valmap: &ValidatorMapping<PubKey, BlsKeyPair>,
+    ) -> HashMap<NodeId<PubKey>, usize> {
+        valmap
+            .map
+            .keys()
+            .enumerate()
+            .map(|(i, node_id)| (*node_id, i))
+            .collect()
+    }
+
+    #[test_case(2; "2 honest")]
+    #[test_case(5; "5 honest")]
+    #[test_case(20; "20 honest")]
+    fn test_creation_forged_cancellation_blames_only_attacker(num_honest: u32) {
+        let (keys, voting_keys, _, valmap) =
+            create_keys_w_validators::<SignatureType, SignatureCollectionType, _>(
+                num_honest + 1,
+                ValidatorSetFactory::default(),
+            );
+        let voting_keys: Vec<_> = keys
+            .iter()
+            .map(CertificateKeyPair::pubkey)
+            .map(NodeId::new)
+            .zip(voting_keys)
+            .collect();
+
+        let msg = b"forged cancellation";
+        let honest_sigs = get_sigs(msg, voting_keys.iter().skip(1));
+        let attacker = (voting_keys[0].0, forge_cancelling_share(&honest_sigs));
+
+        let mut sigs = honest_sigs.clone();
+        sigs.push(attacker);
+
+        match SignatureCollectionType::new::<SigningDomainType>(sigs, &valmap, msg) {
+            Err(SignatureCollectionError::InvalidSignaturesCreate(invalid_sigs)) => {
+                assert_eq!(invalid_sigs, vec![attacker]);
+            }
+            res => panic!("expected InvalidSignaturesCreate, got {res:?}"),
+        }
+
+        let sigcol =
+            SignatureCollectionType::new::<SigningDomainType>(honest_sigs, &valmap, msg).unwrap();
+        assert_eq!(sigcol.num_signatures(), num_honest as usize);
+        assert!(sigcol.verify::<SigningDomainType>(&valmap, msg).is_ok());
+    }
+
+    // 7 leaves follow the layout in `test_aggregation_tree`: node (12) and node (056) are inner
+    #[test_case(2, &[1]; "attacker cancels sibling leaf")]
+    #[test_case(0, &[5, 6]; "attacker cancels inner sibling subtree")]
+    #[test_case(3, &[1, 2, 4]; "attacker cancels across subtrees")]
+    fn test_forged_partial_cancellation_blames_only_attacker(
+        attacker_pos: usize,
+        cancelled: &[usize],
+    ) {
+        let (keys, voting_keys, _, valmap) = create_keys_w_validators::<
+            SignatureType,
+            SignatureCollectionType,
+            _,
+        >(7, ValidatorSetFactory::default());
+        let voting_keys: Vec<_> = keys
+            .iter()
+            .map(CertificateKeyPair::pubkey)
+            .map(NodeId::new)
+            .zip(voting_keys)
+            .collect();
+
+        let msg = b"forged partial cancellation";
+        let mut sigs = get_sigs(msg, voting_keys.iter());
+        let cancelled_sigs: Vec<_> = cancelled.iter().map(|&i| sigs[i]).collect();
+        sigs[attacker_pos].1 = forge_cancelling_share(&cancelled_sigs);
+        let attacker = sigs[attacker_pos];
+
+        let tree = AggregationTree::new(&sigs, &valmap, &validator_index(&valmap));
+        assert_eq!(
+            tree.verify::<SigningDomainType>(&valmap, msg).unwrap_err(),
+            vec![attacker]
+        );
+
+        match SignatureCollectionType::new::<SigningDomainType>(sigs, &valmap, msg) {
+            Err(SignatureCollectionError::InvalidSignaturesCreate(invalid_sigs)) => {
+                assert_eq!(invalid_sigs, vec![attacker]);
+            }
+            res => panic!("expected InvalidSignaturesCreate, got {res:?}"),
+        }
+    }
+
+    #[test]
+    fn test_creation_with_cancelling_valid_keys_among_honest() {
+        let mut sk_one = [0_u8; 32];
+        sk_one[31] = 1;
+        let mut sk_minus_one = [
+            0x73, 0xed, 0xa7, 0x53, 0x29, 0x9d, 0x7d, 0x48, 0x33, 0x39, 0xd8, 0x08, 0x09, 0xa1,
+            0xd8, 0x05, 0x53, 0xbd, 0xa4, 0x02, 0xff, 0xfe, 0x5b, 0xfe, 0xff, 0xff, 0xff, 0xff,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        let keypair_one = BlsKeyPair::from_secret_key_bytes(&mut sk_one).unwrap();
+        let keypair_minus_one = BlsKeyPair::from_secret_key_bytes(&mut sk_minus_one).unwrap();
+
+        let mut voting_keys = vec![
+            (
+                NodeId::new(get_key::<SignatureType>(1).pubkey()),
+                keypair_one,
+            ),
+            (
+                NodeId::new(get_key::<SignatureType>(2).pubkey()),
+                keypair_minus_one,
+            ),
+        ];
+        for i in 10..15 {
+            voting_keys.push((
+                NodeId::new(get_key::<SignatureType>(i).pubkey()),
+                get_certificate_key::<SignatureCollectionType>(i),
+            ));
+        }
+        let valmap = ValidatorMapping::new(
+            voting_keys
+                .iter()
+                .map(|(node_id, keypair)| (*node_id, keypair.pubkey())),
+        );
+
+        let msg = b"cancelling keys among honest";
+        let sigs = get_sigs(msg, voting_keys.iter());
+
+        // order [honest, one, minus_one] makes the cancelling pair siblings under node 1
+        let tree = AggregationTree::new(
+            &[sigs[2], sigs[0], sigs[1]],
+            &valmap,
+            &validator_index(&valmap),
+        );
+        assert!(tree.nodes[1].is_non_empty_infinity());
+        assert!(tree.verify::<SigningDomainType>(&valmap, msg).is_ok());
+
+        let sigcol = SignatureCollectionType::new::<SigningDomainType>(sigs, &valmap, msg).unwrap();
+        assert_eq!(sigcol.num_signatures(), voting_keys.len());
+        assert!(sigcol.verify::<SigningDomainType>(&valmap, msg).is_ok());
     }
 
     #[test_case(1; "1 sig")]
