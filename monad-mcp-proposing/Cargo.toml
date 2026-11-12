@@ -10,6 +10,7 @@ enable_stub = ["monad-mcp-cadence/enable_stub", "monad-mcp-epoch/enable_stub"]
 [dependencies]
 alloy-rlp = { workspace = true }
 bytes = { workspace = true }
+libm = { workspace = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
 thiserror = { workspace = true }

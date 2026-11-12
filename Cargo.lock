@@ -5842,6 +5842,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-rlp",
  "bytes",
+ "libm",
  "monad-mcp-cadence",
  "monad-mcp-common",
  "monad-mcp-epoch",
