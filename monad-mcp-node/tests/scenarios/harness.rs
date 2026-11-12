@@ -16,7 +16,7 @@
 //! A sync `Node` as a monad-sim process, and the checks the scenarios
 //! share.
 
-use std::{collections::BTreeMap, net::SocketAddr};
+use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
 use monad_mcp_common::{
     FinalizationPath, Lane, Lanes, Slot, Timestamp, TimestampDelta, WirePriority,
@@ -41,7 +41,7 @@ use monad_mcp_node::{
 };
 use monad_sim::{CancelToken, ClockDiff, Ctx, Handle, StepLabel, Time};
 use monad_sim_swarm::{
-    Links, Net, Network, Parallel, Placer, RegionTable, SimClient, Swarm, default_last_mile,
+    Link, Links, Net, Network, Parallel, Placer, RegionTable, SimClient, Swarm, default_last_mile,
 };
 use rapidhash::v3::{DEFAULT_RAPID_SECRETS, RapidStreamHasherV3, rapidhash_v3};
 
@@ -492,6 +492,10 @@ impl SimNode {
         self.records.as_ref()
     }
 
+    pub fn clock_offset(&self) -> ClockDiff {
+        self.clock_offset
+    }
+
     // a proposal's first hop leaves in one burst: only the first chunk of a
     // burst is decoded for its slot
     fn record_first_hop(&mut self, message: &SimMessage, now: Time) {
@@ -833,4 +837,39 @@ pub fn scheme_from_env(var: &str) -> Scheme {
         Ok("d33_hollow_leansig") => Scheme::D33HollowLeanSig,
         Ok(other) => panic!("{var} names no scheme: {other}"),
     }
+}
+
+// a delay added to every message on a link, as a function of the link (its
+// send time included): a time-varying network
+pub type LinkDelay = Box<dyn Fn(&Link<NodeId>) -> Duration + Send + Sync>;
+
+// `geo`'s network with an extra, non-negative delay per message, built from
+// each node's region. The base matrix stays each link's lower bound, which a
+// parallel swarm takes as its lookahead
+pub fn geo_delayed(
+    table: &RegionTable,
+    validators: u64,
+    seed: u64,
+    delay: impl FnOnce(&BTreeMap<NodeId, u32>) -> LinkDelay,
+) -> Geo {
+    use rand::distributions::{Distribution as _, Uniform};
+
+    let mut delayed = geo(table, validators, seed);
+    let placement = &delayed.placement;
+    let region_of = placement
+        .addrs()
+        .iter()
+        .map(|node| (*node, placement.region_of(node) as u32))
+        .collect();
+    let delay = delay(&region_of);
+    let links = Links::default();
+    let latency = std::sync::Arc::new(placement.matrix());
+    let bound = latency.clone();
+    let jitter = Uniform::new_inclusive(Duration::ZERO, links.jitter_max);
+    delayed.network = Network::with_link_latency(move |link, rng| {
+        latency.latency(&link.from, &link.to) + jitter.sample(rng) + delay(link)
+    })
+    .link_min_latency(move |from, to| bound.latency(from, to))
+    .egress(links.uplink_bps.expect("an uplink"), sim_wire_size);
+    delayed
 }
