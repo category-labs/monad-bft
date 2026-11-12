@@ -40,8 +40,7 @@ mod fixtures {
     use cadence::{
         env::{D33, EncodingScheme, MerkleHash, MerkleRoot, ProposalHeader as Header},
         slot::fallback::{
-            CertifiedEntry, EnterFallbackCert, EnterFallbackVote, Entry, FallbackEntry, Metablock,
-            Mvba as _, monad_mvba::MvbaContext,
+            CertifiedEntry, Entry, FallbackEntry, Metablock, Mvba as _, monad_mvba::MvbaContext,
         },
         types::{
             HeaderAuth, IsVote, ProposalId, StrongQc, ValidatorData, VoteMsg, VotePool, WeakQc,
@@ -147,11 +146,6 @@ mod fixtures {
         }))
     }
 
-    /// A genuine fallback certificate for this slot
-    pub fn enter_fallback_cert(validator_data: &Arc<ValidatorData>) -> EnterFallbackCert {
-        strong_qc(SLOT, EnterFallbackVote, &quorum(), validator_data)
-    }
-
     fn vote_pool<V: IsVote>(
         scope: V::Scope,
         vote: V,
@@ -208,8 +202,8 @@ const DELTA: Duration = Duration::from_millis(DELTA_MILLIS);
 const LATENCY: Duration = Duration::from_millis(100);
 const _: () = assert!(LATENCY.as_millis() <= DELTA.as_millis());
 
-/// The view timeout the state machine derives from Δ: proposal, prepare, commit
-const VIEW_TIMEOUT: Duration = Duration::from_millis(3 * DELTA_MILLIS);
+/// The view timeout the state machine derives from Δ: `T = Δ_R + 5Δ`, `Δ_R = 2Δ`
+const VIEW_TIMEOUT: Duration = Duration::from_millis(7 * DELTA_MILLIS);
 
 /// One leg of the agreement: pre-prepare, prepare, commit
 fn rounds(n: u32) -> Time {
@@ -234,8 +228,7 @@ fn swarm(
 
     for node in fixtures::nodes() {
         let mvba = fixtures::mvba(node, &validator_data);
-        let cert = fixtures::enter_fallback_cert(&validator_data);
-        builder.add_node(node, mvba, block_of(node), Some(cert), Time(0));
+        builder.add_node(node, mvba, block_of(node), Time(0));
     }
 
     builder.build()
@@ -543,13 +536,12 @@ fn agreement_holds_under_randomized_latency() {
 
             for node in fixtures::nodes() {
                 let mvba = fixtures::mvba(node, &validator_data);
-                let cert = fixtures::enter_fallback_cert(&validator_data);
                 let block = if divergent_inputs {
                     divergent[&node].clone()
                 } else {
                     identical.clone()
                 };
-                builder.add_node(node, mvba, block, Some(cert), Time(0));
+                builder.add_node(node, mvba, block, Time(0));
             }
 
             let mut swarm = builder.build();
@@ -632,8 +624,7 @@ fn a_validator_without_an_input_listens_without_deciding() {
         if *node == listener {
             builder.add_listener(*node, mvba);
         } else {
-            let cert = fixtures::enter_fallback_cert(&validator_data);
-            builder.add_node(*node, mvba, block.clone(), Some(cert), Time(0));
+            builder.add_node(*node, mvba, block.clone(), Time(0));
         }
     }
     let mut swarm = builder.build();
@@ -691,8 +682,7 @@ fn staggered_starts_wait_on_the_leader_s_own_start() {
     builder.set_network(Network::reliable(LINK));
     for node in fixtures::nodes() {
         let mvba = fixtures::mvba(node, &validator_data);
-        let cert = fixtures::enter_fallback_cert(&validator_data);
-        builder.add_node(node, mvba, block.clone(), Some(cert), starts[&node]);
+        builder.add_node(node, mvba, block.clone(), starts[&node]);
     }
 
     let mut swarm = builder.build();

@@ -22,7 +22,9 @@ pub use super::fast::{BatchVoteMsg, Entry};
 use super::{
     Outbound, SlotConsensus, SlotOutput, SlotRecipients,
     fallback::{
-        FallbackCommitQc, MVBAOutput, Metablock, Mvba as _, monad_mvba,
+        FallbackCommitQc, MVBAOutput, Metablock, Mvba as _,
+        certified_metablock::CertifiedMetablock,
+        monad_mvba,
         monad_mvba::{MonadMvba, MvbaContext},
     },
     fast::{
@@ -37,9 +39,9 @@ use super::{
 };
 
 /// The fallback path's agreement protocol, at the instantiation Chorus runs it
-type FallbackState = MonadMvba<Metablock, EnterFallbackCert>;
-type FallbackMessage = monad_mvba::MvbaMessage<Metablock, EnterFallbackCert>;
-type FallbackTimer = monad_mvba::TimerEvent<Metablock>;
+type FallbackState = MonadMvba<CertifiedMetablock>;
+type FallbackMessage = monad_mvba::MvbaMessage<CertifiedMetablock>;
+type FallbackTimer = monad_mvba::TimerEvent<CertifiedMetablock>;
 
 #[derive(derive_more::From, Clone, PartialEq, Eq, Hash, Debug)]
 #[non_exhaustive]
@@ -424,7 +426,7 @@ impl SlotConsensus for Chorus {
                 if self.fast.enter_fallback_cert_is_valid(&cert) {
                     match self.fast.try_build_fallback_block() {
                         Some(block) => {
-                            self.enter_fallback(Some(cert), block);
+                            self.enter_fallback(CertifiedMetablock::with_fbcert(block, cert));
                         }
                         None => {
                             let (_, uncertified) = self.fast.fallback_wait_state();
@@ -516,13 +518,13 @@ impl SlotConsensus for Chorus {
                     // todo: maybe rebroadcast fallback vote?
                     self.schedule_timer(self.delta, TimerEvent::FallbackDecision);
                 }
-                Some((cert, block)) => {
+                Some(value) => {
                     // we formed the fallback certificate locally; disseminate
                     // it so lagging validators can enter without re-deriving it.
-                    if let Some(cert) = &cert {
+                    if let Some(cert) = value.fbcert() {
                         self.broadcast(cert.clone());
                     }
-                    self.enter_fallback(cert, block);
+                    self.enter_fallback(value);
                 }
             },
             TimerEvent::Fallback(event) => {
@@ -624,8 +626,8 @@ impl Chorus {
 
     /// `propose` is idempotent, so a second certificate changes nothing.
     /// A fast metablock needs no certificate.
-    fn enter_fallback(&mut self, cert: Option<EnterFallbackCert>, block: Metablock) {
-        self.fallback.propose(block, cert);
+    fn enter_fallback(&mut self, value: CertifiedMetablock) {
+        self.fallback.propose(value);
         self.drain_fallback();
     }
 
@@ -649,7 +651,7 @@ impl Chorus {
         {
             let finalization = SlotFinalization::Fallback {
                 qc: qc.clone(),
-                block: block.clone(),
+                block: block.block().clone(),
             };
             self.finalize(finalization);
         }

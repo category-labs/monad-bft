@@ -61,8 +61,8 @@ pub mod validator {
 }
 
 pub mod vote {
-    use alloy_rlp::{EMPTY_LIST_CODE, Encodable};
-    use bytes::{BufMut, Bytes};
+    use alloy_rlp::Encodable;
+    use bytes::Bytes;
     use monad_mcp_common::{ValidatorIndex, ValidatorSet, spec as common_spec};
 
     // A namespace mixed into the bytes a signature covers, so a signature
@@ -98,20 +98,6 @@ pub mod vote {
         out.extend_from_slice(SD::PREFIX);
         alloy_rlp::encode_list::<_, dyn Encodable>(items, &mut out);
         Bytes::from(out)
-    }
-
-    // Stands in for an absent optional item, since alloy has no Encodable
-    // for Option.
-    pub struct RlpNone;
-
-    impl Encodable for RlpNone {
-        fn encode(&self, out: &mut dyn BufMut) {
-            out.put_u8(EMPTY_LIST_CODE);
-        }
-
-        fn length(&self) -> usize {
-            1
-        }
     }
 
     type SigColSignature<SC> = <SC as SignatureCollection>::Signature;

@@ -27,7 +27,7 @@ use std::{
 };
 
 use cadence::{
-    slot::fallback::{EnterFallbackCert, Metablock, MvbaRuntime, monad_mvba},
+    slot::fallback::{Metablock, MvbaRuntime, monad_mvba},
     types::ValidatorData,
 };
 use monad_mcp_cadence::stub as cadence;
@@ -41,11 +41,10 @@ use crate::{
 };
 
 // the `V = Metablock` instantiation, the one the fallback path runs
-pub type MonadMvba = monad_mvba::MonadMvba<Metablock, EnterFallbackCert>;
-pub type Message = monad_mvba::MvbaMessage<Metablock, EnterFallbackCert>;
+pub type MonadMvba = monad_mvba::MonadMvba<Metablock>;
+pub type Message = monad_mvba::MvbaMessage<Metablock>;
 
 type MvbaNode = SimNode<MvbaRuntime<MonadMvba, Metablock>>;
-type Input = (Metablock, Option<EnterFallbackCert>);
 
 /// What one node decided, and when
 #[derive(Clone, Debug)]
@@ -115,7 +114,7 @@ pub struct MvbaSwarmBuilder {
     nodes: Vec<(NodeId, MvbaNode)>,
     validators: Option<Arc<ValidatorData>>,
     inputs: BTreeMap<NodeId, Metablock>,
-    starts: Vec<(NodeId, Time, Input)>,
+    starts: Vec<(NodeId, Time, Metablock)>,
     log: DecisionLog,
 }
 
@@ -154,11 +153,10 @@ impl MvbaSwarmBuilder {
         id: NodeId,
         mvba: MonadMvba,
         block: Metablock,
-        cert: Option<EnterFallbackCert>,
         start: Time,
     ) -> &mut Self {
         self.inputs.insert(id, block.clone());
-        self.starts.push((id, start, (block, cert)));
+        self.starts.push((id, start, block));
         self.push(id, mvba)
     }
 

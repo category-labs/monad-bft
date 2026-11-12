@@ -24,7 +24,7 @@ use monad_mcp_common::spec::Stake as _;
 use super::{
     availability::ProposalAvailability,
     chorus::{ChorusDACommand, ChorusDAEvent, MissingHeaders},
-    fallback::Metablock,
+    fallback::{Metablock, certified_metablock::CertifiedMetablock},
     types::{
         EquivCert, Gate, HeaderAuth, IsVote, KeyPair, Lane, Lanes, ProposalId, ProposalScope,
         ProposerSet, Signature, SignedProposalHeader, Slot, StrongQc, ValidatorData,
@@ -345,22 +345,19 @@ impl FastPath {
 
     // D_s + 2Delta
     #[must_use]
-    /// The block this validator can enter the fallback path with, and the
-    /// certificate admitting it. A held fast metablock is admissible alone
-    /// (the paper's MVBA proposal case 1); any other block needs the
-    /// enter-fallback certificate (case 2). The certificate is returned
-    /// alongside rather than folded into the block: it admits the path, it is
-    /// not part of the value the MVBA agrees on, and the caller has to
-    /// disseminate it.
-    pub(crate) fn on_fallback_deadline(&self) -> Option<(Option<EnterFallbackCert>, Metablock)> {
+    /// The value this validator can enter the fallback path with. A held fast
+    /// metablock is admissible alone (the paper's MVBA proposal case 1); any
+    /// other block needs the enter-fallback certificate (case 2), which the
+    /// caller has to disseminate.
+    pub(crate) fn on_fallback_deadline(&self) -> Option<CertifiedMetablock> {
         let block = self.try_build_fallback_block()?;
         if block.is_fast() {
-            return Some((None, block));
+            return CertifiedMetablock::fast(block);
         }
 
-        let enter_fallback_cert = self.enter_fallback_votes.tally().strong_qc()?;
+        let fbcert = self.enter_fallback_votes.tally().strong_qc()?;
 
-        Some((Some(enter_fallback_cert), block))
+        Some(CertifiedMetablock::with_fbcert(block, fbcert))
     }
 
     /// This validator's MVBA input: one certified entry per proposer, built
