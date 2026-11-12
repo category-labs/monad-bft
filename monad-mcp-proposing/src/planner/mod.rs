@@ -18,7 +18,7 @@ pub mod fixed_lead;
 
 use monad_mcp_common::{Lane, Slot, Timestamp, ValidatorIndex};
 
-pub use self::fixed_lead::{FixedLeadConfig, FixedLeadPlanner};
+pub use self::fixed_lead::{AdaptiveSetup, FixedLeadConfig, FixedLeadPlanner};
 use super::env::cadence::slot::chorus::Entry;
 
 /// Fact: the first vote of `voter` for `lane` of `slot` arrived at `at`, with

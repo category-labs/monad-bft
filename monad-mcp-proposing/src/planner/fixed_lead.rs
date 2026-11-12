@@ -62,12 +62,22 @@
 //! consensus state, and a missed or skipped seal only costs the proposal
 //! (the lane finalizes empty); safety and liveness are unaffected.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
-use monad_mcp_common::{Lane, Slot, SlotLifecycle, Timestamp, TimestampDelta};
-use tracing::{info, warn};
+use monad_mcp_common::{
+    Lane, Slot, SlotLifecycle, Timestamp, TimestampDelta, ValidatorIndex, ValidatorSet,
+};
+use tracing::{info, trace, warn};
 
-use super::super::env::{common::NodeId, epoch::EpochHandle};
+use super::{
+    super::env::{
+        cadence::slot::chorus::Entry,
+        common::{NodeId, ValidatorData},
+        epoch::EpochHandle,
+    },
+    VoteReceived,
+    adaptive_lead::{AdaptiveConfig, LeadModel},
+};
 
 /// Timing parameters of the proposal planner. Node-local policy, not
 /// protocol: a bad value costs proposals, never consensus.
@@ -90,6 +100,258 @@ pub struct FixedLeadConfig {
     pub observation_cutoff: u64,
 }
 
+/// The adaptive lead (`docs/0005` §5), on top of [`FixedLeadConfig`]: the
+/// static lead stays the cold-start value until enough slots have been
+/// observed.
+#[derive(Debug, Clone, Copy)]
+pub struct AdaptiveSetup {
+    pub model: AdaptiveConfig,
+    /// The payload size the lead is planned for, bytes: the proposing
+    /// source's own size limit. The payload is drawn only at the seal, after
+    /// the due time is set.
+    pub payload_bytes: usize,
+    /// Slots with batch-vote arrivals before the adaptive lead replaces the
+    /// static one.
+    pub warmup_slots: u32,
+    /// Re-plan the seals not yet due whenever a vote on an own slot has
+    /// calibrated the model, not only once per cap advance: the next seals
+    /// use the votes as soon as they are in.
+    pub refresh_on_vote: bool,
+    /// An own slot counts as calibrated (the common clock term shrinks) this
+    /// long after its deadline, when its votes are in: the protocol's Δ.
+    pub votes_in_after: TimestampDelta,
+}
+
+impl Default for AdaptiveSetup {
+    fn default() -> Self {
+        Self {
+            model: AdaptiveConfig::default(),
+            payload_bytes: 0,
+            warmup_slots: 20,
+            refresh_on_vote: true,
+            votes_in_after: TimestampDelta::from_millis(200),
+        }
+    }
+}
+
+// slots below the cap whose late batch votes still count: votes arrive up
+// to about D + Δ + the farthest one-way latency, a few slots after the cap
+// passes a fast slot
+const OBSERVATION_SLOTS: u64 = 32;
+
+struct Adaptive {
+    setup: AdaptiveSetup,
+    model: LeadModel,
+    validators: Arc<ValidatorData>,
+    me: Option<ValidatorIndex>,
+    // recent slots: deadline and who has been heard from
+    slots: BTreeMap<Slot, Observed>,
+    // own sealed slots, whose votes calibrate the model
+    own: BTreeMap<Slot, OwnSlot>,
+    // slots with at least one arrival sample
+    observed_slots: u32,
+}
+
+struct Observed {
+    deadline: Timestamp,
+    voters: ValidatorSet,
+}
+
+// an own sealed slot: what its votes are learned against
+struct OwnSlot {
+    lane: Lane,
+    deadline: Timestamp,
+    // counted as a calibrated own slot (the common clock term)
+    counted: bool,
+    // the lead actually used, ms
+    lead: f64,
+    // encode-plus-upload per validator index, ms, under the order used
+    extra: Vec<f64>,
+    // `M` and `V` at the lead used, for the residual
+    predicted_negative: f64,
+    var: f64,
+    // stake that voted no on the lane, and yes, and who did
+    negative: f64,
+    positive: f64,
+    voted: ValidatorSet,
+    // the first-hop send order handed to DA
+    order: Vec<NodeId>,
+}
+
+// own slots are settled (their residual taken) this many slots below the
+// cap: by then the slot and its successors finalized, and the late batch
+// votes are in
+const SETTLE_SLOTS: u64 = 4;
+
+impl Adaptive {
+    fn new(setup: AdaptiveSetup, validators: Arc<ValidatorData>, me: &NodeId) -> Self {
+        use monad_mcp_common::spec::{Stake as _, ValidatorData as _};
+
+        let stakes: Vec<u64> = validators
+            .indices()
+            .map(|v| validators.stake(v).amount())
+            .collect();
+        let me = validators.index_of(me);
+        Self {
+            model: LeadModel::new(setup.model, &stakes, me.map(ValidatorIndex::get)),
+            setup,
+            validators,
+            me,
+            slots: BTreeMap::new(),
+            own: BTreeMap::new(),
+            observed_slots: 0,
+        }
+    }
+
+    fn warm(&self) -> bool {
+        self.observed_slots >= self.setup.warmup_slots
+    }
+
+    // encode-plus-upload per validator for the planned payload, in the
+    // current send order
+    fn extra(&self) -> Vec<f64> {
+        let order = self.model.send_order();
+        self.model.extra_ms(&order, self.setup.payload_bytes)
+    }
+
+    // L*, once warm
+    fn lead(&self, slot: Slot) -> Option<TimestampDelta> {
+        if !self.warm() {
+            return None;
+        }
+        let plan = self.model.plan(&self.extra());
+        if !plan.feasible {
+            warn!(
+                ?slot,
+                lead_ms = plan.lead,
+                bound = plan.bound,
+                "adaptive lead: target infeasible, using the max lead"
+            );
+        }
+        Some(delta_of_ms(plan.lead))
+    }
+
+    fn withhold(&self, lead: TimestampDelta) -> bool {
+        self.model.withhold(ms_of(lead), &self.extra())
+    }
+
+    // cold seals go out in DA's own order, which the upload term does not
+    // model: only warm seals are recorded and calibrate the model
+    fn sealed(&mut self, slot: Slot, lane: Lane, deadline: Timestamp, lead: TimestampDelta) {
+        use monad_mcp_common::spec::ValidatorData as _;
+
+        if !self.warm() {
+            return;
+        }
+        let order = self.model.send_order();
+        let extra = self.model.extra_ms(&order, self.setup.payload_bytes);
+        let (predicted_negative, var, _) = self.model.bound(ms_of(lead), &extra);
+        let order = order
+            .into_iter()
+            .filter_map(|v| ValidatorIndex::new(v, self.validators.len()))
+            .map(|v| *self.validators.node_id(v))
+            .collect();
+        self.own.insert(
+            slot,
+            OwnSlot {
+                lane,
+                deadline,
+                counted: false,
+                lead: ms_of(lead),
+                extra,
+                predicted_negative,
+                var,
+                negative: 0.0,
+                positive: 0.0,
+                voted: ValidatorSet::new(),
+                order,
+            },
+        );
+    }
+
+    // true when the vote was on the own lane of an own slot and calibrated
+    // the model
+    fn vote(&mut self, vote: &VoteReceived) -> bool {
+        let voter = vote.voter;
+        let v = voter.get();
+        if Some(voter) == self.me || v >= self.model.len() {
+            return false;
+        }
+        let Some(observed) = self.slots.get_mut(&vote.slot) else {
+            return false;
+        };
+        // The entries of a batch vote arrive together, one fact per lane:
+        // the first of them is the arrival sample.
+        if observed.voters.is_empty() {
+            self.observed_slots = self.observed_slots.saturating_add(1);
+        }
+        if observed.voters.insert(voter) {
+            let since = vote.at.as_nanos() as i128 - observed.deadline.as_nanos() as i128;
+            self.model.observe_arrival(v, since as f64 / 1e6);
+        }
+
+        // A vote that the slot does not admit yet is reported again with
+        // its repeat: an own slot counts each validator once.
+        if let Some(own) = self.own.get_mut(&vote.slot)
+            && own.lane == vote.lane
+            && own.voted.insert(voter)
+        {
+            let positive = matches!(vote.entry, Entry::Positive(_));
+            let stake = self.model.stake(v);
+            if positive {
+                own.positive += stake;
+            } else {
+                own.negative += stake;
+            }
+            self.model.observe_vote(v, positive, own.lead, own.extra[v]);
+            return true;
+        }
+        false
+    }
+
+    // own slots whose votes are in (Δ past the deadline) count as calibrated
+    fn count_calibrated(&mut self, now: Timestamp) {
+        let after = self.setup.votes_in_after;
+        for own in self.own.values_mut() {
+            let voted = own.negative + own.positive > 0.0;
+            if !own.counted
+                && voted
+                && own
+                    .deadline
+                    .checked_add_delta(after)
+                    .is_some_and(|at| now >= at)
+            {
+                own.counted = true;
+                self.model.observe_calibrated_slot();
+            }
+        }
+    }
+
+    fn prune(&mut self, cap: Slot) {
+        let keep = Slot(cap.get().saturating_sub(OBSERVATION_SLOTS));
+        self.slots = self.slots.split_off(&keep);
+        let kept = self
+            .own
+            .split_off(&Slot(cap.get().saturating_sub(SETTLE_SLOTS)));
+        for (_, own) in std::mem::replace(&mut self.own, kept) {
+            self.model
+                .observe_residual(own.negative, own.predicted_negative, own.var);
+            // counted when its votes were in; at the latest here
+            if !own.counted && own.negative + own.positive > 0.0 {
+                self.model.observe_calibrated_slot();
+            }
+        }
+    }
+}
+
+fn ms_of(delta: TimestampDelta) -> f64 {
+    delta.as_nanos() as f64 / 1e6
+}
+
+fn delta_of_ms(ms: f64) -> TimestampDelta {
+    TimestampDelta::from_nanos((ms * 1e6).round() as u64)
+}
+
 struct PendingSeal {
     lane: Lane,
     deadline: Timestamp,
@@ -107,6 +369,8 @@ pub struct FixedLeadPlanner {
     chained_cap: Slot,
     /// Slots (still) to propose for, with this node's lane.
     pending: BTreeMap<Slot, PendingSeal>,
+
+    adaptive: Option<Adaptive>,
 }
 
 impl FixedLeadPlanner {
@@ -125,7 +389,20 @@ impl FixedLeadPlanner {
             config,
             chained_cap: Slot::FIRST,
             pending: BTreeMap::new(),
+            adaptive: None,
         }
+    }
+
+    /// The adaptive lead over the validators of the planner's epoch.
+    pub fn with_adaptive(mut self, setup: AdaptiveSetup) -> Self {
+        let first = self.epoch_handle.slots().start;
+        match self.epoch_handle.validators_at(first) {
+            Ok(validators) => {
+                self.adaptive = Some(Adaptive::new(setup, validators, &self.me));
+            }
+            Err(_) => warn!("the epoch has no slots; the adaptive lead stays off"),
+        }
+        self
     }
 
     pub fn handle_lifecycle(&mut self, event: SlotLifecycle, now: Timestamp) {
@@ -139,6 +416,13 @@ impl FixedLeadPlanner {
     /// Fact: the conductor opened `slot` with `deadline`. Registers a seal
     /// due at `deadline − lead` if this node's proposer set includes it.
     fn handle_slot_open(&mut self, now: Timestamp, slot: Slot, deadline: Timestamp) {
+        if let Some(adaptive) = &mut self.adaptive {
+            let observed = Observed {
+                deadline,
+                voters: ValidatorSet::new(),
+            };
+            adaptive.slots.insert(slot, observed);
+        }
         let Ok(proposer_set) = self.epoch_handle.proposers_at(slot) else {
             warn!(?slot, "no proposer set for the opened slot; not proposing");
             return;
@@ -147,7 +431,12 @@ impl FixedLeadPlanner {
             return;
         };
 
-        let due = deadline.saturating_sub_delta(self.config.lead).max(now);
+        let lead = self
+            .adaptive
+            .as_ref()
+            .and_then(|adaptive| adaptive.lead(slot))
+            .unwrap_or(self.config.lead);
+        let due = deadline.saturating_sub_delta(lead).max(now);
         self.pending.insert(
             slot,
             PendingSeal {
@@ -165,6 +454,10 @@ impl FixedLeadPlanner {
             return;
         }
         self.chained_cap = cap;
+        if let Some(adaptive) = &mut self.adaptive {
+            adaptive.count_calibrated(now);
+            adaptive.prune(cap);
+        }
 
         // A pending slot below the cap finalized without our proposal.
         let stale: Vec<Slot> = self.pending.range(..cap).map(|(slot, _)| *slot).collect();
@@ -175,7 +468,47 @@ impl FixedLeadPlanner {
             );
             self.pending.remove(&slot);
         }
+        self.refresh_dues(now);
         self.drop_late(now);
+    }
+
+    // Slots open a deadline-agreement window at a time, so the lead set at
+    // the open can be a window old: once per cap advance, seals not yet due
+    // move to the current L*.
+    fn refresh_dues(&mut self, now: Timestamp) {
+        let Some(adaptive) = &self.adaptive else {
+            return;
+        };
+        let waiting = self.pending.iter().find(|(_, pending)| pending.due > now);
+        let Some((slot, _)) = waiting else {
+            return;
+        };
+        let Some(lead) = adaptive.lead(*slot) else {
+            return;
+        };
+        for pending in self.pending.values_mut() {
+            if pending.due > now {
+                pending.due = pending.deadline.saturating_sub_delta(lead).max(now);
+            }
+        }
+    }
+
+    /// Fact: a validator's vote for a lane arrived ([`VoteReceived`]): the
+    /// first for that validator and lane. The first entry of a validator for
+    /// a slot is the arrival sample of its batch vote; its entry on the own
+    /// lane of an own sealed slot calibrates the model. A validator that saw
+    /// a fast block before its deadline sends no batch vote: missing, not
+    /// negative.
+    pub fn handle_vote(&mut self, vote: &VoteReceived) {
+        trace!(?vote, "vote observed");
+        let Some(adaptive) = &mut self.adaptive else {
+            return;
+        };
+        let calibrated = adaptive.vote(vote);
+        adaptive.count_calibrated(vote.at);
+        if calibrated && adaptive.setup.refresh_on_vote {
+            self.refresh_dues(vote.at);
+        }
     }
 
     /// When `poll` may next seal. May already be in the past (a seal
@@ -199,7 +532,22 @@ impl FixedLeadPlanner {
             .find(|(slot, pending)| pending.due <= now && self.chained(**slot))
             .map(|(slot, _)| *slot)?;
         let pending = self.pending.remove(&slot).expect("found above");
+        if let Some(adaptive) = &mut self.adaptive {
+            let lead = pending
+                .deadline
+                .duration_since(now)
+                .unwrap_or(TimestampDelta::ZERO);
+            adaptive.sealed(slot, pending.lane, pending.deadline, lead);
+        }
         Some((slot, pending.lane))
+    }
+
+    /// The first-hop send order for `slot`, sealed by the last `poll`: the
+    /// adaptive lead's `target_far` order (`docs/0005` §5.5), once warm.
+    /// None: DA's own order.
+    pub fn send_order(&self, slot: Slot) -> Option<&[NodeId]> {
+        let own = self.adaptive.as_ref()?.own.get(&slot)?;
+        Some(&own.order)
     }
 
     /// Whether slot `r − y` is chained, for `slot = r` and the observation
@@ -214,14 +562,24 @@ impl FixedLeadPlanner {
                     .saturating_add(self.config.observation_cutoff)
     }
 
-    // `gated`: the chaining gate, not a late alarm, is what cost the proposal
+    // `gated`: the chaining gate, not a late alarm, is what cost the proposal.
+    // Warm, the adaptive model decides the withhold (docs/0005 §5.7) for a
+    // seal that is due: whether sending with the time left risks a split.
     fn drop_late(&mut self, now: Timestamp) {
+        let model = self.adaptive.as_ref().filter(|adaptive| adaptive.warm());
         let late: Vec<(Slot, bool)> = self
             .pending
             .iter()
             .filter_map(|(slot, pending)| {
-                let withhold = now >= pending.deadline.saturating_sub_delta(self.config.min_lead);
-                withhold.then_some((*slot, now >= pending.deadline))
+                let passed = now >= pending.deadline;
+                let withhold = match model {
+                    _ if passed => true,
+                    Some(model) => {
+                        pending.due <= now && model.withhold(pending.deadline.duration_since(now)?)
+                    }
+                    None => now >= pending.deadline.saturating_sub_delta(self.config.min_lead),
+                };
+                withhold.then_some((*slot, passed))
             })
             .collect();
         for (slot, passed) in late {
@@ -514,5 +872,285 @@ mod tests {
             planner.poll(due(7)),
             Some((Slot(7), Lane::new_unchecked(1)))
         );
+    }
+
+    mod adaptive {
+        use monad_mcp_common::spec::ProposalHeader as _;
+
+        use super::{
+            super::super::super::env::common::{MerkleHash, MerkleRoot, ProposalHeader},
+            *,
+        };
+
+        const VALIDATORS: u64 = 4;
+        // every peer's batch vote arrives this long after the deadline
+        const ARRIVAL_MS: u64 = 10;
+
+        // validator 0 holds lane 1 of every slot
+        fn adaptive_planner(min_lead: TimestampDelta) -> FixedLeadPlanner {
+            let me = NodeId::dummy(0);
+            let config = FixedLeadConfig {
+                lead: LEAD,
+                min_lead,
+                observation_cutoff: 0,
+            };
+            let setup = AdaptiveSetup {
+                payload_bytes: 1_000,
+                ..AdaptiveSetup::default()
+            };
+            FixedLeadPlanner::new(me, epoch_handle(vec![NodeId::dummy(1), me]), config)
+                .with_adaptive(setup)
+        }
+
+        fn after_deadline(slot: u64, millis: u64) -> Timestamp {
+            deadline(slot)
+                .checked_add_delta(TimestampDelta::from_millis(millis))
+                .unwrap()
+        }
+
+        // the batch vote of `voter` for the two lanes of `slot`, as the facts
+        // the slot reports: one per lane, `positive` its entry
+        fn batch_vote(
+            planner: &mut FixedLeadPlanner,
+            slot: u64,
+            voter: u64,
+            at: Timestamp,
+            positive: impl Fn(u8) -> bool,
+        ) {
+            for lane in 0..2 {
+                let entry = if positive(lane) {
+                    let root = MerkleRoot(MerkleHash([lane; 32]));
+                    Entry::Positive(ProposalHeader::dummy(Slot(slot), root).pid())
+                } else {
+                    Entry::Negative
+                };
+                planner.handle_vote(&VoteReceived {
+                    slot: Slot(slot),
+                    voter: ValidatorData::dummy_index(voter),
+                    lane: Lane::new_unchecked(lane),
+                    entry,
+                    at,
+                });
+            }
+        }
+
+        // yes on every lane
+        fn vote(planner: &mut FixedLeadPlanner, slot: u64, voter: u64, after_ms: u64) {
+            batch_vote(planner, slot, voter, after_deadline(slot, after_ms), |_| {
+                true
+            });
+        }
+
+        // no on our lane, yes on the other
+        fn vote_no_on_ours(planner: &mut FixedLeadPlanner, slot: u64, voter: u64, at: Timestamp) {
+            batch_vote(planner, slot, voter, at, |lane| lane == 0);
+        }
+
+        // `slots` slots observed, every peer heard from in each
+        fn warm_up(planner: &mut FixedLeadPlanner, slots: u64) {
+            for slot in 0..slots {
+                open(planner, [slot]);
+                for voter in 1..VALIDATORS {
+                    vote(planner, slot, voter, ARRIVAL_MS);
+                }
+            }
+            // the warm-up slots were ours too: past their deadlines now
+            let cap = Slot(slots);
+            planner.handle_cap_advance(deadline(slots), cap);
+        }
+
+        fn adaptive_lead(planner: &FixedLeadPlanner) -> TimestampDelta {
+            let adaptive = planner.adaptive.as_ref().unwrap();
+            adaptive.lead(Slot(0)).expect("warm")
+        }
+
+        #[test]
+        fn the_static_lead_holds_until_warm() {
+            let mut planner = adaptive_planner(MIN_LEAD);
+            warm_up(&mut planner, 19);
+            open(&mut planner, [30]);
+            assert_eq!(planner.next_due(), Some(due(30)));
+        }
+
+        #[test]
+        fn warm_arrivals_replace_the_static_lead() {
+            let mut planner = adaptive_planner(MIN_LEAD);
+            warm_up(&mut planner, 20);
+            let lead = adaptive_lead(&planner);
+            // 10 ms away with a 5 ms spread, a 1 kB payload: well inside 60 ms,
+            // down to the 20 ms clamp (one peer is θ = 1/4 of the stake)
+            assert!(lead >= TimestampDelta::from_millis(20), "{lead:?}");
+            assert!(lead < LEAD, "{lead:?}");
+
+            open(&mut planner, [30]);
+            let due = deadline(30).saturating_sub_delta(lead);
+            assert_eq!(planner.next_due(), Some(due));
+            assert_eq!(planner.poll(due), Some((Slot(30), Lane::new_unchecked(1))));
+        }
+
+        #[test]
+        fn a_warm_seal_carries_the_target_far_order() {
+            let mut planner = adaptive_planner(MIN_LEAD);
+            open(&mut planner, [0]);
+            assert!(planner.poll(due(0)).is_some());
+            assert_eq!(planner.send_order(Slot(0)), None, "cold: DA's own order");
+
+            warm_up(&mut planner, 20);
+            // validator 2 is now farther away than 1 and 3 (before the open,
+            // which fixes the due time)
+            for voter in 1..VALIDATORS {
+                let after = if voter == 2 { 60 } else { ARRIVAL_MS };
+                for _ in 0..60 {
+                    let adaptive = planner.adaptive.as_mut().unwrap();
+                    adaptive.model.observe_arrival(voter as usize, after as f64);
+                }
+            }
+            open(&mut planner, [30]);
+            let due = planner.next_due().unwrap();
+            assert!(planner.poll(due).is_some());
+            let order = planner.send_order(Slot(30)).expect("warm");
+            // the core set farthest first; everyone but ourselves
+            assert_eq!(order.len(), 3);
+            assert_eq!(order[0], NodeId::dummy(2));
+            assert!(!order.contains(&NodeId::dummy(0)));
+        }
+
+        #[test]
+        fn a_cap_advance_moves_a_waiting_seal_to_the_current_lead() {
+            let mut planner = adaptive_planner(MIN_LEAD);
+            warm_up(&mut planner, 20);
+            open(&mut planner, [40]);
+            let opened_due = planner.next_due().unwrap();
+
+            // every peer moves 30 ms farther away before slot 40 is due
+            for voter in 1..VALIDATORS {
+                for _ in 0..200 {
+                    let adaptive = planner.adaptive.as_mut().unwrap();
+                    adaptive.model.observe_arrival(voter as usize, 40.0);
+                }
+            }
+            planner.handle_cap_advance(deadline(21), Slot(21));
+            let due = planner.next_due().unwrap();
+            assert!(due < opened_due, "{due:?} vs {opened_due:?}");
+            assert_eq!(
+                due,
+                deadline(40).saturating_sub_delta(adaptive_lead(&planner))
+            );
+        }
+
+        // a no from a validator the plan counted on lengthens the lead of the
+        // next own seal at once, without waiting for a cap advance
+        #[test]
+        fn an_own_slot_vote_moves_a_waiting_seal() {
+            let mut planner = adaptive_planner(MIN_LEAD);
+            warm_up(&mut planner, 20);
+            open(&mut planner, [30]);
+            let due = planner.next_due().unwrap();
+            assert!(planner.poll(due).is_some());
+            open(&mut planner, [31]);
+            let opened_due = planner.next_due().unwrap();
+
+            let at = after_deadline(30, ARRIVAL_MS);
+            assert!(at < opened_due, "the vote is in before the next seal");
+            for voter in 1..VALIDATORS {
+                vote_no_on_ours(&mut planner, 30, voter, at);
+            }
+            let due = planner.next_due().unwrap();
+            assert!(due < opened_due, "{due:?} vs {opened_due:?}");
+        }
+
+        // an own slot counts as calibrated once Δ past its deadline
+        #[test]
+        fn an_own_slot_counts_as_calibrated_when_its_votes_are_in() {
+            let mut planner = adaptive_planner(MIN_LEAD);
+            warm_up(&mut planner, 20);
+            open(&mut planner, [30]);
+            let due = planner.next_due().unwrap();
+            assert!(planner.poll(due).is_some());
+            let common =
+                |planner: &FixedLeadPlanner| planner.adaptive.as_ref().unwrap().model.common_sd();
+            let before = common(&planner);
+            vote(&mut planner, 30, 1, ARRIVAL_MS);
+            assert_eq!(common(&planner), before, "votes still coming in");
+            let after = after_deadline(30, 200);
+            planner.handle_cap_advance(after, Slot(31));
+            assert!(common(&planner) < before);
+        }
+
+        #[test]
+        fn only_the_first_copy_of_a_vote_is_a_sample() {
+            let mut planner = adaptive_planner(MIN_LEAD);
+            open(&mut planner, [0]);
+            vote(&mut planner, 0, 1, ARRIVAL_MS);
+            vote(&mut planner, 0, 1, 90);
+            let model = &planner.adaptive.as_ref().unwrap().model;
+            assert_eq!(model.r_hat(1), Some(ARRIVAL_MS as f64));
+        }
+
+        #[test]
+        fn votes_on_the_own_lane_calibrate_the_model() {
+            let mut planner = adaptive_planner(MIN_LEAD);
+            warm_up(&mut planner, 20);
+            open(&mut planner, [30]);
+            let due = planner.next_due().unwrap();
+            assert!(planner.poll(due).is_some());
+
+            // validator 3 votes no on our lane, despite its early arrival
+            let at = after_deadline(30, ARRIVAL_MS);
+            vote_no_on_ours(&mut planner, 30, 3, at);
+            vote(&mut planner, 30, 1, ARRIVAL_MS);
+
+            let model = &planner.adaptive.as_ref().unwrap().model;
+            let r_3 = model.r_hat(3).unwrap();
+            let r_1 = model.r_hat(1).unwrap();
+            assert!(r_3 > r_1 + 1.0, "{r_3} vs {r_1}");
+        }
+
+        #[test]
+        fn an_own_slot_tallies_no_and_yes_and_settles() {
+            let mut planner = adaptive_planner(MIN_LEAD);
+            warm_up(&mut planner, 20);
+            open(&mut planner, [30]);
+            let due = planner.next_due().unwrap();
+            assert!(planner.poll(due).is_some());
+
+            let at = after_deadline(30, ARRIVAL_MS);
+            vote_no_on_ours(&mut planner, 30, 3, at);
+            vote(&mut planner, 30, 1, ARRIVAL_MS);
+            // validator 2 saw a fast block first: no batch vote, so neither
+
+            let adaptive = planner.adaptive.as_ref().unwrap();
+            let own = &adaptive.own[&Slot(30)];
+            assert_eq!(own.negative, 0.25);
+            assert_eq!(own.positive, 0.25);
+            assert!(own.var > 0.0);
+
+            // settled (its residual taken) and dropped once the cap is far
+            // enough past
+            planner.handle_cap_advance(deadline(35), Slot(35));
+            assert!(planner.adaptive.as_ref().unwrap().own.is_empty());
+        }
+
+        // docs/0005 §5.7: a fixed window above the needed lead blocks every
+        // proposal; the model sends
+        #[test]
+        fn the_model_replaces_the_fixed_withhold_window() {
+            let mut planner = adaptive_planner(TimestampDelta::from_millis(50));
+            warm_up(&mut planner, 20);
+            open(&mut planner, [30]);
+            let due = planner.next_due().unwrap();
+            assert!(deadline(30).duration_since(due).unwrap() < TimestampDelta::from_millis(50));
+            assert_eq!(planner.poll(due), Some((Slot(30), Lane::new_unchecked(1))));
+        }
+
+        #[test]
+        fn the_model_withholds_a_seal_too_late_to_arrive() {
+            let mut planner = adaptive_planner(TimestampDelta::ZERO);
+            warm_up(&mut planner, 20);
+            open(&mut planner, [30]);
+            // 12 ms left for validators 10 ms away with a 5 ms spread
+            assert_eq!(planner.poll(before_deadline(30, 12)), None);
+            assert_eq!(planner.next_due(), None);
+        }
     }
 }

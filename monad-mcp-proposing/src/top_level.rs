@@ -23,7 +23,7 @@ pub mod planner;
 pub mod runtime;
 pub mod source;
 
-pub use planner::{FixedLeadConfig, FixedLeadPlanner, VoteReceived};
+pub use planner::{AdaptiveSetup, FixedLeadConfig, FixedLeadPlanner, VoteReceived};
 pub use runtime::{ProposingInput, ProposingRuntime};
 pub use source::{
     Mempool, MempoolConfig, MempoolInput, MempoolSource, ProposalSource, RandomSource,

@@ -28,8 +28,8 @@ use crate::{
     da::FirstHopDissemination,
     epoch::EpochHandle,
     proposing::{
-        self, FixedLeadPlanner, Mempool, MempoolInput, MempoolSource, ProposingRuntime,
-        RandomSource, VoteReceived,
+        self, FixedLeadPlanner, Mempool, MempoolInput, MempoolSource, ProposalSource,
+        ProposingRuntime, RandomSource, VoteReceived,
     },
 };
 
@@ -88,15 +88,15 @@ impl FirstHopEncoder {
         first_hop
     }
 
-    // the next sealed proposal that encodes, as an output
+    // the next sealed proposal that encodes, as an output, with the
+    // first-hop send order of its planner
     fn next_output(
         &self,
-        mut next_sealed: impl FnMut() -> Option<Proposal<Bytes>>,
+        mut next_sealed: impl FnMut() -> Option<(Proposal<Bytes>, Option<Vec<NodeId>>)>,
     ) -> Option<ProposingOutput> {
         loop {
-            let proposal = next_sealed()?;
+            let (proposal, send_order) = next_sealed()?;
             if let Some(first_hop) = self.encode(&proposal) {
-                let send_order = None;
                 return Some(ProposingOutput {
                     first_hop,
                     send_order,
@@ -128,6 +128,16 @@ impl Component for Proposing {
     fn handle_due(&mut self, now: Timestamp) {
         (**self).handle_due(now);
     }
+}
+
+// the next sealed proposal of a runtime, with the first-hop send order of
+// its planner: that of the adaptive lead once it is warm, else None
+fn sealed<S: ProposalSource>(
+    runtime: &mut ProposingRuntime<S>,
+) -> Option<(Proposal<Bytes>, Option<Vec<NodeId>>)> {
+    let proposal = runtime.poll()?;
+    let send_order = runtime.send_order(proposal.slot).map(<[NodeId]>::to_vec);
+    Some((proposal, send_order))
 }
 
 // decides when we propose in a slot and proposes the mempool's head
@@ -164,8 +174,8 @@ impl Component for MempoolProposing {
             ProposingInput::Finalized(slot, committed, _) => {
                 RuntimeInput::Source(MempoolInput::Settled { slot, committed })
             }
-            // no planner reads votes yet
-            ProposingInput::VoteReceived(_) => return self.runtime.handle_due(now),
+            // the adaptive lead learns from the votes of every peer
+            ProposingInput::VoteReceived(vote) => RuntimeInput::Vote(vote),
         };
         self.runtime.handle_input(input, now);
     }
@@ -179,7 +189,7 @@ impl Component for MempoolProposing {
     }
 
     fn poll(&mut self) -> Option<ProposingOutput> {
-        self.encoder.next_output(|| self.runtime.poll())
+        self.encoder.next_output(|| sealed(&mut self.runtime))
     }
 }
 
@@ -224,9 +234,11 @@ impl Component for RandomProposing {
                 tracing::debug!(?from, "no mempool, tx dropped");
                 self.runtime.handle_due(now);
             }
-            ProposingInput::Finalized(..) | ProposingInput::VoteReceived(_) => {
-                self.runtime.handle_due(now);
+            // the adaptive lead learns from the votes of every peer
+            ProposingInput::VoteReceived(vote) => {
+                self.runtime.handle_input(RuntimeInput::Vote(vote), now);
             }
+            ProposingInput::Finalized(..) => self.runtime.handle_due(now),
         }
     }
 
@@ -239,7 +251,7 @@ impl Component for RandomProposing {
     }
 
     fn poll(&mut self) -> Option<ProposingOutput> {
-        self.encoder.next_output(|| self.runtime.poll())
+        self.encoder.next_output(|| sealed(&mut self.runtime))
     }
 }
 

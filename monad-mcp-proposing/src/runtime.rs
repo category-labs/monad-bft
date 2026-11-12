@@ -16,12 +16,18 @@
 use std::collections::VecDeque;
 
 use bytes::Bytes;
-use monad_mcp_common::{Proposal, ProposalScope, SlotLifecycle, Timestamp};
+use monad_mcp_common::{Proposal, ProposalScope, Slot, SlotLifecycle, Timestamp};
 
-use super::{planner::FixedLeadPlanner, source::ProposalSource};
+use super::{
+    env::common::NodeId,
+    planner::{FixedLeadPlanner, VoteReceived},
+    source::ProposalSource,
+};
 
 pub enum ProposingInput<S: ProposalSource> {
     Lifecycle(SlotLifecycle),
+    // a vote fact, for a planner with the adaptive lead
+    Vote(VoteReceived),
     Source(S::LocalIn),
 }
 
@@ -48,6 +54,7 @@ impl<S: ProposalSource> ProposingRuntime<S> {
                 self.planner.handle_lifecycle(event, now);
                 self.source.handle_lifecycle(event);
             }
+            ProposingInput::Vote(vote) => self.planner.handle_vote(&vote),
             ProposingInput::Source(input) => self.source.handle_input(input, now),
         }
         self.step(now);
@@ -63,6 +70,12 @@ impl<S: ProposalSource> ProposingRuntime<S> {
 
     pub fn poll(&mut self) -> Option<Proposal<Bytes>> {
         self.outputs.pop_front()
+    }
+
+    /// The first-hop send order the planner chose for its sealed proposal
+    /// of `slot`; None: the order of DA.
+    pub fn send_order(&self, slot: Slot) -> Option<&[NodeId]> {
+        self.planner.send_order(slot)
     }
 
     fn step(&mut self, now: Timestamp) {
@@ -81,7 +94,7 @@ impl<S: ProposalSource> ProposingRuntime<S> {
 
 #[cfg(test)]
 mod tests {
-    use monad_mcp_common::{Lane, Slot, TimestampDelta};
+    use monad_mcp_common::{Lane, TimestampDelta};
     use rand::SeedableRng as _;
     use rand_chacha::ChaCha8Rng;
 
