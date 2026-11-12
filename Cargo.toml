@@ -7,6 +7,7 @@ exclude = ["monad-execution", "monad-scripts"]
 ignored = ["alloy-transport-http", "getrandom", "monad-peer-disc-swarm"]
 
 [workspace.dependencies]
+monad-transaction = { path = "./monad-execution/rust/crates/monad-transaction" }
 monad-block-persist = { path = "./monad-block-persist" }
 monad-blocksync = { path = "./monad-blocksync" }
 monad-blocktree = { path = "./monad-blocktree" }
