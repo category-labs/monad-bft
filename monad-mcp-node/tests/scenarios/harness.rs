@@ -24,7 +24,10 @@ use monad_mcp_common::{
 use monad_mcp_node::{
     Component, EpochHandle, Node, NodeOutput, Router,
     cadence::{
-        CadenceMessage, conductor::ConductorMessage, env::Scheme, slot::chorus::ChorusMessage,
+        CadenceMessage,
+        conductor::ConductorMessage,
+        env::Scheme,
+        slot::chorus::{ChorusMessage, Entry},
         types::ProposalId,
     },
     common::NodeId,
@@ -189,12 +192,18 @@ pub struct Records {
     // per (slot, lane), the first-hop chunks this node received from the
     // lane's proposer: the proposer, and the arrival times
     pub first_hop_in: BTreeMap<(Slot, Lane), (NodeId, Vec<Time>)>,
+    // per own slot, each peer's first batch vote: its arrival time, and
+    // whether its entry for the own lane is positive
+    pub votes_in: BTreeMap<Slot, BTreeMap<NodeId, (Time, bool)>>,
 }
 
 // the scenarios run the node over its wire form, so they hash and size the
 // bytes a real transport carries
 pub type SimInbound = WireInbound<WireAppMessage>;
 pub type SimOutput = NodeOutput<WireAppMessage>;
+
+// batch votes on an own slot come in up to this many slots after it
+const VOTE_SLOTS: u64 = 8;
 
 // a node as a monad-sim process, boxed so one swarm can mix node kinds
 pub struct SimNode {
@@ -208,6 +217,9 @@ pub struct SimNode {
     invalid: BTreeMap<Slot, Vec<usize>>,
     // how each slot finalized here
     paths: BTreeMap<Slot, FinalizationPath>,
+    // per own slot, when its first first-hop chunk left (the seal time, as
+    // encoding is instant here), and its lane
+    first_hops: BTreeMap<Slot, (Time, Lane)>,
     // receiver-side records, when recording
     records: Option<Records>,
     // hashes every message delivered to this node, with its time, in
@@ -250,6 +262,7 @@ impl SimNode {
             finalized: BTreeMap::new(),
             invalid: BTreeMap::new(),
             paths: BTreeMap::new(),
+            first_hops: BTreeMap::new(),
             records: None,
             delivery_hasher: RapidStreamHasherV3::new(&DEFAULT_RAPID_SECRETS),
             traffic: BTreeMap::new(),
@@ -392,6 +405,7 @@ impl SimNode {
         let to: Vec<NodeId> = node_ids(&to, &self.epoch_handle).collect();
         let priority = qos;
         let message = SimMessage::new(message, priority);
+        self.record_first_hop(&message, ctx.now());
         let sent = &mut self.traffic.entry(message.kind).or_default().sent;
         for _ in &to {
             sent.add(&message.message);
@@ -469,12 +483,37 @@ impl SimNode {
         &self.paths
     }
 
+    // per own slot, when its first hop started to leave, and its lane
+    pub fn first_hops(&self) -> &BTreeMap<Slot, (Time, Lane)> {
+        &self.first_hops
+    }
+
     pub fn records(&self) -> Option<&Records> {
         self.records.as_ref()
     }
 
+    // a proposal's first hop leaves in one burst: only the first chunk of a
+    // burst is decoded for its slot
+    fn record_first_hop(&mut self, message: &SimMessage, now: Time) {
+        if !message.is_first_hop()
+            || self.first_hops.values().next_back().map(|(at, _)| *at) == Some(now)
+        {
+            return;
+        }
+        let WireAppMessage::Chunk(bytes) = &message.message else {
+            return;
+        };
+        let Ok(dissemination) = da::Dissemination::read(bytes.clone()) else {
+            return;
+        };
+        let scope = dissemination.header.scope;
+        self.first_hops
+            .entry(scope.slot)
+            .or_insert((now, scope.lane));
+    }
+
     // a recording node's view of a delivery: first-hop chunks of others'
-    // proposals
+    // proposals, and the batch votes on its own recent slots
     fn record_inbound(&mut self, at: Time, from: NodeId, message: &SimMessage) {
         let Some(records) = &mut self.records else {
             return;
@@ -491,6 +530,30 @@ impl SimNode {
                     .entry(key)
                     .or_insert_with(|| (from, Vec::new()));
                 times.push(at);
+            }
+            WireAppMessage::Cadence(bytes) => {
+                let recent = self
+                    .first_hops
+                    .keys()
+                    .next_back()
+                    .is_some_and(|last| time_of(deadline_of_slot(last.0 + VOTE_SLOTS)) >= at);
+                if !recent {
+                    return;
+                }
+                let Ok(CadenceMessage::Slot(ChorusMessage::BatchVote(vote))) =
+                    alloy_rlp::decode_exact::<CadenceWireMsg>(bytes)
+                else {
+                    return;
+                };
+                let slot = vote.slot();
+                let Some((_, own)) = self.first_hops.get(&slot) else {
+                    return;
+                };
+                let positive = vote
+                    .entries()
+                    .any(|(lane, entry)| lane == *own && matches!(entry, Entry::Positive(_)));
+                let votes = records.votes_in.entry(slot).or_default();
+                votes.entry(from).or_insert((at, positive));
             }
             _ => {}
         }
