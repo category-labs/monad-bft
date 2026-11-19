@@ -205,8 +205,18 @@ pub(crate) fn prepare_qc(
     entries: &Lanes<Entry>,
     validator_data: &Arc<ValidatorData>,
 ) -> PrepareQc {
+    prepare_qc_in(SLOT, v, entries, validator_data)
+}
+
+/// [`prepare_qc`] for a slot other than the one under test
+pub(crate) fn prepare_qc_in(
+    slot: Slot,
+    v: FallbackView,
+    entries: &Lanes<Entry>,
+    validator_data: &Arc<ValidatorData>,
+) -> PrepareQc {
     strong_qc(
-        MvbaScope::new(SLOT, v),
+        MvbaScope::new(slot, v),
         PrepareVote(entries.clone()),
         &quorum(),
         validator_data,
@@ -255,7 +265,7 @@ pub(crate) fn timeout_certificate(
 }
 
 /// [`timeout_certificate`] for a slot other than the one under test
-pub(super) fn timeout_certificate_in(
+pub(crate) fn timeout_certificate_in(
     slot: Slot,
     v: FallbackView,
     high_prep_qc: Option<PrepareQc>,
@@ -339,12 +349,22 @@ pub(super) fn feed_timeouts(
 
 /// A block response as it arrives on the wire, carrying `block` verbatim
 pub(super) fn block_response(block: Metablock) -> Message {
-    Message::BlockResponse(BlockResponseMsg { slot: SLOT, block })
+    block_response_in(SLOT, block)
+}
+
+/// [`block_response`] for a slot other than the one under test
+pub(super) fn block_response_in(slot: Slot, block: Metablock) -> Message {
+    Message::BlockResponse(BlockResponseMsg { slot, block })
 }
 
 pub(super) fn block_request(entries: &Lanes<Entry>) -> Message {
+    block_request_in(SLOT, entries)
+}
+
+/// [`block_request`] for a slot other than the one under test
+pub(super) fn block_request_in(slot: Slot, entries: &Lanes<Entry>) -> Message {
     Message::BlockRequest(BlockRequestMsg {
-        slot: SLOT,
+        slot,
         entries: entries.clone(),
     })
 }

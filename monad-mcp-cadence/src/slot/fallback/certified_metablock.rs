@@ -164,8 +164,8 @@ mod tests {
                 MvbaMessage, PrePrepareMsg,
                 test_helpers::{
                     NUM_LANES, SLOT, commit_qc_message, enter_fallback_cert, leader_of, metablock,
-                    mixed_evidence_metablock, quorum, strong_qc, timeout_certificate,
-                    validator_data, view,
+                    mixed_evidence_metablock, prepare_qc_in, quorum, strong_qc,
+                    timeout_certificate, timeout_certificate_in, validator_data, view,
                 },
             },
         },
@@ -322,5 +322,40 @@ mod tests {
         for message in messages {
             assert_roundtrip(&Wire::Slot(chorus::ChorusMessage::Fallback(message)));
         }
+    }
+
+    const CORE_PROPOSAL_ON_THE_WIRE: &str = concat!(
+        "f9013801f9013407f9013001f9012c82012c02f89802f87ef83d03f83ac28080e201a06400000000",
+        "00000000000000000000000000000000000000ca921c003c6a84a9d307885c92938ad78b029f889c",
+        "193e643a837ee2f83d01f83ac28001e201a065000000000000000000000000000000000000000000",
+        "00001247f49ada4dbc84d307887a6a1f94db438ce088b7cc372ead930430d680c0d30788d796de8e",
+        "f674a16d88b43c1f9ccd512fdaf880f87e82012c01d6d501d307885c8b9107af7d9569885f23715b",
+        "c6c59e2ff861c482012c01f846e201a0640000000000000000000000000000000000000000000000",
+        "ca921c003c6a84a9e201a06500000000000000000000000000000000000000000000001247f49ada",
+        "4dbc84d30788a2ed314c2ccea4ad8846b67f729dbf3c5ccb0288decd1af1aad9f0b580",
+    );
+
+    /// A view-2 proposal of a non-fast value under a lock in slot 300, in the
+    /// Chorus and Cadence framing, as hex. A refactor must leave the literal alone
+    #[test]
+    fn the_wire_bytes_of_a_core_proposal_are_pinned() {
+        // a multiple of the cluster size, so `leader_of` holds in it too
+        let slot = Slot(300);
+        let validators = validator_data();
+        let key = leader_of(view(2)).keypair();
+        let value = non_fast_value();
+        let lock = prepare_qc_in(slot, view(1), &value.entries(), &validators);
+        let tc = timeout_certificate_in(slot, view(1), Some(lock), &validators);
+        let proposal = PrePrepareMsg::new_signed(slot, view(2), value, Some(tc), &key);
+        let wire = Wire::Slot(chorus::ChorusMessage::Fallback(MvbaMessage::PrePrepare(
+            proposal,
+        )));
+
+        // the roundtrip check holds the network bytes to this encoding
+        assert_roundtrip(&wire);
+        assert_eq!(
+            hex::encode(alloy_rlp::encode(&wire)),
+            CORE_PROPOSAL_ON_THE_WIRE
+        );
     }
 }

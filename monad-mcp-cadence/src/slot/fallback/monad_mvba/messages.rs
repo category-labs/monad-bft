@@ -494,7 +494,10 @@ impl Decodable for TimeoutVote {
 
 #[cfg(test)]
 mod signing_tests {
-    use super::{super::test_helpers as h, *};
+    use super::{
+        super::{super::super::types::Slot, test_helpers as h},
+        *,
+    };
 
     /// The leader's signature covers the timeout certificate that justifies
     /// its view, so another certificate -- valid, but naming a different lock
@@ -526,6 +529,79 @@ mod signing_tests {
             ..msg
         };
         assert!(!swapped.verify_signature(&leader.keypair().pubkey()));
+    }
+
+    const PREPARE_SIGNED: &str = concat!(
+        "1d6d6f6e61642f636164656e63652f6d7662612d707265706172652f310af84bc20702f846e201a0",
+        "640000000000000000000000000000000000000000000000ca921c003c6a84a9e201a06500000000",
+        "000000000000000000000000000000000000001247f49ada4dbc84",
+    );
+    const COMMIT_SIGNED: &str = concat!(
+        "1c6d6f6e61642f636164656e63652f6d7662612d636f6d6d69742f310af84bc20702f846e201a064",
+        "0000000000000000000000000000000000000000000000ca921c003c6a84a9e201a0650000000000",
+        "0000000000000000000000000000000000001247f49ada4dbc84",
+    );
+    const TIMEOUT_SIGNED: &str =
+        "1d6d6f6e61642f636164656e63652f6d7662612d74696d656f75742f310ac4c2070201";
+    const PRE_PREPARE_SIGNED: &str = concat!(
+        "216d6f6e61642f636164656e63652f6d7662612d7072652d707265706172652f310af84b0701f846",
+        "e201a0640000000000000000000000000000000000000000000000ca921c003c6a84a9e201a06500",
+        "000000000000000000000000000000000000000000001247f49ada4dbc84c0",
+    );
+    const PRE_PREPARE_WITH_TC_SIGNED: &str = concat!(
+        "216d6f6e61642f636164656e63652f6d7662612d7072652d707265706172652f310af8c60702f846",
+        "e201a0640000000000000000000000000000000000000000000000ca921c003c6a84a9e201a06500",
+        "000000000000000000000000000000000000000000001247f49ada4dbc84f87a0701d6d501d30788",
+        "1c57adcda632ac6b88e33ce79ae940238df85fc20701f846e201a064000000000000000000000000",
+        "0000000000000000000000ca921c003c6a84a9e201a0650000000000000000000000000000000000",
+        "0000000000001247f49ada4dbc84d307888b5abde2773012ed889986837f7bb0b20b",
+    );
+
+    /// What each signature covers in slot 7, as hex. A refactor must leave the
+    /// literals alone
+    #[test]
+    fn the_signed_bytes_are_pinned() {
+        let validators = h::validator_data();
+        let block = h::metablock(1, &validators);
+        let entries = block.entries();
+        let scope = MvbaScope::new(Slot(7), h::view(2));
+        let lock = h::strong_qc(
+            MvbaScope::new(Slot(7), h::view(1)),
+            PrepareVote(entries.clone()),
+            &h::quorum(),
+            &validators,
+        );
+        let tc = h::timeout_certificate_in(Slot(7), h::view(1), Some(lock), &validators);
+        let timeout = TimeoutVote {
+            high_prep_view: h::view(1),
+        };
+
+        let cases = [
+            (
+                "prepare",
+                PrepareVote(entries.clone()).signing_bytes(&scope),
+                PREPARE_SIGNED,
+            ),
+            (
+                "commit",
+                FallbackCommitVote(entries).signing_bytes(&scope),
+                COMMIT_SIGNED,
+            ),
+            ("timeout", timeout.signing_bytes(&scope), TIMEOUT_SIGNED),
+            (
+                "pre-prepare",
+                signed_bytes(Slot(7), h::view(1), &block, None),
+                PRE_PREPARE_SIGNED,
+            ),
+            (
+                "pre-prepare with tc",
+                signed_bytes(Slot(7), h::view(2), &block, Some(&tc)),
+                PRE_PREPARE_WITH_TC_SIGNED,
+            ),
+        ];
+        for (case, signed, golden) in cases {
+            assert_eq!(hex::encode(signed), golden, "{case}");
+        }
     }
 }
 
@@ -627,5 +703,145 @@ mod rlp_tests {
             [1]
         );
         assert!(alloy_rlp::decode_exact::<MvbaMessage<Metablock>>(&[0xc1, 9]).is_err());
+    }
+
+    const PRE_PREPARE: &str = concat!(
+        "f89401f89182012c01f87ef83d03f83ac28080e201a0bc0200000000000000000000000000000000",
+        "000000000000139c73c3ecc58648d3078886046a68ff23e1b18835367d65d5c70a32f83d01f83ac2",
+        "8001e201a0bd0200000000000000000000000000000000000000000000e67d64b67f1721a3d30788",
+        "e57cbabb00fe13968871db941c4fcbc6f8c0cb01881c59d4c930947b7e80",
+    );
+    const PRE_PREPARE_WITH_TC: &str = concat!(
+        "f9011601f9011282012c02f87ef83d03f83ac28080e201a0bc020000000000000000000000000000",
+        "0000000000000000139c73c3ecc58648d3078886046a68ff23e1b18835367d65d5c70a32f83d01f8",
+        "3ac28001e201a0bd0200000000000000000000000000000000000000000000e67d64b67f1721a3d3",
+        "0788e57cbabb00fe13968871db941c4fcbc6f8f880f87e82012c01d6d501d307885c8b9107af7d95",
+        "69885f23715bc6c59e2ff861c482012c01f846e201a0bc0200000000000000000000000000000000",
+        "000000000000139c73c3ecc58648e201a0bd02000000000000000000000000000000000000000000",
+        "00e67d64b67f1721a3d30788bd9307beeaaf9aa188b3fcb151d0f30817cb0288c3327aa2e367ba55",
+        "80",
+    );
+    const PREPARE: &str = concat!(
+        "f85c02f859c482012c01f846e201a0bc020000000000000000000000000000000000000000000013",
+        "9c73c3ecc58648e201a0bd0200000000000000000000000000000000000000000000e67d64b67f17",
+        "21a3cb8088bd9307beeaaf9aa180",
+    );
+    const COMMIT: &str = concat!(
+        "f85c03f859c482012c01f846e201a0bc020000000000000000000000000000000000000000000013",
+        "9c73c3ecc58648e201a0bd0200000000000000000000000000000000000000000000e67d64b67f17",
+        "21a3cb8088ddc1e5f6ff93f83b80",
+    );
+    const TIMEOUT: &str = "d504d3d2c482012c0180cb8088a4012f376f026cf480";
+    const TIMEOUT_WITH_LOCK: &str = concat!(
+        "f87904f876d2c482012c0101cb80885c8b9107af7d956980f861c482012c01f846e201a0bc020000",
+        "0000000000000000000000000000000000000000139c73c3ecc58648e201a0bd0200000000000000",
+        "000000000000000000000000000000e67d64b67f1721a3d30788bd9307beeaaf9aa188b3fcb151d0",
+        "f30817",
+    );
+    const COMMIT_QC: &str = concat!(
+        "f86405f861c482012c01f846e201a0bc020000000000000000000000000000000000000000000013",
+        "9c73c3ecc58648e201a0bd0200000000000000000000000000000000000000000000e67d64b67f17",
+        "21a3d30788ddc1e5f6ff93f83b889a085faeb4a6865e",
+    );
+    const BLOCK_REQUEST: &str = concat!(
+        "f84e06f84b82012cf846e201a0bc0200000000000000000000000000000000000000000000139c73",
+        "c3ecc58648e201a0bd0200000000000000000000000000000000000000000000e67d64b67f1721a3",
+    );
+    const BLOCK_RESPONSE: &str = concat!(
+        "f88607f88382012cf87ef83d03f83ac28080e201a0bc020000000000000000000000000000000000",
+        "0000000000139c73c3ecc58648d3078886046a68ff23e1b18835367d65d5c70a32f83d01f83ac280",
+        "01e201a0bd0200000000000000000000000000000000000000000000e67d64b67f1721a3d30788e5",
+        "7cbabb00fe13968871db941c4fcbc6f8",
+    );
+    const TC: &str = "dd08db82012c01d6d580d30788a4012f376f026cf488b0d0bba0dfc9e309";
+    const TC_WITH_LOCK: &str = concat!(
+        "f88108f87e82012c01d6d501d307885c8b9107af7d9569885f23715bc6c59e2ff861c482012c01f8",
+        "46e201a0bc0200000000000000000000000000000000000000000000139c73c3ecc58648e201a0bd",
+        "0200000000000000000000000000000000000000000000e67d64b67f1721a3d30788bd9307beeaaf",
+        "9aa188b3fcb151d0f30817",
+    );
+
+    /// Every variant as it is on the wire today in slot 300, as hex. A refactor
+    /// must leave the literals alone
+    #[test]
+    fn the_wire_bytes_of_every_mvba_variant_are_pinned() {
+        type M = MvbaMessage<Metablock>;
+        let validators = h::validator_data();
+        let block = h::mixed_evidence_metablock(7, &validators);
+        let entries = block.entries();
+        let key = h::nodes()[0].keypair();
+        // a multiple of the cluster size, so `h::leader_of` holds in it too
+        let slot = Slot(300);
+        let scope = MvbaScope::new(slot, h::view(1));
+        let lock = h::prepare_qc_in(slot, h::view(1), &entries, &validators);
+        let unlocked = h::timeout_certificate_in(slot, h::view(1), None, &validators);
+        let locked = h::timeout_certificate_in(slot, h::view(1), Some(lock.clone()), &validators);
+        let prepare = VoteMsg::new_signed(scope, PrepareVote(entries.clone()), &key);
+        let commit = VoteMsg::new_signed(scope, FallbackCommitVote(entries.clone()), &key);
+        let commit_qc = h::strong_qc(
+            scope,
+            FallbackCommitVote(entries.clone()),
+            &h::quorum(),
+            &validators,
+        );
+        let cases = [
+            (
+                "pre-prepare",
+                M::PrePrepare(PrePrepareMsg::new_signed(
+                    slot,
+                    h::view(1),
+                    block.clone(),
+                    None,
+                    &h::leader_of(h::view(1)).keypair(),
+                )),
+                PRE_PREPARE,
+            ),
+            (
+                "pre-prepare with tc",
+                M::PrePrepare(PrePrepareMsg::new_signed(
+                    slot,
+                    h::view(2),
+                    block.clone(),
+                    Some(locked.clone()),
+                    &h::leader_of(h::view(2)).keypair(),
+                )),
+                PRE_PREPARE_WITH_TC,
+            ),
+            ("prepare", M::Prepare(prepare), PREPARE),
+            ("commit", M::Commit(commit), COMMIT),
+            (
+                "timeout",
+                M::Timeout(TimeoutMsg::new_signed(slot, h::view(1), None, &key)),
+                TIMEOUT,
+            ),
+            (
+                "timeout with lock",
+                M::Timeout(TimeoutMsg::new_signed(slot, h::view(1), Some(lock), &key)),
+                TIMEOUT_WITH_LOCK,
+            ),
+            ("commit qc", M::CommitQc(commit_qc), COMMIT_QC),
+            (
+                "block request",
+                h::block_request_in(slot, &entries),
+                BLOCK_REQUEST,
+            ),
+            (
+                "block response",
+                h::block_response_in(slot, block),
+                BLOCK_RESPONSE,
+            ),
+            ("tc", M::Tc(unlocked), TC),
+            ("tc with lock", M::Tc(locked), TC_WITH_LOCK),
+        ];
+        for (case, message, golden) in cases {
+            assert_eq!(hex::encode(alloy_rlp::encode(&message)), golden, "{case}");
+            let bytes = hex::decode(golden).expect("the literal is hex");
+            let decoded = alloy_rlp::decode_exact::<M>(&bytes);
+            if let Ok(M::PrePrepare(proposal)) = &decoded {
+                let leader = h::leader_of(proposal.view).keypair().pubkey();
+                assert!(proposal.verify_signature(&leader), "{case}");
+            }
+            assert_eq!(decoded, Ok(message), "{case}");
+        }
     }
 }
