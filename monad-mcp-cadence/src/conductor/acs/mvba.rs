@@ -22,7 +22,7 @@ use super::{
     super::super::{
         message::{Outbound, SlotRecipients},
         slot::fallback::{
-            MVBAOutput, Mvba,
+            FallbackView, MVBAOutput, Mvba,
             monad_mvba::{MonadMvba, MvbaContext, MvbaMessage, TimerEvent},
         },
     },
@@ -41,7 +41,8 @@ use crate::spec::validator::ValidatorData as _;
 pub struct AcsContext {
     /// Message delay bound; the MVBA derives its view timeout from it
     pub delta: TimestampDelta,
-    /// How often a pending submission is broadcast again
+    /// How often a pending submission, and the latest MVBA proposal and votes
+    /// with it, are broadcast again
     pub retransmit_interval: TimestampDelta,
     /// `slots_per_window * slot_interval`
     pub window_length: TimestampDelta,
@@ -60,7 +61,8 @@ pub enum AcsMessage {
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum AcsTimer {
-    /// Broadcast the own submission again
+    /// Broadcast the own submission again, and the latest MVBA proposal and
+    /// votes once entered
     Retransmit,
     Mvba(TimerEvent<CandidateSet>),
 }
@@ -81,6 +83,9 @@ pub struct MvbaAcs {
     /// Whether the MVBA was given its input. Until then it only buffers, and
     /// whatever it emits is discarded
     entered: bool,
+    /// What the MVBA broadcast in the latest view it proposed or voted in: at
+    /// most a proposal and two votes. It sends each once; a quorum may need all
+    resend: Vec<MvbaMessage<CandidateSet>>,
 
     decision: Option<WindowCertificate>,
     outputs: VecDeque<AcsOutput<AcsMessage, AcsTimer>>,
@@ -119,6 +124,7 @@ impl Acs for MvbaAcs {
             submissions: ValidatorMap::new(ctx.validator_data.len()),
             mvba,
             entered: false,
+            resend: Vec::new(),
             decision: None,
             outputs: VecDeque::new(),
             abandoned: false,
@@ -212,6 +218,9 @@ impl Acs for MvbaAcs {
                 };
                 self.outputs
                     .push_back(AcsOutput::Broadcast(AcsMessage::Submission(own.clone())));
+                let resent = self.resend.iter().cloned();
+                self.outputs
+                    .extend(resent.map(|message| AcsOutput::Broadcast(AcsMessage::Mvba(message))));
                 self.outputs.push_back(AcsOutput::ScheduleTimer {
                     duration: self.context.retransmit_interval,
                     timer: AcsTimer::Retransmit,
@@ -259,6 +268,17 @@ fn admits(
 ) -> bool {
     let earliest = prev_deadline.checked_add_delta(ctx.window_length);
     window > WindowId::FIRST && earliest.is_some_and(|earliest| deadline >= earliest)
+}
+
+/// The view of a proposal or a vote, the messages an instance sends again.
+/// Timeouts and their certificate are sent again by the MVBA itself
+fn view_of(message: &MvbaMessage<CandidateSet>) -> Option<FallbackView> {
+    match message {
+        MvbaMessage::PrePrepare(proposal) => Some(proposal.view),
+        MvbaMessage::Prepare(vote) => Some(vote.scope.view),
+        MvbaMessage::Commit(vote) => Some(vote.scope.view),
+        _ => None,
+    }
 }
 
 impl MvbaAcs {
@@ -341,9 +361,19 @@ impl MvbaAcs {
             if !self.entered {
                 continue;
             }
+            if let MVBAOutput::Send(Outbound {
+                to: SlotRecipients::Broadcast,
+                message,
+                ..
+            }) = &output
+                && let Some(view) = view_of(message)
+            {
+                self.resend.retain(|held| view_of(held) == Some(view));
+                self.resend.push(message.clone());
+            }
 
             self.outputs.push_back(match output {
-                // the window kind sets no delivery contract: its sends go once
+                // the window kind sets no delivery contract; resending is ours
                 MVBAOutput::Send(Outbound { to, message, .. }) => {
                     let message = AcsMessage::Mvba(message);
                     match to {
@@ -439,8 +469,10 @@ impl Decodable for AcsMessage {
 
 #[cfg(test)]
 mod tests {
-    //! Single instances fed by hand, and the MVBA helpers' four validators
-    //! (f = 1) each running the instance of one window over a simulated network
+    //! Single instances fed by hand, and a committee (by default the MVBA
+    //! helpers' four validators) running one window over a simulated network
+
+    use std::cell::Cell;
 
     use monad_mcp_common::MAX_VALIDATORS;
 
@@ -467,7 +499,7 @@ mod tests {
     const VIEW_TIMEOUT: TimestampDelta = TimestampDelta::from_millis(70);
 
     fn node(i: usize) -> NodeId {
-        h::nodes()[i]
+        NodeId::dummy(i as u64)
     }
 
     fn context_in(i: usize, validator_data: Arc<ValidatorData>) -> AcsContext {
@@ -546,6 +578,26 @@ mod tests {
         matches!(message, AcsMessage::Submission(_))
     }
 
+    fn is_proposal(message: &AcsMessage) -> bool {
+        matches!(message, AcsMessage::Mvba(MvbaMessage::PrePrepare(_)))
+    }
+
+    fn is_prepare(message: &AcsMessage) -> bool {
+        matches!(message, AcsMessage::Mvba(MvbaMessage::Prepare(_)))
+    }
+
+    fn is_commit(message: &AcsMessage) -> bool {
+        matches!(message, AcsMessage::Mvba(MvbaMessage::Commit(_)))
+    }
+
+    fn is_commit_certificate(message: &AcsMessage) -> bool {
+        matches!(message, AcsMessage::Mvba(MvbaMessage::CommitQc(_)))
+    }
+
+    fn is_timeout(message: &AcsMessage) -> bool {
+        matches!(message, AcsMessage::Mvba(MvbaMessage::Timeout(_)))
+    }
+
     fn is_set_request(message: &AcsMessage) -> bool {
         matches!(message, AcsMessage::Mvba(MvbaMessage::BlockRequest(_)))
     }
@@ -562,6 +614,7 @@ mod tests {
     /// unless `lost`; timers fire as `run_for` moves the clock past them
     struct Cluster {
         now: Timestamp,
+        validators: Arc<ValidatorData>,
         instances: Vec<MvbaAcs>,
         /// In order of sending: when due, sender, receiver
         in_flight: Vec<(Timestamp, usize, usize, AcsMessage)>,
@@ -576,9 +629,16 @@ mod tests {
 
     impl Cluster {
         fn new() -> Self {
-            let instances: Vec<_> = (0..h::nodes().len()).map(instance).collect();
+            Self::of(h::validator_data())
+        }
+
+        fn of(validators: Arc<ValidatorData>) -> Self {
+            let instances: Vec<_> = (0..validators.len())
+                .map(|i| MvbaAcs::new(&context_in(i, validators.clone()), WINDOW))
+                .collect();
             Self {
                 now: Timestamp::GENESIS,
+                validators,
                 sent: vec![Vec::new(); instances.len()],
                 instances,
                 in_flight: Vec::new(),
@@ -682,7 +742,7 @@ mod tests {
                 .collect();
             let first = &certificates[0];
             for (i, certificate) in deciders.iter().zip(&certificates) {
-                let context = context(*i);
+                let context = context_in(*i, self.validators.clone());
                 assert!(WindowDecision::verify(certificate, &context));
                 assert_eq!(WindowDecision::window(certificate), WINDOW);
                 assert_eq!(WindowDecision::prev_first_deadline(certificate), PREV);
@@ -995,6 +1055,225 @@ mod tests {
         assert!(cluster.timers.is_empty());
         for i in 0..4 {
             assert_eq!(cluster.submissions_sent(i), 1);
+        }
+    }
+
+    /// Validators 0, 1 and 2 alone, a quorum only together, lose what `dropped`
+    /// names by sender and receiver of all they send before sending it again
+    fn recovers_within_the_view(dropped: impl Fn(usize, usize, &AcsMessage) -> bool + 'static) {
+        let mut cluster = Cluster::new();
+        let retransmitted = Timestamp::GENESIS + RETRANSMIT;
+        cluster.lost =
+            Box::new(move |at, from, to, message| at < retransmitted && dropped(from, to, message));
+        for i in 0..3 {
+            cluster.propose(i, 0);
+        }
+        // the view is stuck: nothing is on its way, and only a timer moves it
+        cluster.run_for(HOP * 9);
+        assert!(cluster.decided().is_empty());
+        assert!(cluster.in_flight.is_empty());
+
+        // at most the proposal again, then prepare and commit
+        cluster.run_for(HOP * 4);
+        assert_eq!(cluster.decided(), [0, 1, 2]);
+        let certificate = cluster.certificate(&[0, 1, 2]);
+        assert_eq!(certificate.commit_qc.scope.view, h::view(1));
+        assert!(!cluster.sent.iter().flatten().any(is_timeout));
+    }
+
+    #[test]
+    fn a_lost_proposal_is_recovered_within_the_view() {
+        recovers_within_the_view(|_, to, message| to == 2 && is_proposal(message));
+    }
+
+    #[test]
+    fn a_lost_prepare_vote_is_recovered_within_the_view() {
+        recovers_within_the_view(|from, to, message| (from, to) == (0, 2) && is_prepare(message));
+    }
+
+    /// One lost commit vote costs nothing: the two that decide pass their
+    /// certificate on. Here each validator misses one, so none can decide
+    #[test]
+    fn lost_commit_votes_are_recovered_within_the_view() {
+        recovers_within_the_view(|from, to, message| to == (from + 1) % 3 && is_commit(message));
+    }
+
+    #[test]
+    fn what_is_sent_again_is_what_was_first_sent() {
+        let mut cluster = Cluster::new();
+        // no commit vote arrives, so the view does not decide
+        cluster.lost = Box::new(|_, _, _, message| is_commit(message));
+        for i in 0..3 {
+            cluster.propose(i, 0);
+        }
+        cluster.run_for(RETRANSMIT * 3);
+
+        // node 1 leads the view: sent once, and again on each of three timers
+        for kind in [is_proposal, is_prepare, is_commit] {
+            let copies: Vec<_> = cluster.sent[1].iter().filter(|m| kind(m)).collect();
+            assert_eq!(copies.len(), 4);
+            for copy in &copies {
+                assert_eq!(alloy_rlp::encode(copy), alloy_rlp::encode(copies[0]));
+            }
+        }
+
+        let leader = &mut cluster.instances[1];
+        leader.handle_timer(AcsTimer::Retransmit);
+        let outputs = drain(leader);
+        let [submission, proposal, prepare, commit] = sent(&outputs)[..] else {
+            panic!("the submission, the proposal and a vote of each kind");
+        };
+        assert!(is_submission(submission) && is_proposal(proposal));
+        assert!(is_prepare(prepare) && is_commit(commit));
+        assert_eq!(outputs.last(), announcement(estimate(1, 0)).last());
+    }
+
+    #[test]
+    fn votes_received_again_are_counted_once() {
+        let mut cluster = Cluster::new();
+        for i in 0..3 {
+            cluster.propose(i, 0);
+        }
+        cluster.run_for(HOP * 4);
+        assert_eq!(cluster.decided(), [0, 1, 2]);
+
+        let mut acs = instance(0);
+        acs.propose(proposal(0));
+        for i in [1, 2] {
+            receive(&mut acs, estimate(i, 0));
+        }
+        drain(&mut acs);
+        // what validator `from` sent of `kind` in the cluster, three times over
+        let mut thrice = |from: usize, kind: fn(&AcsMessage) -> bool| {
+            let message = cluster.sent[from].iter().find(|m| kind(m));
+            for _ in 0..3 {
+                acs.handle_message(dummy_index(node(from)), message.expect("sent").clone());
+            }
+            (drain(&mut acs), acs.decision().cloned())
+        };
+
+        let (outputs, _) = thrice(1, is_proposal);
+        assert!(matches!(sent(&outputs)[..], [vote] if is_prepare(vote)));
+        // its own vote and one other, however often, are no quorum
+        assert!(thrice(0, is_prepare).0.is_empty());
+        assert!(thrice(1, is_prepare).0.is_empty());
+        let (outputs, _) = thrice(2, is_prepare);
+        assert!(matches!(sent(&outputs)[..], [vote] if is_commit(vote)));
+
+        assert_eq!(thrice(0, is_commit), (Vec::new(), None));
+        assert_eq!(thrice(1, is_commit), (Vec::new(), None));
+        let (outputs, decision) = thrice(2, is_commit);
+        assert!(matches!(sent(&outputs)[..], [qc] if is_commit_certificate(qc)));
+        assert_eq!(decision.as_ref(), cluster.instances[0].decision());
+    }
+
+    #[test]
+    fn votes_are_sent_again_only_from_entering_until_the_decision_or_abandon() {
+        let mut cluster = Cluster::new();
+        // validator 2 hears of no commit, and does not decide with the others
+        cluster.lost = Box::new(|_, _, to, message| {
+            to == 2 && (is_commit(message) || is_commit_certificate(message))
+        });
+        for i in 0..3 {
+            cluster.propose(i, 0);
+        }
+        cluster.run_for(HOP * 4);
+        assert_eq!(cluster.decided(), [0, 1]);
+        let again = |acs: &mut MvbaAcs| {
+            acs.handle_timer(AcsTimer::Retransmit);
+            drain(acs)
+        };
+
+        assert!(again(&mut cluster.instances[0]).is_empty());
+
+        let undecided = &mut cluster.instances[2];
+        let outputs = again(undecided);
+        let [submission, prepare, commit] = sent(&outputs)[..] else {
+            panic!("the submission and a vote of each kind");
+        };
+        assert!(is_submission(submission) && is_prepare(prepare) && is_commit(commit));
+        undecided.abandon();
+        assert!(again(undecided).is_empty());
+
+        // validator 3 holds the proposal and the votes, but has not entered
+        let mut waiting = instance(3);
+        waiting.propose(proposal(0));
+        for message in cluster.sent[1].iter().filter(|m| !is_submission(m)) {
+            waiting.handle_message(dummy_index(node(1)), message.clone());
+        }
+        assert!(!waiting.entered);
+        assert_eq!(drain(&mut waiting), announcement(estimate(3, 0)));
+        assert_eq!(again(&mut waiting), announcement(estimate(3, 0)));
+    }
+
+    #[test]
+    fn only_the_latest_view_is_held_to_send_again() {
+        let mut cluster = Cluster::new();
+        // no commit vote arrives, so every view times out
+        cluster.lost = Box::new(|_, _, _, message| is_commit(message));
+        for i in 0..3 {
+            cluster.propose(i, 0);
+        }
+        // looked at every hop: a timeout would be held only between two views
+        let end = cluster.now + VIEW_TIMEOUT * 12;
+        while cluster.now < end {
+            cluster.run_for(HOP);
+            for acs in &cluster.instances[..3] {
+                let held: Vec<_> = acs.resend.iter().cloned().map(AcsMessage::Mvba).collect();
+                let kinds = [is_proposal, is_prepare, is_commit]
+                    .map(|kind| held.iter().filter(|m| kind(m)).count());
+                assert!(kinds.iter().all(|count| *count <= 1));
+                assert_eq!(kinds.iter().sum::<usize>(), held.len());
+            }
+        }
+        assert!(cluster.decided().is_empty());
+
+        for acs in &cluster.instances[..3] {
+            let views: Vec<_> = acs.resend.iter().filter_map(view_of).collect();
+            assert!(matches!(views.len(), 1..=3));
+            assert!(
+                views
+                    .iter()
+                    .all(|view| *view == views[0] && *view >= h::view(8))
+            );
+        }
+    }
+
+    /// Loses about `percent` of what validators send each other, by a fixed
+    /// sequence of draws
+    fn lossy(seed: u64, percent: u64) -> Box<dyn Fn(Timestamp, usize, usize, &AcsMessage) -> bool> {
+        let draws = Cell::new(seed);
+        Box::new(move |_, from, to, _| {
+            let draw = draws
+                .get()
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(1);
+            draws.set(draw);
+            from != to && (draw >> 33) % 100 < percent
+        })
+    }
+
+    /// The node's loss scenarios: six of eight validators, a quorum only
+    /// together, lose a tenth of what they send each other
+    #[test]
+    fn a_lossy_cluster_that_needs_every_live_vote_decides_within_two_views() {
+        // neither silent validator leads before view 7
+        const LIVE: [usize; 6] = [0, 1, 2, 5, 6, 7];
+
+        for seed in 0..32 {
+            let mut cluster = Cluster::of(staked(&[1; 8]));
+            cluster.lost = lossy(seed, 10);
+            for i in LIVE {
+                cluster.propose(i, 10 * i as u64);
+            }
+
+            cluster.run_for(VIEW_TIMEOUT * 3);
+            assert_eq!(cluster.decided(), LIVE, "seed {seed}");
+            cluster.certificate(&LIVE);
+            for i in LIVE {
+                let decision = cluster.instances[i].decision().expect("decided");
+                assert!(decision.commit_qc.scope.view <= h::view(2), "seed {seed}");
+            }
         }
     }
 
