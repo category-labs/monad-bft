@@ -107,7 +107,7 @@ where
     fn handle_wake(&mut self, wake: PendingWake<S::Timer, C::Alarm>) {
         match wake {
             PendingWake::Alarm(alarm) => {
-                self.conductor.handle_alarm(alarm);
+                self.conductor.handle_alarm(self.clock, alarm);
             }
             PendingWake::Deadline(slot)
                 if let Some(instance) = self.slot_manager.slot_instance(slot) =>

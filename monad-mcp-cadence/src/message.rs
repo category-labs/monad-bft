@@ -173,13 +173,11 @@ mod rlp_tests {
 
     #[test]
     fn nop_conductor_still_allows_slot_message_serialization() {
-        use monad_mcp_common::SlotDeadline;
-
         use super::super::{
             conductor::{CadenceConductor, acs::nop::NopAcs},
             slot::chorus::Chorus,
         };
-        type Wire = CadenceWireMsg<Chorus, CadenceConductor<NopAcs<SlotDeadline>>>;
+        type Wire = CadenceWireMsg<Chorus, CadenceConductor<NopAcs>>;
 
         let slot = Slot(7);
         let message = chorus_message(slot);

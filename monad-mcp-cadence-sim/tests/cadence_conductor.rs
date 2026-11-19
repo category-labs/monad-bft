@@ -14,10 +14,10 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 //! Exercises the cadence conductor (window management + deadline-agreement
-//! driven window rollover) using the no-op ACS, which decides on its own
-//! proposal without communicating. Two scenarios are tested: one with the
-//! production Chorus implementation and one with a dummy slot consensus
-//! implementation.
+//! driven window rollover) using the no-op ACS, which ignores the proposed
+//! deadline and decides the previous first deadline plus one window length,
+//! without communicating. Two scenarios are tested: one with the production
+//! Chorus implementation and one with a dummy slot consensus implementation.
 
 mod helper;
 
@@ -36,7 +36,7 @@ use cadence::{
 use helper::{expect_finalized, expect_finalized_at};
 use monad_mcp_cadence::{spec::validator::ValidatorData as _, stub as cadence};
 use monad_mcp_cadence_sim::CadenceSwarmBuilder;
-use monad_mcp_common::{SlotDeadline, Timestamp, TimestampDelta, stub::NodeId};
+use monad_mcp_common::{Timestamp, TimestampDelta, stub::NodeId};
 use monad_sim::Time;
 use monad_sim_swarm::Network;
 
@@ -53,7 +53,7 @@ const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(100);
 // slot consensus changes. The no-op ACS decides on the natural (genesis
 // anchored) deadline schedule, so slot k's deadline is
 // GENESIS_DEADLINE + k * tau = 100 + k * 100.
-type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
+type Conductor = CadenceConductor<NopAcs>;
 
 fn conductor(val_data: &Arc<ValidatorData>) -> Conductor {
     let config = ConductorConfig::new(
@@ -64,7 +64,8 @@ fn conductor(val_data: &Arc<ValidatorData>) -> Conductor {
         LAG_THRESHOLD,
     )
     .unwrap();
-    Conductor::genesis(config, val_data.clone(), ()).unwrap()
+    let window_length = config.window_length().unwrap();
+    Conductor::genesis(config, val_data.clone(), window_length).unwrap()
 }
 
 // Slot k's deadline under the natural genesis-anchored schedule:

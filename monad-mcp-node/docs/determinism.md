@@ -95,7 +95,8 @@ order) it is computed once and filtered per use.
 Hash containers kept, lookup or membership only: DA `authenticated_headers`,
 `ProposerRaptorcast.tracked`; cadence availability
 `headers`/`decoded`/`invalid`, MVBA `BlockStore` and its gc set, the timeout
-certificate's distinct votes, the stub `ValidatorData`'s
+certificate's distinct votes, the conductor's `ActiveDeadlineRound.armed`
+timer due times, the stub `ValidatorData`'s
 `NodeId -> ValidatorIndex` map (stakes, pubkeys and node ids are in
 index-ordered `ValidatorVec`s); node finalization `resolved`, mempool
 `pending`/`recent_set`; cadence-sim's per-node logs. All are std's, SipHash

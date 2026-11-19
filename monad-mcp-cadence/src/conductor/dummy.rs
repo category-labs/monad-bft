@@ -103,7 +103,7 @@ impl Conductor for DummyConductor {
         // ignored by the dummy implementation
     }
 
-    fn handle_alarm(&mut self, window_id: WindowId) {
+    fn handle_alarm(&mut self, _at: Timestamp, window_id: WindowId) {
         let window_start = self.window_start(window_id);
 
         let slots: BTreeMap<_, _> = (0..self.slots_per_window.get())

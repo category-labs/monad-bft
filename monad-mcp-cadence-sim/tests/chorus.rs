@@ -37,7 +37,7 @@ const GENESIS_DEADLINE: SlotDeadline = SlotDeadline::from_millis(100);
 const LATENCY: TimestampDelta = TimestampDelta::from_millis(50); // expected networking latency (delta)
 const DELTA: TimestampDelta = TimestampDelta::from_millis(100); // latency bound (Delta)
 
-type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
+type Conductor = CadenceConductor<NopAcs>;
 
 fn conductor(val_data: &Arc<ValidatorData>) -> Conductor {
     let config = ConductorConfig::new(
@@ -48,7 +48,8 @@ fn conductor(val_data: &Arc<ValidatorData>) -> Conductor {
         LAG_THRESHOLD,
     )
     .unwrap();
-    CadenceConductor::genesis(config, val_data.clone(), ()).unwrap()
+    let window_length = config.window_length().unwrap();
+    CadenceConductor::genesis(config, val_data.clone(), window_length).unwrap()
 }
 
 fn proposer_schedule(

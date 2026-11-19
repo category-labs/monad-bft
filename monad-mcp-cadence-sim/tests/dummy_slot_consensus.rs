@@ -33,7 +33,7 @@ const SYNC_BOUNDARY_SLOTS: NonZeroU64 = NonZeroU64::new(8).unwrap();
 const SLOT_INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
 const GENESIS_DEADLINE: SlotDeadline = SlotDeadline::from_millis(100);
 
-type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
+type Conductor = CadenceConductor<NopAcs>;
 
 fn validator_data(n: u64) -> Arc<ValidatorData> {
     Arc::new(ValidatorData::dummy(n))
@@ -48,7 +48,8 @@ fn conductor(val_data: &Arc<ValidatorData>) -> Conductor {
         LAG_THRESHOLD,
     )
     .unwrap();
-    CadenceConductor::genesis(config, val_data.clone(), ()).unwrap()
+    let window_length = config.window_length().unwrap();
+    CadenceConductor::genesis(config, val_data.clone(), window_length).unwrap()
 }
 
 fn add_dummy_node(

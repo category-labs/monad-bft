@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use monad_mcp_common::{Slot, SlotDeadline, Timestamp};
+use monad_mcp_common::{Slot, Timestamp};
 
 use super::Component;
 use crate::cadence::{
@@ -27,7 +27,7 @@ use crate::cadence::{
     types::ValidatorData,
 };
 
-pub type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
+pub type Conductor = CadenceConductor<NopAcs>;
 pub type CadenceWireMsg = crate::cadence::CadenceWireMsg<Chorus, Conductor>;
 
 pub enum CadenceInput {

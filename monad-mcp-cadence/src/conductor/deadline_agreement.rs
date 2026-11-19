@@ -13,11 +13,14 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+use std::collections::HashMap;
+
 use alloy_rlp::{RlpDecodable, RlpEncodable};
 
 use super::{
-    ConductorConfig, ConductorError,
-    acs::{Acs, AcsOutput},
+    super::message::{Outbound, SlotRecipients},
+    ConductorAlarm, ConductorConfig, ConductorError,
+    acs::{Acs, AcsOutput, DeadlineProposal},
     types::{Slot, Timestamp, ValidatorIndex, WindowId},
 };
 
@@ -27,25 +30,37 @@ pub struct DeadlineAgreementMessage<M> {
     pub acs_message: M,
 }
 
+/// What the active round hands the conductor
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgreementOutput<M, T> {
+    // to validators of the first slot of the message's window
+    Send(Outbound<DeadlineAgreementMessage<M>, SlotRecipients>),
+    ScheduleAlarm(Timestamp, ConductorAlarm<T>),
+}
+
 struct ActiveDeadlineRound<A>
 where
-    A: Acs<Timestamp>,
+    A: Acs<Input = DeadlineProposal>,
 {
     target_window: WindowId,
     proposed: bool,
     acs: A,
+    // Latest due time per armed timer. The runtime only schedules, so an
+    // alarm from an earlier arm still fires and is filtered against this.
+    armed: HashMap<A::Timer, Timestamp>,
 }
 
 impl<A> ActiveDeadlineRound<A>
 where
-    A: Acs<Timestamp>,
+    A: Acs<Input = DeadlineProposal>,
 {
     fn new(target_window: WindowId, context: &A::Context) -> Self {
-        let acs = A::new(context);
+        let acs = A::new(context, target_window);
         Self {
             target_window,
             proposed: false,
             acs,
+            armed: HashMap::new(),
         }
     }
 
@@ -59,6 +74,7 @@ where
         &mut self,
         config: &ConductorConfig,
         cap: Slot,
+        prev_deadline: Timestamp,
         _at: Timestamp,
     ) -> Result<(), ConductorError> {
         let Some(opened_window) = self.opened_window() else {
@@ -69,8 +85,11 @@ where
         if cap > sbs_slot && !self.proposed {
             // TODO: compute next deadline using at
             let deadline = config.natural_first_slot_deadline(self.target_window)?;
-            tracing::info!(window = ?self.target_window, ?cap, ?deadline, "proposing window deadline");
-            self.acs.propose(deadline);
+            tracing::info!(window = ?self.target_window, ?cap, ?prev_deadline, ?deadline, "proposing window deadline");
+            self.acs.propose(DeadlineProposal {
+                prev_deadline,
+                deadline,
+            });
             self.proposed = true;
         }
         Ok(())
@@ -94,29 +113,56 @@ where
         self.acs.handle_message(sender, message.acs_message);
     }
 
-    fn poll(&mut self) -> Option<DeadlineAgreementMessage<A::Message>> {
-        match self.acs.poll()? {
-            AcsOutput::Broadcast(message) => Some(DeadlineAgreementMessage {
-                window: self.target_window,
-                acs_message: message,
-            }),
+    fn handle_timer(&mut self, at: Timestamp, window: WindowId, timer: A::Timer) {
+        if window != self.target_window {
+            return;
         }
+        // the last arm wins: an earlier arm fires before the latest due time,
+        // or after the latest arm already fired and cleared the entry
+        if self.armed.get(&timer).is_none_or(|due| at < *due) {
+            return;
+        }
+        self.armed.remove(&timer);
+
+        self.acs.handle_timer(timer);
     }
 
-    fn decision(&self) -> Option<Timestamp> {
+    fn poll(&mut self, at: Timestamp) -> Option<AgreementOutput<A::Message, A::Timer>> {
+        let window = self.target_window;
+        let wrap = |acs_message| DeadlineAgreementMessage {
+            window,
+            acs_message,
+        };
+
+        Some(match self.acs.poll()? {
+            AcsOutput::Broadcast(message) => {
+                AgreementOutput::Send(Outbound::broadcast(wrap(message)))
+            }
+            AcsOutput::Unicast { to, message } => {
+                AgreementOutput::Send(Outbound::unicast(to, wrap(message)))
+            }
+            AcsOutput::ScheduleTimer { duration, timer } => {
+                let due = at + duration;
+                self.armed.insert(timer.clone(), due);
+                AgreementOutput::ScheduleAlarm(due, ConductorAlarm::Acs { window, timer })
+            }
+        })
+    }
+
+    fn decision(&self) -> Option<&A::Decision> {
         // intentionally deferring the next window if local finalization hasn't
         // caught up
         if !self.proposed {
             return None;
         }
 
-        Some(*self.acs.decision()?)
+        self.acs.decision()
     }
 }
 
 pub struct DeadlineAgreementManager<A>
 where
-    A: Acs<Timestamp>,
+    A: Acs<Input = DeadlineProposal>,
 {
     // TODO: remove constant context, associate with window
     context: A::Context,
@@ -127,7 +173,7 @@ where
 
 impl<A> DeadlineAgreementManager<A>
 where
-    A: Acs<Timestamp>,
+    A: Acs<Input = DeadlineProposal>,
 {
     pub fn new(context: A::Context) -> Self {
         let active_round = ActiveDeadlineRound::new(WindowId::FIRST, &context);
@@ -137,13 +183,20 @@ where
         }
     }
 
+    pub fn context(&self) -> &A::Context {
+        &self.context
+    }
+
+    // `prev_deadline` is the first deadline of the newest opened window.
     pub fn handle_completion_cap_advance(
         &mut self,
         config: &ConductorConfig,
         cap: Slot,
+        prev_deadline: Timestamp,
         at: Timestamp,
     ) -> Result<(), ConductorError> {
-        self.active_round.try_propose(config, cap, at)
+        self.active_round
+            .try_propose(config, cap, prev_deadline, at)
     }
 
     pub fn handle_message(
@@ -154,11 +207,16 @@ where
         self.active_round.handle_message(sender, message);
     }
 
-    pub fn poll(&mut self) -> Option<DeadlineAgreementMessage<A::Message>> {
-        self.active_round.poll()
+    pub fn handle_timer(&mut self, at: Timestamp, window: WindowId, timer: A::Timer) {
+        self.active_round.handle_timer(at, window, timer);
     }
 
-    pub fn decision(&self) -> Option<Timestamp> {
+    // `at` is the local time, from which timer durations count.
+    pub fn poll(&mut self, at: Timestamp) -> Option<AgreementOutput<A::Message, A::Timer>> {
+        self.active_round.poll(at)
+    }
+
+    pub fn decision(&self) -> Option<&A::Decision> {
         self.active_round.decision()
     }
 
@@ -189,44 +247,81 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
+    use std::{convert::Infallible, num::NonZeroU64};
 
     use tracing_test::traced_test;
 
-    use super::{super::types::TimestampDelta, *};
+    use super::{
+        super::{acs::nop::NopDecision, types::TimestampDelta},
+        *,
+    };
 
     const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(100);
+    const WINDOW_LENGTH: TimestampDelta = TimestampDelta::from_nanos(100);
 
-    #[derive(Default)]
+    // Decides its own proposed deadline at once; a later message overrides it.
     struct ImmediateBroadcastAcs {
+        window: WindowId,
         outbox: Option<Timestamp>,
-        decision: Option<Timestamp>,
+        decision: Option<NopDecision>,
     }
 
-    impl Acs<Timestamp> for ImmediateBroadcastAcs {
+    impl Acs for ImmediateBroadcastAcs {
+        type Input = DeadlineProposal;
+        type Decision = NopDecision;
         type Message = Timestamp;
-        type Context = ();
+        type Timer = Infallible;
+        type Context = TimestampDelta;
 
-        fn new(_ctx: &Self::Context) -> Self {
-            Self::default()
+        fn new(_ctx: &Self::Context, window: WindowId) -> Self {
+            Self {
+                window,
+                outbox: None,
+                decision: None,
+            }
         }
 
-        fn propose(&mut self, deadline: Timestamp) {
-            self.outbox = Some(deadline);
-            self.decision = Some(deadline);
+        fn propose(&mut self, input: DeadlineProposal) {
+            self.outbox = Some(input.deadline);
+            self.decision = Some(NopDecision {
+                window: self.window,
+                prev_first_deadline: input.prev_deadline,
+                first_deadline: input.deadline,
+            });
         }
 
         fn handle_message(&mut self, _sender: ValidatorIndex, message: Self::Message) {
-            self.decision = Some(message);
+            if let Some(decision) = &mut self.decision {
+                decision.first_deadline = message;
+            }
         }
 
-        fn decision(&self) -> Option<&Timestamp> {
+        fn handle_timer(&mut self, timer: Self::Timer) {
+            match timer {}
+        }
+
+        fn abandon(&mut self) {}
+
+        fn decision(&self) -> Option<&NopDecision> {
             self.decision.as_ref()
         }
 
-        fn poll(&mut self) -> Option<AcsOutput<Self::Message>> {
+        fn poll(&mut self) -> Option<AcsOutput<Self::Message, Self::Timer>> {
             self.outbox.take().map(AcsOutput::Broadcast)
         }
+    }
+
+    fn decided_deadline(
+        manager: &DeadlineAgreementManager<ImmediateBroadcastAcs>,
+    ) -> Option<Timestamp> {
+        manager.decision().map(|decision| decision.first_deadline)
+    }
+
+    fn broadcast(window: WindowId, deadline: Timestamp) -> AgreementOutput<Timestamp, Infallible> {
+        AgreementOutput::Send(Outbound::broadcast(DeadlineAgreementMessage {
+            window,
+            acs_message: deadline,
+        }))
     }
 
     fn nz(value: u64) -> NonZeroU64 {
@@ -283,59 +378,64 @@ mod tests {
     #[test]
     fn manager_routes_messages_and_completes_successive_rounds() {
         let config = config();
-        let mut manager = DeadlineAgreementManager::<ImmediateBroadcastAcs>::new(());
+        let mut manager = DeadlineAgreementManager::<ImmediateBroadcastAcs>::new(WINDOW_LENGTH);
         manager.start_round(WindowId(1));
 
         assert_eq!(manager.decision(), None);
+        let at = Timestamp::from_nanos(1_000);
         manager
-            .handle_completion_cap_advance(&config, Slot(8), Timestamp::from_nanos(1_000))
+            .handle_completion_cap_advance(&config, Slot(8), GENESIS_DEADLINE, at)
             .unwrap();
-        match manager.poll() {
-            Some(message) => {
-                assert_eq!(
-                    message,
-                    DeadlineAgreementMessage {
-                        window: WindowId(1),
-                        acs_message: genesis_plus(100),
-                    }
-                );
-            }
-            None => panic!("expected a message"),
-        }
-        assert!(manager.poll().is_none());
-        assert_eq!(manager.decision(), Some(genesis_plus(100)));
+        assert_eq!(
+            manager.poll(at),
+            Some(broadcast(WindowId(1), genesis_plus(100)))
+        );
+        assert!(manager.poll(at).is_none());
+        assert_eq!(
+            manager.decision(),
+            Some(&NopDecision {
+                window: WindowId(1),
+                prev_first_deadline: GENESIS_DEADLINE,
+                first_deadline: genesis_plus(100),
+            })
+        );
 
         manager.start_round(WindowId(2));
         assert_eq!(manager.decision(), None);
+        let at = Timestamp::from_nanos(2_000);
         manager
-            .handle_completion_cap_advance(&config, Slot(18), Timestamp::from_nanos(2_000))
+            .handle_completion_cap_advance(&config, Slot(18), genesis_plus(100), at)
             .unwrap();
-        match manager.poll() {
-            Some(message) => {
-                assert_eq!(
-                    message,
-                    DeadlineAgreementMessage {
-                        window: WindowId(2),
-                        acs_message: genesis_plus(200),
-                    }
-                );
-            }
-            None => panic!("expected a message"),
-        }
-        assert_eq!(manager.decision(), Some(genesis_plus(200)));
+        assert_eq!(
+            manager.poll(at),
+            Some(broadcast(WindowId(2), genesis_plus(200)))
+        );
+        assert_eq!(
+            manager.decision(),
+            Some(&NopDecision {
+                window: WindowId(2),
+                prev_first_deadline: genesis_plus(100),
+                first_deadline: genesis_plus(200),
+            })
+        );
     }
 
     #[test]
     #[traced_test]
     fn messages_for_inactive_windows_are_ignored() {
         let config = config();
-        let mut manager = DeadlineAgreementManager::<ImmediateBroadcastAcs>::new(());
+        let mut manager = DeadlineAgreementManager::<ImmediateBroadcastAcs>::new(WINDOW_LENGTH);
         manager.start_round(WindowId(1));
 
         manager
-            .handle_completion_cap_advance(&config, Slot(8), Timestamp::from_nanos(1_000))
+            .handle_completion_cap_advance(
+                &config,
+                Slot(8),
+                GENESIS_DEADLINE,
+                Timestamp::from_nanos(1_000),
+            )
             .unwrap();
-        assert_eq!(manager.decision(), Some(genesis_plus(100)));
+        assert_eq!(decided_deadline(&manager), Some(genesis_plus(100)));
 
         // a future-window message must not reach the ACS: a leak would
         // overwrite the decision with 220
@@ -350,7 +450,7 @@ mod tests {
         assert!(logs_contain(
             "ignoring deadline agreement message for inactive window"
         ));
-        assert_eq!(manager.decision(), Some(genesis_plus(100)));
+        assert_eq!(decided_deadline(&manager), Some(genesis_plus(100)));
 
         // an active-window message is delivered and overrides the decision
         let round_message = DeadlineAgreementMessage {
@@ -358,14 +458,19 @@ mod tests {
             acs_message: Timestamp::from_nanos(110),
         };
         manager.handle_message(sender, round_message.clone());
-        assert_eq!(manager.decision(), Some(Timestamp::from_nanos(110)));
+        assert_eq!(decided_deadline(&manager), Some(Timestamp::from_nanos(110)));
 
         // the same message targets a stale window once the round advances
         manager.start_round(WindowId(2));
         manager
-            .handle_completion_cap_advance(&config, Slot(18), Timestamp::from_nanos(2_000))
+            .handle_completion_cap_advance(
+                &config,
+                Slot(18),
+                Timestamp::from_nanos(110),
+                Timestamp::from_nanos(2_000),
+            )
             .unwrap();
         manager.handle_message(sender, round_message);
-        assert_eq!(manager.decision(), Some(genesis_plus(200)));
+        assert_eq!(decided_deadline(&manager), Some(genesis_plus(200)));
     }
 }

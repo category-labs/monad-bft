@@ -57,7 +57,7 @@ const LEAD: TimestampDelta = TimestampDelta::from_millis(60);
 // below LEAD: the withhold gate is exercised in proposing.rs, not here
 const MIN_LEAD: TimestampDelta = TimestampDelta::from_millis(30);
 
-type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
+type Conductor = CadenceConductor<NopAcs>;
 type Schedule = RotatingProposerSchedule<RoundRobinLeaderSchedule>;
 
 // Per-node record of the finalized entries: (node, slot) -> entries by
@@ -73,7 +73,8 @@ fn conductor(val_data: &Arc<ValidatorData>) -> Conductor {
         LAG_THRESHOLD,
     )
     .unwrap();
-    Conductor::genesis(config, val_data.clone(), ()).unwrap()
+    let window_length = config.window_length().unwrap();
+    Conductor::genesis(config, val_data.clone(), window_length).unwrap()
 }
 
 fn deadline_of_slot(slot: u64) -> Timestamp {

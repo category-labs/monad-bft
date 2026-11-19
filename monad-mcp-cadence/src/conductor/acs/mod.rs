@@ -19,31 +19,77 @@ pub mod nop;
 pub mod submission;
 pub mod window_cert;
 
-use super::types::{self, ValidatorIndex};
+use std::hash::Hash;
 
-/// A protocol for Agreement on a Core Set
-pub trait Acs<V> {
+use super::types::{self, Timestamp, TimestampDelta, ValidatorIndex, WindowId};
+
+/// A protocol for Agreement on a Core Set, one instance per window
+pub trait Acs {
+    /// What one validator proposes
+    type Input;
+    /// What proves the outcome to anyone
+    type Decision: WindowDecision<Context = Self::Context>;
     type Message;
+    type Timer: Clone + Eq + Hash;
     type Context;
 
-    fn new(ctx: &Self::Context) -> Self;
+    fn new(ctx: &Self::Context, window: WindowId) -> Self;
 
     /// Propose the data to be included in the core set. At most one
     /// proposal is allowed for each Acs instance.
-    fn propose(&mut self, data: V);
+    fn propose(&mut self, input: Self::Input);
 
     /// Handle a message received over network
     fn handle_message(&mut self, sender: ValidatorIndex, message: Self::Message);
 
-    /// Query whether the ACS has made an decision
-    fn decision(&self) -> Option<&V>;
+    /// Handle a timer scheduled through `AcsOutput::ScheduleTimer`
+    fn handle_timer(&mut self, timer: Self::Timer);
 
-    fn poll(&mut self) -> Option<AcsOutput<Self::Message>>;
+    /// Stop the instance: it sends nothing afterwards
+    fn abandon(&mut self);
+
+    /// Query whether the ACS has made an decision
+    fn decision(&self) -> Option<&Self::Decision>;
+
+    fn poll(&mut self) -> Option<AcsOutput<Self::Message, Self::Timer>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AcsOutput<M> {
+pub enum AcsOutput<M, T> {
     /// A message that needs to be broadcasted to all peers, including
     /// self.
     Broadcast(M),
+    Unicast {
+        to: ValidatorIndex,
+        message: M,
+    },
+    /// Arming a timer again replaces its earlier arm.
+    ScheduleTimer {
+        duration: TimestampDelta,
+        timer: T,
+    },
+}
+
+/// What the conductor reads from an ACS decision
+pub trait WindowDecision: Sized {
+    type Context;
+
+    fn window(&self) -> WindowId;
+
+    /// The first deadline of the window before this one
+    fn prev_first_deadline(&self) -> Timestamp;
+
+    /// The window's first deadline. The caller must guarantee that the
+    /// decision verified against `ctx`
+    fn first_deadline(&self, ctx: &Self::Context) -> Timestamp;
+
+    fn verify(&self, ctx: &Self::Context) -> bool;
+}
+
+/// A validator's estimate of the next window's first deadline, on top of the
+/// first deadline of the window before it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeadlineProposal {
+    pub prev_deadline: Timestamp,
+    pub deadline: Timestamp,
 }

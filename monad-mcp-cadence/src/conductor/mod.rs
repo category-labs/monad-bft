@@ -28,14 +28,14 @@ pub mod acs;
 pub mod deadline_agreement;
 pub mod dummy;
 
-use acs::Acs;
+use acs::{Acs, DeadlineProposal, WindowDecision};
+use deadline_agreement::AgreementOutput;
 pub use deadline_agreement::{DeadlineAgreementManager, DeadlineAgreementMessage};
 
 use super::{
-    message::{Outbound, Recipients},
+    message::{Outbound, SlotRecipients},
     types::{
-        self, NodeId, Slot, Timestamp, TimestampDelta, ValidatorData, ValidatorIndex, ValidatorSet,
-        WindowId,
+        self, NodeId, Slot, Timestamp, TimestampDelta, ValidatorData, ValidatorIndex, WindowId,
     },
 };
 
@@ -47,7 +47,7 @@ where
     type Message;
 
     fn handle_message(&mut self, at: Timestamp, sender: NodeId, message: Self::Message);
-    fn handle_alarm(&mut self, alarm: Self::Alarm);
+    fn handle_alarm(&mut self, at: Timestamp, alarm: Self::Alarm);
     fn handle_slot_finalization(&mut self, at: Timestamp, slot: Slot);
 
     fn poll(&mut self) -> Option<ConductorOutput<Self>>;
@@ -128,6 +128,12 @@ where
         }
         Ok(result)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConductorAlarm<T> {
+    // A timer of the ACS instance agreeing on `window`.
+    Acs { window: WindowId, timer: T },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +226,13 @@ impl ConductorConfig {
         let first = self.first_slot(window)?;
         first
             .checked_add(self.sync_boundary_slots().get() - 1)
+            .ok_or(ConductorError::ArithmeticOverflow)
+    }
+
+    // Distance between the first deadlines of two on-time windows.
+    pub fn window_length(&self) -> Result<TimestampDelta, ConductorError> {
+        self.slot_interval
+            .checked_mul(self.slots_per_window.get())
             .ok_or(ConductorError::ArithmeticOverflow)
     }
 
@@ -351,7 +364,7 @@ impl CompletionTracker {
 
 pub struct CadenceConductor<A>
 where
-    A: Acs<Timestamp>,
+    A: Acs<Input = DeadlineProposal>,
 {
     config: ConductorConfig,
     // todo: one table for each epoch
@@ -359,6 +372,9 @@ where
     deadline_agreement_manager: DeadlineAgreementManager<A>,
     // Exclusive: every window strictly below the cap is open.
     open_window_cap: WindowId,
+    // First deadline of the newest opened window, the `prev_deadline` of the
+    // next proposal.
+    newest_first_deadline: Timestamp,
 
     completion_tracker: CompletionTracker,
 
@@ -367,7 +383,7 @@ where
 
 impl<A> fmt::Debug for CadenceConductor<A>
 where
-    A: Acs<Timestamp>,
+    A: Acs<Input = DeadlineProposal>,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CadenceConductor")
@@ -380,7 +396,7 @@ where
 
 impl<A> CadenceConductor<A>
 where
-    A: Acs<Timestamp>,
+    A: Acs<Input = DeadlineProposal>,
 {
     pub fn genesis(
         config: ConductorConfig,
@@ -393,6 +409,7 @@ where
             validator_data,
             deadline_agreement_manager: DeadlineAgreementManager::<A>::new(context),
             open_window_cap: WindowId::FIRST,
+            newest_first_deadline: genesis_deadline,
             completion_tracker: CompletionTracker::new(),
             outputs: VecDeque::new(),
         };
@@ -449,14 +466,20 @@ where
 
     // to each validator of the slot
     fn broadcast(&mut self, slot: Slot, message: ConductorMessage<A::Message>) {
+        self.send(slot, Outbound::broadcast(message));
+    }
+
+    // the recipients are validators of the slot
+    fn send(
+        &mut self,
+        slot: Slot,
+        outbound: Outbound<ConductorMessage<A::Message>, SlotRecipients>,
+    ) {
         use crate::spec::validator::ValidatorData as _;
 
-        let everyone = ValidatorSet::full(self.validator_data.len());
-        let outbound = Outbound {
-            to: Recipients::Validators(slot, everyone),
-            message,
-            qos: Default::default(),
-        };
+        let Outbound { to, message, qos } = outbound;
+        let to = to.at(slot, self.validator_data.len());
+        let outbound = Outbound { to, message, qos };
         self.outputs.push_back(ConductorOutput::Send(outbound));
     }
 
@@ -499,15 +522,17 @@ where
             .handle_completion_cap_advance(
                 &self.config,
                 self.completion_tracker.cap(),
+                self.newest_first_deadline,
                 slot_completion,
             )?;
-        self.poll_deadline_agreement()
+        self.poll_deadline_agreement(slot_completion)
     }
 
     // The author of a deadline agreement message is a validator of the
     // first slot of its window.
     fn handle_deadline_agreement_msg(
         &mut self,
+        at: Timestamp,
         sender: NodeId,
         msg: DeadlineAgreementMessage<A::Message>,
     ) -> Result<(), ConductorError> {
@@ -516,7 +541,7 @@ where
             return Ok(());
         };
         self.deadline_agreement_manager.handle_message(sender, msg);
-        self.poll_deadline_agreement()
+        self.poll_deadline_agreement(at)
     }
 
     // The author of a cap announcement is a validator of the last slot below
@@ -536,16 +561,31 @@ where
         self.handle_cap_advance(at, cap)
     }
 
-    fn poll_deadline_agreement(&mut self) -> Result<(), ConductorError> {
-        while let Some(message) = self.deadline_agreement_manager.poll() {
-            let first = self.config.first_slot(message.window)?;
-            self.broadcast(first, ConductorMessage::DeadlineAgreement(message));
+    fn poll_deadline_agreement(&mut self, at: Timestamp) -> Result<(), ConductorError> {
+        while let Some(output) = self.deadline_agreement_manager.poll(at) {
+            match output {
+                AgreementOutput::Send(outbound) => {
+                    let first = self.config.first_slot(outbound.message.window)?;
+                    self.send(first, outbound.map(ConductorMessage::DeadlineAgreement));
+                }
+                AgreementOutput::ScheduleAlarm(due, alarm) => {
+                    self.outputs
+                        .push_back(ConductorOutput::ScheduleAlarm(due, alarm));
+                }
+            }
         }
 
         // The decision always targets the window at the open-window cap: the
         // manager's active round is kept in lockstep by `open_window`.
-        if let Some(decided_deadline) = self.deadline_agreement_manager.decision() {
-            self.open_window(decided_deadline)?;
+        if let Some(decision) = self.deadline_agreement_manager.decision() {
+            let context = self.deadline_agreement_manager.context();
+            let window = self.open_window_cap;
+            if decision.window() != window || !decision.verify(context) {
+                warn!(?window, "ignoring an invalid deadline agreement decision");
+                return Ok(());
+            }
+            let first_deadline = decision.first_deadline(context);
+            self.open_window(first_deadline)?;
         }
 
         Ok(())
@@ -589,6 +629,7 @@ where
         );
         self.outputs.push_back(ConductorOutput::OpenSlots(slots));
         self.open_window_cap = next_window_cap;
+        self.newest_first_deadline = first_deadline;
         self.deadline_agreement_manager.start_round(next_window_cap);
         Ok(())
     }
@@ -615,6 +656,7 @@ where
             self.outputs.push_back(ConductorOutput::OpenSlots(slots));
         }
         self.open_window_cap = next_window_cap;
+        self.newest_first_deadline = first_deadline;
         self.deadline_agreement_manager.reset_round(next_window_cap);
         Ok(())
     }
@@ -627,15 +669,15 @@ where
 
 impl<A> Conductor for CadenceConductor<A>
 where
-    A: Acs<Timestamp>,
+    A: Acs<Input = DeadlineProposal>,
 {
-    type Alarm = std::convert::Infallible;
+    type Alarm = ConductorAlarm<A::Timer>;
     type Message = ConductorMessage<A::Message>;
 
     fn handle_message(&mut self, at: Timestamp, sender: NodeId, message: Self::Message) {
         let result = match message {
             ConductorMessage::DeadlineAgreement(message) => {
-                self.handle_deadline_agreement_msg(sender, message)
+                self.handle_deadline_agreement_msg(at, sender, message)
             }
             ConductorMessage::CapAdvance(CapAdvance { cap }) => {
                 self.handle_cap_advance_msg(at, sender, cap)
@@ -647,8 +689,14 @@ where
         }
     }
 
-    fn handle_alarm(&mut self, never: Self::Alarm) {
-        match never {}
+    fn handle_alarm(&mut self, at: Timestamp, alarm: Self::Alarm) {
+        let ConductorAlarm::Acs { window, timer } = alarm;
+        self.deadline_agreement_manager
+            .handle_timer(at, window, timer);
+
+        if let Err(error) = self.poll_deadline_agreement(at) {
+            warn!(%error, ?window, ?at, "failed to handle conductor alarm");
+        }
     }
 
     fn handle_slot_finalization(&mut self, at: Timestamp, slot: Slot) {
@@ -664,18 +712,29 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, convert::Infallible, sync::Arc};
 
     use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 
     use super::{
-        acs::{AcsOutput, nop::NopAcs},
+        super::{
+            message::{CadenceMessage, Inbound, Recipients},
+            runtime::{CadenceRuntime, Runtime as _},
+            slot::dummy::{DummySlotConsensus, DummySlotConsensusConfig},
+            slot_manager::SlotManager,
+            types::ValidatorSet,
+        },
+        acs::{
+            AcsOutput,
+            nop::{NopAcs, NopDecision},
+        },
         *,
     };
 
     const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(100);
     // One window of `config()`: a peer must be a full window ahead to jump us.
     const LAG_THRESHOLD: NonZeroU64 = NonZeroU64::new(10).unwrap();
+    const WINDOW_LENGTH: TimestampDelta = TimestampDelta::from_nanos(100);
 
     fn nz(value: u64) -> NonZeroU64 {
         NonZeroU64::new(value).unwrap()
@@ -702,39 +761,173 @@ mod tests {
             .unwrap()
     }
 
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    // Broadcasts the `prev_deadline` it is proposed on, then decides the
+    // deadline carried by the first message after it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
     struct MessageAcs {
-        decision: Option<Timestamp>,
+        window: WindowId,
+        prev_deadline: Option<Timestamp>,
+        outbox: Option<Timestamp>,
+        decision: Option<NopDecision>,
     }
 
-    impl Acs<Timestamp> for MessageAcs {
+    impl Acs for MessageAcs {
+        type Input = DeadlineProposal;
+        type Decision = NopDecision;
         type Message = Timestamp;
-        type Context = ();
+        type Timer = Infallible;
+        type Context = TimestampDelta;
 
-        fn new(_ctx: &Self::Context) -> Self {
-            Self::default()
+        fn new(_ctx: &Self::Context, window: WindowId) -> Self {
+            Self {
+                window,
+                prev_deadline: None,
+                outbox: None,
+                decision: None,
+            }
         }
 
-        fn propose(&mut self, _deadline: Timestamp) {}
+        fn propose(&mut self, input: DeadlineProposal) {
+            self.prev_deadline = Some(input.prev_deadline);
+            self.outbox = Some(input.prev_deadline);
+        }
 
         fn handle_message(&mut self, _sender: ValidatorIndex, message: Self::Message) {
-            self.decision = Some(message);
+            let Some(prev_first_deadline) = self.prev_deadline else {
+                return;
+            };
+            self.decision = Some(NopDecision {
+                window: self.window,
+                prev_first_deadline,
+                first_deadline: message,
+            });
         }
 
-        fn decision(&self) -> Option<&Timestamp> {
+        fn handle_timer(&mut self, timer: Self::Timer) {
+            match timer {}
+        }
+
+        fn abandon(&mut self) {}
+
+        fn decision(&self) -> Option<&NopDecision> {
             self.decision.as_ref()
         }
 
-        fn poll(&mut self) -> Option<AcsOutput<Self::Message>> {
-            None
+        fn poll(&mut self) -> Option<AcsOutput<Self::Message, Self::Timer>> {
+            self.outbox.take().map(AcsOutput::Broadcast)
         }
     }
 
-    fn genesis<A: Acs<Timestamp, Context = ()>>(config: ConductorConfig) -> CadenceConductor<A> {
-        CadenceConductor::genesis(config, validator_data(), ()).unwrap()
+    const TIMER_FIRED: u64 = 0;
+
+    // On a message carrying a delay it echoes the message to its sender and
+    // arms its one timer; when the timer fires it broadcasts `TIMER_FIRED`.
+    #[derive(Default)]
+    struct TimerAcs {
+        outbox: VecDeque<AcsOutput<u64, ()>>,
     }
 
-    fn conductor() -> CadenceConductor<NopAcs<Timestamp>> {
+    impl Acs for TimerAcs {
+        type Input = DeadlineProposal;
+        type Decision = NopDecision;
+        type Message = u64;
+        type Timer = ();
+        type Context = TimestampDelta;
+
+        fn new(_ctx: &Self::Context, _window: WindowId) -> Self {
+            Self::default()
+        }
+
+        fn propose(&mut self, _input: DeadlineProposal) {}
+
+        fn handle_message(&mut self, sender: ValidatorIndex, delay: Self::Message) {
+            self.outbox.push_back(AcsOutput::Unicast {
+                to: sender,
+                message: delay,
+            });
+            self.outbox.push_back(AcsOutput::ScheduleTimer {
+                duration: TimestampDelta::from_nanos(delay),
+                timer: (),
+            });
+        }
+
+        fn handle_timer(&mut self, (): Self::Timer) {
+            self.outbox.push_back(AcsOutput::Broadcast(TIMER_FIRED));
+        }
+
+        fn abandon(&mut self) {}
+
+        fn decision(&self) -> Option<&NopDecision> {
+            None
+        }
+
+        fn poll(&mut self) -> Option<AcsOutput<Self::Message, Self::Timer>> {
+            self.outbox.pop_front()
+        }
+    }
+
+    fn genesis<A>(config: ConductorConfig) -> CadenceConductor<A>
+    where
+        A: Acs<Input = DeadlineProposal, Context = TimestampDelta>,
+    {
+        let window_length = config.window_length().unwrap();
+        CadenceConductor::genesis(config, validator_data(), window_length).unwrap()
+    }
+
+    fn timer_conductor() -> CadenceConductor<TimerAcs> {
+        let mut conductor = genesis(config());
+        let _ = conductor.poll().unwrap();
+        conductor
+    }
+
+    fn timer_message(delay: u64) -> ConductorMessage<u64> {
+        ConductorMessage::DeadlineAgreement(DeadlineAgreementMessage {
+            window: WindowId(1),
+            acs_message: delay,
+        })
+    }
+
+    const TIMER_ALARM: ConductorAlarm<()> = ConductorAlarm::Acs {
+        window: WindowId(1),
+        timer: (),
+    };
+
+    // `NodeId::dummy(1)` alone, addressed at the first slot of window 1
+    fn to_peer_of_window_1() -> Recipients {
+        let peer = ValidatorSet::from_iter([ValidatorIndex::new_unchecked(1)]);
+        Recipients::Validators(Slot(10), peer)
+    }
+
+    fn timer_firings(outputs: &[ConductorOutput<CadenceConductor<TimerAcs>>]) -> usize {
+        outputs
+            .iter()
+            .filter(|output| {
+                matches!(
+                    output,
+                    ConductorOutput::Send(Outbound { message, .. })
+                        if *message == timer_message(TIMER_FIRED)
+                )
+            })
+            .count()
+    }
+
+    // `MessageAcs` broadcasts the `prev_deadline` of each proposal.
+    fn extract_proposed_prev_deadlines(
+        outputs: &[ConductorOutput<CadenceConductor<MessageAcs>>],
+    ) -> Vec<(WindowId, Timestamp)> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                ConductorOutput::Send(Outbound {
+                    message: ConductorMessage::DeadlineAgreement(message),
+                    ..
+                }) => Some((message.window, message.acs_message)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn conductor() -> CadenceConductor<NopAcs> {
         let mut conductor = genesis(config());
         assert!(matches!(
             conductor.poll(),
@@ -744,13 +937,13 @@ mod tests {
         conductor
     }
 
-    fn drain_outputs<A: Acs<Timestamp>>(
+    fn drain_outputs<A: Acs<Input = DeadlineProposal>>(
         conductor: &mut CadenceConductor<A>,
     ) -> Vec<ConductorOutput<CadenceConductor<A>>> {
         std::iter::from_fn(|| conductor.poll()).collect()
     }
 
-    fn complete_slot<A: Acs<Timestamp>>(
+    fn complete_slot<A: Acs<Input = DeadlineProposal>>(
         conductor: &mut CadenceConductor<A>,
         slot: u64,
         time: u64,
@@ -759,7 +952,7 @@ mod tests {
         Ok(drain_outputs(conductor))
     }
 
-    fn extract_open_slots<A: Acs<Timestamp>>(
+    fn extract_open_slots<A: Acs<Input = DeadlineProposal>>(
         outputs: &[ConductorOutput<CadenceConductor<A>>],
     ) -> BTreeMap<Slot, Timestamp> {
         let batches = outputs
@@ -773,7 +966,7 @@ mod tests {
         batches[0].clone()
     }
 
-    fn receive_cap_advance<A: Acs<Timestamp>>(
+    fn receive_cap_advance<A: Acs<Input = DeadlineProposal>>(
         conductor: &mut CadenceConductor<A>,
         cap: u64,
         time: u64,
@@ -786,7 +979,7 @@ mod tests {
         drain_outputs(conductor)
     }
 
-    fn extract_closed_caps<A: Acs<Timestamp>>(
+    fn extract_closed_caps<A: Acs<Input = DeadlineProposal>>(
         outputs: &[ConductorOutput<CadenceConductor<A>>],
     ) -> Vec<Slot> {
         outputs
@@ -798,7 +991,7 @@ mod tests {
             .collect()
     }
 
-    fn extract_cap_advances<A: Acs<Timestamp>>(
+    fn extract_cap_advances<A: Acs<Input = DeadlineProposal>>(
         outputs: &[ConductorOutput<CadenceConductor<A>>],
     ) -> Vec<Slot> {
         outputs
@@ -813,7 +1006,7 @@ mod tests {
             .collect()
     }
 
-    fn assert_no_window_opened<A: Acs<Timestamp>>(
+    fn assert_no_window_opened<A: Acs<Input = DeadlineProposal>>(
         outputs: &[ConductorOutput<CadenceConductor<A>>],
     ) {
         assert!(
@@ -824,7 +1017,7 @@ mod tests {
         );
     }
 
-    fn extract_runtime_open_slots<A: Acs<Timestamp>>(
+    fn extract_runtime_open_slots<A: Acs<Input = DeadlineProposal>>(
         output: ConductorOutput<CadenceConductor<A>>,
     ) -> BTreeMap<Slot, Timestamp> {
         match output {
@@ -946,7 +1139,7 @@ mod tests {
 
     #[test]
     fn genesis_opens_exactly_one_window() {
-        let mut conductor = genesis::<NopAcs<Timestamp>>(config());
+        let mut conductor = genesis::<NopAcs>(config());
         let schedules = extract_runtime_open_slots(conductor.poll().unwrap());
         let slot_interval = config().slot_interval();
         let expected_schedules = (0..10)
@@ -969,7 +1162,7 @@ mod tests {
 
     #[test]
     fn genesis_effect_is_available_through_runtime_poll() {
-        let mut conductor = genesis::<NopAcs<Timestamp>>(config());
+        let mut conductor = genesis::<NopAcs>(config());
         let slots = extract_runtime_open_slots(conductor.poll().unwrap());
 
         assert_eq!(
@@ -991,7 +1184,7 @@ mod tests {
             nz(4),
         )
         .unwrap();
-        let mut conductor = genesis::<NopAcs<Timestamp>>(runtime_config);
+        let mut conductor = genesis::<NopAcs>(runtime_config);
         let _ = conductor.poll().unwrap();
 
         conductor.handle_slot_finalization(Timestamp::from_nanos(11), Slot(0));
@@ -1101,10 +1294,16 @@ mod tests {
     fn deadline_decision_opens_next_window_and_derives_first_slot() {
         let mut conductor = genesis::<MessageAcs>(config());
         let _ = conductor.poll().unwrap();
+        let mut outputs = Vec::new();
         for slot in 0..=7 {
-            let outputs = complete_slot(&mut conductor, slot, 100).unwrap();
+            outputs = complete_slot(&mut conductor, slot, 100).unwrap();
             assert_no_window_opened(&outputs);
         }
+        // the first proposal builds on the genesis window's first deadline
+        assert_eq!(
+            extract_proposed_prev_deadlines(&outputs),
+            [(WindowId(1), GENESIS_DEADLINE)]
+        );
         conductor.handle_message(
             Timestamp::from_nanos(110),
             NodeId::dummy(1),
@@ -1120,6 +1319,139 @@ mod tests {
         assert_eq!(schedules[&Slot(10)], Timestamp::from_nanos(110));
         assert_eq!(schedules[&Slot(19)], Timestamp::from_nanos(200));
         assert_eq!(conductor.open_window_cap(), WindowId(2));
+
+        // the next proposal builds on the decided deadline, not the natural one
+        for slot in 8..=17 {
+            outputs = complete_slot(&mut conductor, slot, 300).unwrap();
+        }
+        assert_eq!(
+            extract_proposed_prev_deadlines(&outputs),
+            [(WindowId(2), Timestamp::from_nanos(110))]
+        );
+    }
+
+    #[test]
+    fn acs_unicast_and_timer_become_conductor_outputs() {
+        let mut conductor = timer_conductor();
+        let peer = NodeId::dummy(1);
+
+        conductor.handle_message(Timestamp::from_nanos(50), peer, timer_message(30));
+        // the timer's duration counts from the time of the event that armed it
+        assert!(matches!(
+            drain_outputs(&mut conductor).as_slice(),
+            [
+                ConductorOutput::Send(Outbound { to, message, .. }),
+                ConductorOutput::ScheduleAlarm(due, TIMER_ALARM),
+            ] if *to == to_peer_of_window_1() && *message == timer_message(30)
+                && *due == Timestamp::from_nanos(80)
+        ));
+
+        conductor.handle_alarm(Timestamp::from_nanos(80), TIMER_ALARM);
+        assert_eq!(timer_firings(&drain_outputs(&mut conductor)), 1);
+    }
+
+    #[test]
+    fn an_alarm_from_an_earlier_arm_is_dropped() {
+        let mut conductor = timer_conductor();
+        let peer = NodeId::dummy(1);
+
+        // armed at 50 to fire at 80, then again at 60 to fire at 100
+        conductor.handle_message(Timestamp::from_nanos(50), peer, timer_message(30));
+        conductor.handle_message(Timestamp::from_nanos(60), peer, timer_message(40));
+        let _ = drain_outputs(&mut conductor);
+
+        conductor.handle_alarm(Timestamp::from_nanos(80), TIMER_ALARM);
+        assert!(drain_outputs(&mut conductor).is_empty());
+
+        conductor.handle_alarm(Timestamp::from_nanos(100), TIMER_ALARM);
+        assert_eq!(timer_firings(&drain_outputs(&mut conductor)), 1);
+
+        // once fired the timer is disarmed, so the earlier arm firing late is
+        // dropped too
+        conductor.handle_alarm(Timestamp::from_nanos(100), TIMER_ALARM);
+        assert!(drain_outputs(&mut conductor).is_empty());
+    }
+
+    #[test]
+    fn a_rearm_with_an_earlier_due_time_wins() {
+        let mut conductor = timer_conductor();
+        let peer = NodeId::dummy(1);
+
+        // armed at 50 to fire at 130, then again at 60 to fire at 70
+        conductor.handle_message(Timestamp::from_nanos(50), peer, timer_message(80));
+        conductor.handle_message(Timestamp::from_nanos(60), peer, timer_message(10));
+        let _ = drain_outputs(&mut conductor);
+
+        conductor.handle_alarm(Timestamp::from_nanos(70), TIMER_ALARM);
+        assert_eq!(timer_firings(&drain_outputs(&mut conductor)), 1);
+
+        conductor.handle_alarm(Timestamp::from_nanos(130), TIMER_ALARM);
+        assert!(drain_outputs(&mut conductor).is_empty());
+    }
+
+    #[test]
+    fn an_alarm_of_a_replaced_round_is_dropped() {
+        let mut conductor = timer_conductor();
+
+        conductor.handle_message(
+            Timestamp::from_nanos(50),
+            NodeId::dummy(1),
+            timer_message(30),
+        );
+        // the cap jump rotates the round to window 2 before the alarm fires
+        let _ = receive_cap_advance(&mut conductor, 10, 70);
+        assert_eq!(conductor.open_window_cap(), WindowId(2));
+
+        // the new round arms the same timer, due at 75
+        conductor.handle_message(
+            Timestamp::from_nanos(70),
+            NodeId::dummy(1),
+            ConductorMessage::DeadlineAgreement(DeadlineAgreementMessage {
+                window: WindowId(2),
+                acs_message: 5,
+            }),
+        );
+        let _ = drain_outputs(&mut conductor);
+
+        conductor.handle_alarm(Timestamp::from_nanos(80), TIMER_ALARM);
+        assert!(drain_outputs(&mut conductor).is_empty());
+    }
+
+    #[test]
+    fn runtime_sends_acs_unicast_and_fires_acs_alarm_at_its_clock() {
+        use crate::spec::validator::ValidatorData as _;
+
+        let conductor = genesis::<TimerAcs>(config());
+        let slot_manager = SlotManager::<DummySlotConsensus>::new(
+            DummySlotConsensusConfig::default(),
+            Arc::new(NodeId::dummy(0).keypair()),
+        );
+        let mut runtime = CadenceRuntime::new(slot_manager, conductor, validator_data());
+        let inbound = Inbound {
+            sender: NodeId::dummy(1),
+            message: CadenceMessage::Conductor(timer_message(30)),
+        };
+
+        runtime.receive(Timestamp::from_nanos(50), inbound);
+        assert!(matches!(
+            runtime.poll_msg(),
+            Some(Outbound { to, message: CadenceMessage::Conductor(message), .. })
+                if to == to_peer_of_window_1() && message == timer_message(30)
+        ));
+        assert!(runtime.poll_msg().is_none());
+
+        // the alarm precedes every slot deadline; a clock other than the
+        // runtime's would make the conductor drop it as an earlier arm
+        assert_eq!(runtime.next_due(), Some(Timestamp::from_nanos(80)));
+        runtime.handle_due(Timestamp::from_nanos(80));
+        let everyone = ValidatorSet::full(validator_data().len());
+        assert!(matches!(
+            runtime.poll_msg(),
+            Some(Outbound { to, message: CadenceMessage::Conductor(message), .. })
+                if to == Recipients::Validators(Slot(10), everyone)
+                    && message == timer_message(TIMER_FIRED)
+        ));
+        assert!(runtime.poll_msg().is_none());
     }
 
     #[test]
@@ -1175,7 +1507,7 @@ mod tests {
         )
         .unwrap();
         let bound = 2 * config.slots_per_window().get() - config.sync_boundary_slots().get();
-        let mut conductor = genesis::<NopAcs<Timestamp>>(config.clone());
+        let mut conductor = genesis::<NopAcs>(config.clone());
         let _ = conductor.poll().unwrap();
 
         for window_id in 0..4 {
@@ -1261,7 +1593,7 @@ mod tests {
             nz(20),
         )
         .unwrap();
-        let mut conductor = genesis::<NopAcs<Timestamp>>(wide_config);
+        let mut conductor = genesis::<NopAcs>(wide_config);
         let _ = conductor.poll().unwrap();
         for slot in 0..10 {
             let _ = complete_slot(&mut conductor, slot, 100 + slot).unwrap();

@@ -69,7 +69,9 @@ impl<W> Node<NodeRouter, W> {
         let slot_manager = SlotManager::new(slot_config, chorus);
         let conductor_config = config.cadence.conductor(config.genesis_deadline)?;
         let validator_data = epoch_handle.validator_data.clone();
-        let conductor = CadenceConductor::genesis(conductor_config, validator_data.clone(), ())?;
+        let window_length = conductor_config.window_length()?;
+        let conductor =
+            CadenceConductor::genesis(conductor_config, validator_data.clone(), window_length)?;
         let cadence = Cadence::new(slot_manager, conductor, validator_data);
 
         let da = DARuntime::new(

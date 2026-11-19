@@ -34,7 +34,7 @@ use helper::{expect_finalized, expect_finalized_at};
 use monad_mcp_cadence::{spec::validator::ValidatorData as _, stub as cadence};
 use monad_mcp_cadence_sim::CadenceSwarmBuilder;
 use monad_mcp_common::{
-    Lane, Slot, SlotDeadline, Timestamp, TimestampDelta,
+    Lane, Slot, Timestamp, TimestampDelta,
     stub::{NodeId, Stake},
 };
 
@@ -50,7 +50,7 @@ const CONCURRENT_PROPOSERS: usize = 4; // K
 const SLOTS: u64 = 12; // three epochs of four slots
 const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(100);
 
-type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
+type Conductor = CadenceConductor<NopAcs>;
 
 fn conductor(val_data: &Arc<ValidatorData>) -> Conductor {
     let config = ConductorConfig::new(
@@ -61,7 +61,8 @@ fn conductor(val_data: &Arc<ValidatorData>) -> Conductor {
         LAG_THRESHOLD,
     )
     .unwrap();
-    Conductor::genesis(config, val_data.clone(), ()).unwrap()
+    let window_length = config.window_length().unwrap();
+    Conductor::genesis(config, val_data.clone(), window_length).unwrap()
 }
 
 // Non-uniform stakes: the heaviest validator holds 20/90 ≈ 22% of the
