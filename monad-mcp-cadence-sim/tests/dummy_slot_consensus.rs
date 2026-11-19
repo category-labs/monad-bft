@@ -32,6 +32,7 @@ const LAG_THRESHOLD: NonZeroU64 = SLOTS_PER_WINDOW; // one window behind trigger
 const SYNC_BOUNDARY_SLOTS: NonZeroU64 = NonZeroU64::new(8).unwrap();
 const SLOT_INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
 const GENESIS_DEADLINE: SlotDeadline = SlotDeadline::from_millis(100);
+const DELTA: TimestampDelta = TimestampDelta::from_millis(200); // conductor latency bound (Delta)
 
 type Conductor = CadenceConductor<NopAcs>;
 
@@ -46,6 +47,7 @@ fn conductor(val_data: &Arc<ValidatorData>) -> Conductor {
         SLOT_INTERVAL,
         GENESIS_DEADLINE,
         LAG_THRESHOLD,
+        DELTA,
     )
     .unwrap();
     let window_length = config.window_length().unwrap();

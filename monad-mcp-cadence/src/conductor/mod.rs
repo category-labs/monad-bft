@@ -163,20 +163,32 @@ pub struct ConductorConfig {
     // Minimum distance a peer's announced cap must be ahead of the local cap
     // before it is applied as a jump.
     lag_threshold: NonZeroU64,
+    // Message delay bound.
+    delta: TimestampDelta,
+    // How often a pending submission is broadcast again.
+    submission_retransmit_interval: TimestampDelta,
+    // How often an overdue validator without a pending submission asks peers
+    // for their newest window certificate.
+    window_cert_request_interval: TimestampDelta,
 }
 
 impl ConductorConfig {
+    // The two intervals default to 2 and 4 `delta`.
     pub fn new(
         slots_per_window: NonZeroU64,
         sync_boundary_slots: NonZeroU64,
         slot_interval: TimestampDelta,
         genesis_deadline: Timestamp,
         lag_threshold: NonZeroU64,
+        delta: TimestampDelta,
     ) -> Result<Self, ConductorError> {
         if sync_boundary_slots > slots_per_window {
             return Err(ConductorError::InvalidConfig(
                 "sync_boundary_slots must not exceed slots_per_window",
             ));
+        }
+        if delta == TimestampDelta::ZERO {
+            return Err(ConductorError::InvalidConfig("delta must be positive"));
         }
 
         let config = Self {
@@ -185,9 +197,42 @@ impl ConductorConfig {
             slot_interval,
             genesis_deadline,
             lag_threshold,
+            delta,
+            submission_retransmit_interval: delta
+                .checked_mul(2)
+                .ok_or(ConductorError::ArithmeticOverflow)?,
+            window_cert_request_interval: delta
+                .checked_mul(4)
+                .ok_or(ConductorError::ArithmeticOverflow)?,
         };
 
         Ok(config)
+    }
+
+    pub fn with_submission_retransmit_interval(
+        mut self,
+        interval: TimestampDelta,
+    ) -> Result<Self, ConductorError> {
+        if interval == TimestampDelta::ZERO {
+            return Err(ConductorError::InvalidConfig(
+                "submission_retransmit_interval must be positive",
+            ));
+        }
+        self.submission_retransmit_interval = interval;
+        Ok(self)
+    }
+
+    pub fn with_window_cert_request_interval(
+        mut self,
+        interval: TimestampDelta,
+    ) -> Result<Self, ConductorError> {
+        if interval == TimestampDelta::ZERO {
+            return Err(ConductorError::InvalidConfig(
+                "window_cert_request_interval must be positive",
+            ));
+        }
+        self.window_cert_request_interval = interval;
+        Ok(self)
     }
 
     pub fn slots_per_window(&self) -> NonZeroU64 {
@@ -208,6 +253,18 @@ impl ConductorConfig {
 
     pub fn lag_threshold(&self) -> NonZeroU64 {
         self.lag_threshold
+    }
+
+    pub fn delta(&self) -> TimestampDelta {
+        self.delta
+    }
+
+    pub fn submission_retransmit_interval(&self) -> TimestampDelta {
+        self.submission_retransmit_interval
+    }
+
+    pub fn window_cert_request_interval(&self) -> TimestampDelta {
+        self.window_cert_request_interval
     }
 
     pub fn first_slot(&self, window: WindowId) -> Result<Slot, ConductorError> {
@@ -735,6 +792,7 @@ mod tests {
     // One window of `config()`: a peer must be a full window ahead to jump us.
     const LAG_THRESHOLD: NonZeroU64 = NonZeroU64::new(10).unwrap();
     const WINDOW_LENGTH: TimestampDelta = TimestampDelta::from_nanos(100);
+    const DELTA: TimestampDelta = TimestampDelta::from_nanos(1);
 
     fn nz(value: u64) -> NonZeroU64 {
         NonZeroU64::new(value).unwrap()
@@ -747,6 +805,7 @@ mod tests {
             TimestampDelta::from_nanos(10),
             GENESIS_DEADLINE,
             LAG_THRESHOLD,
+            DELTA,
         )
         .unwrap()
     }
@@ -1042,8 +1101,83 @@ mod tests {
                 TimestampDelta::from_nanos(10),
                 GENESIS_DEADLINE,
                 LAG_THRESHOLD,
+                DELTA,
             )
             .is_err()
+        );
+        assert!(
+            ConductorConfig::new(
+                nz(10),
+                nz(8),
+                TimestampDelta::from_nanos(10),
+                GENESIS_DEADLINE,
+                LAG_THRESHOLD,
+                TimestampDelta::ZERO,
+            )
+            .is_err()
+        );
+        assert!(
+            config()
+                .with_submission_retransmit_interval(TimestampDelta::ZERO)
+                .is_err()
+        );
+        assert!(
+            config()
+                .with_window_cert_request_interval(TimestampDelta::ZERO)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_intervals_default_to_multiples_of_delta() {
+        let delta = TimestampDelta::from_nanos(150);
+        let config = ConductorConfig::new(
+            nz(10),
+            nz(8),
+            TimestampDelta::from_nanos(10),
+            GENESIS_DEADLINE,
+            LAG_THRESHOLD,
+            delta,
+        )
+        .unwrap();
+        assert_eq!(config.delta(), delta);
+        assert_eq!(
+            config.submission_retransmit_interval(),
+            TimestampDelta::from_nanos(300)
+        );
+        assert_eq!(
+            config.window_cert_request_interval(),
+            TimestampDelta::from_nanos(600)
+        );
+
+        let config = config
+            .with_submission_retransmit_interval(TimestampDelta::from_nanos(7))
+            .unwrap()
+            .with_window_cert_request_interval(TimestampDelta::from_nanos(9))
+            .unwrap();
+        assert_eq!(config.delta(), delta);
+        assert_eq!(
+            config.submission_retransmit_interval(),
+            TimestampDelta::from_nanos(7)
+        );
+        assert_eq!(
+            config.window_cert_request_interval(),
+            TimestampDelta::from_nanos(9)
+        );
+    }
+
+    #[test]
+    fn a_delta_whose_default_intervals_overflow_is_rejected() {
+        assert_eq!(
+            ConductorConfig::new(
+                nz(10),
+                nz(8),
+                TimestampDelta::from_nanos(10),
+                GENESIS_DEADLINE,
+                LAG_THRESHOLD,
+                TimestampDelta::from_nanos(u64::MAX / 3),
+            ),
+            Err(ConductorError::ArithmeticOverflow)
         );
     }
 
@@ -1182,6 +1316,7 @@ mod tests {
             TimestampDelta::from_nanos(10),
             GENESIS_DEADLINE,
             nz(4),
+            DELTA,
         )
         .unwrap();
         let mut conductor = genesis::<NopAcs>(runtime_config);
@@ -1504,6 +1639,7 @@ mod tests {
             TimestampDelta::from_nanos(10),
             GENESIS_DEADLINE,
             LAG_THRESHOLD,
+            DELTA,
         )
         .unwrap();
         let bound = 2 * config.slots_per_window().get() - config.sync_boundary_slots().get();
@@ -1591,6 +1727,7 @@ mod tests {
             TimestampDelta::from_nanos(10),
             GENESIS_DEADLINE,
             nz(20),
+            DELTA,
         )
         .unwrap();
         let mut conductor = genesis::<NopAcs>(wide_config);

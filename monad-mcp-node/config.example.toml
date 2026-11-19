@@ -25,6 +25,9 @@ delta = 200
 slot_interval = 1000
 slots_per_window = 10
 sync_boundary_slots = 8
+# window agreement timers in ms; absent: 2 * delta and 4 * delta
+# submission_retransmit_interval = 400
+# window_cert_request_interval = 800
 
 # absent: outbound slot messages are never re-sent
 # [repeater]

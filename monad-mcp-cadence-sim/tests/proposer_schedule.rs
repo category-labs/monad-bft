@@ -59,6 +59,7 @@ fn conductor(val_data: &Arc<ValidatorData>) -> Conductor {
         TimestampDelta::from_millis(SLOT_INTERVAL),
         GENESIS_DEADLINE,
         LAG_THRESHOLD,
+        TimestampDelta::from_millis(DELTA),
     )
     .unwrap();
     let window_length = config.window_length().unwrap();

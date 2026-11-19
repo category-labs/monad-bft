@@ -71,6 +71,7 @@ fn conductor(val_data: &Arc<ValidatorData>) -> Conductor {
         SLOT_INTERVAL,
         GENESIS_DEADLINE,
         LAG_THRESHOLD,
+        DELTA,
     )
     .unwrap();
     let window_length = config.window_length().unwrap();

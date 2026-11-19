@@ -258,6 +258,7 @@ mod tests {
 
     const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(100);
     const WINDOW_LENGTH: TimestampDelta = TimestampDelta::from_nanos(100);
+    const DELTA: TimestampDelta = TimestampDelta::from_nanos(1);
 
     // Decides its own proposed deadline at once; a later message overrides it.
     struct ImmediateBroadcastAcs {
@@ -335,6 +336,7 @@ mod tests {
             TimestampDelta::from_nanos(10),
             GENESIS_DEADLINE,
             nz(10),
+            DELTA,
         )
         .unwrap()
     }
@@ -367,6 +369,7 @@ mod tests {
             TimestampDelta::from_nanos(u64::MAX),
             GENESIS_DEADLINE,
             nz(2),
+            DELTA,
         )
         .unwrap();
         assert_eq!(

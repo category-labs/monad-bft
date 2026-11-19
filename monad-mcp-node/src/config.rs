@@ -218,6 +218,13 @@ pub struct CadenceConfig {
     // How far a peer's announced cap must lead the local one before it is
     // trusted as a jump; one window by default.
     pub lag_threshold: NonZeroU64,
+    // how often a pending window submission is re-broadcast; absent: 2 delta
+    #[serde(deserialize_with = "de::opt_millis")]
+    pub submission_retransmit_interval: Option<TimestampDelta>,
+    // how often an overdue validator asks for the newest window certificate;
+    // absent: 4 delta
+    #[serde(deserialize_with = "de::opt_millis")]
+    pub window_cert_request_interval: Option<TimestampDelta>,
 }
 
 impl Default for CadenceConfig {
@@ -229,6 +236,8 @@ impl Default for CadenceConfig {
             slots_per_window: NonZeroU64::new(100).expect("nonzero"),
             sync_boundary_slots: NonZeroU64::new(80).expect("nonzero"),
             lag_threshold: NonZeroU64::new(20).expect("nonzero"),
+            submission_retransmit_interval: None,
+            window_cert_request_interval: None,
         }
     }
 }
@@ -247,13 +256,21 @@ impl CadenceConfig {
         &self,
         genesis_deadline: Timestamp,
     ) -> Result<ConductorConfig, ConductorError> {
-        ConductorConfig::new(
+        let mut config = ConductorConfig::new(
             self.slots_per_window,
             self.sync_boundary_slots,
             self.slot_interval,
             genesis_deadline,
             self.lag_threshold,
-        )
+            self.delta,
+        )?;
+        if let Some(interval) = self.submission_retransmit_interval {
+            config = config.with_submission_retransmit_interval(interval)?;
+        }
+        if let Some(interval) = self.window_cert_request_interval {
+            config = config.with_window_cert_request_interval(interval)?;
+        }
+        Ok(config)
     }
 
     pub fn chorus(&self) -> ChorusConfig {
@@ -494,6 +511,10 @@ mod de {
         u64::deserialize(d).map(TimestampDelta::from_millis)
     }
 
+    pub fn opt_millis<'de, D: Deserializer<'de>>(d: D) -> Result<Option<TimestampDelta>, D::Error> {
+        millis(d).map(Some)
+    }
+
     pub fn unix_millis<'de, D: Deserializer<'de>>(d: D) -> Result<Timestamp, D::Error> {
         u64::deserialize(d).map(Timestamp::from_millis)
     }
@@ -697,6 +718,56 @@ max_txs = 7
         assert_eq!(config.mempool.max_txs, 7);
         assert_eq!(config.mempool.max_bytes, MempoolConfig::default().max_bytes);
         config.validate().unwrap();
+    }
+
+    // absent: 2 and 4 delta, following a configured delta; present: as given
+    #[test]
+    fn the_conductor_intervals_default_to_multiples_of_delta() {
+        let genesis = Timestamp::from_millis(0);
+        let ms = TimestampDelta::from_millis;
+
+        let config: NodeConfig = toml::from_str(&format!("{MINIMAL}{LEDGER}")).unwrap();
+        let conductor = config.cadence.conductor(genesis).unwrap();
+        assert_eq!(conductor.delta(), ms(150));
+        assert_eq!(conductor.submission_retransmit_interval(), ms(300));
+        assert_eq!(conductor.window_cert_request_interval(), ms(600));
+
+        let text = format!("{MINIMAL}{LEDGER}\n[cadence]\ndelta = 50\n");
+        let config: NodeConfig = toml::from_str(&text).unwrap();
+        let conductor = config.cadence.conductor(genesis).unwrap();
+        assert_eq!(conductor.delta(), ms(50));
+        assert_eq!(conductor.submission_retransmit_interval(), ms(100));
+        assert_eq!(conductor.window_cert_request_interval(), ms(200));
+
+        let text = format!(
+            "{MINIMAL}{LEDGER}
+[cadence]
+delta = 50
+submission_retransmit_interval = 70
+window_cert_request_interval = 900
+"
+        );
+        let config: NodeConfig = toml::from_str(&text).unwrap();
+        let conductor = config.cadence.conductor(genesis).unwrap();
+        assert_eq!(conductor.delta(), ms(50));
+        assert_eq!(conductor.submission_retransmit_interval(), ms(70));
+        assert_eq!(conductor.window_cert_request_interval(), ms(900));
+    }
+
+    #[test]
+    fn a_zero_delta_or_conductor_interval_is_rejected() {
+        for key in [
+            "delta",
+            "submission_retransmit_interval",
+            "window_cert_request_interval",
+        ] {
+            let text = format!("{MINIMAL}{LEDGER}\n[cadence]\n{key} = 0\n");
+            let config: NodeConfig = toml::from_str(&text).unwrap();
+            assert!(
+                config.cadence.conductor(Timestamp::from_millis(0)).is_err(),
+                "{key} = 0 was accepted"
+            );
+        }
     }
 
     #[test]

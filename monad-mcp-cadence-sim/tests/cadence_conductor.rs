@@ -46,7 +46,7 @@ const LAG_THRESHOLD: NonZeroU64 = SLOTS_PER_WINDOW; // one window behind trigger
 const SYNC_BOUNDARY_SLOTS: NonZeroU64 = NonZeroU64::new(2).unwrap(); // p; must be <= W
 const SLOT_INTERVAL: u64 = 100; // tau
 const LATENCY: u64 = 50; // networking latency
-const DELTA: u64 = 100; // Chorus latency bound (Delta); Chorus variant only
+const DELTA: u64 = 100; // latency bound (Delta) of Chorus and the conductor config
 const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(100);
 
 // The conductor and ACS are the same across both cases; only the inner
@@ -62,6 +62,7 @@ fn conductor(val_data: &Arc<ValidatorData>) -> Conductor {
         TimestampDelta::from_millis(SLOT_INTERVAL),
         GENESIS_DEADLINE,
         LAG_THRESHOLD,
+        TimestampDelta::from_millis(DELTA),
     )
     .unwrap();
     let window_length = config.window_length().unwrap();
