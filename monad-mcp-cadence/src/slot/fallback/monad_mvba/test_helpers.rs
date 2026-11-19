@@ -36,9 +36,9 @@ use super::{
                 TimestampDelta, ValidatorData, VoteMsg, VotePool, WeakQc,
             },
         },
-        FallbackView, MVBAOutput, Metablock, Mvba, MvbaScope, Votable,
+        FallbackView, IdOf, MVBAOutput, Metablock, Mvba, MvbaEntries, MvbaScope, Votable,
     },
-    MvbaContext, ValidationContext,
+    FallbackCommitQc, MvbaContext, ValidationContext,
     block_store::{BlockRequestMsg, BlockResponseMsg},
     messages::{FallbackCommitVote, PrepareVote},
 };
@@ -340,6 +340,22 @@ pub(crate) fn commit_qc_message(
     );
 
     Message::CommitQc(qc)
+}
+
+/// A commit certificate over `entries` in instance `id`, of either kind
+pub(crate) fn commit_qc_in<E: MvbaEntries>(
+    id: IdOf<E>,
+    v: FallbackView,
+    entries: E,
+    signers: &[NodeId],
+    validator_data: &Arc<ValidatorData>,
+) -> FallbackCommitQc<E> {
+    strong_qc(
+        MvbaScope::new(id, v),
+        FallbackCommitVote(entries),
+        signers,
+        validator_data,
+    )
 }
 
 pub(super) fn feed_timeouts(
