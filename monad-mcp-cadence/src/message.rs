@@ -141,31 +141,71 @@ mod rlp_tests {
 
     #[test]
     fn concrete_cadence_slot_and_conductor_byte_roundtrips() {
-        use monad_mcp_common::SlotDeadline;
-
         use super::super::{
-            conductor::{CadenceConductor, acs::median::MedianAcs},
-            slot::chorus::Chorus,
+            conductor::{
+                CadenceConductor,
+                acs::{
+                    candidate_set::CandidateSet,
+                    mvba::{AcsMessage, MvbaAcs},
+                    submission::Submission,
+                },
+            },
+            slot::{
+                chorus::Chorus,
+                fallback::{
+                    Votable,
+                    monad_mvba::{MvbaMessage, PrePrepareMsg, test_helpers as h},
+                },
+            },
             test_utils::assert_roundtrip,
         };
-        type Wire = CadenceWireMsg<Chorus, CadenceConductor<MedianAcs<SlotDeadline>>>;
+        type Wire = CadenceWireMsg<Chorus, CadenceConductor<MvbaAcs>>;
 
         let slot = Slot(7);
         let message = chorus_message(slot);
         assert_roundtrip(&message);
         assert_roundtrip(&Wire::Slot(message));
 
-        for nanos in [0, 127, 128, u128::MAX] {
+        let window = WindowId(3);
+        let estimates: Vec<_> = [0, 127, 128, u128::MAX]
+            .into_iter()
+            .zip(h::nodes())
+            .map(|(nanos, node)| {
+                let deadline = Timestamp::from_nanos(nanos);
+                Submission::new_signed(
+                    window,
+                    dummy_index(node),
+                    Timestamp::GENESIS,
+                    deadline,
+                    &node.keypair(),
+                )
+            })
+            .collect();
+        let set = CandidateSet::new(estimates.clone());
+        let leader = h::nodes()[0].keypair();
+        let proposal = PrePrepareMsg::new_signed(window, h::view(1), set.clone(), None, &leader);
+        let commit_qc = h::commit_qc_in(
+            window,
+            h::view(1),
+            set.entries(),
+            &h::quorum(),
+            &h::validator_data(),
+        );
+        let acs_messages = estimates.into_iter().map(AcsMessage::Submission).chain([
+            AcsMessage::Mvba(MvbaMessage::PrePrepare(proposal)),
+            AcsMessage::Mvba(MvbaMessage::CommitQc(commit_qc)),
+        ]);
+        for acs_message in acs_messages {
             let message = ConductorMessage::DeadlineAgreement(DeadlineAgreementMessage {
-                window: WindowId(3),
-                acs_message: Timestamp::from_nanos(nanos),
+                window,
+                acs_message,
             });
             assert_roundtrip(&message);
             assert_roundtrip(&Wire::Conductor(message));
         }
 
         for cap in [0, 127, 128, u64::MAX - 1] {
-            let message = ConductorMessage::<Timestamp>::CapAdvance(CapAdvance { cap: Slot(cap) });
+            let message = ConductorMessage::<AcsMessage>::CapAdvance(CapAdvance { cap: Slot(cap) });
             assert_roundtrip(&message);
             assert_roundtrip(&Wire::Conductor(message));
         }

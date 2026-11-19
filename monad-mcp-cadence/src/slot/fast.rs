@@ -1795,12 +1795,12 @@ mod tests {
 #[cfg(test)]
 mod rlp_tests {
     use bytes::Bytes;
-    use monad_mcp_common::{SlotDeadline, spec::KeyPair as _};
+    use monad_mcp_common::spec::KeyPair as _;
 
     use super::{
         super::{
             super::{
-                conductor::{CadenceConductor, acs::median::MedianAcs},
+                conductor::{CadenceConductor, acs::mvba::MvbaAcs},
                 message::CadenceWireMsg,
                 test_utils::assert_roundtrip,
             },
@@ -1921,7 +1921,7 @@ mod rlp_tests {
             }),
             ChorusMessage::EnterFallbackCert(enter),
         ];
-        type Wire = CadenceWireMsg<Chorus, CadenceConductor<MedianAcs<SlotDeadline>>>;
+        type Wire = CadenceWireMsg<Chorus, CadenceConductor<MvbaAcs>>;
         // Check both the Chorus RLP payload and its enclosing Cadence byte serialization.
         for message in messages {
             assert_roundtrip(&message);

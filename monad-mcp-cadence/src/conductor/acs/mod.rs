@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 pub mod candidate_set;
-pub mod median;
+pub mod mvba;
 pub mod nop;
 pub mod submission;
 pub mod window_cert;

@@ -139,13 +139,11 @@ impl Votable for CertifiedMetablock {
 mod tests {
     use std::sync::Arc;
 
-    use monad_mcp_common::SlotDeadline;
-
     use super::{
         super::{
             super::{
                 super::{
-                    conductor::{CadenceConductor, acs::median::MedianAcs},
+                    conductor::{CadenceConductor, acs::mvba::MvbaAcs},
                     message::CadenceWireMsg,
                     test_utils::assert_roundtrip,
                 },
@@ -165,7 +163,7 @@ mod tests {
         *,
     };
 
-    type Wire = CadenceWireMsg<chorus::Chorus, CadenceConductor<MedianAcs<SlotDeadline>>>;
+    type Wire = CadenceWireMsg<chorus::Chorus, CadenceConductor<MvbaAcs>>;
 
     fn fast_value() -> CertifiedMetablock {
         CertifiedMetablock::fast(metablock(1, &validator_data())).expect("a fast metablock")
