@@ -28,12 +28,20 @@ pub trait Acs {
     /// What one validator proposes
     type Input;
     /// What proves the outcome to anyone
-    type Decision: WindowDecision<Context = Self::Context>;
+    type Decision: WindowDecision<Context = Self::Context> + Clone;
     type Message;
     type Timer: Clone + Eq + Hash;
     type Context;
 
     fn new(ctx: &Self::Context, window: WindowId) -> Self;
+
+    /// The validator whose valid submission to the instance of `window`
+    /// `message` is. It takes no instance, so it holds for a decided window
+    fn submitter(
+        ctx: &Self::Context,
+        window: WindowId,
+        message: &Self::Message,
+    ) -> Option<ValidatorIndex>;
 
     /// Propose the data to be included in the core set. At most one
     /// proposal is allowed for each Acs instance.
@@ -50,6 +58,10 @@ pub trait Acs {
 
     /// Query whether the ACS has made an decision
     fn decision(&self) -> Option<&Self::Decision>;
+
+    /// Whether the instance is still broadcasting a submission of its own. A
+    /// peer past the window answers such a submission with its certificate
+    fn has_pending_submission(&self) -> bool;
 
     fn poll(&mut self) -> Option<AcsOutput<Self::Message, Self::Timer>>;
 }

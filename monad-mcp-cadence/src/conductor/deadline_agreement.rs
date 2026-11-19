@@ -75,7 +75,7 @@ where
         config: &ConductorConfig,
         cap: Slot,
         prev_deadline: Timestamp,
-        _at: Timestamp,
+        at: Timestamp,
     ) -> Result<(), ConductorError> {
         let Some(opened_window) = self.opened_window() else {
             return Ok(());
@@ -83,8 +83,12 @@ where
 
         let sbs_slot = config.sync_boundary_slot(opened_window)?;
         if cap > sbs_slot && !self.proposed {
-            // TODO: compute next deadline using at
-            let deadline = config.natural_first_slot_deadline(self.target_window)?;
+            let earliest = prev_deadline.checked_add_delta(config.window_length()?);
+            let lead = at.checked_add_delta(config.delta());
+            let deadline = earliest
+                .zip(lead)
+                .map(|(earliest, lead)| earliest.max(lead))
+                .ok_or(ConductorError::ArithmeticOverflow)?;
             tracing::info!(window = ?self.target_window, ?cap, ?prev_deadline, ?deadline, "proposing window deadline");
             self.acs.propose(DeadlineProposal {
                 prev_deadline,
@@ -187,7 +191,8 @@ where
         &self.context
     }
 
-    // `prev_deadline` is the first deadline of the newest opened window.
+    // `prev_deadline` is the first deadline of the installed window and `at`
+    // the local time.
     pub fn handle_completion_cap_advance(
         &mut self,
         config: &ConductorConfig,
@@ -220,27 +225,19 @@ where
         self.active_round.decision()
     }
 
-    // Starts the round agreeing on the deadline for `target_window`, the
-    // window at the conductor's open-window cap.
-    pub fn start_round(&mut self, target_window: WindowId) {
-        // The inert genesis round never decides; every later round must
-        // decide before rotating.
-        assert!(
-            self.active_round.opened_window().is_none() || self.active_round.decision().is_some(),
-            "next round must not start before the active round decides"
-        );
-        assert_eq!(
-            Some(target_window),
-            self.active_round.target_window.checked_next(),
-            "rounds must advance one window at a time"
-        );
-
-        self.active_round = ActiveDeadlineRound::new(target_window, &self.context);
+    pub fn has_pending_submission(&self) -> bool {
+        self.active_round.acs.has_pending_submission()
     }
 
-    // Rotates the round after a cap jump, which skips windows and abandons an
-    // undecided round.
-    pub fn reset_round(&mut self, target_window: WindowId) {
+    // Abandons the active round, decided or not, and starts the one for
+    // `target_window`, the conductor's open-window cap. Windows may be skipped.
+    pub fn start_round(&mut self, target_window: WindowId) {
+        assert!(
+            target_window > self.active_round.target_window,
+            "rounds must advance"
+        );
+
+        self.active_round.acs.abandon();
         self.active_round = ActiveDeadlineRound::new(target_window, &self.context);
     }
 }
@@ -282,6 +279,14 @@ mod tests {
             }
         }
 
+        fn submitter(
+            _ctx: &Self::Context,
+            _window: WindowId,
+            _message: &Self::Message,
+        ) -> Option<ValidatorIndex> {
+            None
+        }
+
         fn propose(&mut self, input: DeadlineProposal) {
             self.outbox = Some(input.deadline);
             self.decision = Some(NopDecision {
@@ -305,6 +310,10 @@ mod tests {
 
         fn decision(&self) -> Option<&NopDecision> {
             self.decision.as_ref()
+        }
+
+        fn has_pending_submission(&self) -> bool {
+            false
         }
 
         fn poll(&mut self) -> Option<AcsOutput<Self::Message, Self::Timer>> {
@@ -348,34 +357,34 @@ mod tests {
     }
 
     #[test]
-    fn natural_deadline_is_anchored_to_genesis() {
-        assert_eq!(
-            config()
-                .natural_first_slot_deadline(WindowId::FIRST)
-                .unwrap(),
-            GENESIS_DEADLINE
-        );
-        assert_eq!(
-            config().natural_first_slot_deadline(WindowId(1)).unwrap(),
-            genesis_plus(100)
-        );
+    fn a_late_proposal_leads_the_local_time_by_delta() {
+        let config = config();
+        let mut manager = DeadlineAgreementManager::<ImmediateBroadcastAcs>::new(WINDOW_LENGTH);
+        manager.start_round(WindowId(1));
+
+        // one nanosecond too late for `prev + window length`
+        let at = genesis_plus(100);
+        manager
+            .handle_completion_cap_advance(&config, Slot(8), GENESIS_DEADLINE, at)
+            .unwrap();
+        // Normal Window Progression: D* = max(t_cur + Delta, D_prev + W tau)
+        assert_eq!(decided_deadline(&manager), Some(genesis_plus(101)));
     }
 
     #[test]
-    fn natural_deadline_detects_overflow() {
-        let config = ConductorConfig::new(
-            nz(2),
-            nz(1),
-            TimestampDelta::from_nanos(u64::MAX),
-            GENESIS_DEADLINE,
-            nz(2),
-            DELTA,
-        )
-        .unwrap();
-        assert_eq!(
-            config.natural_first_slot_deadline(WindowId(1)),
-            Err(ConductorError::ArithmeticOverflow)
-        );
+    fn a_proposal_past_the_end_of_time_is_an_overflow() {
+        let config = config();
+        let mut manager = DeadlineAgreementManager::<ImmediateBroadcastAcs>::new(WINDOW_LENGTH);
+        manager.start_round(WindowId(1));
+
+        let end = Timestamp::from_nanos(u128::MAX);
+        for (prev_deadline, at) in [(end, GENESIS_DEADLINE), (GENESIS_DEADLINE, end)] {
+            assert_eq!(
+                manager.handle_completion_cap_advance(&config, Slot(8), prev_deadline, at),
+                Err(ConductorError::ArithmeticOverflow)
+            );
+        }
+        assert_eq!(manager.decision(), None);
     }
 
     #[test]
@@ -394,6 +403,7 @@ mod tests {
             Some(broadcast(WindowId(1), genesis_plus(100)))
         );
         assert!(manager.poll(at).is_none());
+        // Normal Window Progression: on time, D* = D_prev + W tau
         assert_eq!(
             manager.decision(),
             Some(&NopDecision {
@@ -474,6 +484,10 @@ mod tests {
             )
             .unwrap();
         manager.handle_message(sender, round_message);
-        assert_eq!(decided_deadline(&manager), Some(genesis_plus(200)));
+        // Normal Window Progression: late on a slipped window, D* = t_cur + Delta
+        assert_eq!(
+            decided_deadline(&manager),
+            Some(Timestamp::from_nanos(2_001))
+        );
     }
 }

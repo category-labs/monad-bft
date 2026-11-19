@@ -33,7 +33,7 @@ use deadline_agreement::AgreementOutput;
 pub use deadline_agreement::{DeadlineAgreementManager, DeadlineAgreementMessage};
 
 use super::{
-    message::{Outbound, SlotRecipients},
+    message::{Outbound, Recipients, SlotRecipients},
     types::{
         self, NodeId, Slot, Timestamp, TimestampDelta, ValidatorData, ValidatorIndex, WindowId,
     },
@@ -74,14 +74,19 @@ impl Decodable for CapAdvance {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConductorMessage<M> {
+pub enum ConductorMessage<M, D> {
     DeadlineAgreement(DeadlineAgreementMessage<M>),
     CapAdvance(CapAdvance),
+    // The sender's newest installed window certificate.
+    WindowCert(D),
+    // Asks the receiver for its newest installed window certificate.
+    WindowCertRequest,
 }
 
-impl<M> Encodable for ConductorMessage<M>
+impl<M, D> Encodable for ConductorMessage<M, D>
 where
     M: Encodable,
+    D: Encodable,
 {
     fn encode(&self, out: &mut dyn bytes::BufMut) {
         match self {
@@ -91,6 +96,14 @@ where
             }
             Self::CapAdvance(message) => {
                 let fields: [&dyn Encodable; 2] = [&2u8, message];
+                alloy_rlp::encode_list::<_, dyn Encodable>(&fields, out);
+            }
+            Self::WindowCert(certificate) => {
+                let fields: [&dyn Encodable; 2] = [&3u8, certificate];
+                alloy_rlp::encode_list::<_, dyn Encodable>(&fields, out);
+            }
+            Self::WindowCertRequest => {
+                let fields: [&dyn Encodable; 1] = [&4u8];
                 alloy_rlp::encode_list::<_, dyn Encodable>(&fields, out);
             }
         }
@@ -106,13 +119,22 @@ where
                 let fields: [&dyn Encodable; 2] = [&2u8, message];
                 alloy_rlp::list_length::<_, dyn Encodable>(&fields)
             }
+            Self::WindowCert(certificate) => {
+                let fields: [&dyn Encodable; 2] = [&3u8, certificate];
+                alloy_rlp::list_length::<_, dyn Encodable>(&fields)
+            }
+            Self::WindowCertRequest => {
+                let fields: [&dyn Encodable; 1] = [&4u8];
+                alloy_rlp::list_length::<_, dyn Encodable>(&fields)
+            }
         }
     }
 }
 
-impl<M> Decodable for ConductorMessage<M>
+impl<M, D> Decodable for ConductorMessage<M, D>
 where
     M: Decodable,
+    D: Decodable,
 {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let mut payload = alloy_rlp::Header::decode_bytes(buf, true)?;
@@ -121,6 +143,8 @@ where
                 &mut payload,
             )?),
             2 => Self::CapAdvance(<CapAdvance as Decodable>::decode(&mut payload)?),
+            3 => Self::WindowCert(<D as Decodable>::decode(&mut payload)?),
+            4 => Self::WindowCertRequest,
             _ => return Err(alloy_rlp::Error::Custom("unknown ConductorMessage tag")),
         };
         if !payload.is_empty() {
@@ -134,6 +158,8 @@ where
 pub enum ConductorAlarm<T> {
     // A timer of the ACS instance agreeing on `window`.
     Acs { window: WindowId, timer: T },
+    // Time to ask peers for a window certificate, if the next window is overdue.
+    RequestWindowCert,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,16 +319,6 @@ impl ConductorConfig {
             .ok_or(ConductorError::ArithmeticOverflow)
     }
 
-    pub fn natural_first_slot_deadline(
-        &self,
-        window: WindowId,
-    ) -> Result<Timestamp, ConductorError> {
-        let first_slot = self.first_slot(window)?;
-        self.genesis_deadline
-            .checked_add_deltas(self.slot_interval(), first_slot.get())
-            .ok_or(ConductorError::ArithmeticOverflow)
-    }
-
     fn deadline_for_slot(
         &self,
         window: WindowId,
@@ -427,11 +443,14 @@ where
     // todo: one table for each epoch
     validator_data: Arc<ValidatorData>,
     deadline_agreement_manager: DeadlineAgreementManager<A>,
-    // Exclusive: every window strictly below the cap is open.
+    // Exclusive: the installed window is the one just below the cap.
     open_window_cap: WindowId,
-    // First deadline of the newest opened window, the `prev_deadline` of the
-    // next proposal.
-    newest_first_deadline: Timestamp,
+    // The newest installed certificate, of the installed window. `None` in
+    // the genesis window, whose first deadline is `genesis_deadline`.
+    installed: Option<A::Decision>,
+    // Due time of the latest armed certificate request. An alarm firing
+    // before it comes from an earlier arm and is dropped.
+    request_due: Timestamp,
 
     completion_tracker: CompletionTracker,
 
@@ -466,12 +485,21 @@ where
             validator_data,
             deadline_agreement_manager: DeadlineAgreementManager::<A>::new(context),
             open_window_cap: WindowId::FIRST,
-            newest_first_deadline: genesis_deadline,
+            installed: None,
+            request_due: Timestamp::MIN,
             completion_tracker: CompletionTracker::new(),
             outputs: VecDeque::new(),
         };
 
-        conductor.open_window(genesis_deadline)?;
+        let next_window_cap = WindowId::FIRST
+            .checked_next()
+            .ok_or(ConductorError::ArithmeticOverflow)?;
+        let overdue = conductor.next_window_overdue(genesis_deadline)?;
+        let slots = conductor.compute_open_slots(WindowId::FIRST, genesis_deadline)?;
+        conductor
+            .outputs
+            .push_back(ConductorOutput::OpenSlots(slots));
+        conductor.enter_window(next_window_cap, overdue);
 
         Ok(conductor)
     }
@@ -489,8 +517,9 @@ where
     }
 
     pub fn open_slot_count(&self) -> Result<u64, ConductorError> {
-        self.completion_tracker
-            .open_slot_count(self.open_slot_cap()?)
+        // a cap jumped past the open windows leaves no slot open
+        let open_slot_cap = self.open_slot_cap()?.max(self.completion_tracker.cap());
+        self.completion_tracker.open_slot_count(open_slot_cap)
     }
 
     fn handle_slot_completed(
@@ -522,7 +551,7 @@ where
     }
 
     // to each validator of the slot
-    fn broadcast(&mut self, slot: Slot, message: ConductorMessage<A::Message>) {
+    fn broadcast(&mut self, slot: Slot, message: ConductorMessage<A::Message, A::Decision>) {
         self.send(slot, Outbound::broadcast(message));
     }
 
@@ -530,7 +559,7 @@ where
     fn send(
         &mut self,
         slot: Slot,
-        outbound: Outbound<ConductorMessage<A::Message>, SlotRecipients>,
+        outbound: Outbound<ConductorMessage<A::Message, A::Decision>, SlotRecipients>,
     ) {
         use crate::spec::validator::ValidatorData as _;
 
@@ -538,6 +567,23 @@ where
         let to = to.at(slot, self.validator_data.len());
         let outbound = Outbound { to, message, qos };
         self.outputs.push_back(ConductorOutput::Send(outbound));
+    }
+
+    // A certificate goes to the node that asked, validator or not.
+    fn reply_window_cert(&mut self, to: NodeId, certificate: A::Decision) {
+        let outbound = Outbound {
+            to: Recipients::Node(to),
+            message: ConductorMessage::WindowCert(certificate),
+            qos: Default::default(),
+        };
+        self.outputs.push_back(ConductorOutput::Send(outbound));
+    }
+
+    // To the validators of the first window not installed.
+    fn request_window_cert(&mut self) -> Result<(), ConductorError> {
+        let first = self.open_slot_cap()?;
+        self.broadcast(first, ConductorMessage::WindowCertRequest);
+        Ok(())
     }
 
     // todo: look the validator up in the table of the slot, once epochs exist
@@ -564,25 +610,53 @@ where
         info!(?local_cap, new_cap = ?cap, "jumped the finalization cap on a peer cap advance");
         self.outputs.push_back(ConductorOutput::CloseSlots { cap });
 
-        while self.open_slot_cap()? <= cap {
-            self.open_window_after_jump(cap)?;
-        }
+        self.try_run_deadline_agreement(at)?;
 
-        self.try_run_deadline_agreement(at)
+        // slots past the open windows open from a certificate alone
+        if cap > self.open_slot_cap()? {
+            self.request_window_cert()?;
+        }
+        Ok(())
     }
 
-    fn try_run_deadline_agreement(
-        &mut self,
-        slot_completion: Timestamp,
-    ) -> Result<(), ConductorError> {
-        self.deadline_agreement_manager
-            .handle_completion_cap_advance(
-                &self.config,
-                self.completion_tracker.cap(),
-                self.newest_first_deadline,
-                slot_completion,
-            )?;
-        self.poll_deadline_agreement(slot_completion)
+    // Proposes once ready and installs what the round decides. With the cap
+    // far ahead each install readies the next proposal, hence the loop.
+    fn try_run_deadline_agreement(&mut self, at: Timestamp) -> Result<(), ConductorError> {
+        loop {
+            self.deadline_agreement_manager
+                .handle_completion_cap_advance(
+                    &self.config,
+                    self.completion_tracker.cap(),
+                    self.installed_first_deadline(),
+                    at,
+                )?;
+            self.poll_deadline_agreement(at)?;
+
+            let Some(decision) = self.deadline_agreement_manager.decision() else {
+                return Ok(());
+            };
+            let decision = decision.clone();
+            debug_assert_eq!(decision.window(), self.open_window_cap);
+            if !self.install(decision)? {
+                return Ok(());
+            }
+        }
+    }
+
+    fn poll_deadline_agreement(&mut self, at: Timestamp) -> Result<(), ConductorError> {
+        while let Some(output) = self.deadline_agreement_manager.poll(at) {
+            match output {
+                AgreementOutput::Send(outbound) => {
+                    let first = self.config.first_slot(outbound.message.window)?;
+                    self.send(first, outbound.map(ConductorMessage::DeadlineAgreement));
+                }
+                AgreementOutput::ScheduleAlarm(due, alarm) => {
+                    self.outputs
+                        .push_back(ConductorOutput::ScheduleAlarm(due, alarm));
+                }
+            }
+        }
+        Ok(())
     }
 
     // The author of a deadline agreement message is a validator of the
@@ -594,11 +668,86 @@ where
         msg: DeadlineAgreementMessage<A::Message>,
     ) -> Result<(), ConductorError> {
         let first = self.config.first_slot(msg.window)?;
-        let Some(sender) = self.validator_at(first, &sender) else {
+        let Some(sender_index) = self.validator_at(first, &sender) else {
             return Ok(());
         };
-        self.deadline_agreement_manager.handle_message(sender, msg);
-        self.poll_deadline_agreement(at)
+
+        // A submission to a window already installed doubles as a request for
+        // the newest certificate. Only its own submitter is answered.
+        if let Some(certificate) = &self.installed
+            && msg.window < self.open_window_cap
+        {
+            let context = self.deadline_agreement_manager.context();
+            if A::submitter(context, msg.window, &msg.acs_message) == Some(sender_index) {
+                let certificate = certificate.clone();
+                self.reply_window_cert(sender, certificate);
+            }
+            return Ok(());
+        }
+
+        self.deadline_agreement_manager
+            .handle_message(sender_index, msg);
+        self.try_run_deadline_agreement(at)
+    }
+
+    fn handle_window_cert(
+        &mut self,
+        at: Timestamp,
+        certificate: A::Decision,
+    ) -> Result<(), ConductorError> {
+        if self.install(certificate)? {
+            self.try_run_deadline_agreement(at)?;
+        }
+        Ok(())
+    }
+
+    fn serve_window_cert(&mut self, to: NodeId) {
+        if let Some(certificate) = &self.installed {
+            let certificate = certificate.clone();
+            self.reply_window_cert(to, certificate);
+        }
+    }
+
+    // The window after the installed one is overdue. A pending submission
+    // doubles as the request; the alarm goes on either way, until an install.
+    fn handle_window_cert_request_alarm(&mut self, at: Timestamp) -> Result<(), ConductorError> {
+        if at < self.request_due {
+            return Ok(());
+        }
+
+        if !self.deadline_agreement_manager.has_pending_submission() {
+            self.request_window_cert()?;
+        }
+        self.arm_window_cert_request(at + self.config.window_cert_request_interval());
+        Ok(())
+    }
+
+    fn arm_window_cert_request(&mut self, due: Timestamp) {
+        self.request_due = due;
+        self.outputs.push_back(ConductorOutput::ScheduleAlarm(
+            due,
+            ConductorAlarm::RequestWindowCert,
+        ));
+    }
+
+    // First deadline of the installed window, the `prev_deadline` of the next
+    // proposal. An installed certificate has verified.
+    fn installed_first_deadline(&self) -> Timestamp {
+        match &self.installed {
+            Some(certificate) => {
+                certificate.first_deadline(self.deadline_agreement_manager.context())
+            }
+            None => self.config.genesis_deadline(),
+        }
+    }
+
+    // The earliest time the window after one starting at `first_deadline` can
+    // open: past it, a validator still without that window is overdue.
+    fn next_window_overdue(&self, first_deadline: Timestamp) -> Result<Timestamp, ConductorError> {
+        first_deadline
+            .checked_add_delta(self.config.window_length()?)
+            .map(|next| next.saturating_sub_delta(self.config.delta()))
+            .ok_or(ConductorError::ArithmeticOverflow)
     }
 
     // The author of a cap announcement is a validator of the last slot below
@@ -616,36 +765,6 @@ where
             return Ok(());
         }
         self.handle_cap_advance(at, cap)
-    }
-
-    fn poll_deadline_agreement(&mut self, at: Timestamp) -> Result<(), ConductorError> {
-        while let Some(output) = self.deadline_agreement_manager.poll(at) {
-            match output {
-                AgreementOutput::Send(outbound) => {
-                    let first = self.config.first_slot(outbound.message.window)?;
-                    self.send(first, outbound.map(ConductorMessage::DeadlineAgreement));
-                }
-                AgreementOutput::ScheduleAlarm(due, alarm) => {
-                    self.outputs
-                        .push_back(ConductorOutput::ScheduleAlarm(due, alarm));
-                }
-            }
-        }
-
-        // The decision always targets the window at the open-window cap: the
-        // manager's active round is kept in lockstep by `open_window`.
-        if let Some(decision) = self.deadline_agreement_manager.decision() {
-            let context = self.deadline_agreement_manager.context();
-            let window = self.open_window_cap;
-            if decision.window() != window || !decision.verify(context) {
-                warn!(?window, "ignoring an invalid deadline agreement decision");
-                return Ok(());
-            }
-            let first_deadline = decision.first_deadline(context);
-            self.open_window(first_deadline)?;
-        }
-
-        Ok(())
     }
 
     fn compute_open_slots(
@@ -669,53 +788,73 @@ where
         Ok(slots)
     }
 
-    // Opens every slot of the window at the cap, advances the cap, and
-    // rotates the deadline agreement round to target the new cap. Fallible
-    // steps run first so a failure leaves the conductor untouched.
-    fn open_window(&mut self, first_deadline: Timestamp) -> Result<(), ConductorError> {
-        let window = self.open_window_cap;
+    // Installs `certificate`, a local decision or a peer's, if it verifies for
+    // a window not yet installed, and returns whether it did.
+    fn install(&mut self, certificate: A::Decision) -> Result<bool, ConductorError> {
+        let context = self.deadline_agreement_manager.context();
+        let window = certificate.window();
+        // the genesis window opens from config, never from a certificate
+        let Some(predecessor) = window.checked_prev() else {
+            return Ok(false);
+        };
+        if window < self.open_window_cap {
+            return Ok(false);
+        }
+        if !certificate.verify(context) {
+            warn!(
+                ?window,
+                "ignoring a window certificate that does not verify"
+            );
+            return Ok(false);
+        }
+        let first_deadline = certificate.first_deadline(context);
+        let prev_first_deadline = certificate.prev_first_deadline();
+
+        // every fallible step but the cap jump below runs before any change
         let next_window_cap = window
             .checked_next()
             .ok_or(ConductorError::ArithmeticOverflow)?;
-        let slots = self.compute_open_slots(window, first_deadline)?;
-
-        info!(
-            ?window,
-            ?first_deadline,
-            "opened window on deadline agreement"
-        );
-        self.outputs.push_back(ConductorOutput::OpenSlots(slots));
-        self.open_window_cap = next_window_cap;
-        self.newest_first_deadline = first_deadline;
-        self.deadline_agreement_manager.start_round(next_window_cap);
-        Ok(())
-    }
-
-    // Slots below the cap stay closed and skipped windows keep their natural
-    // deadline schedule, matching the TODO at deadline_agreement.rs:70.
-    fn open_window_after_jump(&mut self, cap: Slot) -> Result<(), ConductorError> {
-        let window = self.open_window_cap;
-        let next_window_cap = window
+        let overdue = self.next_window_overdue(first_deadline)?;
+        // the certificate proves a correct validator finalized through the
+        // predecessor's sync boundary; the cap is exclusive
+        let boundary_cap = self
+            .config
+            .sync_boundary_slot(predecessor)?
             .checked_next()
             .ok_or(ConductorError::ArithmeticOverflow)?;
-        let first_deadline = self.config.natural_first_slot_deadline(window)?;
-        let mut slots = self.compute_open_slots(window, first_deadline)?;
-        slots.retain(|slot, _| *slot >= cap);
+        let mut slots = self.compute_open_slots(predecessor, prev_first_deadline)?;
+        slots.extend(self.compute_open_slots(window, first_deadline)?);
+        let open_slot_cap = self.open_slot_cap()?;
+
+        // persist-before-send: the certificate, before anything acts on it
+        if self.completion_tracker.cap() < boundary_cap {
+            let cap = self.completion_tracker.jump_to(boundary_cap)?;
+            self.outputs.push_back(ConductorOutput::CloseSlots { cap });
+        }
+        let cap = self.completion_tracker.cap();
+        slots.retain(|slot, _| *slot >= cap && *slot >= open_slot_cap);
 
         info!(
             ?window,
             ?first_deadline,
             ?cap,
             opened = slots.len(),
-            "opened window after cap jump"
+            "installed window certificate"
         );
         if !slots.is_empty() {
             self.outputs.push_back(ConductorOutput::OpenSlots(slots));
         }
+        self.installed = Some(certificate);
+        self.enter_window(next_window_cap, overdue);
+        Ok(true)
+    }
+
+    // Moves the open-window cap to `next_window_cap`: abandons the active
+    // round for the one of that window and arms the certificate request.
+    fn enter_window(&mut self, next_window_cap: WindowId, overdue: Timestamp) {
         self.open_window_cap = next_window_cap;
-        self.newest_first_deadline = first_deadline;
-        self.deadline_agreement_manager.reset_round(next_window_cap);
-        Ok(())
+        self.deadline_agreement_manager.start_round(next_window_cap);
+        self.arm_window_cert_request(overdue);
     }
 
     // Exclusive: every slot strictly below the cap is open.
@@ -729,7 +868,7 @@ where
     A: Acs<Input = DeadlineProposal>,
 {
     type Alarm = ConductorAlarm<A::Timer>;
-    type Message = ConductorMessage<A::Message>;
+    type Message = ConductorMessage<A::Message, A::Decision>;
 
     fn handle_message(&mut self, at: Timestamp, sender: NodeId, message: Self::Message) {
         let result = match message {
@@ -739,6 +878,11 @@ where
             ConductorMessage::CapAdvance(CapAdvance { cap }) => {
                 self.handle_cap_advance_msg(at, sender, cap)
             }
+            ConductorMessage::WindowCert(certificate) => self.handle_window_cert(at, certificate),
+            ConductorMessage::WindowCertRequest => {
+                self.serve_window_cert(sender);
+                Ok(())
+            }
         };
 
         if let Err(error) = result {
@@ -747,12 +891,17 @@ where
     }
 
     fn handle_alarm(&mut self, at: Timestamp, alarm: Self::Alarm) {
-        let ConductorAlarm::Acs { window, timer } = alarm;
-        self.deadline_agreement_manager
-            .handle_timer(at, window, timer);
+        let result = match alarm {
+            ConductorAlarm::Acs { window, timer } => {
+                self.deadline_agreement_manager
+                    .handle_timer(at, window, timer);
+                self.try_run_deadline_agreement(at)
+            }
+            ConductorAlarm::RequestWindowCert => self.handle_window_cert_request_alarm(at),
+        };
 
-        if let Err(error) = self.poll_deadline_agreement(at) {
-            warn!(%error, ?window, ?at, "failed to handle conductor alarm");
+        if let Err(error) = result {
+            warn!(%error, ?at, "failed to handle conductor alarm");
         }
     }
 
@@ -769,7 +918,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, convert::Infallible, sync::Arc};
+    use std::{cell::RefCell, collections::BTreeSet, convert::Infallible, rc::Rc, sync::Arc};
 
     use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 
@@ -779,6 +928,7 @@ mod tests {
             runtime::{CadenceRuntime, Runtime as _},
             slot::dummy::{DummySlotConsensus, DummySlotConsensusConfig},
             slot_manager::SlotManager,
+            test_utils::dummy_index,
             types::ValidatorSet,
         },
         acs::{
@@ -846,6 +996,14 @@ mod tests {
             }
         }
 
+        fn submitter(
+            _ctx: &Self::Context,
+            _window: WindowId,
+            _message: &Self::Message,
+        ) -> Option<ValidatorIndex> {
+            None
+        }
+
         fn propose(&mut self, input: DeadlineProposal) {
             self.prev_deadline = Some(input.prev_deadline);
             self.outbox = Some(input.prev_deadline);
@@ -870,6 +1028,10 @@ mod tests {
 
         fn decision(&self) -> Option<&NopDecision> {
             self.decision.as_ref()
+        }
+
+        fn has_pending_submission(&self) -> bool {
+            false
         }
 
         fn poll(&mut self) -> Option<AcsOutput<Self::Message, Self::Timer>> {
@@ -897,6 +1059,14 @@ mod tests {
             Self::default()
         }
 
+        fn submitter(
+            _ctx: &Self::Context,
+            _window: WindowId,
+            _message: &Self::Message,
+        ) -> Option<ValidatorIndex> {
+            None
+        }
+
         fn propose(&mut self, _input: DeadlineProposal) {}
 
         fn handle_message(&mut self, sender: ValidatorIndex, delay: Self::Message) {
@@ -920,6 +1090,10 @@ mod tests {
             None
         }
 
+        fn has_pending_submission(&self) -> bool {
+            false
+        }
+
         fn poll(&mut self) -> Option<AcsOutput<Self::Message, Self::Timer>> {
             self.outbox.pop_front()
         }
@@ -935,11 +1109,237 @@ mod tests {
 
     fn timer_conductor() -> CadenceConductor<TimerAcs> {
         let mut conductor = genesis(config());
-        let _ = conductor.poll().unwrap();
+        let _ = drain_outputs(&mut conductor);
         conductor
     }
 
-    fn timer_message(delay: u64) -> ConductorMessage<u64> {
+    // The windows whose instance was abandoned, in order
+    type AbandonLog = Rc<RefCell<Vec<WindowId>>>;
+
+    // A certificate that verifies as told, and whose first deadline may only
+    // be read once it has
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct TestCert {
+        window: WindowId,
+        prev_first_deadline: Timestamp,
+        first_deadline: Timestamp,
+        valid: bool,
+    }
+
+    impl WindowDecision for TestCert {
+        type Context = AbandonLog;
+
+        fn window(&self) -> WindowId {
+            self.window
+        }
+
+        fn prev_first_deadline(&self) -> Timestamp {
+            self.prev_first_deadline
+        }
+
+        fn first_deadline(&self, _ctx: &AbandonLog) -> Timestamp {
+            assert!(self.valid, "read the deadline of an unverified certificate");
+            self.first_deadline
+        }
+
+        fn verify(&self, _ctx: &AbandonLog) -> bool {
+            self.valid
+        }
+    }
+
+    // A submission is valid when it names its submitter.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct TestSubmission {
+        submitter: Option<ValidatorIndex>,
+        proposal: DeadlineProposal,
+    }
+
+    // Never decides, so a window opens from a `WindowCert` alone. Its proposal
+    // goes out as a submission that stays pending until it is abandoned.
+    struct CertAcs {
+        window: WindowId,
+        abandoned: AbandonLog,
+        pending: bool,
+        outbox: Option<TestSubmission>,
+    }
+
+    impl Acs for CertAcs {
+        type Input = DeadlineProposal;
+        type Decision = TestCert;
+        type Message = TestSubmission;
+        type Timer = Infallible;
+        type Context = AbandonLog;
+
+        fn new(abandoned: &AbandonLog, window: WindowId) -> Self {
+            Self {
+                window,
+                abandoned: abandoned.clone(),
+                pending: false,
+                outbox: None,
+            }
+        }
+
+        fn submitter(
+            _ctx: &AbandonLog,
+            _window: WindowId,
+            message: &TestSubmission,
+        ) -> Option<ValidatorIndex> {
+            message.submitter
+        }
+
+        fn propose(&mut self, proposal: DeadlineProposal) {
+            self.pending = true;
+            self.outbox = Some(TestSubmission {
+                submitter: Some(ValidatorIndex::new_unchecked(0)),
+                proposal,
+            });
+        }
+
+        fn handle_message(&mut self, _sender: ValidatorIndex, _message: TestSubmission) {}
+
+        fn handle_timer(&mut self, timer: Self::Timer) {
+            match timer {}
+        }
+
+        fn abandon(&mut self) {
+            self.pending = false;
+            self.abandoned.borrow_mut().push(self.window);
+        }
+
+        fn decision(&self) -> Option<&TestCert> {
+            None
+        }
+
+        fn has_pending_submission(&self) -> bool {
+            self.pending
+        }
+
+        fn poll(&mut self) -> Option<AcsOutput<Self::Message, Self::Timer>> {
+            self.outbox.take().map(AcsOutput::Broadcast)
+        }
+    }
+
+    // Past genesis, with the log holding what is abandoned from here on.
+    fn cert_conductor() -> (CadenceConductor<CertAcs>, AbandonLog) {
+        let log = AbandonLog::default();
+        let mut conductor =
+            CadenceConductor::genesis(config(), validator_data(), log.clone()).unwrap();
+        let _ = drain_outputs(&mut conductor);
+        log.borrow_mut().clear();
+        (conductor, log)
+    }
+
+    // A valid certificate with deadlines in nanoseconds past genesis.
+    fn cert(window: u64, prev_first_deadline: u64, first_deadline: u64) -> TestCert {
+        TestCert {
+            window: WindowId(window),
+            prev_first_deadline: genesis_plus(prev_first_deadline),
+            first_deadline: genesis_plus(first_deadline),
+            valid: true,
+        }
+    }
+
+    fn receive_cert(
+        conductor: &mut CadenceConductor<CertAcs>,
+        certificate: &TestCert,
+        time: u64,
+    ) -> Vec<ConductorOutput<CadenceConductor<CertAcs>>> {
+        conductor.handle_message(
+            Timestamp::from_nanos(u128::from(time)),
+            NodeId::dummy(1),
+            ConductorMessage::WindowCert(certificate.clone()),
+        );
+        drain_outputs(conductor)
+    }
+
+    fn submission(
+        window: u64,
+        submitter: Option<NodeId>,
+    ) -> ConductorMessage<TestSubmission, TestCert> {
+        ConductorMessage::DeadlineAgreement(DeadlineAgreementMessage {
+            window: WindowId(window),
+            acs_message: TestSubmission {
+                submitter: submitter.map(dummy_index),
+                proposal: DeadlineProposal {
+                    prev_deadline: GENESIS_DEADLINE,
+                    deadline: genesis_plus(100),
+                },
+            },
+        })
+    }
+
+    // What `CertAcs` broadcast as its own submissions.
+    fn extract_proposals(
+        outputs: &[ConductorOutput<CadenceConductor<CertAcs>>],
+    ) -> Vec<(WindowId, DeadlineProposal)> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                ConductorOutput::Send(Outbound {
+                    message: ConductorMessage::DeadlineAgreement(message),
+                    ..
+                }) => Some((message.window, message.acs_message.proposal)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn count_cert_requests<A: Acs<Input = DeadlineProposal>>(
+        outputs: &[ConductorOutput<CadenceConductor<A>>],
+    ) -> usize {
+        outputs
+            .iter()
+            .filter(|output| {
+                matches!(
+                    output,
+                    ConductorOutput::Send(Outbound {
+                        message: ConductorMessage::WindowCertRequest,
+                        ..
+                    })
+                )
+            })
+            .count()
+    }
+
+    fn extract_cert_replies<A: Acs<Input = DeadlineProposal>>(
+        outputs: &[ConductorOutput<CadenceConductor<A>>],
+    ) -> Vec<(NodeId, A::Decision)> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                ConductorOutput::Send(Outbound {
+                    to: Recipients::Node(to),
+                    message: ConductorMessage::WindowCert(certificate),
+                    ..
+                }) => Some((*to, certificate.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn extract_request_alarms<A: Acs<Input = DeadlineProposal>>(
+        outputs: &[ConductorOutput<CadenceConductor<A>>],
+    ) -> Vec<Timestamp> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                ConductorOutput::ScheduleAlarm(due, ConductorAlarm::RequestWindowCert) => {
+                    Some(*due)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn fire_request_alarm<A: Acs<Input = DeadlineProposal>>(
+        conductor: &mut CadenceConductor<A>,
+        at: Timestamp,
+    ) -> Vec<ConductorOutput<CadenceConductor<A>>> {
+        conductor.handle_alarm(at, ConductorAlarm::RequestWindowCert);
+        drain_outputs(conductor)
+    }
+
+    fn timer_message(delay: u64) -> ConductorMessage<u64, NopDecision> {
         ConductorMessage::DeadlineAgreement(DeadlineAgreementMessage {
             window: WindowId(1),
             acs_message: delay,
@@ -989,10 +1389,12 @@ mod tests {
     fn conductor() -> CadenceConductor<NopAcs> {
         let mut conductor = genesis(config());
         assert!(matches!(
-            conductor.poll(),
-            Some(ConductorOutput::OpenSlots(_))
+            drain_outputs(&mut conductor).as_slice(),
+            [
+                ConductorOutput::OpenSlots(_),
+                ConductorOutput::ScheduleAlarm(_, ConductorAlarm::RequestWindowCert),
+            ]
         ));
-        assert!(conductor.poll().is_none());
         conductor
     }
 
@@ -1182,6 +1584,27 @@ mod tests {
     }
 
     #[test]
+    fn a_window_length_that_overflows_is_an_error_at_genesis() {
+        let config = ConductorConfig::new(
+            nz(2),
+            nz(1),
+            TimestampDelta::from_nanos(u64::MAX),
+            GENESIS_DEADLINE,
+            nz(2),
+            DELTA,
+        )
+        .unwrap();
+        assert_eq!(
+            config.window_length(),
+            Err(ConductorError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            CadenceConductor::<NopAcs>::genesis(config, validator_data(), WINDOW_LENGTH).err(),
+            Some(ConductorError::ArithmeticOverflow)
+        );
+    }
+
+    #[test]
     fn window_arithmetic() {
         let config = config();
 
@@ -1288,7 +1711,11 @@ mod tests {
             .collect::<BTreeMap<_, _>>();
 
         assert_eq!(schedules, expected_schedules);
-        assert!(conductor.poll().is_none());
+        // Window-Certificate Delivery: overdue at D_1 + W tau - Delta
+        assert_eq!(
+            extract_request_alarms(&drain_outputs(&mut conductor)),
+            [genesis_plus(99)]
+        );
         assert_eq!(conductor.open_window_cap(), WindowId(1));
         assert_eq!(conductor.completed_cap(), Slot(0));
         assert_eq!(conductor.open_slot_count().unwrap(), 10);
@@ -1305,7 +1732,10 @@ mod tests {
                 .map(|slot| (Slot(slot), genesis_plus(slot * 10)))
                 .collect()
         );
-        assert!(conductor.poll().is_none());
+        assert!(matches!(
+            drain_outputs(&mut conductor).as_slice(),
+            [ConductorOutput::ScheduleAlarm(..)]
+        ));
     }
 
     #[test]
@@ -1320,7 +1750,7 @@ mod tests {
         )
         .unwrap();
         let mut conductor = genesis::<NopAcs>(runtime_config);
-        let _ = conductor.poll().unwrap();
+        let _ = drain_outputs(&mut conductor);
 
         conductor.handle_slot_finalization(Timestamp::from_nanos(11), Slot(0));
         let outputs = drain_outputs(&mut conductor);
@@ -1410,25 +1840,52 @@ mod tests {
     }
 
     #[test]
-    fn deadline_selection_ignores_event_time_and_uses_natural_deadline() {
+    fn deadline_selection_is_the_later_of_event_time_plus_delta_and_one_window_on() {
+        let propose_at = |time: u64| {
+            let (mut conductor, _) = cert_conductor();
+            let mut outputs = Vec::new();
+            for slot in 0..=7 {
+                outputs = complete_slot(&mut conductor, slot, time).unwrap();
+            }
+            extract_proposals(&outputs)
+        };
+        let proposal = |deadline| DeadlineProposal {
+            prev_deadline: GENESIS_DEADLINE,
+            deadline: genesis_plus(deadline),
+        };
+        let genesis_nanos = u64::try_from(GENESIS_DEADLINE.as_nanos()).unwrap();
+
+        // Normal Window Progression: on time, D* = D_prev + W tau
+        assert_eq!(propose_at(200), [(WindowId(1), proposal(100))]);
+        assert_eq!(
+            propose_at(genesis_nanos + 99),
+            [(WindowId(1), proposal(100))]
+        );
+        // Normal Window Progression: late, D* = t_cur + Delta
+        assert_eq!(
+            propose_at(genesis_nanos + 150),
+            [(WindowId(1), proposal(151))]
+        );
+    }
+
+    #[test]
+    fn the_no_op_acs_keeps_the_window_spacing_whenever_it_is_proposed_to() {
         let mut conductor = conductor();
 
-        for slot in 0..7 {
-            let _ = complete_slot(&mut conductor, slot, 200).unwrap();
+        let genesis_nanos = u64::try_from(GENESIS_DEADLINE.as_nanos()).unwrap();
+        let mut outputs = Vec::new();
+        for slot in 0..=7 {
+            outputs = complete_slot(&mut conductor, slot, genesis_nanos + 150).unwrap();
         }
-        let output = complete_slot(&mut conductor, 7, 200).unwrap();
-        let schedules = extract_open_slots(&output);
 
-        // Window 1's first slot opens at its natural deadline: GENESIS_DEADLINE
-        // + slot_interval * slots_per_window = GENESIS_DEADLINE + 10 * 10,
-        // despite that window 0 slots finish much later.
-        assert_eq!(schedules[&Slot(10)], genesis_plus(100));
+        // NopAcs stands in for agreement: D_prev + W tau, whatever is proposed
+        assert_eq!(extract_open_slots(&outputs)[&Slot(10)], genesis_plus(100));
     }
 
     #[test]
     fn deadline_decision_opens_next_window_and_derives_first_slot() {
         let mut conductor = genesis::<MessageAcs>(config());
-        let _ = conductor.poll().unwrap();
+        let _ = drain_outputs(&mut conductor);
         let mut outputs = Vec::new();
         for slot in 0..=7 {
             outputs = complete_slot(&mut conductor, slot, 100).unwrap();
@@ -1533,8 +1990,17 @@ mod tests {
             NodeId::dummy(1),
             timer_message(30),
         );
-        // the cap jump rotates the round to window 2 before the alarm fires
-        let _ = receive_cap_advance(&mut conductor, 10, 70);
+        // a peer's certificate rotates the round to window 2 before the alarm
+        // fires
+        conductor.handle_message(
+            Timestamp::from_nanos(70),
+            NodeId::dummy(1),
+            ConductorMessage::WindowCert(NopDecision {
+                window: WindowId(1),
+                prev_first_deadline: GENESIS_DEADLINE,
+                first_deadline: genesis_plus(100),
+            }),
+        );
         assert_eq!(conductor.open_window_cap(), WindowId(2));
 
         // the new round arms the same timer, due at 75
@@ -1644,7 +2110,7 @@ mod tests {
         .unwrap();
         let bound = 2 * config.slots_per_window().get() - config.sync_boundary_slots().get();
         let mut conductor = genesis::<NopAcs>(config.clone());
-        let _ = conductor.poll().unwrap();
+        let _ = drain_outputs(&mut conductor);
 
         for window_id in 0..4 {
             let sync_boundary = config
@@ -1697,24 +2163,36 @@ mod tests {
     }
 
     #[test]
-    fn cap_advance_at_the_lag_threshold_jumps_the_cap_and_opens_the_target_window() {
-        let mut conductor = conductor();
+    fn cap_advance_at_the_lag_threshold_jumps_the_cap_and_opens_nothing_before_a_certificate() {
+        let (mut conductor, _) = cert_conductor();
 
         let outputs = receive_cap_advance(&mut conductor, 10, 100);
 
         assert_eq!(conductor.completed_cap(), Slot(10));
-        assert_eq!(conductor.open_window_cap(), WindowId(2));
         assert_eq!(extract_closed_caps(&outputs), [Slot(10)]);
         // A jump is not a local finalization, so it announces nothing.
         assert!(extract_cap_advances(&outputs).is_empty());
+        // Window Certificates and Installation: only an install opens slots
+        assert_no_window_opened(&outputs);
+        assert_eq!(conductor.open_window_cap(), WindowId(1));
+        // chain-state handler: try_propose_next follows the new frontier
+        assert_eq!(extract_proposals(&outputs).len(), 1);
+        // chain-state handler: no request unless c is past the installed window
+        assert_eq!(count_cert_requests(&outputs), 0);
 
+        let outputs = receive_cert(&mut conductor, &cert(1, 0, 130), 110);
+
+        // eq. slot-deadline: D_s = D_w + offset(s) tau, from the certificate
         let slots = extract_open_slots(&outputs);
         assert_eq!(
             slots.keys().copied().collect::<Vec<_>>(),
             (10..20).map(Slot).collect::<Vec<_>>()
         );
-        assert_eq!(slots[&Slot(10)], genesis_plus(100));
-        assert_eq!(slots[&Slot(19)], genesis_plus(190));
+        assert_eq!(slots[&Slot(10)], genesis_plus(130));
+        assert_eq!(slots[&Slot(19)], genesis_plus(220));
+        // Monotone installation: the installed window advances, no frontier does
+        assert_eq!(conductor.open_window_cap(), WindowId(2));
+        assert_eq!(conductor.completed_cap(), Slot(10));
     }
 
     #[test]
@@ -1731,7 +2209,7 @@ mod tests {
         )
         .unwrap();
         let mut conductor = genesis::<NopAcs>(wide_config);
-        let _ = conductor.poll().unwrap();
+        let _ = drain_outputs(&mut conductor);
         for slot in 0..10 {
             let _ = complete_slot(&mut conductor, slot, 100 + slot).unwrap();
         }
@@ -1754,30 +2232,47 @@ mod tests {
     }
 
     #[test]
-    fn cap_advance_spanning_two_windows_only_opens_slots_at_or_above_the_cap() {
-        let mut conductor = conductor();
+    fn cap_advance_spanning_two_windows_requests_a_certificate_and_opens_from_it_above_the_cap() {
+        let (mut conductor, _) = cert_conductor();
 
         let outputs = receive_cap_advance(&mut conductor, 25, 100);
 
         assert_eq!(conductor.completed_cap(), Slot(25));
-        assert_eq!(conductor.open_window_cap(), WindowId(3));
         assert_eq!(extract_closed_caps(&outputs), [Slot(25)]);
+        // Window Certificates and Installation: only an install opens slots
+        assert_no_window_opened(&outputs);
+        assert_eq!(conductor.open_window_cap(), WindowId(1));
+        // chain-state handler: every open slot the certificate covers retires
+        assert_eq!(conductor.open_slot_count().unwrap(), 0);
+        // chain-state handler: c past the installed window requests a certificate
+        assert_eq!(count_cert_requests(&outputs), 1);
 
-        // Window 1 is skipped entirely; window 2 opens from the cap onwards at
-        // its natural deadlines.
+        let outputs = receive_cert(&mut conductor, &cert(2, 130, 260), 110);
+
+        // Monotone installation: a direct jump over window 1, never opened
+        assert_eq!(conductor.open_window_cap(), WindowId(3));
+        // live-filter line: slots already committed are not opened
         let slots = extract_open_slots(&outputs);
         assert_eq!(
             slots.keys().copied().collect::<Vec<_>>(),
             (25..30).map(Slot).collect::<Vec<_>>()
         );
-        assert_eq!(slots[&Slot(25)], genesis_plus(250));
-        assert_eq!(slots[&Slot(29)], genesis_plus(290));
+        // eq. slot-deadline: D_s = D_w + offset(s) tau, from the certificate
+        assert_eq!(slots[&Slot(25)], genesis_plus(310));
+        assert_eq!(slots[&Slot(29)], genesis_plus(350));
+        // Live-range invariant: the cap is already past a_w, so it stays
+        assert_eq!(conductor.completed_cap(), Slot(25));
+        assert!(extract_closed_caps(&outputs).is_empty());
+        // live-filter line: the live set is the uncommitted slots of the range
+        assert_eq!(conductor.open_slot_count().unwrap(), 5);
     }
 
     #[test]
     fn a_jump_keeps_out_of_order_completions_at_or_above_the_new_cap() {
         let mut conductor = conductor();
         let _ = receive_cap_advance(&mut conductor, 10, 100);
+        // chain-state handler: try_propose_next, which the no-op ACS decides on
+        assert_eq!(conductor.open_window_cap(), WindowId(2));
 
         let outputs = complete_slot(&mut conductor, 11, 110).unwrap();
         assert_eq!(conductor.completed_cap(), Slot(10));
@@ -1818,18 +2313,325 @@ mod tests {
     }
 
     #[test]
-    fn the_window_after_a_jump_is_proposed_normally() {
-        let mut conductor = conductor();
+    fn the_window_after_a_jump_is_proposed_on_the_certified_deadline() {
+        let (mut conductor, _) = cert_conductor();
         let _ = receive_cap_advance(&mut conductor, 10, 100);
+        let _ = receive_cert(&mut conductor, &cert(1, 0, 130), 110);
 
         let mut outputs = Vec::new();
         for slot in 10..=17 {
             outputs = complete_slot(&mut conductor, slot, 200 + slot).unwrap();
         }
 
+        // Normal Window Progression: D_prev is copied from the installed window
+        assert_eq!(
+            extract_proposals(&outputs),
+            [(
+                WindowId(2),
+                DeadlineProposal {
+                    prev_deadline: genesis_plus(130),
+                    deadline: genesis_plus(230),
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn a_far_jump_under_the_no_op_acs_opens_every_window_up_to_the_cap() {
+        let mut conductor = conductor();
+
+        let outputs = receive_cap_advance(&mut conductor, 25, 100);
+
+        // each no-op decision readies the next proposal, D_prev + W tau apart
         assert_eq!(conductor.open_window_cap(), WindowId(3));
         let slots = extract_open_slots(&outputs);
-        assert_eq!(slots.keys().next(), Some(&Slot(20)));
-        assert_eq!(slots[&Slot(20)], genesis_plus(200));
+        assert_eq!(
+            slots.keys().copied().collect::<Vec<_>>(),
+            (25..30).map(Slot).collect::<Vec<_>>()
+        );
+        assert_eq!(slots[&Slot(25)], genesis_plus(250));
+        assert_eq!(count_cert_requests(&outputs), 0);
+    }
+
+    #[test]
+    fn a_certificate_for_a_later_window_installs_with_certified_deadlines() {
+        let (mut conductor, log) = cert_conductor();
+
+        let outputs = receive_cert(&mut conductor, &cert(2, 130, 260), 110);
+
+        // Monotone installation: a direct jump, without window 1's certificate
+        assert_eq!(conductor.open_window_cap(), WindowId(3));
+        // design, Install and serve, Install step 1: the cap rises to the
+        // predecessor's sync boundary
+        assert_eq!(conductor.completed_cap(), Slot(18));
+        assert_eq!(extract_closed_caps(&outputs), [Slot(18)]);
+        // A jump is not a local finalization, so it announces nothing.
+        assert!(extract_cap_advances(&outputs).is_empty());
+
+        let slots = extract_open_slots(&outputs);
+        assert_eq!(
+            slots.keys().copied().collect::<Vec<_>>(),
+            (18..30).map(Slot).collect::<Vec<_>>()
+        );
+        // tail-deadlines line: D_s = D_{w-1} + offset(s) tau
+        assert_eq!(slots[&Slot(18)], genesis_plus(210));
+        assert_eq!(slots[&Slot(19)], genesis_plus(220));
+        // window-deadlines line: D_s = D_w + offset(s) tau
+        assert_eq!(slots[&Slot(20)], genesis_plus(260));
+        assert_eq!(slots[&Slot(29)], genesis_plus(350));
+        // retire-acs line: the instance at or below the window is abandoned
+        assert_eq!(*log.borrow(), [WindowId(1)]);
+        // Window-Certificate Delivery: overdue at D_w + W tau - Delta
+        assert_eq!(extract_request_alarms(&outputs), [genesis_plus(359)]);
+    }
+
+    #[test]
+    fn a_certificate_install_that_readies_the_next_window_proposes_at_once() {
+        let (mut conductor, _) = cert_conductor();
+        let _ = receive_cap_advance(&mut conductor, 28, 100);
+
+        let outputs = receive_cert(&mut conductor, &cert(2, 130, 260), 110);
+
+        assert_eq!(conductor.open_window_cap(), WindowId(3));
+        // wc-receive line: install_window, then try_propose_next
+        assert_eq!(
+            extract_proposals(&outputs),
+            [(
+                WindowId(3),
+                DeadlineProposal {
+                    prev_deadline: genesis_plus(260),
+                    deadline: genesis_plus(360),
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn a_certificate_for_the_next_window_raises_a_lagging_cap_to_the_sync_boundary() {
+        let (mut conductor, _) = cert_conductor();
+        let _ = complete_slot(&mut conductor, 0, 100).unwrap();
+
+        let outputs = receive_cert(&mut conductor, &cert(1, 0, 130), 110);
+
+        // design, Install and serve, Install step 1: the cap rises to the
+        // predecessor's sync boundary
+        assert_eq!(conductor.completed_cap(), Slot(8));
+        assert_eq!(extract_closed_caps(&outputs), [Slot(8)]);
+        // slots 8 and 9 stay open on their genesis deadlines, not opened again
+        assert_eq!(
+            extract_open_slots(&outputs)
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            (10..20).map(Slot).collect::<Vec<_>>()
+        );
+        assert_eq!(conductor.open_slot_count().unwrap(), 12);
+    }
+
+    #[test]
+    fn a_certificate_that_does_not_verify_installs_nothing() {
+        let (mut conductor, log) = cert_conductor();
+        let forged = TestCert {
+            valid: false,
+            ..cert(2, 130, 260)
+        };
+
+        // `TestCert` panics if its deadline is read, as a real one may
+        let outputs = receive_cert(&mut conductor, &forged, 110);
+
+        // wc-receive line: only a valid window certificate is installed
+        assert!(outputs.is_empty());
+        assert_eq!(conductor.open_window_cap(), WindowId(1));
+        assert_eq!(conductor.completed_cap(), Slot(0));
+        assert!(log.borrow().is_empty());
+        conductor.handle_message(
+            Timestamp::from_nanos(120),
+            NodeId::dummy(1),
+            ConductorMessage::WindowCertRequest,
+        );
+        assert!(drain_outputs(&mut conductor).is_empty());
+    }
+
+    #[test]
+    fn an_older_or_equal_certificate_changes_nothing() {
+        let (mut conductor, log) = cert_conductor();
+        let installed = cert(2, 130, 260);
+        let _ = receive_cert(&mut conductor, &installed, 110);
+
+        let forged = TestCert {
+            valid: false,
+            ..cert(1, 0, 100)
+        };
+        for stale in [
+            installed.clone(),
+            cert(2, 130, 300),
+            cert(1, 0, 130),
+            forged,
+        ] {
+            // install line: a window at or below the installed one returns
+            assert!(receive_cert(&mut conductor, &stale, 120).is_empty());
+        }
+        assert_eq!(conductor.open_window_cap(), WindowId(3));
+        assert_eq!(conductor.completed_cap(), Slot(18));
+        assert_eq!(*log.borrow(), [WindowId(1)]);
+
+        let peer = NodeId::dummy(1);
+        conductor.handle_message(
+            Timestamp::from_nanos(130),
+            peer,
+            ConductorMessage::WindowCertRequest,
+        );
+        // Window-certificate service: replaced only with a newer one
+        assert_eq!(
+            extract_cert_replies(&drain_outputs(&mut conductor)),
+            [(peer, installed)]
+        );
+    }
+
+    #[test]
+    fn a_certificate_request_is_answered_once_with_the_newest_certificate() {
+        let (mut conductor, _) = cert_conductor();
+        let peer = NodeId::dummy(2);
+        let request = |conductor: &mut CadenceConductor<CertAcs>| {
+            conductor.handle_message(
+                Timestamp::from_nanos(200),
+                peer,
+                ConductorMessage::WindowCertRequest,
+            );
+            drain_outputs(conductor)
+        };
+
+        // the genesis window has no certificate to serve
+        assert!(request(&mut conductor).is_empty());
+
+        let _ = receive_cert(&mut conductor, &cert(1, 0, 130), 110);
+        let newest = cert(3, 260, 390);
+        let _ = receive_cert(&mut conductor, &newest, 120);
+
+        // serve-window line: reply to the requester with wc_i
+        let outputs = request(&mut conductor);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(extract_cert_replies(&outputs), [(peer, newest)]);
+    }
+
+    #[test]
+    fn a_stale_submission_is_answered_once_and_only_to_its_own_sender() {
+        let (mut conductor, _) = cert_conductor();
+        let submitter = NodeId::dummy(3);
+        let receive = |conductor: &mut CadenceConductor<CertAcs>, sender, message| {
+            conductor.handle_message(Timestamp::from_nanos(200), sender, message);
+            drain_outputs(conductor)
+        };
+
+        // nothing is installed yet, so nothing is stale
+        assert!(receive(&mut conductor, submitter, submission(1, Some(submitter))).is_empty());
+
+        let installed = cert(2, 130, 260);
+        let _ = receive_cert(&mut conductor, &installed, 110);
+
+        for window in [1, 2] {
+            // serve-stale line: a valid submission to w' <= window_i gets wc_i
+            let outputs = receive(
+                &mut conductor,
+                submitter,
+                submission(window, Some(submitter)),
+            );
+            assert_eq!(outputs.len(), 1);
+            assert_eq!(
+                extract_cert_replies(&outputs),
+                [(submitter, installed.clone())]
+            );
+        }
+
+        // design, Install and serve, Serve: answered only when the network
+        // sender is the submitter, so a relay gets none
+        let relay = NodeId::dummy(1);
+        assert!(receive(&mut conductor, relay, submission(1, Some(submitter))).is_empty());
+        // serve-stale line: only a valid submission is answered
+        assert!(receive(&mut conductor, submitter, submission(1, None)).is_empty());
+        // a submission to the window being agreed on is for its instance
+        assert!(receive(&mut conductor, submitter, submission(3, Some(submitter))).is_empty());
+    }
+
+    #[test]
+    fn an_overdue_validator_requests_the_certificate_every_interval_until_it_installs() {
+        let (mut conductor, _) = cert_conductor();
+
+        // the genesis arm is due at 99; an alarm of any earlier arm is dropped
+        assert!(fire_request_alarm(&mut conductor, genesis_plus(98)).is_empty());
+
+        for due in [99, 103, 107] {
+            let outputs = fire_request_alarm(&mut conductor, genesis_plus(due));
+            // bootstrap-periodic line: every rho_wc while overdue and unsubmitted
+            assert_eq!(count_cert_requests(&outputs), 1);
+            assert_eq!(extract_request_alarms(&outputs), [genesis_plus(due + 4)]);
+            assert_eq!(outputs.len(), 2);
+        }
+
+        let outputs = receive_cert(&mut conductor, &cert(1, 0, 130), 110);
+        assert_eq!(extract_request_alarms(&outputs), [genesis_plus(229)]);
+
+        // Window-Certificate Delivery: requests end once a newer window installs
+        assert!(fire_request_alarm(&mut conductor, genesis_plus(111)).is_empty());
+        assert!(fire_request_alarm(&mut conductor, genesis_plus(228)).is_empty());
+        // Window-Certificate Delivery: overdue again at D_w + W tau - Delta
+        let outputs = fire_request_alarm(&mut conductor, genesis_plus(229));
+        assert_eq!(count_cert_requests(&outputs), 1);
+        assert_eq!(extract_request_alarms(&outputs), [genesis_plus(233)]);
+    }
+
+    #[test]
+    fn an_install_already_overdue_leaves_one_request_per_interval() {
+        let (mut conductor, _) = cert_conductor();
+        let _ = fire_request_alarm(&mut conductor, genesis_plus(300));
+
+        // installed at 302 with the next window overdue since 229: the earlier
+        // chain's alarm at 304 and the new one both fire
+        let certificate = cert(1, 0, 130);
+        conductor.handle_message(
+            genesis_plus(302),
+            NodeId::dummy(1),
+            ConductorMessage::WindowCert(certificate),
+        );
+        let _ = drain_outputs(&mut conductor);
+
+        let outputs = fire_request_alarm(&mut conductor, genesis_plus(302));
+        assert_eq!(count_cert_requests(&outputs), 1);
+        assert_eq!(extract_request_alarms(&outputs), [genesis_plus(306)]);
+        assert!(fire_request_alarm(&mut conductor, genesis_plus(304)).is_empty());
+        assert_eq!(
+            count_cert_requests(&fire_request_alarm(&mut conductor, genesis_plus(306))),
+            1
+        );
+    }
+
+    #[test]
+    fn a_pending_submission_stands_in_for_the_request() {
+        let (mut conductor, _) = cert_conductor();
+        let mut outputs = Vec::new();
+        for slot in 0..=7 {
+            outputs = complete_slot(&mut conductor, slot, 100 + slot).unwrap();
+        }
+        assert_eq!(extract_proposals(&outputs).len(), 1);
+
+        let outputs = fire_request_alarm(&mut conductor, genesis_plus(99));
+        // bootstrap-periodic line: a pending submission doubles as the request
+        assert_eq!(count_cert_requests(&outputs), 0);
+        // the alarm goes on: only an install ends it
+        assert_eq!(extract_request_alarms(&outputs), [genesis_plus(103)]);
+    }
+
+    #[test]
+    fn a_proposer_whose_acs_submitted_nothing_still_requests() {
+        // `TimerAcs` drops its proposal as `MvbaAcs` does outside the committee
+        let mut conductor = timer_conductor();
+        for slot in 0..=7 {
+            let _ = complete_slot(&mut conductor, slot, 100 + slot).unwrap();
+        }
+
+        let outputs = fire_request_alarm(&mut conductor, genesis_plus(99));
+        // bootstrap-periodic line: without a submission the request is explicit
+        assert_eq!(count_cert_requests(&outputs), 1);
+        assert_eq!(extract_request_alarms(&outputs), [genesis_plus(103)]);
     }
 }

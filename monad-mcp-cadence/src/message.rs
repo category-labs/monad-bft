@@ -90,7 +90,8 @@ mod rlp_tests {
     use super::{
         super::{
             conductor::{
-                CapAdvance, ConductorMessage, deadline_agreement::DeadlineAgreementMessage,
+                CapAdvance, ConductorMessage, acs::nop::NopDecision,
+                deadline_agreement::DeadlineAgreementMessage,
             },
             test_utils::{assert_roundtrip, dummy_index},
             types::{Slot, SlotScoped, Timestamp, WindowId},
@@ -108,9 +109,28 @@ mod rlp_tests {
             acs_message: Timestamp::from_nanos(42),
         });
         assert_eq!(alloy_rlp::encode(&conductor), [0xc4, 2, 0xc2, 3, 42]);
-        let cap_advance = ConductorMessage::<Timestamp>::CapAdvance(CapAdvance { cap: Slot(9) });
+        type C = ConductorMessage<Timestamp, NopDecision>;
+        let cap_advance = C::CapAdvance(CapAdvance { cap: Slot(9) });
         assert_eq!(alloy_rlp::encode(&cap_advance), [0xc3, 2, 0xc1, 9]);
         assert_roundtrip(&cap_advance);
+        let agreement = C::DeadlineAgreement(DeadlineAgreementMessage {
+            window: WindowId(3),
+            acs_message: Timestamp::from_nanos(42),
+        });
+        assert_eq!(alloy_rlp::encode(&agreement), [0xc4, 1, 0xc2, 3, 42]);
+        assert_roundtrip(&agreement);
+        let window_cert = C::WindowCert(NopDecision {
+            window: WindowId(3),
+            prev_first_deadline: Timestamp::from_nanos(41),
+            first_deadline: Timestamp::from_nanos(42),
+        });
+        assert_eq!(alloy_rlp::encode(&window_cert), [0xc5, 3, 0xc3, 3, 41, 42]);
+        assert_roundtrip(&window_cert);
+        assert_eq!(alloy_rlp::encode(C::WindowCertRequest), [0xc1, 4]);
+        assert_roundtrip(&C::WindowCertRequest);
+        // the request has no body
+        assert!(alloy_rlp::decode_exact::<C>([0xc2, 4, 9]).is_err());
+        assert!(alloy_rlp::decode_exact::<C>([0xc1, 5]).is_err());
         for message in [slot, conductor] {
             assert_roundtrip(&message);
             let bytes = bytes::Bytes::from(alloy_rlp::encode(&message));
@@ -148,6 +168,7 @@ mod rlp_tests {
                     candidate_set::CandidateSet,
                     mvba::{AcsMessage, MvbaAcs},
                     submission::Submission,
+                    window_cert::WindowCertificate,
                 },
             },
             slot::{
@@ -191,21 +212,34 @@ mod rlp_tests {
             &h::quorum(),
             &h::validator_data(),
         );
+        let certificate = WindowCertificate {
+            window,
+            set,
+            commit_qc: commit_qc.clone(),
+        };
         let acs_messages = estimates.into_iter().map(AcsMessage::Submission).chain([
             AcsMessage::Mvba(MvbaMessage::PrePrepare(proposal)),
             AcsMessage::Mvba(MvbaMessage::CommitQc(commit_qc)),
         ]);
         for acs_message in acs_messages {
-            let message = ConductorMessage::DeadlineAgreement(DeadlineAgreementMessage {
-                window,
-                acs_message,
-            });
+            let message = ConductorMessage::<_, WindowCertificate>::DeadlineAgreement(
+                DeadlineAgreementMessage {
+                    window,
+                    acs_message,
+                },
+            );
             assert_roundtrip(&message);
             assert_roundtrip(&Wire::Conductor(message));
         }
 
+        type C = ConductorMessage<AcsMessage, WindowCertificate>;
         for cap in [0, 127, 128, u64::MAX - 1] {
-            let message = ConductorMessage::<AcsMessage>::CapAdvance(CapAdvance { cap: Slot(cap) });
+            let message = C::CapAdvance(CapAdvance { cap: Slot(cap) });
+            assert_roundtrip(&message);
+            assert_roundtrip(&Wire::Conductor(message));
+        }
+
+        for message in [C::WindowCert(certificate), C::WindowCertRequest] {
             assert_roundtrip(&message);
             assert_roundtrip(&Wire::Conductor(message));
         }

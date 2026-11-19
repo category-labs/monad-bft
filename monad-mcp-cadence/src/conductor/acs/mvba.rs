@@ -125,6 +125,20 @@ impl Acs for MvbaAcs {
         }
     }
 
+    fn submitter(
+        ctx: &AcsContext,
+        window: WindowId,
+        message: &AcsMessage,
+    ) -> Option<ValidatorIndex> {
+        let AcsMessage::Submission(submission) = message else {
+            return None;
+        };
+        let valid = submission.window == window
+            && admits(ctx, window, submission.prev_deadline, submission.deadline)
+            && submission.verify(&ctx.validator_data);
+        valid.then_some(submission.submitter)
+    }
+
     fn propose(&mut self, input: DeadlineProposal) {
         if self.abandoned || self.own.is_some() {
             return;
@@ -132,7 +146,12 @@ impl Acs for MvbaAcs {
         let Some(submitter) = self.context.self_index else {
             return;
         };
-        if !self.admits(input.prev_deadline, input.deadline) {
+        if !admits(
+            &self.context,
+            self.window,
+            input.prev_deadline,
+            input.deadline,
+        ) {
             tracing::warn!(
                 window = ?self.window,
                 ?input,
@@ -220,19 +239,29 @@ impl Acs for MvbaAcs {
         self.decision.as_ref()
     }
 
+    // exactly while the retransmit timer keeps arming itself
+    fn has_pending_submission(&self) -> bool {
+        self.own.is_some() && self.decision.is_none() && !self.abandoned
+    }
+
     fn poll(&mut self) -> Option<AcsOutput<AcsMessage, AcsTimer>> {
         self.outputs.pop_front()
     }
 }
 
-impl MvbaAcs {
-    /// Whether a valid set of this window can hold an estimate of `deadline`
-    /// on top of `prev_deadline`. No set is valid for the genesis window
-    fn admits(&self, prev_deadline: Timestamp, deadline: Timestamp) -> bool {
-        let earliest = prev_deadline.checked_add_delta(self.context.window_length);
-        self.window > WindowId::FIRST && earliest.is_some_and(|earliest| deadline >= earliest)
-    }
+/// Whether a valid set of `window` can hold an estimate of `deadline` on top
+/// of `prev_deadline`. No set is valid for the genesis window
+fn admits(
+    ctx: &AcsContext,
+    window: WindowId,
+    prev_deadline: Timestamp,
+    deadline: Timestamp,
+) -> bool {
+    let earliest = prev_deadline.checked_add_delta(ctx.window_length);
+    window > WindowId::FIRST && earliest.is_some_and(|earliest| deadline >= earliest)
+}
 
+impl MvbaAcs {
     /// Keeps the first submission of each validator. The sender is not
     /// checked: a submission is authenticated by its signature alone
     fn handle_submission(&mut self, submission: Submission) {
@@ -242,7 +271,12 @@ impl MvbaAcs {
         }
 
         let acceptable = submission.window == self.window
-            && self.admits(submission.prev_deadline, submission.deadline)
+            && admits(
+                &self.context,
+                self.window,
+                submission.prev_deadline,
+                submission.deadline,
+            )
             && !self.submissions.contains_key(submission.submitter)
             && submission.verify(&self.context.validator_data);
         if !acceptable {
@@ -962,6 +996,58 @@ mod tests {
         for i in 0..4 {
             assert_eq!(cluster.submissions_sent(i), 1);
         }
+    }
+
+    #[test]
+    fn a_submission_is_pending_from_propose_until_the_decision_or_abandon() {
+        let mut cluster = Cluster::new();
+        assert!(!cluster.instances[0].has_pending_submission());
+        for i in 0..4 {
+            cluster.propose(i, 0);
+        }
+        assert!(cluster.instances[0].has_pending_submission());
+        cluster.instances[3].abandon();
+        assert!(!cluster.instances[3].has_pending_submission());
+
+        cluster.run_for(HOP * 4);
+        assert_eq!(cluster.decided(), [0, 1, 2]);
+        assert!(!cluster.instances[0].has_pending_submission());
+
+        // a proposal the instance did not sign leaves nothing pending
+        let outsider = NodeId::dummy(7);
+        let context = AcsContext {
+            self_index: None,
+            key: Arc::new(outsider.keypair()),
+            ..context(0)
+        };
+        let mut acs = MvbaAcs::new(&context, WINDOW);
+        acs.propose(proposal(0));
+        assert!(!acs.has_pending_submission());
+    }
+
+    #[test]
+    fn the_submitter_of_a_valid_submission_is_named_without_an_instance() {
+        let submitter = |window, submission| {
+            MvbaAcs::submitter(&context(0), window, &AcsMessage::Submission(submission))
+        };
+        assert_eq!(
+            submitter(WINDOW, estimate(2, 30)),
+            Some(dummy_index(node(2)))
+        );
+
+        let mut forged = estimate(2, 0);
+        forged.submitter = dummy_index(node(3));
+        assert_eq!(submitter(WINDOW, forged), None);
+        // signed for another window than the one it is sent to
+        assert_eq!(submitter(WindowId(5), estimate(2, 0)), None);
+        assert_eq!(submitter(WINDOW, signed(2, WINDOW, PREV, PREV)), None);
+        assert_eq!(submitter(WINDOW, estimate(4, 0)), None);
+
+        let set = CandidateSet::new(vec![estimate(0, 0)]);
+        let leader = node(1).keypair();
+        let proposal = PrePrepareMsg::new_signed(WINDOW, h::view(1), set, None, &leader);
+        let message = AcsMessage::Mvba(MvbaMessage::PrePrepare(proposal));
+        assert_eq!(MvbaAcs::submitter(&context(0), WINDOW, &message), None);
     }
 
     /// Invariant 3: the second call is ignored, whatever it proposes

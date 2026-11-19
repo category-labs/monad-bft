@@ -15,7 +15,7 @@
 
 use std::convert::Infallible;
 
-use alloy_rlp::{Decodable, Encodable};
+use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
 
 use super::{
     Acs, AcsOutput, DeadlineProposal, WindowDecision,
@@ -32,7 +32,7 @@ pub struct NopAcs {
 }
 
 /// A decision without proof: it verifies trivially
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, RlpEncodable, RlpDecodable)]
 pub struct NopDecision {
     pub window: WindowId,
     pub prev_first_deadline: Timestamp,
@@ -57,6 +57,14 @@ impl Acs for NopAcs {
         }
     }
 
+    fn submitter(
+        _window_length: &Self::Context,
+        _window: WindowId,
+        message: &Self::Message,
+    ) -> Option<ValidatorIndex> {
+        match *message {}
+    }
+
     fn propose(&mut self, input: DeadlineProposal) {
         self.decision = Some(NopDecision {
             window: self.window,
@@ -77,6 +85,10 @@ impl Acs for NopAcs {
 
     fn decision(&self) -> Option<&NopDecision> {
         self.decision.as_ref()
+    }
+
+    fn has_pending_submission(&self) -> bool {
+        false
     }
 
     fn poll(&mut self) -> Option<AcsOutput<Self::Message, Self::Timer>> {
