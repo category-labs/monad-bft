@@ -14,9 +14,9 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 //! Wire messages of the MVBA. Every vote is a distinct type, so each gets its
-//! own signing domain, and every one is scoped by `(slot, view)`
+//! own signing domain, and every one is scoped by `(id, view)`
 
-use std::{fmt::Debug, hash::Hash};
+use std::marker::PhantomData;
 
 use alloy_rlp::{Decodable, Encodable, RlpDecodableWrapper, RlpEncodable, RlpEncodableWrapper};
 use bytes::Bytes;
@@ -27,8 +27,10 @@ use monad_mcp_common::{
 
 use super::{
     super::{
-        super::types::{IsVote, KeyPair, PubKey, Signature, Slot, ValidatorData, VoteMsg},
-        FallbackView, MvbaScope, Votable,
+        super::types::{
+            IsVote, KeyPair, PubKey, RepeatUntil, Signature, Slot, ValidatorData, VoteMsg,
+        },
+        FallbackView, IdOf, MvbaEntries, MvbaKind, MvbaScope, SlotKind, Votable,
     },
     block_store::{BlockRequestMsg, BlockResponseMsg},
     certificates::{FallbackCommitQc, PrepareQc, TimeoutCertificate},
@@ -58,21 +60,38 @@ pub enum MvbaMessage<V: Votable> {
 }
 
 impl<V: Votable> MvbaMessage<V> {
-    pub fn slot(&self) -> Slot {
+    pub fn id(&self) -> IdOf<V::Entries> {
         match self {
-            Self::PrePrepare(msg) => msg.slot,
-            Self::Prepare(msg) => msg.scope.slot,
-            Self::Commit(msg) => msg.scope.slot,
-            Self::Timeout(msg) => msg.slot(),
-            Self::CommitQc(qc) => qc.scope.slot,
-            Self::BlockRequest(msg) => msg.slot,
-            Self::BlockResponse(msg) => msg.slot,
-            Self::Tc(tc) => tc.slot,
+            Self::PrePrepare(msg) => msg.id,
+            Self::Prepare(msg) => msg.scope.id,
+            Self::Commit(msg) => msg.scope.id,
+            Self::Timeout(msg) => msg.id(),
+            Self::CommitQc(qc) => qc.scope.id,
+            Self::BlockRequest(msg) => msg.id,
+            Self::BlockResponse(msg) => msg.id,
+            Self::Tc(tc) => tc.id,
         }
     }
 }
 
-/// `⟨Prepare, slot, v, entries(x)⟩`
+/// The slot fallback signs under the four `mvba-*` domains of this module
+impl MvbaKind for SlotKind {
+    type Id = Slot;
+    type PrePrepareDomain = PrePrepareDomain;
+    type PrepareDomain = PrepareVoteDomain;
+    type CommitDomain = FallbackCommitVoteDomain;
+    type TimeoutDomain = TimeoutVoteDomain;
+
+    fn leader_seed(slot: Slot) -> u64 {
+        slot.get()
+    }
+
+    fn commit_qc_repeat(slot: Slot) -> Option<RepeatUntil> {
+        Some(RepeatUntil::CapAdvanced(slot))
+    }
+}
+
+/// `⟨Prepare, id, v, entries(x)⟩`
 #[derive(Clone, PartialEq, Eq, Hash, Debug, RlpEncodableWrapper, RlpDecodableWrapper)]
 pub struct PrepareVote<E>(pub E);
 
@@ -83,14 +102,14 @@ impl SigningDomain for PrepareVoteDomain {
     const PREFIX: &'static [u8] = b"\x1Dmonad/cadence/mvba-prepare/1\n";
 }
 
-impl<E: Clone + Eq + Hash + Debug + Encodable> IsVote for PrepareVote<E> {
-    type Scope = MvbaScope;
-    type SigningDomain = PrepareVoteDomain;
+impl<E: MvbaEntries> IsVote for PrepareVote<E> {
+    type Scope = MvbaScope<IdOf<E>>;
+    type SigningDomain = <E::Kind as MvbaKind>::PrepareDomain;
 }
 
 pub(crate) type PrepareVoteMsg<E> = VoteMsg<PrepareVote<E>>;
 
-/// `⟨Commit, slot, v, entries(x)⟩`
+/// `⟨Commit, id, v, entries(x)⟩`
 #[derive(Clone, PartialEq, Eq, Hash, Debug, RlpEncodableWrapper, RlpDecodableWrapper)]
 pub struct FallbackCommitVote<E>(pub(crate) E);
 
@@ -101,9 +120,9 @@ impl SigningDomain for FallbackCommitVoteDomain {
     const PREFIX: &'static [u8] = b"\x1Cmonad/cadence/mvba-commit/1\n";
 }
 
-impl<E: Clone + Eq + Hash + Debug + Encodable> IsVote for FallbackCommitVote<E> {
-    type Scope = MvbaScope;
-    type SigningDomain = FallbackCommitVoteDomain;
+impl<E: MvbaEntries> IsVote for FallbackCommitVote<E> {
+    type Scope = MvbaScope<IdOf<E>>;
+    type SigningDomain = <E::Kind as MvbaKind>::CommitDomain;
 }
 
 pub(crate) type CommitVoteMsg<E> = VoteMsg<FallbackCommitVote<E>>;
@@ -112,9 +131,20 @@ pub(crate) type CommitVoteMsg<E> = VoteMsg<FallbackCommitVote<E>>;
 /// sender carries, not the certificate, so timeouts holding the same lock sign
 /// identical bytes and aggregate
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct TimeoutVote {
+pub struct TimeoutVote<E> {
     /// [`FallbackView::GENESIS`] when the sender holds none
     pub high_prep_view: FallbackView,
+    // never on the wire: the entries type fixes the scope and signing domain
+    _entries: PhantomData<E>,
+}
+
+impl<E> TimeoutVote<E> {
+    pub(crate) fn new(high_prep_view: FallbackView) -> Self {
+        Self {
+            high_prep_view,
+            _entries: PhantomData,
+        }
+    }
 }
 
 pub struct TimeoutVoteDomain;
@@ -124,40 +154,40 @@ impl SigningDomain for TimeoutVoteDomain {
     const PREFIX: &'static [u8] = b"\x1Dmonad/cadence/mvba-timeout/1\n";
 }
 
-impl IsVote for TimeoutVote {
-    type Scope = MvbaScope;
-    type SigningDomain = TimeoutVoteDomain;
+impl<E: MvbaEntries> IsVote for TimeoutVote<E> {
+    type Scope = MvbaScope<IdOf<E>>;
+    type SigningDomain = <E::Kind as MvbaKind>::TimeoutDomain;
 }
 
-/// `⟨Timeout, slot, v, PrepQC_i, σ_i⟩`
+/// `⟨Timeout, id, v, PrepQC_i, σ_i⟩`
 #[derive(Clone, PartialEq, Eq, Hash, Debug, RlpEncodable)]
 #[rlp(trailing)]
-pub struct TimeoutMsg<E: Clone + Eq + Hash + Debug + Encodable> {
-    pub vote: VoteMsg<TimeoutVote>,
+pub struct TimeoutMsg<E: MvbaEntries> {
+    pub vote: VoteMsg<TimeoutVote<E>>,
     pub high_prep_qc: Option<PrepareQc<E>>,
 }
 
-impl<E: Clone + Eq + Hash + Debug + Encodable> TimeoutMsg<E> {
+impl<E: MvbaEntries> TimeoutMsg<E> {
     pub(crate) fn new_signed(
-        slot: Slot,
+        id: IdOf<E>,
         view: FallbackView,
         high_prep_qc: Option<PrepareQc<E>>,
         key: &KeyPair,
     ) -> Self {
-        let vote = TimeoutVote {
-            high_prep_view: high_prep_qc
+        let vote = TimeoutVote::new(
+            high_prep_qc
                 .as_ref()
                 .map_or(FallbackView::GENESIS, |qc| qc.scope.view),
-        };
+        );
 
         Self {
-            vote: VoteMsg::new_signed(MvbaScope::new(slot, view), vote, key),
+            vote: VoteMsg::new_signed(MvbaScope::new(id, view), vote, key),
             high_prep_qc,
         }
     }
 
-    pub(crate) fn slot(&self) -> Slot {
-        self.vote.scope.slot
+    pub(crate) fn id(&self) -> IdOf<E> {
+        self.vote.scope.id
     }
 
     pub fn view(&self) -> FallbackView {
@@ -171,10 +201,10 @@ impl<E: Clone + Eq + Hash + Debug + Encodable> TimeoutMsg<E> {
             return high_prep_view == FallbackView::GENESIS;
         };
         let MvbaScope {
-            slot: qc_slot,
+            id: qc_id,
             view: qc_view,
         } = qc.scope;
-        qc_slot == self.slot()
+        qc_id == self.id()
             // view 0 has no certificate, so this also rejects one
             // carried unclaimed
             && qc_view == high_prep_view
@@ -193,11 +223,11 @@ impl<E: Clone + Eq + Hash + Debug + Encodable> TimeoutMsg<E> {
 
 impl<E> Decodable for TimeoutMsg<E>
 where
-    E: Clone + Eq + Hash + Debug + Encodable + Decodable,
+    E: MvbaEntries + Decodable,
 {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let mut payload = alloy_rlp::Header::decode_bytes(buf, true)?;
-        let vote = VoteMsg::<TimeoutVote>::decode(&mut payload)?;
+        let vote = VoteMsg::<TimeoutVote<E>>::decode(&mut payload)?;
         let high_prep_qc = match payload.is_empty() {
             true => None,
             false => Some(PrepareQc::<E>::decode(&mut payload)?),
@@ -215,15 +245,15 @@ where
     }
 }
 
-/// `⟨Pre-Prepare, slot, v, x, J, σ_l⟩`: the leader's proposal for view `v`
+/// `⟨Pre-Prepare, id, v, x, J, σ_l⟩`: the leader's proposal for view `v`
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct PrePrepareMsg<V: Votable> {
-    pub slot: Slot,
+    pub id: IdOf<V::Entries>,
     pub view: FallbackView,
     pub value: V,
-    /// `J`: `TC_{slot, v-1}`, absent exactly in view 1
+    /// `J`: `TC_{id, v-1}`, absent exactly in view 1
     pub tc: Option<TimeoutCertificate<V::Entries>>,
-    /// The leader's signature over `⟨Pre-Prepare, slot, v, H(entries(x)), J⟩`
+    /// The leader's signature over `⟨Pre-Prepare, id, v, H(entries(x)), J⟩`
 
     /// TODO: only the expensive aggregatable signature is available in cadence
     /// now. we need to replace this signature with the identity/integrity one
@@ -232,16 +262,16 @@ pub struct PrePrepareMsg<V: Votable> {
 
 impl<V: Votable> PrePrepareMsg<V> {
     pub fn new_signed(
-        slot: Slot,
+        id: IdOf<V::Entries>,
         view: FallbackView,
         value: V,
         tc: Option<TimeoutCertificate<V::Entries>>,
         key: &KeyPair,
     ) -> Self {
-        let signature = key.sign(&signed_bytes(slot, view, &value, tc.as_ref()));
+        let signature = key.sign(&signed_bytes(id, view, &value, tc.as_ref()));
 
         Self {
-            slot,
+            id,
             view,
             value,
             tc,
@@ -252,7 +282,7 @@ impl<V: Votable> PrePrepareMsg<V> {
     pub(crate) fn verify_signature(&self, leader_pubkey: &PubKey) -> bool {
         use monad_mcp_common::spec::Signature as _;
 
-        let data = signed_bytes(self.slot, self.view, &self.value, self.tc.as_ref());
+        let data = signed_bytes(self.id, self.view, &self.value, self.tc.as_ref());
         self.signature.verify(&data, leader_pubkey)
     }
 
@@ -261,9 +291,7 @@ impl<V: Votable> PrePrepareMsg<V> {
         let justified = match &self.tc {
             None => self.view == FallbackView::FIRST,
             Some(tc) => {
-                self.view != FallbackView::FIRST
-                    && tc.slot == self.slot
-                    && tc.view.next() == self.view
+                self.view != FallbackView::FIRST && tc.id == self.id && tc.view.next() == self.view
             }
         };
 
@@ -277,7 +305,7 @@ impl<V: Votable> PrePrepareMsg<V> {
     }
 }
 
-struct PrePrepareDomain;
+pub struct PrePrepareDomain;
 const _: () = assert_signing_prefix::<PrePrepareDomain>();
 
 impl SigningDomain for PrePrepareDomain {
@@ -287,7 +315,7 @@ impl SigningDomain for PrePrepareDomain {
 /// The value is covered by its entries alone, beside the timeout certificate;
 /// whatever certificates the value carries are self-certifying
 fn signed_bytes<V: Votable>(
-    slot: Slot,
+    id: IdOf<V::Entries>,
     view: FallbackView,
     value: &V,
     tc: Option<&TimeoutCertificate<V::Entries>>,
@@ -296,7 +324,12 @@ fn signed_bytes<V: Votable>(
         Some(tc) => tc,
         None => &RlpNone,
     };
-    signing_bytes_of::<PrePrepareDomain>(&[&slot, &view, &value.entries(), tc])
+    signing_bytes_of::<<<V::Entries as MvbaEntries>::Kind as MvbaKind>::PrePrepareDomain>(&[
+        &id,
+        &view,
+        &value.entries(),
+        tc,
+    ])
 }
 
 impl<V: Votable> Encodable for MvbaMessage<V>
@@ -425,7 +458,7 @@ where
 {
     fn encode(&self, out: &mut dyn bytes::BufMut) {
         let fields: [&dyn Encodable; 5] = [
-            &self.slot,
+            &self.id,
             &self.view,
             &self.value,
             &RlpOption(self.tc.as_ref()),
@@ -436,7 +469,7 @@ where
 
     fn length(&self) -> usize {
         let fields: [&dyn Encodable; 5] = [
-            &self.slot,
+            &self.id,
             &self.view,
             &self.value,
             &RlpOption(self.tc.as_ref()),
@@ -454,7 +487,7 @@ where
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let mut payload = alloy_rlp::Header::decode_bytes(buf, true)?;
         let result = Self {
-            slot: <Slot as Decodable>::decode(&mut payload)?,
+            id: <IdOf<V::Entries> as Decodable>::decode(&mut payload)?,
             view: <FallbackView as Decodable>::decode(&mut payload)?,
             value: <V as Decodable>::decode(&mut payload)?,
             tc: RlpOption::decode(&mut payload)?.into_inner(),
@@ -474,7 +507,7 @@ where
 
 // Alloy 0.3.12's wrapper decoder derive only constructs tuple newtypes.
 // Keep both wrapper codecs manual for this named-field struct.
-impl Encodable for TimeoutVote {
+impl<E> Encodable for TimeoutVote<E> {
     fn encode(&self, out: &mut dyn bytes::BufMut) {
         self.high_prep_view.encode(out);
     }
@@ -484,11 +517,9 @@ impl Encodable for TimeoutVote {
     }
 }
 
-impl Decodable for TimeoutVote {
+impl<E> Decodable for TimeoutVote<E> {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        Ok(Self {
-            high_prep_view: <FallbackView as Decodable>::decode(buf)?,
-        })
+        Ok(Self::new(<FallbackView as Decodable>::decode(buf)?))
     }
 }
 
@@ -520,7 +551,7 @@ mod signing_tests {
         );
         assert!(msg.verify_signature(&leader.keypair().pubkey()));
         assert!(
-            signed_bytes(msg.slot, msg.view, &msg.value, msg.tc.as_ref())
+            signed_bytes(msg.id, msg.view, &msg.value, msg.tc.as_ref())
                 .starts_with(PrePrepareDomain::PREFIX)
         );
 
@@ -529,6 +560,24 @@ mod signing_tests {
             ..msg
         };
         assert!(!swapped.verify_signature(&leader.keypair().pubkey()));
+    }
+
+    fn signing_prefixes<K: MvbaKind>() -> [&'static [u8]; 4] {
+        [
+            <K::PrePrepareDomain as SigningDomain>::PREFIX,
+            <K::PrepareDomain as SigningDomain>::PREFIX,
+            <K::CommitDomain as SigningDomain>::PREFIX,
+            <K::TimeoutDomain as SigningDomain>::PREFIX,
+        ]
+    }
+
+    /// No signature of the slot kind can be read as another of its messages
+    #[test]
+    fn the_slot_kind_signs_under_distinct_prefixes() {
+        let prefixes = signing_prefixes::<SlotKind>();
+        for (i, prefix) in prefixes.iter().enumerate() {
+            assert!(!prefixes[..i].contains(prefix));
+        }
     }
 
     const PREPARE_SIGNED: &str = concat!(
@@ -572,9 +621,7 @@ mod signing_tests {
             &validators,
         );
         let tc = h::timeout_certificate_in(Slot(7), h::view(1), Some(lock), &validators);
-        let timeout = TimeoutVote {
-            high_prep_view: h::view(1),
-        };
+        let timeout = h::TimeoutVote::new(h::view(1));
 
         let cases = [
             (
@@ -696,12 +743,7 @@ mod rlp_tests {
             )),
             [0xc0]
         );
-        assert_eq!(
-            alloy_rlp::encode(TimeoutVote {
-                high_prep_view: h::view(1)
-            }),
-            [1]
-        );
+        assert_eq!(alloy_rlp::encode(h::TimeoutVote::new(h::view(1))), [1]);
         assert!(alloy_rlp::decode_exact::<MvbaMessage<Metablock>>(&[0xc1, 9]).is_err());
     }
 

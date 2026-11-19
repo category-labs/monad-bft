@@ -38,7 +38,7 @@ use super::{
         },
         FallbackView, MVBAOutput, Metablock, Mvba, MvbaScope, Votable,
     },
-    MvbaContext,
+    MvbaContext, ValidationContext,
     block_store::{BlockRequestMsg, BlockResponseMsg},
     messages::{FallbackCommitVote, PrepareVote},
 };
@@ -63,6 +63,7 @@ pub(super) type MonadMvba = super::MonadMvba<Metablock>;
 pub(super) type Message = super::messages::MvbaMessage<Metablock>;
 pub(super) type PrePrepareMsg = super::messages::PrePrepareMsg<Metablock>;
 pub(super) type TimeoutMsg = super::messages::TimeoutMsg<<Metablock as Votable>::Entries>;
+pub(super) type TimeoutVote = super::messages::TimeoutVote<<Metablock as Votable>::Entries>;
 pub(super) type PrepareQc = super::certificates::PrepareQc<<Metablock as Votable>::Entries>;
 pub(crate) type TimeoutCertificate =
     super::certificates::TimeoutCertificate<<Metablock as Votable>::Entries>;
@@ -102,15 +103,21 @@ pub(crate) fn leader_of(v: FallbackView) -> NodeId {
 }
 
 pub(super) fn mvba(node: NodeId, validator_data: &Arc<ValidatorData>) -> MonadMvba {
-    MonadMvba::new(MvbaContext {
-        slot: SLOT,
-        num_lanes: NUM_LANES,
-        self_index: dummy_index(node),
-        key: Arc::new(node.keypair()),
-        validator_data: validator_data.clone(),
-        header_auth: Arc::new(HeaderAuth::new(|_| false)),
-        delta: DELTA,
-    })
+    MonadMvba::new(
+        MvbaContext {
+            id: SLOT,
+            self_index: dummy_index(node),
+            key: Arc::new(node.keypair()),
+            validator_data: validator_data.clone(),
+            delta: DELTA,
+        },
+        ValidationContext {
+            slot: SLOT,
+            num_lanes: NUM_LANES,
+            validator_data: validator_data.clone(),
+            header_auth: Arc::new(HeaderAuth::new(|_| false)),
+        },
+    )
 }
 
 /// A valid metablock whose entries are determined by `seed`, so two seeds give
@@ -354,7 +361,7 @@ pub(super) fn block_response(block: Metablock) -> Message {
 
 /// [`block_response`] for a slot other than the one under test
 pub(super) fn block_response_in(slot: Slot, block: Metablock) -> Message {
-    Message::BlockResponse(BlockResponseMsg { slot, block })
+    Message::BlockResponse(BlockResponseMsg { id: slot, block })
 }
 
 pub(super) fn block_request(entries: &Lanes<Entry>) -> Message {
@@ -364,7 +371,7 @@ pub(super) fn block_request(entries: &Lanes<Entry>) -> Message {
 /// [`block_request`] for a slot other than the one under test
 pub(super) fn block_request_in(slot: Slot, entries: &Lanes<Entry>) -> Message {
     Message::BlockRequest(BlockRequestMsg {
-        slot,
+        id: slot,
         entries: entries.clone(),
     })
 }

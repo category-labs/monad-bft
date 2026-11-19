@@ -72,12 +72,12 @@ use super::{
     super::{
         fast::EnterFallbackCert,
         types::{
-            HeaderAuth, IsVote, KeyPair, RepeatUntil, Slot, TimestampDelta, ValidatorData,
-            ValidatorIndex, VoteMsg,
+            HeaderAuth, IsVote, KeyPair, Slot, TimestampDelta, ValidatorData, ValidatorIndex,
+            VoteMsg,
         },
     },
-    FallbackView, MVBAOutput, Metablock, Mvba, MvbaScope, Outbound, ValidateCert, ValidateInput,
-    Votable,
+    FallbackView, IdOf, MVBAOutput, Mvba, MvbaEntries, MvbaKind, MvbaScope, Outbound, ValidateCert,
+    ValidateInput, Votable,
 };
 use crate::spec::validator::ValidatorData as _;
 
@@ -103,27 +103,25 @@ const MARGIN_DELTAS: u64 = 1;
 const VIEW_TIMEOUT_DELTAS: u64 =
     VIEW_SYNC_DELTAS + RECOVER_DELTAS + PROPOSE_DELTAS + COMMIT_DELTAS + MARGIN_DELTAS;
 
-pub struct MvbaContext {
-    pub slot: Slot,
-    pub num_lanes: usize,
+pub struct MvbaContext<K: MvbaKind> {
+    pub id: K::Id,
     pub delta: TimestampDelta,
 
     pub self_index: ValidatorIndex,
     pub key: Arc<KeyPair>,
     pub validator_data: Arc<ValidatorData>,
-    pub header_auth: Arc<HeaderAuth>,
 }
 
-impl MvbaContext {
+impl<K: MvbaKind> MvbaContext<K> {
     /// Placeholder leader election
     ///
-    /// `Leader(slot, view)`: placeholder round-robin, ignoring stake
+    /// `Leader(id, view)`: placeholder round-robin, ignoring stake
     /// TODO: replace with prod leader election
     pub(crate) fn leader(&self, view: FallbackView) -> ValidatorIndex {
         let num_nodes = self.validator_data.len() as u64;
         assert!(num_nodes > 0);
 
-        let index = self.slot.get().wrapping_add(view.get()) % num_nodes;
+        let index = K::leader_seed(self.id).wrapping_add(view.get()) % num_nodes;
         ValidatorIndex::new_unchecked(index as usize)
     }
 
@@ -152,22 +150,6 @@ pub struct ValidationContext {
     pub header_auth: Arc<HeaderAuth>,
 }
 
-/// Transforms protocol context to Input/Cert validation context
-pub trait MakesValidationContext<V: ValidateInput> {
-    fn make_validation_context(&self) -> V::Context;
-}
-
-impl MakesValidationContext<Metablock> for MvbaContext {
-    fn make_validation_context(&self) -> ValidationContext {
-        ValidationContext {
-            slot: self.slot,
-            num_lanes: self.num_lanes,
-            validator_data: self.validator_data.clone(),
-            header_auth: self.header_auth.clone(),
-        }
-    }
-}
-
 impl ValidateCert for EnterFallbackCert {
     type Context = ValidationContext;
 
@@ -177,7 +159,7 @@ impl ValidateCert for EnterFallbackCert {
 }
 
 pub struct MonadMvba<V: ValidateInput + Votable> {
-    context: MvbaContext,
+    context: MvbaContext<<V::Entries as MvbaEntries>::Kind>,
     validation_context: V::Context,
     /// What this validator proposes in a view it leads with nothing locked;
     /// the latest valid value set
@@ -213,17 +195,15 @@ pub struct MonadMvba<V: ValidateInput + Votable> {
 impl<V> Mvba<V> for MonadMvba<V>
 where
     V: ValidateInput + Votable,
-    MvbaContext: MakesValidationContext<V>,
 {
     type Message = MvbaMessage<V>;
-    type Context = MvbaContext;
+    type Context = MvbaContext<<V::Entries as MvbaEntries>::Kind>;
     type TimerEvent = TimerEvent<V>;
     type Input = V;
     type DecisionProof = FallbackCommitQc<V::Entries>;
 
-    fn new(context: MvbaContext) -> Self {
-        let slot = context.slot;
-        let validation_context = context.make_validation_context();
+    fn new(context: Self::Context, validation_context: V::Context) -> Self {
+        let id = context.id;
         let delta = context.delta;
 
         Self {
@@ -235,7 +215,7 @@ where
             high_prep_qc: None,
             decided_qc: None,
             collectors: BTreeMap::new(),
-            block_store: BlockStore::new(slot, delta),
+            block_store: BlockStore::new(id, delta),
             entry_tc: None,
             timer_fired: false,
             outputs: VecDeque::new(),
@@ -253,8 +233,8 @@ where
         self.start();
     }
 
-    fn slot(&self) -> Slot {
-        self.context.slot
+    fn id(&self) -> IdOf<V::Entries> {
+        self.context.id
     }
 
     fn validator_data(&self) -> &ValidatorData {
@@ -330,13 +310,12 @@ where
 impl<V> MonadMvba<V>
 where
     V: ValidateInput + Votable,
-    MvbaContext: MakesValidationContext<V>,
 {
     fn handle_pre_prepare(&mut self, sender: ValidatorIndex, msg: PrePrepareMsg<V>) {
         // catching up is allowed past the window: only the TC arm below can
         // reach a store from there, and only behind a verified certificate
         let view = msg.view;
-        if msg.slot != self.context.slot || !self.in_window_or_catching_up(view) {
+        if msg.id != self.context.id || !self.in_window_or_catching_up(view) {
             return;
         }
 
@@ -367,10 +346,10 @@ where
         self.harvest_tc(&tc);
     }
 
-    /// Stores a valid certificate of this slot whose view is admitted. `false`
-    /// when it is not stored
+    /// Stores a valid certificate of this instance whose view is admitted.
+    /// `false` when it is not stored
     fn harvest_tc(&mut self, tc: &TimeoutCertificate<V::Entries>) -> bool {
-        if tc.slot != self.context.slot || !self.in_window_or_catching_up(tc.view) {
+        if tc.id != self.context.id || !self.in_window_or_catching_up(tc.view) {
             return false;
         }
         if !tc.is_well_formed() || !tc.verify(&self.context.validator_data) {
@@ -382,8 +361,8 @@ where
     }
 
     fn handle_prepare_vote(&mut self, sender: ValidatorIndex, msg: PrepareVoteMsg<V::Entries>) {
-        let MvbaScope { slot, view } = msg.scope;
-        if slot != self.context.slot || !self.in_window(view) {
+        let MvbaScope { id, view } = msg.scope;
+        if id != self.context.id || !self.in_window(view) {
             return;
         }
 
@@ -391,8 +370,8 @@ where
     }
 
     fn handle_commit_vote(&mut self, sender: ValidatorIndex, msg: CommitVoteMsg<V::Entries>) {
-        let MvbaScope { slot, view } = msg.scope;
-        if slot != self.context.slot || !self.in_window(view) {
+        let MvbaScope { id, view } = msg.scope;
+        if id != self.context.id || !self.in_window(view) {
             return;
         }
 
@@ -401,7 +380,7 @@ where
 
     fn handle_timeout(&mut self, sender: ValidatorIndex, msg: TimeoutMsg<V::Entries>) {
         let view = msg.view();
-        if msg.slot() != self.context.slot || !self.in_window(view) {
+        if msg.id() != self.context.id || !self.in_window(view) {
             return;
         }
 
@@ -426,7 +405,7 @@ where
     }
 
     fn handle_commit_qc(&mut self, qc: FallbackCommitQc<V::Entries>) {
-        if qc.scope.slot != self.context.slot || !qc.verify(&self.context.validator_data) {
+        if qc.scope.id != self.context.id || !qc.verify(&self.context.validator_data) {
             return;
         }
 
@@ -476,11 +455,11 @@ where
     /// catching-up view reachable only behind a verified TC or leader-signed
     /// pre-prepare, which immediately triggers garbage collection
     fn collectors_mut(&mut self, view: FallbackView) -> &mut ViewCollectors<V> {
-        let slot = self.context.slot;
+        let id = self.context.id;
         let validator_data = &self.context.validator_data;
         self.collectors
             .entry(view)
-            .or_insert_with(|| ViewCollectors::new(slot, view, validator_data))
+            .or_insert_with(|| ViewCollectors::new(id, view, validator_data))
     }
 }
 
@@ -489,7 +468,6 @@ where
 impl<V> MonadMvba<V>
 where
     V: ValidateInput + Votable,
-    MvbaContext: MakesValidationContext<V>,
 {
     fn is_running(&self) -> bool {
         !self.abandoned && !self.phase.is_idle() && !self.phase.is_decided()
@@ -505,7 +483,8 @@ where
         if self.abandoned || !self.phase.is_idle() {
             return;
         }
-        tracing::debug!(slot = ?self.context.slot, "entering fallback mvba");
+        // the id is logged as `slot` for every kind: deploy/report.sh parses these lines
+        tracing::debug!(slot = ?self.context.id, "entering fallback mvba");
 
         self.phase = Phase::new();
         let outputs = self.enter_view(None);
@@ -763,11 +742,14 @@ where
 
         // persist-before-send: DecidedQC
         self.decided_qc = Some(commit_qc.clone());
-        tracing::debug!(slot = ?self.context.slot, view = ?self.view(), "mvba decided");
+        tracing::debug!(slot = ?self.context.id, view = ?self.view(), "mvba decided");
 
         let phase = Phase::Decided(Decided::new(commit_qc.clone(), block));
-        let certificate = Outbound::broadcast(MvbaMessage::CommitQc(commit_qc));
-        let certificate = certificate.repeat_until(RepeatUntil::CapAdvanced(self.context.slot));
+        let mut certificate = Outbound::broadcast(MvbaMessage::CommitQc(commit_qc));
+        let repeat = <<V::Entries as MvbaEntries>::Kind as MvbaKind>::commit_qc_repeat;
+        if let Some(until) = repeat(self.context.id) {
+            certificate = certificate.repeat_until(until);
+        }
         (phase, vec![MVBAOutput::Send(certificate)])
     }
 
@@ -781,7 +763,7 @@ where
         if let Some(qc) = &tc.high_prep_qc {
             self.update_prep_qc(qc.clone());
         }
-        tracing::debug!(slot = ?self.context.slot, view = ?tc.view.next(), "mvba advancing view on tc");
+        tracing::debug!(slot = ?self.context.id, view = ?tc.view.next(), "mvba advancing view on tc");
 
         // persist-before-send: PrepQC and the certificate that fixes v
         let mut outputs = self.enter_view(Some(tc.clone()));
@@ -811,7 +793,7 @@ where
         self.timer_fired = false;
         let view = self.view();
         if view.get() <= 8 || view.get().is_power_of_two() {
-            tracing::debug!(slot = ?self.context.slot, ?view, "mvba view timed out");
+            tracing::debug!(slot = ?self.context.id, ?view, "mvba view timed out");
         }
 
         // persist-before-send: lastVotedView
@@ -819,7 +801,7 @@ where
 
         // the lock can only have risen since the last retransmission
         let timeout = TimeoutMsg::new_signed(
-            self.context.slot,
+            self.context.id,
             view,
             self.high_prep_qc.clone(),
             &self.context.key,
@@ -880,7 +862,7 @@ where
 
         // persist-before-send: the selected proposal and its justification
         Some(PrePrepareMsg::new_signed(
-            self.context.slot,
+            self.context.id,
             view,
             block,
             self.entry_tc.clone(),
@@ -894,7 +876,7 @@ where
         phase: Phase<V>,
         pre_prepare: PrePrepareMsg<V>,
     ) -> (Phase<V>, Vec<MVBAOutput<MvbaMessage<V>, TimerEvent<V>>>) {
-        tracing::debug!(slot = ?self.context.slot, view = ?self.view(), "mvba proposing as leader");
+        tracing::debug!(slot = ?self.context.id, view = ?self.view(), "mvba proposing as leader");
         (
             Self::leave_new_view(phase),
             vec![self.broadcast(MvbaMessage::PrePrepare(pre_prepare))],
@@ -1019,10 +1001,10 @@ where
 
     fn sign_vote<T>(&self, vote: T) -> VoteMsg<T>
     where
-        T: IsVote<Scope = MvbaScope>,
+        T: IsVote<Scope = MvbaScope<IdOf<V::Entries>>>,
     {
         VoteMsg::new_signed(
-            MvbaScope::new(self.context.slot, self.view()),
+            MvbaScope::new(self.context.id, self.view()),
             vote,
             &self.context.key,
         )

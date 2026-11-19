@@ -19,8 +19,8 @@ use monad_mcp_common::spec::Stake as _;
 
 use super::{
     super::{
-        super::types::{IsVote, Slot, StrongQc, ValidatorData, ValidatorIndex, VoteMsg, VotePool},
-        FallbackView, MvbaScope, Votable,
+        super::types::{IsVote, StrongQc, ValidatorData, ValidatorIndex, VoteMsg, VotePool},
+        FallbackView, IdOf, MvbaScope, Votable,
     },
     certificates::{FallbackCommitQc, PrepareQc, TimeoutCertificate, TimeoutGroup},
     messages::{
@@ -75,14 +75,14 @@ impl<V: IsVote> SealingVotePool<V> {
 /// Everything this instance has buffered for one view
 #[derive(Clone)]
 pub(crate) struct ViewCollectors<V: Votable> {
-    slot: Slot,
+    id: IdOf<V::Entries>,
     view: FallbackView,
 
     /// The first pre-prepare seen for the view
     pre_prepare: Option<PrePrepareMsg<V>>,
     prepare_votes: SealingVotePool<PrepareVote<V::Entries>>,
     commit_votes: SealingVotePool<FallbackCommitVote<V::Entries>>,
-    timeout_votes: VotePool<TimeoutVote>,
+    timeout_votes: VotePool<TimeoutVote<V::Entries>>,
     /// Prepare certificates carried in by timeouts, keyed by their own view
     prep_qcs: BTreeMap<FallbackView, PrepareQc<V::Entries>>,
 
@@ -92,10 +92,14 @@ pub(crate) struct ViewCollectors<V: Votable> {
 }
 
 impl<V: Votable> ViewCollectors<V> {
-    pub(crate) fn new(slot: Slot, view: FallbackView, validator_data: &Arc<ValidatorData>) -> Self {
-        let scope = MvbaScope::new(slot, view);
+    pub(crate) fn new(
+        id: IdOf<V::Entries>,
+        view: FallbackView,
+        validator_data: &Arc<ValidatorData>,
+    ) -> Self {
+        let scope = MvbaScope::new(id, view);
         Self {
-            slot,
+            id,
             view,
             pre_prepare: None,
             prepare_votes: SealingVotePool::new(scope, validator_data.clone()),
@@ -108,7 +112,7 @@ impl<V: Votable> ViewCollectors<V> {
 
     /// First write wins
     pub(crate) fn store_pre_prepare(&mut self, msg: PrePrepareMsg<V>) {
-        debug_assert_eq!((msg.slot, msg.view), (self.slot, self.view));
+        debug_assert_eq!((msg.id, msg.view), (self.id, self.view));
 
         self.pre_prepare.get_or_insert(msg);
     }
@@ -145,7 +149,7 @@ impl<V: Votable> ViewCollectors<V> {
     }
 
     pub(crate) fn store_timeout(&mut self, sender: ValidatorIndex, msg: TimeoutMsg<V::Entries>) {
-        debug_assert_eq!((msg.slot(), msg.view()), (self.slot, self.view));
+        debug_assert_eq!((msg.id(), msg.view()), (self.id, self.view));
 
         if let Some(qc) = msg.high_prep_qc {
             self.prep_qcs.entry(qc.scope.view).or_insert(qc);
@@ -173,7 +177,7 @@ impl<V: Votable> ViewCollectors<V> {
     /// First write wins: every valid certificate for a view certifies the same
     /// thing
     pub(crate) fn store_tc(&mut self, tc: TimeoutCertificate<V::Entries>) {
-        debug_assert_eq!((tc.slot, tc.view), (self.slot, self.view));
+        debug_assert_eq!((tc.id, tc.view), (self.id, self.view));
 
         self.harvested_tc.get_or_insert(tc);
     }
@@ -215,7 +219,7 @@ impl<V: Votable> ViewCollectors<V> {
             .collect();
 
         Some(TimeoutCertificate {
-            slot: self.slot,
+            id: self.id,
             view: self.view,
             groups,
             high_prep_qc,

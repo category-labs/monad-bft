@@ -17,9 +17,9 @@ use super::{
     super::{
         super::{
             fast::CertifiedEntry,
-            types::{HeaderAuth, Lane, Lanes, ProposalScope, Slot, VoteMsg},
+            types::{HeaderAuth, Lane, Lanes, ProposalScope, RepeatUntil, Slot, VoteMsg},
         },
-        FallbackView, Metablock, Mvba, MvbaScope,
+        FallbackView, MVBAOutput, Metablock, Mvba, MvbaScope,
     },
     messages::FallbackCommitVote,
     test_helpers::*,
@@ -1709,6 +1709,26 @@ fn a_laggard_catches_up_on_the_decision_broadcast() {
     assert!(laggard.decision_proof().is_some());
 }
 
+/// The slot kind keeps sending its commit certificate until the cap passes
+/// the slot
+#[test]
+fn the_slot_kind_repeats_its_decision_until_the_cap_advances() {
+    let validator_data = validator_data();
+    let block = metablock(1, &validator_data);
+
+    let mut decider = decided(nodes()[0], &block, &validator_data);
+    let repeats: Vec<_> = drain(&mut decider)
+        .into_iter()
+        .filter_map(|output| match output {
+            MVBAOutput::Send(outbound) if matches!(outbound.message, Message::CommitQc(_)) => {
+                Some(outbound.qos.repeat_until)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(repeats, vec![Some(RepeatUntil::CapAdvanced(SLOT))]);
+}
+
 /// Abandoning is what ends the instance: the fast path taking the slot over
 /// silences everything the decision still had queued
 #[test]
@@ -1888,7 +1908,7 @@ fn a_signer_in_two_groups_invalidates_the_certificate() {
     let mut groups = without.groups;
     groups.extend(with_lock.groups.iter().cloned());
     let tc = TimeoutCertificate {
-        slot: SLOT,
+        id: SLOT,
         view: view(2),
         groups,
         high_prep_qc: Some(qc),
@@ -2075,8 +2095,9 @@ fn an_ill_formed_certificate_delivered_in_process_is_dropped() {
 
 #[test]
 fn a_scope_without_a_real_view_does_not_decode() {
-    let decode =
-        |scope: MvbaScope| alloy_rlp::decode_exact::<MvbaScope>(alloy_rlp::encode(scope)).ok();
+    let decode = |scope: MvbaScope<Slot>| {
+        alloy_rlp::decode_exact::<MvbaScope<Slot>>(alloy_rlp::encode(scope)).ok()
+    };
     let real = MvbaScope::new(SLOT, view(1));
     assert_eq!(decode(real), Some(real));
     assert_eq!(decode(MvbaScope::new(SLOT, FallbackView::GENESIS)), None);
@@ -2591,13 +2612,13 @@ mod toy_value {
     use super::{
         super::{
             super::{
-                super::types::{HeaderAuth, NodeId, ValidatorData, VoteMsg},
-                MVBAOutput, Mvba, ValidateInput, Votable,
+                super::types::{NodeId, ValidatorData, VoteMsg},
+                MVBAOutput, Mvba, MvbaEntries, SlotKind, ValidateInput, Votable,
             },
-            MakesValidationContext, MonadMvba, MvbaContext, TimerEvent,
+            MonadMvba, MvbaContext, TimerEvent,
             messages::{FallbackCommitVote, MvbaMessage, PrePrepareMsg, PrepareVote},
             test_helpers::{
-                DELTA, NUM_LANES, SLOT, dummy_index, leader_of, nodes, quorum, validator_data, view,
+                DELTA, SLOT, dummy_index, leader_of, nodes, quorum, validator_data, view,
             },
         },
         MvbaScope,
@@ -2624,20 +2645,21 @@ mod toy_value {
         }
     }
 
-    impl MakesValidationContext<TestValue> for MvbaContext {
-        fn make_validation_context(&self) {}
+    impl MvbaEntries for u64 {
+        type Kind = SlotKind;
     }
 
     fn instance(node: NodeId, validator_data: &Arc<ValidatorData>) -> MonadMvba<TestValue> {
-        MonadMvba::new(MvbaContext {
-            slot: SLOT,
-            num_lanes: NUM_LANES,
-            self_index: dummy_index(node),
-            key: Arc::new(node.keypair()),
-            validator_data: validator_data.clone(),
-            header_auth: Arc::new(HeaderAuth::new(|_| false)),
-            delta: DELTA,
-        })
+        MonadMvba::new(
+            MvbaContext {
+                id: SLOT,
+                self_index: dummy_index(node),
+                key: Arc::new(node.keypair()),
+                validator_data: validator_data.clone(),
+                delta: DELTA,
+            },
+            (),
+        )
     }
 
     // the messages that the outputs send

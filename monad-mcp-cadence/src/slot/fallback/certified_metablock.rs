@@ -19,9 +19,8 @@
 use alloy_rlp::{Decodable, Encodable};
 
 use super::{
-    super::types::Lanes,
-    EnterFallbackCert, Entry, Metablock, ValidateCert, ValidateInput, Votable,
-    monad_mvba::{MakesValidationContext, MvbaContext, ValidationContext},
+    super::types::Lanes, EnterFallbackCert, Entry, Metablock, ValidateCert, ValidateInput, Votable,
+    monad_mvba::ValidationContext,
 };
 
 const FAST_TAG: u8 = 1;
@@ -133,12 +132,6 @@ impl Votable for CertifiedMetablock {
 
     fn entries(&self) -> Self::Entries {
         self.block().entries()
-    }
-}
-
-impl MakesValidationContext<CertifiedMetablock> for MvbaContext {
-    fn make_validation_context(&self) -> ValidationContext {
-        MakesValidationContext::<Metablock>::make_validation_context(self)
     }
 }
 

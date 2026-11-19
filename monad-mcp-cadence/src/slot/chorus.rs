@@ -25,7 +25,7 @@ use super::{
         FallbackCommitQc, MVBAOutput, Metablock, Mvba as _,
         certified_metablock::CertifiedMetablock,
         monad_mvba,
-        monad_mvba::{MonadMvba, MvbaContext},
+        monad_mvba::{MonadMvba, MvbaContext, ValidationContext},
     },
     fast::{
         EnterFallbackCert, FallbackTransitionOutcome, FallbackVoteMsg, FastBlock, FastCommitQc,
@@ -82,7 +82,7 @@ impl SlotScoped for ChorusMessage {
             Self::FallbackVote(vote) => vote.slot(),
             Self::FastCommitQc(qc) => qc.scope,
             Self::EnterFallbackCert(cert) => cert.scope,
-            Self::Fallback(message) => message.slot(),
+            Self::Fallback(message) => message.id(),
         }
     }
 }
@@ -325,15 +325,21 @@ impl SlotConsensus for Chorus {
             header_auth.clone(),
         );
 
-        let fallback = FallbackState::new(MvbaContext {
-            slot,
-            num_lanes,
-            delta: *delta,
-            self_index: *self_index,
-            key: key.clone(),
-            validator_data: validator_data.clone(),
-            header_auth: header_auth.clone(),
-        });
+        let fallback = FallbackState::new(
+            MvbaContext {
+                id: slot,
+                delta: *delta,
+                self_index: *self_index,
+                key: key.clone(),
+                validator_data: validator_data.clone(),
+            },
+            ValidationContext {
+                slot,
+                num_lanes,
+                validator_data: validator_data.clone(),
+                header_auth: header_auth.clone(),
+            },
+        );
 
         Self {
             slot,

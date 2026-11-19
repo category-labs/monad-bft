@@ -35,8 +35,9 @@ use super::{
         runtime::Runtime,
         timers::Timers,
     },
-    types::{Lanes, Slot, Timestamp, TimestampDelta, ValidatorData, ValidatorIndex},
+    types::{Lanes, RepeatUntil, Timestamp, TimestampDelta, ValidatorData, ValidatorIndex},
 };
+use crate::spec::vote::SigningDomain;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, RlpEncodableWrapper)]
 pub struct FallbackView(u64);
@@ -52,17 +53,17 @@ impl Decodable for FallbackView {
     }
 }
 
-/// The slot and view authenticated by an MVBA vote.
+/// The instance and view authenticated by an MVBA vote.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, RlpEncodable)]
-pub struct MvbaScope {
-    pub slot: Slot,
+pub struct MvbaScope<I> {
+    pub id: I,
     pub view: FallbackView,
 }
 
-impl Decodable for MvbaScope {
+impl<I: Decodable> Decodable for MvbaScope<I> {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let mut payload = alloy_rlp::Header::decode_bytes(buf, true)?;
-        let slot = Slot::decode(&mut payload)?;
+        let id = I::decode(&mut payload)?;
         let view = FallbackView::decode(&mut payload)?;
         if !payload.is_empty() {
             return Err(alloy_rlp::Error::UnexpectedLength);
@@ -70,13 +71,13 @@ impl Decodable for MvbaScope {
         if view < FallbackView::FIRST {
             return Err(alloy_rlp::Error::Custom("scope names no view"));
         }
-        Ok(Self { slot, view })
+        Ok(Self { id, view })
     }
 }
 
-impl MvbaScope {
-    pub const fn new(slot: Slot, view: FallbackView) -> Self {
-        Self { slot, view }
+impl<I> MvbaScope<I> {
+    pub const fn new(id: I, view: FallbackView) -> Self {
+        Self { id, view }
     }
 }
 
@@ -120,10 +121,43 @@ pub trait ValidateCert: Clone + Eq + Hash + Debug {
     fn validate(&self, context: &Self::Context) -> bool;
 }
 
+/// What an MVBA instance runs for. Instances of two kinds share neither ids
+/// nor signing domains, so their messages are not interchangeable
+pub trait MvbaKind {
+    type Id: Copy + Eq + Hash + Debug + Encodable + Decodable;
+    type PrePrepareDomain: SigningDomain;
+    type PrepareDomain: SigningDomain;
+    type CommitDomain: SigningDomain;
+    type TimeoutDomain: SigningDomain;
+
+    /// Where the placeholder round-robin leader rule starts for `id`
+    fn leader_seed(id: Self::Id) -> u64;
+
+    /// Until when the commit certificate of a decision is sent again; `None`
+    /// sends it once
+    fn commit_qc_repeat(id: Self::Id) -> Option<RepeatUntil>;
+}
+
+/// What votes range over. It fixes the kind, so votes and certificates are
+/// keyed by their entries alone
+pub trait MvbaEntries: Clone + Eq + Hash + Debug + Encodable {
+    type Kind: MvbaKind;
+}
+
+/// The instance id of the kind `E` belongs to
+pub type IdOf<E> = <<E as MvbaEntries>::Kind as MvbaKind>::Id;
+
+/// One instance per slot, over the entries of a metablock
+pub struct SlotKind;
+
+impl MvbaEntries for Lanes<Entry> {
+    type Kind = SlotKind;
+}
+
 /// The votable projection of an MVBA value: `entries(x)` in the paper
 pub trait Votable: Clone + Eq + Hash + Debug {
     // votes range over the entries, so they must be signable
-    type Entries: Clone + Eq + Hash + Debug + Encodable;
+    type Entries: MvbaEntries;
 
     fn entries(&self) -> Self::Entries;
 }
@@ -143,12 +177,14 @@ where
     /// What proves a decision to a party outside the instance
     type DecisionProof;
 
-    fn new(ctx: Self::Context) -> Self;
+    /// `validation_context` is what the instance validates values against
+    fn new(ctx: Self::Context, validation_context: V::Context) -> Self;
 
     /// At most one input per instance
     fn propose(&mut self, input: Self::Input);
 
-    fn slot(&self) -> Slot;
+    /// The instance this is, a slot for the slot kind
+    fn id(&self) -> IdOf<V::Entries>;
 
     /// The validators the sender indices refer to
     fn validator_data(&self) -> &ValidatorData;
@@ -200,7 +236,7 @@ where
 impl<A, V> MvbaRuntime<A, V>
 where
     A: Mvba<V>,
-    V: ValidateInput + Votable,
+    V: ValidateInput + Votable<Entries: MvbaEntries<Kind = SlotKind>>,
     A::TimerEvent: Eq,
 {
     /// A validator that is never handed an input only listens: its state
@@ -237,7 +273,7 @@ where
         use crate::spec::validator::ValidatorData as _;
 
         let Outbound { to, message, qos } = outbound;
-        let to = to.at(self.mvba.slot(), self.mvba.validator_data().len());
+        let to = to.at(self.mvba.id(), self.mvba.validator_data().len());
         self.outbox.push_back(Outbound { to, message, qos });
     }
 
@@ -258,7 +294,7 @@ where
 impl<A, V> Runtime for MvbaRuntime<A, V>
 where
     A: Mvba<V>,
-    V: ValidateInput + Votable,
+    V: ValidateInput + Votable<Entries: MvbaEntries<Kind = SlotKind>>,
     A::TimerEvent: Eq,
 {
     type Message = A::Message;

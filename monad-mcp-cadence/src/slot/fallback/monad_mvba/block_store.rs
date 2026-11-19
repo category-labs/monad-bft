@@ -19,11 +19,8 @@ use alloy_rlp::{RlpDecodable, RlpEncodable};
 
 use super::{
     super::{
-        super::{
-            super::message::Outbound,
-            types::{Slot, TimestampDelta},
-        },
-        MVBAOutput, ValidateInput, Votable,
+        super::{super::message::Outbound, types::TimestampDelta},
+        IdOf, MVBAOutput, MvbaEntries, ValidateInput, Votable,
     },
     TimerEvent,
 };
@@ -33,20 +30,20 @@ use super::{
 const BLOCK_RETRANSMIT_DELTAS: u64 = 2;
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug, RlpEncodable, RlpDecodable)]
-pub(crate) struct BlockRequestMsg<E> {
-    pub slot: Slot,
+pub(crate) struct BlockRequestMsg<E: MvbaEntries> {
+    pub id: IdOf<E>,
     pub entries: E,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug, RlpEncodable, RlpDecodable)]
-pub struct BlockResponseMsg<V> {
-    pub slot: Slot,
+pub struct BlockResponseMsg<V: Votable> {
+    pub id: IdOf<V::Entries>,
     pub block: V,
 }
 
 /// The blocks this instance holds, and the ones it is waiting for
 pub(crate) struct BlockStore<V: Votable> {
-    slot: Slot,
+    id: IdOf<V::Entries>,
     /// How long an unanswered request waits before it is re-sent
     retransmit_timeout: TimestampDelta,
     /// Blocks held, keyed by the entries that identify them
@@ -62,9 +59,9 @@ pub(crate) struct BlockStore<V: Votable> {
 }
 
 impl<V: ValidateInput + Votable> BlockStore<V> {
-    pub(crate) fn new(slot: Slot, delta: TimestampDelta) -> Self {
+    pub(crate) fn new(id: IdOf<V::Entries>, delta: TimestampDelta) -> Self {
         Self {
-            slot,
+            id,
             retransmit_timeout: delta
                 .checked_mul(BLOCK_RETRANSMIT_DELTAS)
                 .expect("block retransmit timeout overflows the timestamp range"),
@@ -128,7 +125,7 @@ impl<V: ValidateInput + Votable> BlockStore<V> {
         M: From<BlockRequestMsg<V::Entries>>,
     {
         let request = BlockRequestMsg {
-            slot: self.slot,
+            id: self.id,
             entries: entries.clone(),
         };
         [
@@ -144,12 +141,12 @@ impl<V: ValidateInput + Votable> BlockStore<V> {
         &self,
         request: &BlockRequestMsg<V::Entries>,
     ) -> Option<BlockResponseMsg<V>> {
-        if request.slot != self.slot {
+        if request.id != self.id {
             return None;
         }
 
         Some(BlockResponseMsg {
-            slot: self.slot,
+            id: self.id,
             block: self.get(&request.entries)?.clone(),
         })
     }
@@ -159,7 +156,7 @@ impl<V: ValidateInput + Votable> BlockStore<V> {
         response: BlockResponseMsg<V>,
         context: &V::Context,
     ) -> bool {
-        if response.slot != self.slot {
+        if response.id != self.id {
             return false;
         }
 

@@ -40,7 +40,8 @@ mod fixtures {
     use cadence::{
         env::{D33, EncodingScheme, MerkleHash, MerkleRoot, ProposalHeader as Header},
         slot::fallback::{
-            CertifiedEntry, Entry, FallbackEntry, Metablock, Mvba as _, monad_mvba::MvbaContext,
+            CertifiedEntry, Entry, FallbackEntry, Metablock, Mvba as _,
+            monad_mvba::{MvbaContext, ValidationContext},
         },
         types::{
             HeaderAuth, IsVote, ProposalId, StrongQc, ValidatorData, VoteMsg, VotePool, WeakQc,
@@ -97,15 +98,21 @@ mod fixtures {
     }
 
     pub fn mvba(node: NodeId, validator_data: &Arc<ValidatorData>) -> MonadMvba {
-        MonadMvba::new(MvbaContext {
-            slot: SLOT,
-            num_lanes: NUM_LANES,
-            self_index: validator_data.index_of(&node).expect("a validator"),
-            key: Arc::new(node.keypair()),
-            validator_data: validator_data.clone(),
-            header_auth: Arc::new(HeaderAuth::new(|_| false)),
-            delta: DELTA,
-        })
+        MonadMvba::new(
+            MvbaContext {
+                id: SLOT,
+                self_index: validator_data.index_of(&node).expect("a validator"),
+                key: Arc::new(node.keypair()),
+                validator_data: validator_data.clone(),
+                delta: DELTA,
+            },
+            ValidationContext {
+                slot: SLOT,
+                num_lanes: NUM_LANES,
+                validator_data: validator_data.clone(),
+                header_auth: Arc::new(HeaderAuth::new(|_| false)),
+            },
+        )
     }
 
     /// A valid metablock whose entries are determined by `seed`, so two seeds
