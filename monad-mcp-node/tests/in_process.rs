@@ -15,10 +15,11 @@
 
 //! A lone validator stepped in virtual time: txs arriving as `AppMessage::Tx`
 //! reach the ledger through proposal, DA and finalization, with no tokio and
-//! no sockets.
+//! no sockets. Four of them, stepped together, agree on their windows.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
     sync::{Arc, OnceLock},
 };
 
@@ -26,13 +27,18 @@ use bytes::Bytes;
 use monad_mcp_cadence::ledger::{FinalizationPath, LedgerReader, LedgerWriter, Tx, decode_batch};
 use monad_mcp_common::{Proposal, Timestamp, TimestampDelta};
 use monad_mcp_node::{
-    Component, FinalizedSlot, Node, NodeOutput, NodeRouter, Router,
-    cadence::slot::chorus::ChorusMessage,
-    common::NodeId,
+    Component, Epochs, FinalizedSlot, Node, NodeOutput, NodeRouter, Router,
+    cadence::{
+        CadenceMessage,
+        conductor::{ConductorMessage, acs::mvba::AcsMessage},
+        slot::chorus::ChorusMessage,
+    },
+    common::{KeyPair, NodeId},
     component::{Proposing, ProposingInput, ProposingOutput},
-    config::{NodeConfig, SourceKind},
+    config::{CadenceConfig, NodeConfig, SourceKind, ValidatorConfig},
+    da::ProposalKeyPair,
     ledger::new_block,
-    network::{AppMessage, NodeAppMessage, WireInbound},
+    network::{AppMessage, NodeAppMessage, WireInbound, WireOutbound, node_ids},
 };
 
 const GENESIS_MS: u64 = 1_000_000;
@@ -319,6 +325,166 @@ fn a_batch_left_out_of_its_block_is_proposed_again() {
             panic!("committed once: {slots:?}");
         };
         assert!(slot > dropped);
+    }
+}
+
+const VALIDATORS: u64 = 4;
+const HOP: TimestampDelta = TimestampDelta::from_millis(5);
+
+// four validators stepped together in virtual time; a message takes one HOP
+struct Cluster {
+    nodes: Vec<Node>,
+    // resolves validator recipients to node ids; the same at every node
+    epochs: Epochs,
+    now: Timestamp,
+    // by (arrival, send order): sender, receiver, message
+    in_flight: BTreeMap<(Timestamp, u64), (NodeId, usize, NodeAppMessage)>,
+    sent: u64,
+    finalized: Vec<Vec<FinalizedSlot>>,
+    // (window, submitter) of every window submission put on the wire
+    submissions: BTreeSet<(u64, usize)>,
+}
+
+impl Cluster {
+    fn new(cadence: CadenceConfig) -> Self {
+        use monad_mcp_common::spec::KeyPair as _;
+
+        let node = |id: u64| {
+            let mut config = NodeConfig::single_node(0, at(GENESIS_MS), "unused-ledger");
+            config.validators = (0..VALIDATORS)
+                .map(|id| ValidatorConfig {
+                    node_id: NodeId::dummy(id),
+                    stake: 1,
+                    chorus_pubkey: KeyPair::dummy(id).pubkey(),
+                    address: ([127, 0, 0, 1], 0).into(),
+                })
+                .collect();
+            config.node_id = NodeId::dummy(id);
+            config.proposal_key_pair = ProposalKeyPair::dummy(NodeId::dummy(id));
+            config.cadence_key_pair = KeyPair::dummy(id);
+            config.cadence = cadence;
+            Node::new(&config).unwrap()
+        };
+        let nodes: Vec<_> = (0..VALIDATORS).map(node).collect();
+        let mut cluster = Self {
+            epochs: Epochs::new(nodes[0].epoch_handle().clone()),
+            nodes,
+            now: at(GENESIS_MS - 1_000),
+            in_flight: BTreeMap::new(),
+            sent: 0,
+            finalized: (0..VALIDATORS).map(|_| Vec::new()).collect(),
+            submissions: BTreeSet::new(),
+        };
+        for id in 0..cluster.nodes.len() {
+            cluster.drain(id);
+        }
+        cluster
+    }
+
+    fn run_until(&mut self, until: Timestamp) {
+        loop {
+            let arrival = self.in_flight.keys().next().map(|(at, _)| *at);
+            let due = self.nodes.iter().filter_map(Node::next_due).min();
+            let Some(next) = [arrival, due].into_iter().flatten().min() else {
+                break;
+            };
+            if next > until {
+                break;
+            }
+            self.now = self.now.max(next);
+            if arrival.is_some_and(|arrival| arrival <= self.now) {
+                let (_, (sender, to, message)) = self.in_flight.pop_first().unwrap();
+                self.nodes[to].handle(self.now, WireInbound { sender, message });
+                self.drain(to);
+                continue;
+            }
+            for id in 0..self.nodes.len() {
+                if self.nodes[id].next_due().is_some_and(|due| due <= self.now) {
+                    self.nodes[id].handle_due(self.now);
+                    self.drain(id);
+                }
+            }
+        }
+        self.now = self.now.max(until);
+    }
+
+    fn drain(&mut self, id: usize) {
+        while let Some(output) = self.nodes[id].poll() {
+            match output {
+                NodeOutput::Ledger(finalized) => self.finalized[id].push(finalized),
+                // the network already looped what it sends to itself back
+                NodeOutput::Transport(WireOutbound { to, message, .. }) => {
+                    self.record_submission(&message);
+                    let to: Vec<_> = node_ids(&to, &self.epochs).copied().collect();
+                    for to in to {
+                        self.send(id, u64::from(to) as usize, message.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn send(&mut self, from: usize, to: usize, message: NodeAppMessage) {
+        let key = (self.now.checked_add_delta(HOP).unwrap(), self.sent);
+        self.sent += 1;
+        let from = NodeId::dummy(from as u64);
+        self.in_flight.insert(key, (from, to, message));
+    }
+
+    fn record_submission(&mut self, message: &NodeAppMessage) {
+        let AppMessage::Cadence(CadenceMessage::Conductor(ConductorMessage::DeadlineAgreement(
+            message,
+        ))) = message
+        else {
+            return;
+        };
+        if let AcsMessage::Submission(submission) = &message.acs_message {
+            let submitter = submission.submitter.get();
+            self.submissions
+                .insert((submission.window.get(), submitter));
+        }
+    }
+}
+
+// Past the genesis window a slot opens only from an installed window
+// certificate, which the validators agree on among themselves (`MvbaAcs`).
+#[test]
+fn a_cluster_opens_each_window_from_the_certificate_it_agreed_on() {
+    const WINDOW: u64 = 20;
+    const SLOT_MS: u64 = 100;
+
+    // agreement has 11 slots, 22 delta, before the next window is due
+    let cadence = CadenceConfig {
+        slots_per_window: NonZeroU64::new(WINDOW).unwrap(),
+        sync_boundary_slots: NonZeroU64::new(10).unwrap(),
+        ..CadenceConfig::local_demo()
+    };
+    let mut cluster = Cluster::new(cadence);
+    cluster.run_until(at(GENESIS_MS + 3 * WINDOW * SLOT_MS));
+
+    // every validator submitted an estimate for windows 1 and 2
+    for window in [1, 2] {
+        for submitter in 0..VALIDATORS as usize {
+            assert!(cluster.submissions.contains(&(window, submitter)));
+        }
+    }
+    let deadline_of = |finalized: &[FinalizedSlot], slot: u64| {
+        let finalized = finalized.iter().find(|finalized| finalized.slot.0 == slot);
+        finalized.expect("the slot finalized").deadline
+    };
+    for window in [1, 2] {
+        let first_slot = window * WINDOW;
+        let certified = deadline_of(&cluster.finalized[0], first_slot).expect("opened here");
+        // on time or later, never earlier than the window before allows
+        assert!(certified >= at(GENESIS_MS + first_slot * SLOT_MS));
+        for finalized in &cluster.finalized {
+            assert_eq!(deadline_of(finalized, first_slot), Some(certified));
+        }
+    }
+    // no gaps: every slot through window 2's sync boundary finalized everywhere
+    for finalized in &cluster.finalized {
+        let slots: BTreeSet<u64> = finalized.iter().map(|finalized| finalized.slot.0).collect();
+        assert!((0..2 * WINDOW + 10).all(|slot| slots.contains(&slot)));
     }
 }
 

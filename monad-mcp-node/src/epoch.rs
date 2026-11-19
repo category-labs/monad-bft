@@ -19,6 +19,7 @@ use monad_mcp_common::{Slot, ValidatorIndex};
 
 use crate::{
     cadence::{
+        conductor::{ConductorConfig, ConductorError, acs::mvba::AcsContext},
         slot::chorus::ChorusContext,
         types::{HeaderAuth, RotatingProposerSchedule, RoundRobinLeaderSchedule, ValidatorData},
     },
@@ -66,6 +67,19 @@ impl EpochHandle {
             proposers: self.proposers.clone(),
         };
         Some(context)
+    }
+
+    // the one place the window ACS gets its committee and schedule. Its window
+    // length must be the conductor's, or every proposal is dropped as invalid
+    pub fn acs(&self, conductor: &ConductorConfig) -> Result<AcsContext, ConductorError> {
+        Ok(AcsContext {
+            delta: conductor.delta(),
+            retransmit_interval: conductor.submission_retransmit_interval(),
+            window_length: conductor.window_length()?,
+            self_index: self.self_index,
+            key: self.key.clone(),
+            validator_data: self.validator_data.clone(),
+        })
     }
 }
 

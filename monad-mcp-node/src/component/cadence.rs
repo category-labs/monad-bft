@@ -21,13 +21,13 @@ use super::Component;
 use crate::cadence::{
     CadenceOutput as LocalOut, CadenceRuntime, Inbound, Outbound, Runtime as _, SlotLifecycle,
     SlotManager,
-    conductor::{CadenceConductor, acs::nop::NopAcs},
+    conductor::{CadenceConductor, acs::mvba::MvbaAcs},
     proposing::VoteReceived,
     slot::chorus::{Chorus, ChorusDACommand, ChorusDAEvent, ChorusLocalOut, SlotFinalization},
     types::ValidatorData,
 };
 
-pub type Conductor = CadenceConductor<NopAcs>;
+pub type Conductor = CadenceConductor<MvbaAcs>;
 pub type CadenceWireMsg = crate::cadence::CadenceWireMsg<Chorus, Conductor>;
 
 pub enum CadenceInput {
