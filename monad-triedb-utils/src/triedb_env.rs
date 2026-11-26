@@ -672,7 +672,7 @@ impl TriedbEnv {
         let tokio_handle = tokio::runtime::Handle::current();
 
         thread::Builder::new()
-            .name("monad-rpc-poll".into())
+            .name("triedb-poll".into())
             .spawn(move || {
                 polling_thread(
                     tokio_handle,
@@ -686,7 +686,7 @@ impl TriedbEnv {
                     max_async_traverse_concurrency,
                 );
             })
-            .expect("failed to spawn rpc poll");
+            .expect("failed to spawn triedb poll");
 
         Self {
             triedb_path: triedb_path.to_path_buf(),

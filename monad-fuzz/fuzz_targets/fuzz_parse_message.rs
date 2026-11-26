@@ -25,11 +25,11 @@
 // AFL_INPUT_LEN_MAX=1500
 
 use bytes::Bytes;
+use monad_crypto::certificate_signature::CertificateKeyPair;
 use monad_raptorcast::{
     parser::packet_parser::{ChunkValidationEnv, RaptorcastPacket},
     udp::ChunkSignatureVerifier,
 };
-use monad_crypto::certificate_signature::CertificateKeyPair;
 use monad_secp::mock::{MockSecpKeyPair, MockSecpSignature};
 use monad_types::NodeId;
 

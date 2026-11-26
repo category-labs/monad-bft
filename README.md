@@ -52,7 +52,7 @@ sudo sysctl -p /etc/sysctl.d/99-custom-monad.conf
 
 ### Using Docker
 
-The most straightforward way to start a consensus client + an execution client + a JsonRpc server.
+The most straightforward way to start a consensus client and an execution client.
 
 #### Requirements
 
@@ -67,7 +67,7 @@ After successfully cloning the `monad-bft` repo, run the following from the `mon
 1. `cd docker/single-node`
 2. `nets/run.sh`
 
-This script builds the docker images from source, which can take 500s+ depending on available memory and cores.  This will construct a build folder `docker/single-node/logs/$(date +%Y%m%d_%H%M%S)-$rand_hex"` and run `docker compose up` on the execution, consensus and rpc images.
+This script builds the docker images from source, which can take 500s+ depending on available memory and cores.  This will construct a build folder `docker/single-node/logs/$(date +%Y%m%d_%H%M%S)-$rand_hex"` and run `docker compose up` on the execution and consensus images.
 
 By default, the execution image is built with the `gcc-avx2` toolchain, which maps to `monad-execution/category/core/toolchains/gcc-avx2.cmake` and emits Haswell-era/x86-64-v3 machine code. To build with a different execution toolchain, pass the toolchain basename:
 
@@ -75,7 +75,7 @@ By default, the execution image is built with the `gcc-avx2` toolchain, which ma
 nets/run.sh --toolchain gcc-avx512
 ```
 
-This will start a single node with chain ID of `20143` and RPC at `localhost:8080`. The known [Foundry/Anvil accounts](https://getfoundry.sh/anvil/overview/) have each been loaded with [large initial balances](https://github.com/category-labs/monad/blob/ce4101b11701bf4ef3a9cd996a6144883735187f/category/execution/monad/chain/monad_devnet_alloc.hpp#L22). The easiest way to fund transactions is to import the private key from one of those pre-allocated accounts.
+This will start a single node with chain ID of `20143`. The known [Foundry/Anvil accounts](https://getfoundry.sh/anvil/overview/) have each been loaded with [large initial balances](https://github.com/category-labs/monad/blob/ce4101b11701bf4ef3a9cd996a6144883735187f/category/execution/monad/chain/monad_devnet_alloc.hpp#L22). The easiest way to fund transactions is to import the private key from one of those pre-allocated accounts.
 
 > [!TIP]
 > To avoid a lengthy rebuild after shutting down the docker containers, you can call `nets/run.sh` with the `--cached-build <full path to build dir>` arg, e.g.
@@ -92,28 +92,14 @@ To use existing images instead of building from source, edit `docker/single-node
 nets/run.sh --use-prebuilt
 ```
 
-To test the RPC connection, try the following query:
-
-```bash
-curl -X POST http://localhost:8080 \
-  -H "Content-Type: application/json" \
-  --data '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}'
-```
-
-This should return `{"jsonrpc":"2.0","result":"0x4eaf","id":1}`, which [converts](https://www.rapidtables.com/convert/number/hex-to-decimal.html?x=4EAF) to 20143.
-
-Please consult the [official RPC docs](https://docs.monad.xyz/reference/) as there are small differences between Monad and Ethereum JSON-RPC.
-
 ### Using Cargo
 
 To run a Monad consensus client, follow instructions [here](monad-node/README.md).
 
-To run a JsonRpc server, follow instructions [here](monad-rpc/README.md).
-
 #### Cargo targets that link Monad execution
 
 Some Rust targets depend on the execution C++ library through crates such as
-`monad-ethcall`, `monad-triedb`, or `monad-cxx`. When building or testing those
+`monad-triedb` or `monad-cxx`. When building or testing those
 targets directly with Cargo on x86, use the compiler and CPU feature settings
 documented by Monad execution:
 
