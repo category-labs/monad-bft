@@ -105,9 +105,6 @@ jobs:
         run: |
           cargo test --release --all-targets --all-features
 
-      - name: Build docs
-        run: cargo doc -p monad-event-ring -p monad-exec-events
-
       - name: Run doc tests
         run: cargo test --release --doc --all-features
 
