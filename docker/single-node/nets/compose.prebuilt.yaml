@@ -8,5 +8,3 @@ services:
     image: categoryxyz/monad:latest
   monad_node:
     image: categoryxyz/monad:latest
-  monad_rpc:
-    image: categoryxyz/monad:latest

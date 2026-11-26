@@ -4,21 +4,6 @@ version = "0.0.0"
 publish = false
 edition = "2021"
 
-[dependencies]
-afl = "*"
-
-arbitrary = { workspace = true, features = ["derive"] }
-bytes = { workspace = true }
-
-monad-types = { workspace = true }
-monad-bls = { workspace = true }
-monad-crypto = { workspace = true }
-monad-eth-types = { workspace = true }
-monad-raptorcast = { workspace = true }
-monad-raptor = { workspace = true }
-monad-secp = { workspace = true }
-monad-state = { workspace = true }
-
 [[bin]]
 name = "fuzz_parse_message"
 path = "fuzz_targets/fuzz_parse_message.rs"
@@ -30,3 +15,18 @@ path = "fuzz_targets/fuzz_deserialize.rs"
 [[bin]]
 name = "fuzz_raptor_decoder"
 path = "fuzz_targets/fuzz_raptor_decoder.rs"
+
+[dependencies]
+afl = "*"
+
+arbitrary = { workspace = true, features = ["derive"] }
+bytes = { workspace = true }
+
+monad-bls = { workspace = true }
+monad-crypto = { workspace = true }
+monad-eth-types = { workspace = true }
+monad-raptor = { workspace = true }
+monad-raptorcast = { workspace = true }
+monad-secp = { workspace = true }
+monad-state = { workspace = true }
+monad-types = { workspace = true }
