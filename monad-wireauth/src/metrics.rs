@@ -38,6 +38,8 @@ pub struct MetricNames {
     pub filter_drop: &'static MetricDef,
     pub filter_ip_request_history_size: &'static MetricDef,
     pub filter_pending_accepted_session_limit: &'static MetricDef,
+    pub filter_priority_pass: &'static MetricDef,
+    pub filter_priority_fallback: &'static MetricDef,
 
     pub api_connect: &'static MetricDef,
     pub api_decrypt: &'static MetricDef,
@@ -109,13 +111,15 @@ impl MetricNames {
         ]
     }
 
-    pub(crate) fn filter_metric_defs(&'static self) -> [&'static MetricDef; 5] {
+    pub(crate) fn filter_metric_defs(&'static self) -> [&'static MetricDef; 7] {
         [
             self.filter_pass,
             self.filter_send_cookie,
             self.filter_drop,
             self.filter_ip_request_history_size,
             self.filter_pending_accepted_session_limit,
+            self.filter_priority_pass,
+            self.filter_priority_fallback,
         ]
     }
 
@@ -286,6 +290,14 @@ macro_rules! define_metric_names {
             filter_ip_request_history_size: &monad_executor::MetricDef::new(
                 concat!("monad.wireauth.", $transport, ".filter.ip_request_history_size"),
                 "lru cache tracking recent verified handshake requests per ip",
+            ),
+            filter_priority_pass: &monad_executor::MetricDef::new(
+                concat!("monad.wireauth.", $transport, ".filter.priority_pass"),
+                "cookie-verified handshakes admitted by the priority IP budget",
+            ),
+            filter_priority_fallback: &monad_executor::MetricDef::new(
+                concat!("monad.wireauth.", $transport, ".filter.priority_fallback"),
+                "priority IP handshakes evaluated against the shared budget",
             ),
 
             api_connect: &monad_executor::MetricDef::new(

@@ -14,8 +14,9 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
+    collections::HashSet,
     future::Future,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     task::{Context, Poll},
     time::Instant,
@@ -157,6 +158,14 @@ where
 
     pub fn segment_size(&self, mtu: u16) -> u16 {
         monad_dataplane::udp::segment_size_for_mtu(mtu) - AP::HEADER_SIZE
+    }
+
+    pub(crate) fn set_validator_priority(
+        &mut self,
+        keys: HashSet<AP::PublicKey>,
+        ips: HashSet<IpAddr>,
+    ) {
+        self.auth_protocol.set_validator_priority(keys, ips);
     }
 
     pub async fn recv(&mut self) -> Result<AuthRecvMsg<AP::PublicKey>, AP::Error> {
@@ -429,6 +438,14 @@ where
 
     pub fn flush(&mut self) {
         self.socket.flush();
+    }
+
+    pub(crate) fn set_validator_priority(
+        &mut self,
+        keys: HashSet<AP::PublicKey>,
+        ips: HashSet<IpAddr>,
+    ) {
+        self.socket.set_validator_priority(keys, ips);
     }
 
     pub fn has_any_session_by_public_key(&self, public_key: &AP::PublicKey) -> bool {

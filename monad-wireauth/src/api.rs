@@ -14,8 +14,8 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
-    net::SocketAddr,
+    collections::{BTreeSet, HashSet, VecDeque},
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -76,7 +76,7 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
             config.cookie_refresh_duration,
         );
 
-        let filter = Filter::new(
+        let mut filter = Filter::new(
             metric_names,
             config.handshake_cookie_unverified_rate_limit,
             config.handshake_cookie_verified_rate_limit,
@@ -86,6 +86,10 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
             config.ip_history_capacity,
             config.total_transport_sessions,
             config.max_pending_accepted_sessions,
+        );
+        filter.configure_priority_rate(
+            config.priority_ip_rate_limit_window,
+            config.priority_ip_rate_limit_burst,
         );
         let local_serialized_public = CompressedPublicKey::from(&local_static_public);
         debug!(local_public_key=?local_serialized_public, "initialized manager");
@@ -512,6 +516,17 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
                 })?;
 
         let remote_key = validated_init.remote_public_key;
+        let prioritized = self.state.is_prioritized(&remote_key);
+        if (!prioritized
+            && self
+                .state
+                .ordinary_transport_full(self.config.total_transport_sessions))
+            || self
+                .filter
+                .pending_accepted_full(&self.state, prioritized, remote_addr)
+        {
+            return Ok(());
+        }
         if self
             .state
             .get_max_timestamp(&remote_key)
@@ -917,6 +932,13 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
             "message buffered in initiator"
         );
         Ok(())
+    }
+
+    /// Prioritizes cookie-verified handshakes at the supplied IPs and reserves
+    /// session capacity for the supplied authenticated public keys.
+    pub fn set_validator_priority(&mut self, keys: HashSet<PubKey>, ips: HashSet<IpAddr>) {
+        self.state.set_prioritized_keys(keys);
+        self.filter.set_prioritized_ips(ips);
     }
 
     /// Disconnects and removes all sessions with the given public key.

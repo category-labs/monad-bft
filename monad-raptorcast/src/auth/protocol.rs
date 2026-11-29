@@ -13,7 +13,13 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{convert::TryFrom, net::SocketAddr, sync::Arc, time::Instant};
+use std::{
+    collections::HashSet,
+    convert::TryFrom,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Instant,
+};
 
 use bytes::Bytes;
 use monad_crypto::certificate_signature::PubKey;
@@ -27,6 +33,8 @@ pub trait AuthenticationProtocol {
     type Header: IntoBytes + Immutable;
 
     const HEADER_SIZE: u16;
+
+    fn set_validator_priority(&mut self, _keys: HashSet<Self::PublicKey>, _ips: HashSet<IpAddr>) {}
 
     fn connect(
         &mut self,
@@ -111,6 +119,10 @@ impl AuthenticationProtocol for WireAuthProtocol {
     type Header = monad_wireauth::messages::DataPacketHeader;
 
     const HEADER_SIZE: u16 = DataPacketHeader::SIZE as u16;
+
+    fn set_validator_priority(&mut self, keys: HashSet<Self::PublicKey>, ips: HashSet<IpAddr>) {
+        self.api.set_validator_priority(keys, ips);
+    }
 
     fn connect(
         &mut self,

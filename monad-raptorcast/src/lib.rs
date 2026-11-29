@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::Future as _,
     marker::PhantomData,
     net::{IpAddr, SocketAddr, SocketAddrV4},
@@ -376,6 +376,32 @@ where
         if let Some(transport) = self.direct_udp_transport.as_mut() {
             transport.set_dedicated_identities(validators);
         }
+    }
+
+    fn update_wireauth_validator_priority(&mut self) {
+        let driver = self.peer_discovery_driver.lock().unwrap();
+        let mut keys = HashSet::new();
+        let mut ips = HashSet::new();
+        for epoch in [self.current_epoch, self.current_epoch + Epoch(1)] {
+            let Some(validators) = self.epoch_validators.get(&epoch) else {
+                continue;
+            };
+            for validator in validators
+                .get_members()
+                .keys()
+                .filter(|id| **id != self.self_id)
+            {
+                keys.insert(validator.pubkey());
+                ips.extend(driver.get_ip(validator));
+                ips.extend(driver.get_pending_ip(validator));
+            }
+        }
+        drop(driver);
+
+        if let Some(transport) = self.direct_udp_transport.as_mut() {
+            transport.set_validator_priority(keys.clone(), ips.clone());
+        }
+        self.udp_socket.set_validator_priority(keys, ips);
     }
 
     // Used only in tests
@@ -1039,6 +1065,7 @@ where
                         .lock()
                         .unwrap()
                         .update(PeerDiscoveryEvent::UpdateCurrentRound { round, epoch });
+                    self.update_wireauth_validator_priority();
                 }
                 RouterCommand::AddEpochValidatorSet {
                     epoch,
@@ -1081,6 +1108,7 @@ where
                             validators: validator_set.iter().map(|(id, _)| *id).collect(),
                         },
                     );
+                    self.update_wireauth_validator_priority();
                 }
                 RouterCommand::Publish { target, message } => {
                     self.handle_publish(target, message, UdpPriority::Regular, self_id);
@@ -1188,6 +1216,7 @@ where
                             prioritized_full_nodes: prioritized_full_nodes.into_iter().collect(),
                         },
                     );
+                    self.update_wireauth_validator_priority();
                 }
                 RouterCommand::GetFullNodes => {
                     let full_nodes = self.dedicated_full_nodes.clone();
@@ -1595,6 +1624,13 @@ where
                         name_record,
                         message,
                     } => {
+                        if [this.current_epoch, this.current_epoch + Epoch(1)]
+                            .iter()
+                            .filter_map(|epoch| this.epoch_validators.get(epoch))
+                            .any(|validators| validators.get_members().contains_key(&target))
+                        {
+                            this.update_wireauth_validator_priority();
+                        }
                         send_peer_disc_msg(this, target, Some(name_record), message);
                     }
                 }

@@ -29,13 +29,15 @@ the filter operates using two global handshake rate limits plus transport and pe
 | cookie invalid and handshakes >= `handshake_cookie_unverified_rate_limit` | send cookie reply |
 | cookie valid and handshakes >= `handshake_cookie_verified_rate_limit` | drop request |
 | cookie valid and the same ip has exhausted its handshake token bucket | drop request |
-| transport sessions >= `total_transport_sessions` | drop request |
+| ordinary transport capacity exhausted for a non-prioritized IP | drop request |
 | new handshake initiation and pending accepted sessions >= `max_pending_accepted_sessions` | drop request |
 | otherwise | accept request |
 
 defaults: `total_transport_sessions`=40,000, `max_pending_accepted_sessions`=20,000, `max_pending_initiated_sessions`=1,000, `max_established_peers_per_ip`=8, `session_timeout`=10s (plus jitter), `handshake_cookie_unverified_rate_limit`=500/sec, `handshake_cookie_verified_rate_limit`=1,000/sec, `ip_rate_limit_window`=10s, `ip_rate_limit_burst`=4, `ip_history_capacity`=1,000,000, `connect_rate_limit`=300/sec
 
-the `total_transport_sessions` limit only counts established transport sessions. the filter drops new handshakes at this threshold, and promotion checks it again so already-pending handshakes cannot exceed it. accepted and initiated pending handshakes have separate admission budgets, so an incoming flood cannot consume the slots reserved for outgoing connections. Responses may complete existing pending sessions even when either budget is full, subject to the other filters. the per-IP cap counts distinct authenticated public keys when a handshake becomes established. Rekeys and opposite-direction sessions for the same key share one allowance; it is released only after the last established session for that key and IP is removed.
+The `total_transport_sessions` limit counts established transport sessions and is enforced at promotion. Accepted and initiated pending handshakes have separate admission budgets. Responses may complete existing pending sessions even when either pending budget is full, subject to the other filters. The per-IP cap counts distinct authenticated public keys when a handshake becomes established. Rekeys and opposite-direction sessions for the same key share one allowance, which is released after the last established session for that key and IP is removed.
+
+RaptorCast prioritizes IPs from signed name records for current and next epoch validators. Cookie-verified handshakes from those IPs use an independent per-IP budget and can fall back to the shared budget when their priority budget is exhausted. Priority transport and accepted-pending capacity are assigned by authenticated validator key. Within the configured caps, WireAuth reserves four transport slots and one accepted-pending slot per validator key. A validator can replace its same-role previous transport at the hard cap while keeping its current transport available for in-flight packets.
 
 Allowing an existing identity through at capacity does not admit another peer. The
 session table is keyed by public key across all sockets and retains only the current
@@ -189,7 +191,9 @@ session_decrypt         time:   [166.11 ns 168.75 ns 171.20 ns]
 | `ip_rate_limit_window` | Duration | 10s | time to replenish one cookie-valid handshake token per ip; zero disables the limit |
 | `ip_rate_limit_burst` | NonZeroU32 | 4 | maximum cookie-valid handshake tokens per ip, initially available in full |
 | `ip_history_capacity` | usize | 1000000 | lru cache size for tracking recent verified handshake requests per ip |
-| `total_transport_sessions` | usize | 40000 | maximum established transport sessions; also drop handshakes at this threshold |
+| `priority_ip_rate_limit_window` | Duration | 2s | refill interval per prioritized IP |
+| `priority_ip_rate_limit_burst` | NonZeroU32 | 4 | maximum cookie-verified burst per prioritized IP |
+| `total_transport_sessions` | usize | 40000 | hard limit for established transports, including validator capacity |
 | `max_pending_accepted_sessions` | usize | 20000 | max accepted handshakes waiting for the first authenticated packet |
 | `max_pending_initiated_sessions` | usize | 1000 | admission limit for initiated handshakes; retries and rekeys currently bypass it |
 | `max_established_peers_per_ip` | usize | 8 | limit distinct established peer public keys from a single ip |

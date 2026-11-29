@@ -129,6 +129,9 @@ pub struct State<M = ()> {
     ip_session_counts: HashMap<IpAddr, usize>,
     // Count transports per (IP, public key); only the last removal frees a peer allowance.
     established_peers_by_ip: HashMap<IpAddr, HashMap<monad_secp::PubKey, usize>>,
+    prioritized_keys: HashSet<monad_secp::PubKey>,
+    prioritized_transports: usize,
+    prioritized_responders: usize,
     total_sessions: usize,
     max_transport_sessions: usize,
     max_established_peers_per_ip: usize,
@@ -167,6 +170,9 @@ impl<M> State<M> {
             accepted_sessions_by_peer: BTreeSet::new(),
             ip_session_counts: HashMap::new(),
             established_peers_by_ip: HashMap::new(),
+            prioritized_keys: HashSet::new(),
+            prioritized_transports: 0,
+            prioritized_responders: 0,
             total_sessions: 0,
             max_transport_sessions,
             max_established_peers_per_ip,
@@ -312,10 +318,24 @@ impl<M> State<M> {
         let created = transport.created;
         let is_initiator = transport.is_initiator;
 
+        let prioritized = self.is_prioritized(remote_public_key);
+        let replaces_previous = prioritized
+            && self
+                .last_established_session_by_public_key
+                .get(remote_public_key)
+                .and_then(|sessions| {
+                    if is_initiator {
+                        sessions.initiator.previous
+                    } else {
+                        sessions.responder.previous
+                    }
+                })
+                .is_some_and(|(index, _)| self.transport_sessions.contains_key(&index));
+
         // Check both limits before changing session indexes or evicting older transports.
-        // TODO(dshulyak): Allow replacement rekeys at the transport limit when evicting
-        // an old session would keep the transport count unchanged.
-        if self.transport_sessions.len() >= self.max_transport_sessions {
+        if (self.transport_sessions.len() >= self.max_transport_sessions && !replaces_previous)
+            || (!prioritized && self.ordinary_transport_full(self.max_transport_sessions))
+        {
             return Err(Error::TooManyTransportSessions {
                 limit: self.max_transport_sessions,
             });
@@ -339,7 +359,7 @@ impl<M> State<M> {
             self.metrics
                 .gauge(self.metric_names.state_session_established_responder)
                 .inc();
-            self.responding_sessions.remove(&session_id);
+            self.remove_responder(&session_id);
             self.metrics
                 .gauge(self.metric_names.state_responding_sessions)
                 .set(self.responding_sessions.len() as u64);
@@ -402,6 +422,7 @@ impl<M> State<M> {
             .entry(*remote_public_key)
             .or_insert(0) += 1;
         self.transport_sessions.insert(session_id, transport);
+        self.prioritized_transports += usize::from(prioritized);
         self.metrics
             .gauge(self.metric_names.state_transport_sessions)
             .set(self.transport_sessions.len() as u64);
@@ -444,7 +465,7 @@ impl<M> State<M> {
         self.metrics
             .gauge(self.metric_names.state_initiating_sessions)
             .set(self.initiating_sessions.len() as u64);
-        self.responding_sessions.remove(&session_id);
+        self.remove_responder(&session_id);
         self.metrics
             .gauge(self.metric_names.state_responding_sessions)
             .set(self.responding_sessions.len() as u64);
@@ -454,6 +475,7 @@ impl<M> State<M> {
             .set(self.allocated_indices.len() as u64);
 
         if let Some(transport) = transport {
+            self.prioritized_transports -= usize::from(self.is_prioritized(remote_public_key));
             let peers = self
                 .established_peers_by_ip
                 .get_mut(&remote_addr.ip())
@@ -577,6 +599,7 @@ impl<M> State<M> {
 
     pub fn remove_responder(&mut self, session_index: &SessionIndex) -> Option<ResponderState> {
         let session = self.responding_sessions.remove(session_index)?;
+        self.prioritized_responders -= usize::from(self.is_prioritized(&session.remote_public_key));
         self.metrics
             .gauge(self.metric_names.state_responding_sessions)
             .set(self.responding_sessions.len() as u64);
@@ -626,6 +649,7 @@ impl<M> State<M> {
     ) {
         let remote_addr = session.remote_addr;
         self.responding_sessions.insert(session_index, session);
+        self.prioritized_responders += usize::from(self.is_prioritized(&remote_key));
         self.metrics
             .gauge(self.metric_names.state_responding_sessions)
             .set(self.responding_sessions.len() as u64);
@@ -735,16 +759,44 @@ impl<M> State<M> {
         self.total_sessions
     }
 
-    pub(crate) fn pending_accepted_sessions_count(&self) -> usize {
-        self.responding_sessions.len()
-    }
-
     pub(crate) fn pending_initiated_sessions_count(&self) -> usize {
         self.initiating_sessions.len()
     }
 
-    pub(crate) fn transport_sessions_count(&self) -> usize {
-        self.transport_sessions.len()
+    pub(crate) fn set_prioritized_keys(&mut self, keys: HashSet<monad_secp::PubKey>) {
+        if self.prioritized_keys == keys {
+            return;
+        }
+        self.prioritized_transports = self
+            .transport_sessions
+            .values()
+            .filter(|session| keys.contains(&session.remote_public_key))
+            .count();
+        self.prioritized_responders = self
+            .responding_sessions
+            .values()
+            .filter(|session| keys.contains(&session.remote_public_key))
+            .count();
+        self.prioritized_keys = keys;
+    }
+
+    pub(crate) fn is_prioritized(&self, key: &monad_secp::PubKey) -> bool {
+        self.prioritized_keys.contains(key)
+    }
+
+    pub(crate) fn ordinary_transport_full(&self, limit: usize) -> bool {
+        // Two roles, each with a current and previous transport per validator.
+        let reserved = self.prioritized_keys.len().saturating_mul(4);
+        self.transport_sessions.len() >= limit
+            || self.transport_sessions.len() - self.prioritized_transports
+                >= limit.saturating_sub(reserved)
+    }
+
+    pub(crate) fn pending_accepted_full(&self, limit: usize, prioritized: bool) -> bool {
+        self.responding_sessions.len() >= limit
+            || (!prioritized
+                && self.responding_sessions.len() - self.prioritized_responders
+                    >= limit.saturating_sub(self.prioritized_keys.len()))
     }
 
     fn can_establish_peer(&self, ip: &IpAddr, public_key: &monad_secp::PubKey) -> bool {
