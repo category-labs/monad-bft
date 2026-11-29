@@ -241,17 +241,17 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
 
             let tick_result = if let Some(s) = self.state.get_initiator_mut(&session_id) {
                 s.tick(duration_since_start)
-                    .map(|(timer, r)| (timer, None, r.rekey, Some(r.terminated)))
+                    .map(|(timer, r)| (timer, None, r.retry, Some(r.terminated)))
             } else if let Some(s) = self.state.get_responder_mut(&session_id) {
                 s.tick(duration_since_start)
-                    .map(|(timer, r)| (timer, None, r.rekey, Some(r.terminated)))
+                    .map(|(timer, r)| (timer, None, r.retry, Some(r.terminated)))
             } else if let Some(transport) = self.state.get_transport_mut(&session_id) {
                 Some(transport.tick(self.context.rng(), &self.config, duration_since_start))
             } else {
                 None
             };
 
-            let Some((timer, message, rekey, terminated)) = tick_result else {
+            let Some((timer, message, retry, terminated)) = tick_result else {
                 continue;
             };
 
@@ -262,26 +262,18 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
                 self.enqueue_packet(message.remote_addr, message.header, None);
             }
 
-            // TODO: Enforce the pending initiated sessions limit for retries and rekeys.
-            if let Some(rekey) = rekey.filter(|rekey| {
-                // A timeout retry replaces a terminated attempt. A scheduled renewal
-                // comes from the current initiator transport and must not overlap a handshake.
-                terminated.is_some()
-                    || self
-                        .state
-                        .can_rekey_transport(&rekey.remote_public_key, session_id)
-            }) {
-                let stored_cookie = self.state.lookup_cookie(&rekey.remote_public_key);
+            if let Some(retry) = retry {
+                let stored_cookie = self.state.lookup_cookie(&retry.remote_public_key);
                 if let Ok((new_session_index, timer, message)) = self.init_session_with_cookie(
-                    rekey.remote_public_key,
-                    rekey.remote_addr,
+                    retry.remote_public_key,
+                    retry.remote_addr,
                     stored_cookie,
-                    rekey.retry_attempts,
+                    retry.retry_attempts,
                 ) {
                     self.metrics
                         .gauge(self.metric_names.enqueued_handshake_init)
                         .inc();
-                    self.enqueue_packet(rekey.remote_addr, message, None);
+                    self.enqueue_packet(retry.remote_addr, message, None);
                     self.insert_timer(timer, new_session_index);
                 }
             }

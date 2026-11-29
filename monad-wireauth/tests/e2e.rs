@@ -40,8 +40,6 @@ impl PeerNode {
             session_timeout_jitter: Duration::ZERO,
             keepalive_interval: Duration::from_secs(3),
             keepalive_jitter: Duration::ZERO,
-            rekey_interval: Duration::from_secs(60),
-            rekey_jitter: Duration::ZERO,
             ..Default::default()
         };
 

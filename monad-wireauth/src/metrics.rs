@@ -240,7 +240,7 @@ macro_rules! define_metric_names {
             ),
             state_timers_size: &monad_executor::MetricDef::new(
                 concat!("monad.wireauth.", $transport, ".state.timers_size"),
-                "pending timer events (keepalive, rekey, timeout)",
+                "pending timer events (keepalive and timeout)",
             ),
             state_packet_queue_size: &monad_executor::MetricDef::new(
                 concat!("monad.wireauth.", $transport, ".state.packet_queue_size"),
