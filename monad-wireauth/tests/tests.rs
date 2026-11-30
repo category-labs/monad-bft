@@ -1714,6 +1714,10 @@ fn test_rekey_retries_after_lost_initiation() {
             .has_initiator_session_by_public_key(&responder.public_key),
         "the established session should retry renewal at the next rekey interval"
     );
+    // Delay the handshake to stagger the two transports' rekey deadlines.
+    let handshake_delay = Duration::from_millis(100);
+    initiator.context.advance_time(handshake_delay);
+    responder.context.advance_time(handshake_delay);
     initiator.finish(&mut responder).unwrap();
 
     let renewed = encrypt(
@@ -1728,12 +1732,20 @@ fn test_rekey_retries_after_lost_initiation() {
         b"renewed"
     );
 
-    // The previous session is still available for decryption. Only the current one may renew.
     assert_eq!(
         initiator.metric(DEFAULT_METRICS.state_transport_sessions),
         2
     );
-    initiator.context.advance_time(rekey_interval);
+    initiator
+        .context
+        .advance_time(rekey_interval - handshake_delay);
+    initiator.api.tick();
+    assert!(
+        initiator.api.next_packet().is_none(),
+        "the previous transport must not initiate a renewal at its deadline"
+    );
+
+    initiator.context.advance_time(handshake_delay);
     initiator.api.tick();
     collect::<HandshakeInitiation>(&mut initiator.api);
     assert!(initiator.api.next_packet().is_none());
