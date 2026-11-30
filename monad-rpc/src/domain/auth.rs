@@ -15,8 +15,8 @@
 
 //! Access tokens for the domain RPC.
 //!
-//! Every HTTP request must carry an access token: an EIP-712 signature over the domain chain
-//! id, in the [`AUTH_HEADER`] HTTP header:
+//! An HTTP request authenticates with an access token: an EIP-712 signature over the domain
+//! chain id, in the [`AUTH_HEADER`] HTTP header. A request without the header is anonymous.
 //!
 //! ```text
 //! domain  = { name: "Monad Domain RPC", version: "1", chainId: <domain chain id> }
@@ -129,15 +129,13 @@ fn authenticate_token(token: &str, domain_chain_id: u64) -> Result<Address, Auth
 }
 
 /// The account that `req` authenticates as on `domain_chain_id`, from its [`AUTH_HEADER`]
-/// header.
-pub fn authenticate(req: &HttpRequest, domain_chain_id: u64) -> Result<Address, AuthError> {
-    let token = req
-        .headers()
-        .get(AUTH_HEADER)
-        .ok_or(AuthError::MissingToken)?
-        .to_str()
-        .map_err(|_| AuthError::MalformedToken)?;
-    authenticate_token(token, domain_chain_id)
+/// header; `None` if it has no such header.
+pub fn authenticate(req: &HttpRequest, domain_chain_id: u64) -> Result<Option<Address>, AuthError> {
+    let Some(token) = req.headers().get(AUTH_HEADER) else {
+        return Ok(None);
+    };
+    let token = token.to_str().map_err(|_| AuthError::MalformedToken)?;
+    authenticate_token(token, domain_chain_id).map(Some)
 }
 
 /// An access token for `domain_chain_id` signed by `signer`.

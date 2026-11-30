@@ -26,7 +26,7 @@ use crate::{
     data::DataProvider,
     domain::{
         access::{Caller, Policy},
-        auth::authenticate,
+        auth::{authenticate, AuthError},
     },
     handlers::{
         eth::{
@@ -160,14 +160,14 @@ impl DomainRpc {
         }
     }
 
-    /// The dispatcher of the requests that `signer` makes.
-    fn on_behalf_of(&self, signer: Address) -> CallerRpc<'_> {
+    /// The dispatcher of the requests that `signer` makes, or of anonymous ones.
+    fn on_behalf_of(&self, signer: Option<Address>) -> CallerRpc<'_> {
         CallerRpc {
             rpc: self,
-            caller: Caller {
+            caller: signer.map(|signer| Caller {
                 signer,
                 operator: self.operators.contains(&signer),
-            },
+            }),
         }
     }
 }
@@ -175,7 +175,7 @@ impl DomainRpc {
 /// Answers the requests of one caller.
 struct CallerRpc<'a> {
     rpc: &'a DomainRpc,
-    caller: Caller,
+    caller: Option<Caller>,
 }
 
 impl RpcDispatcher for CallerRpc<'_> {
@@ -193,16 +193,18 @@ impl RpcDispatcher for CallerRpc<'_> {
             .iter()
             .find_map(|&(name, policy)| (name == method).then_some(policy))
             .ok_or_else(|| JsonRpcError::new(ErrorCode::MethodNotFound))?;
+        let caller = || self.caller.ok_or(AuthError::MissingToken);
         match policy {
             Policy::Open => {}
-            Policy::OperatorOnly => self.caller.require_operator()?,
+            Policy::OperatorOnly => caller()?.require_operator()?,
             Policy::OwnData => {
+                let caller = caller()?;
                 let resources = &self.rpc.resources;
                 let data_provider = resources.data_provider.as_ref().method_not_found()?;
-                return own_data(&self.caller, resources, data_provider, method, params).await;
+                return own_data(&caller, resources, data_provider, method, params).await;
             }
             Policy::OwnCall => {
-                let params = self.caller.own_call(params)?;
+                let params = caller()?.own_call(params)?;
                 let params = RequestParams::new(&params);
                 return rpc_select(&self.rpc.resources, method, params, request_id).await;
             }
@@ -212,7 +214,7 @@ impl RpcDispatcher for CallerRpc<'_> {
 }
 
 /// Answers the requests in an HTTP body on behalf of the account whose access token the HTTP
-/// request carries.
+/// request carries, or anonymously if it carries none.
 pub async fn rpc_handler(
     root_span: RootSpan,
     req: HttpRequest,
@@ -223,7 +225,7 @@ pub async fn rpc_handler(
     let signer = match authenticate(&req, rpc.resources.chain_id) {
         Ok(signer) => signer,
         Err(err) => {
-            debug!(%err, "rejected unauthenticated request");
+            debug!(%err, "rejected invalid access token");
             return HttpResponse::Ok().json(Response::from_error(err.into()));
         }
     };
@@ -403,7 +405,7 @@ mod tests {
     #[tokio::test]
     async fn serves_the_domain_chain_id() {
         let chain_id = rpc()
-            .on_behalf_of(user().address())
+            .on_behalf_of(Some(user().address()))
             .dispatch(
                 "eth_chainId",
                 RequestParams::default(),
@@ -431,7 +433,7 @@ mod tests {
         assert_ne!(served.code, method_not_found);
 
         let not_served = rpc()
-            .on_behalf_of(operator().address())
+            .on_behalf_of(Some(operator().address()))
             .dispatch(method, RequestParams::default(), TimingRequestId::random())
             .await
             .unwrap_err();
@@ -439,17 +441,24 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn requires_an_access_token() {
-        let response_to = |token| response("eth_chainId", token);
-
-        let served = response_to(Some(sign_token(&user(), DOMAIN_CHAIN_ID))).await;
-        assert_eq!(served["result"], format!("{DOMAIN_CHAIN_ID:#x}"));
-
-        for token in [None, Some(sign_token(&user(), DOMAIN_CHAIN_ID + 1))] {
-            let rejected = response_to(token).await;
-            assert_eq!(rejected["error"]["code"], UNAUTHORIZED_ERROR_CODE);
-            assert!(rejected.get("result").is_none());
+    async fn serves_only_open_methods_without_an_access_token() {
+        for &(method, policy) in METHODS {
+            let anonymous = response(method, None).await;
+            assert_eq!(
+                anonymous["error"]["code"] == UNAUTHORIZED_ERROR_CODE,
+                policy != Policy::Open,
+                "{method}"
+            );
         }
+
+        for token in [None, Some(sign_token(&user(), DOMAIN_CHAIN_ID))] {
+            let served = response("eth_chainId", token).await;
+            assert_eq!(served["result"], format!("{DOMAIN_CHAIN_ID:#x}"));
+        }
+
+        let other_domain = Some(sign_token(&user(), DOMAIN_CHAIN_ID + 1));
+        let rejected = response("eth_chainId", other_domain).await;
+        assert_eq!(rejected["error"]["code"], UNAUTHORIZED_ERROR_CODE);
     }
 
     #[tokio::test]
@@ -603,7 +612,7 @@ mod tests {
             ] {
                 let params = to_raw_value(&json!([{"to": OTHER}, "latest", overrides])).unwrap();
                 let err = rpc()
-                    .on_behalf_of(user().address())
+                    .on_behalf_of(Some(user().address()))
                     .dispatch(
                         method,
                         RequestParams::new(&params),

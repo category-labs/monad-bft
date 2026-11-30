@@ -18,7 +18,7 @@
 //! [`super::auth`] establishes who is calling; this module decides what that account is
 //! served. A caller is either an operator of the domain, who is exempt from every rule but
 //! that of a call, or any other account, which is served the [`Policy::Open`] methods and its
-//! own data:
+//! own data. A request without a token is served the [`Policy::Open`] methods only.
 //!
 //! | Methods | Rule |
 //! |---|---|
@@ -77,7 +77,7 @@ const CALL_PARAMS_BEFORE_OVERRIDES: usize = 2;
 /// Who a method is served to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy {
-    /// Every authenticated account.
+    /// Anyone, with or without an access token.
     Open,
     /// Every authenticated account, for its own data only.
     OwnData,
