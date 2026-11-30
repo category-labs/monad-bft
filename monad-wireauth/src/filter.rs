@@ -154,13 +154,15 @@ impl Filter {
     ) -> FilterAction {
         trace!(remote_addr = %remote_addr, cookie_valid = cookie_valid, "applying filter");
         let ip = remote_addr.ip();
-        let prioritized_ip = self.priority_ip_request_history.contains_key(&ip);
+        // A validator can qualify for reserved capacity before discovery confirms its IP.
+        // Check the ordinary limits again after authenticating the peer key.
+        let has_prioritized_keys = state.has_prioritized_keys();
         let ordinary_full = state.ordinary_transport_full(self.total_transport_sessions);
-        let action = if !prioritized_ip && ordinary_full {
+        let action = if !has_prioritized_keys && ordinary_full {
             debug!(%remote_addr, "transport admission capacity exhausted");
             FilterAction::Drop
         } else if handshake_kind == HandshakeKind::Initiation
-            && self.pending_accepted_full(state, prioritized_ip, remote_addr)
+            && self.pending_accepted_full(state, has_prioritized_keys, remote_addr)
         {
             FilterAction::Drop
         } else if cookie_valid {

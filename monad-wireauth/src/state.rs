@@ -784,6 +784,10 @@ impl<M> State<M> {
         self.prioritized_keys.contains(key)
     }
 
+    pub(crate) fn has_prioritized_keys(&self) -> bool {
+        !self.prioritized_keys.is_empty()
+    }
+
     pub(crate) fn ordinary_transport_full(&self, limit: usize) -> bool {
         // Two roles, each with a current and previous transport per validator.
         let reserved = self.prioritized_keys.len().saturating_mul(4);

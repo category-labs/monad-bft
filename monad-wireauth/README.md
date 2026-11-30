@@ -29,7 +29,8 @@ the filter operates using two global handshake rate limits plus transport and pe
 | cookie invalid and handshakes >= `handshake_cookie_unverified_rate_limit` | send cookie reply |
 | cookie valid and handshakes >= `handshake_cookie_verified_rate_limit` | drop request |
 | cookie valid and the same ip has exhausted its handshake token bucket | drop request |
-| ordinary transport capacity exhausted for a non-prioritized IP | drop request |
+| transport capacity exhausted and no validator keys are prioritized | drop request |
+| ordinary capacity exhausted and a validator could qualify, without a valid cookie | send cookie reply |
 | new handshake initiation and pending accepted sessions >= `max_pending_accepted_sessions` | drop request |
 | otherwise | accept request |
 
@@ -37,7 +38,7 @@ defaults: `total_transport_sessions`=40,000, `max_pending_accepted_sessions`=20,
 
 The `total_transport_sessions` limit counts established transport sessions and is enforced at promotion. Accepted and initiated pending handshakes have separate admission budgets. Responses may complete existing pending sessions even when either pending budget is full, subject to the other filters. The per-IP cap counts distinct authenticated public keys when a handshake becomes established. Rekeys and opposite-direction sessions for the same key share one allowance, which is released after the last established session for that key and IP is removed.
 
-RaptorCast prioritizes IPs from signed name records for current and next epoch validators. Cookie-verified handshakes from those IPs use an independent per-IP budget and can fall back to the shared budget when their priority budget is exhausted. Priority transport and accepted-pending capacity are assigned by authenticated validator key. Within the configured caps, WireAuth reserves four transport slots and one accepted-pending slot per validator key. A validator can replace its same-role previous transport at the hard cap while keeping its current transport available for in-flight packets.
+RaptorCast prioritizes confirmed discovery IPs for current and next epoch validators. Cookie-verified handshakes from those IPs use an independent per-IP budget and can fall back to the shared budget when their priority budget is exhausted. Handshakes from other IPs use the shared budget. Reserved transport and accepted-pending capacity depend on the authenticated validator key. Within the configured caps, WireAuth reserves four transport slots and one accepted-pending slot per validator key. A validator can replace its same-role previous transport at the hard cap while keeping its current transport available for in-flight packets.
 
 Allowing an existing identity through at capacity does not admit another peer. The
 session table is keyed by public key across all sockets and retains only the current

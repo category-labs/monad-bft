@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{convert::TryFrom, net::SocketAddr, time::Duration};
+use std::{collections::HashSet, convert::TryFrom, net::SocketAddr, time::Duration};
 
 use monad_wireauth::{
     messages::{DataPacketHeader, HandshakeInitiation, HandshakeResponse, Packet},
@@ -1610,6 +1610,54 @@ impl LimitPeer {
             .unwrap()
             .1
     }
+}
+
+#[test]
+fn test_validator_capacity_is_independent_of_ip_priority() {
+    let retry_delay = Duration::from_secs(1);
+    let peer_config = Config {
+        initiation_timeout: retry_delay,
+        session_timeout_jitter: Duration::ZERO,
+        ..Config::default()
+    };
+    let mut responder = LimitPeer::new(
+        "192.0.2.1:8001",
+        Config {
+            total_transport_sessions: 5,
+            ..Config::default()
+        },
+    );
+    let mut ordinary = LimitPeer::new("192.0.2.2:8001", Config::default());
+    let mut validator = LimitPeer::new("192.0.2.3:8001", peer_config.clone());
+    let mut peer_at_known_ip = LimitPeer::new("192.0.2.4:8001", peer_config);
+    responder.api.set_validator_priority(
+        HashSet::from([validator.public_key]),
+        HashSet::from([peer_at_known_ip.addr.ip()]),
+    );
+
+    // The ordinary peer fills the one slot outside the four-slot validator reserve.
+    ordinary.establish(&mut responder).unwrap();
+    for peer in [&mut validator, &mut peer_at_known_ip] {
+        peer.api
+            .connect(responder.public_key, responder.addr, 1)
+            .unwrap();
+        peer.exchange(&mut responder);
+        peer.context.advance_time(retry_delay);
+        responder.context.advance_time(retry_delay);
+        peer.api.tick();
+        peer.exchange(&mut responder);
+    }
+
+    assert!(responder.api.is_connected_public_key(&validator.public_key));
+    assert!(!responder
+        .api
+        .has_any_session_by_public_key(&peer_at_known_ip.public_key));
+    assert_eq!(responder.metric(DEFAULT_METRICS.enqueued_cookie_reply), 2);
+    assert_eq!(responder.metric(DEFAULT_METRICS.filter_priority_pass), 1);
+    assert_eq!(
+        responder.metric(DEFAULT_METRICS.state_transport_sessions),
+        2
+    );
 }
 
 #[rstest::rstest]

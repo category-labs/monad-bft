@@ -279,13 +279,6 @@ impl<PD: PeerDiscoveryAlgo> PeerDiscoveryDriver<PD> {
         self.pd.get_ip_by_id(node_id).map(IpAddr::V4)
     }
 
-    pub fn get_pending_ip(
-        &self,
-        node_id: &NodeId<CertificateSignaturePubKey<PD::SignatureType>>,
-    ) -> Option<IpAddr> {
-        self.pd.get_pending_ip_by_id(node_id).map(IpAddr::V4)
-    }
-
     pub fn get_direct_udp_addr(
         &self,
         node_id: &NodeId<CertificateSignaturePubKey<PD::SignatureType>>,

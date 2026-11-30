@@ -1888,15 +1888,6 @@ where
             .and_then(|info| info.name_record.udp_address())
     }
 
-    fn get_pending_ip_by_id(
-        &self,
-        id: &NodeId<CertificateSignaturePubKey<ST>>,
-    ) -> Option<Ipv4Addr> {
-        self.pending_queue
-            .get(id)
-            .map(|info| info.name_record.name_record.ip())
-    }
-
     fn get_udp_addr_by_id(
         &self,
         id: &NodeId<CertificateSignaturePubKey<ST>>,

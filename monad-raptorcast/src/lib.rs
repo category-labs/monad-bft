@@ -393,7 +393,6 @@ where
             {
                 keys.insert(validator.pubkey());
                 ips.extend(driver.get_ip(validator));
-                ips.extend(driver.get_pending_ip(validator));
             }
         }
         drop(driver);
@@ -1372,10 +1371,20 @@ where
                                 "RaptorCastPrimary rx deserialized PeerDiscoveryMessage: {:?}",
                                 peer_disc_message
                             );
-                            this.peer_discovery_driver
-                                .lock()
-                                .unwrap()
-                                .update(peer_disc_message.event_with_source(from, src_addr));
+                            let mut driver = this.peer_discovery_driver.lock().unwrap();
+                            let previous_ip = driver.get_ip(&from);
+                            driver.update(peer_disc_message.event_with_source(from, src_addr));
+                            let ip_changed = driver.get_ip(&from) != previous_ip;
+                            drop(driver);
+
+                            if ip_changed
+                                && [this.current_epoch, this.current_epoch + Epoch(1)]
+                                    .iter()
+                                    .filter_map(|epoch| this.epoch_validators.get(epoch))
+                                    .any(|validators| validators.get_members().contains_key(&from))
+                            {
+                                this.update_wireauth_validator_priority();
+                            }
                         }
                         InboundRouterMessage::FullNodesGroup(full_nodes_group_message) => {
                             trace!(
@@ -1624,13 +1633,6 @@ where
                         name_record,
                         message,
                     } => {
-                        if [this.current_epoch, this.current_epoch + Epoch(1)]
-                            .iter()
-                            .filter_map(|epoch| this.epoch_validators.get(epoch))
-                            .any(|validators| validators.get_members().contains_key(&target))
-                        {
-                            this.update_wireauth_validator_priority();
-                        }
                         send_peer_disc_msg(this, target, Some(name_record), message);
                     }
                 }

@@ -942,13 +942,6 @@ pub trait PeerDiscoveryAlgo {
         id: &NodeId<CertificateSignaturePubKey<Self::SignatureType>>,
     ) -> Option<SocketAddrV4>;
 
-    fn get_pending_ip_by_id(
-        &self,
-        id: &NodeId<CertificateSignaturePubKey<Self::SignatureType>>,
-    ) -> Option<Ipv4Addr> {
-        self.get_pending_udp_addr_by_id(id).map(|addr| *addr.ip())
-    }
-
     fn get_udp_addr_by_id(
         &self,
         id: &NodeId<CertificateSignaturePubKey<Self::SignatureType>>,
