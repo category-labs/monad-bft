@@ -14,16 +14,18 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     io::{Error, ErrorKind},
     net::{IpAddr, SocketAddr},
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     os::fd::{AsRawFd, RawFd},
+    rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use lru::LruCache;
 use monoio::{
     io::{AsyncWriteRentExt, Splitable},
     net::{
@@ -49,7 +51,7 @@ pub mod tx;
 #[derive(Clone)]
 pub(crate) struct ConnectionContext {
     pub(crate) socket_id: TcpSocketId,
-    pub(crate) rate_limit: TcpRateLimit,
+    pub(crate) rate_limiters: IpRateLimiters,
     pub(crate) tcp_control_map: TcpControl,
     pub(crate) tcp_ingress_tx: mpsc::Sender<RecvTcpMsg>,
     pub(crate) metrics: DataplaneMetrics,
@@ -338,6 +340,12 @@ pub(crate) fn spawn_tasks(
         cfg.per_ip_connections_limit,
     );
     let mut contexts = BTreeMap::new();
+    let rate_limiters = IpRateLimiters::new(
+        cfg.rate_limit,
+        cfg.connections_limit
+            .saturating_mul(2)
+            .max(MIN_IP_RATE_LIMITERS),
+    );
 
     let accept_limits = conn::Limits::new(
         addrlist,
@@ -353,7 +361,7 @@ pub(crate) fn spawn_tasks(
 
         let context = ConnectionContext {
             socket_id,
-            rate_limit: cfg.rate_limit,
+            rate_limiters: rate_limiters.clone(),
             tcp_control_map: tcp_control_map.clone(),
             tcp_ingress_tx: ingress_tx,
             metrics: metrics.clone(),
@@ -422,6 +430,31 @@ impl TcpRateLimit {
     }
 }
 
+const MIN_IP_RATE_LIMITERS: usize = 1024;
+
+#[derive(Clone)]
+pub(crate) struct IpRateLimiters {
+    limiters: Rc<RefCell<LruCache<IpAddr, Rc<RateLimiter>>>>,
+    rate_limit: TcpRateLimit,
+}
+
+impl IpRateLimiters {
+    pub(crate) fn new(rate_limit: TcpRateLimit, capacity: usize) -> Self {
+        let capacity = NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::MIN);
+        Self {
+            limiters: Rc::new(RefCell::new(LruCache::new(capacity))),
+            rate_limit,
+        }
+    }
+
+    pub(crate) fn get(&self, ip: IpAddr) -> Rc<RateLimiter> {
+        self.limiters
+            .borrow_mut()
+            .get_or_insert(ip, || Rc::new(self.rate_limit.new_rate_limiter()))
+            .clone()
+    }
+}
+
 pub(crate) type TcpIdentifier = (IpAddr, u16, u64);
 
 #[derive(Debug, Clone)]
@@ -469,6 +502,51 @@ impl TcpControl {
             connections_disconnected = count,
             "completed socket disconnect"
         );
+    }
+}
+
+#[cfg(test)]
+mod rate_limiter_tests {
+    use super::*;
+
+    fn limiters(capacity: usize) -> IpRateLimiters {
+        IpRateLimiters::new(
+            TcpRateLimit {
+                rps: NonZeroU32::new(1).unwrap(),
+                rps_burst: NonZeroU32::new(2).unwrap(),
+            },
+            capacity,
+        )
+    }
+
+    #[test]
+    fn quota_is_shared_per_ip_and_independent_between_ips() {
+        let first: IpAddr = "127.0.0.1".parse().unwrap();
+        let second: IpAddr = "127.0.0.2".parse().unwrap();
+        let limiters = limiters(2);
+
+        assert!(limiters.get(first).check().is_ok());
+        assert!(limiters.get(first).check().is_ok());
+        assert!(limiters.get(first).check().is_err());
+        assert!(limiters.clone().get(first).check().is_err());
+
+        assert!(limiters.get(second).check().is_ok());
+    }
+
+    #[test]
+    fn least_recently_used_ip_is_evicted_at_capacity() {
+        let first: IpAddr = "127.0.0.1".parse().unwrap();
+        let second: IpAddr = "127.0.0.2".parse().unwrap();
+        let third: IpAddr = "127.0.0.3".parse().unwrap();
+        let limiters = limiters(2);
+
+        let first_limiter = limiters.get(first);
+        let second_limiter = limiters.get(second);
+        assert!(Rc::ptr_eq(&first_limiter, &limiters.get(first)));
+
+        limiters.get(third);
+        assert!(Rc::ptr_eq(&first_limiter, &limiters.get(first)));
+        assert!(!Rc::ptr_eq(&second_limiter, &limiters.get(second)));
     }
 }
 

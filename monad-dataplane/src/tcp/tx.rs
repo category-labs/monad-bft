@@ -557,7 +557,7 @@ mod tests {
     async fn disconnect_after_connect_failure_releases_connection_slot() {
         use std::num::NonZeroU32;
 
-        use super::super::{TcpControl, TcpRateLimit};
+        use super::super::{IpRateLimiters, TcpControl, TcpRateLimit};
 
         // Use a synchronous close so the connect cannot race an io_uring close.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -588,10 +588,13 @@ mod tests {
         let control = TcpControl::new();
         let context = ConnectionContext {
             socket_id: key.0,
-            rate_limit: TcpRateLimit {
-                rps: NonZeroU32::new(1).unwrap(),
-                rps_burst: NonZeroU32::new(1).unwrap(),
-            },
+            rate_limiters: IpRateLimiters::new(
+                TcpRateLimit {
+                    rps: NonZeroU32::new(1).unwrap(),
+                    rps_burst: NonZeroU32::new(1).unwrap(),
+                },
+                1,
+            ),
             tcp_control_map: control.clone(),
             tcp_ingress_tx: ingress,
             metrics: metrics.clone(),
@@ -628,7 +631,7 @@ mod tests {
 
         use monoio::io::AsyncWriteRentExt;
 
-        use super::super::{TcpControl, TcpRateLimit};
+        use super::super::{IpRateLimiters, TcpControl, TcpRateLimit};
 
         let listener = monoio::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -674,10 +677,13 @@ mod tests {
         let control = TcpControl::new();
         let context = ConnectionContext {
             socket_id: key.0,
-            rate_limit: TcpRateLimit {
-                rps: NonZeroU32::new(1).unwrap(),
-                rps_burst: NonZeroU32::new(1).unwrap(),
-            },
+            rate_limiters: IpRateLimiters::new(
+                TcpRateLimit {
+                    rps: NonZeroU32::new(1).unwrap(),
+                    rps_burst: NonZeroU32::new(1).unwrap(),
+                },
+                1,
+            ),
             tcp_control_map: control.clone(),
             tcp_ingress_tx: ingress,
             metrics: metrics.clone(),

@@ -945,6 +945,89 @@ async fn tcp_receive_rate_limit_delays_frames_on_the_same_connection() {
     assert!(started.elapsed() >= Duration::from_millis(190));
 }
 
+fn connect_tcp_from(local_ip: &str, remote: SocketAddr) -> TcpStream {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .unwrap();
+    let local: SocketAddr = format!("{local_ip}:0").parse().unwrap();
+    socket.bind(&local.into()).unwrap();
+    socket.connect(&remote.into()).unwrap();
+    socket.into()
+}
+
+fn write_tcp_frames(stream: &mut TcpStream, tag: u8, count: usize) {
+    for _ in 0..count {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0x434e5353u32.to_le_bytes());
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.extend_from_slice(&1u64.to_le_bytes());
+        frame.push(tag);
+        stream.write_all(&frame).unwrap();
+    }
+}
+
+#[rstest]
+#[monoio::test(timer_enabled = true)]
+async fn tcp_receive_rate_limit_is_shared_by_connections_from_the_same_ip() {
+    once_setup();
+
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let rps = 20;
+    let burst = 5;
+    let mut rx = DataplaneBuilder::new(UP_BANDWIDTH_MBPS)
+        .with_tcp_sockets([(TcpSocketId::Raptorcast, bind_addr)])
+        .with_tcp_connections_limit(100, 100)
+        .with_tcp_rps_burst(rps, burst)
+        .build();
+    let mut rx_tcp_socket = rx.tcp_sockets.take(TcpSocketId::Raptorcast).unwrap();
+    let rx_addr = rx_tcp_socket.local_addr();
+
+    let connections = 8;
+    let frames_per_connection = 100;
+    let mut flooders: Vec<_> = (0..connections)
+        .map(|_| connect_tcp_from("127.0.0.1", rx_addr))
+        .collect();
+    for stream in &mut flooders {
+        write_tcp_frames(stream, 1, frames_per_connection);
+    }
+
+    let window = Duration::from_secs(1);
+    let started = Instant::now();
+    let mut flood_received = 0usize;
+    let mut flood_sources = std::collections::BTreeSet::new();
+    while let Some(remaining) = window.checked_sub(started.elapsed()) {
+        let Ok(msg) = monoio::time::timeout(remaining, rx_tcp_socket.recv()).await else {
+            break;
+        };
+        assert_eq!(&msg.payload[..], &[1]);
+        flood_sources.insert(msg.src_addr);
+        flood_received += 1;
+    }
+    let expected = (burst + rps) as usize;
+    assert!(
+        flood_received >= expected / 2 && flood_received <= expected + 5,
+        "received {flood_received} frames from one ip in {window:?}, expected about {expected}"
+    );
+    assert!(flood_sources.len() > 1);
+
+    let mut other = connect_tcp_from("127.0.0.2", rx_addr);
+    write_tcp_frames(&mut other, 2, burst as usize);
+    let started = Instant::now();
+    let mut other_received = 0;
+    while other_received < burst {
+        let msg = monoio::time::timeout(Duration::from_secs(2), rx_tcp_socket.recv())
+            .await
+            .expect("frames from another ip should not wait for the flooding ip");
+        if msg.payload[..] == [2] {
+            other_received += 1;
+        }
+    }
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
 #[rstest]
 #[case::total_limit_applied(1, 100)]
 #[case::per_ip_limit(10000, 1)]

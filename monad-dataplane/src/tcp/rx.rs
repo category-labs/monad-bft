@@ -35,7 +35,7 @@ use super::{
     conn::{ConnectionRegistration, ConnectionRegistry, LimitError, Limits, Permit},
     message_timeout, task_connection,
     tx::{drop_queued_messages, BoundedQueueReceiver},
-    ConnectionContext, ConnectionIdle, IoGuard, RateLimiter, RecvTcpMsg, TcpConnectionGuard,
+    ConnectionContext, ConnectionIdle, IoGuard, IpRateLimiters, RecvTcpMsg, TcpConnectionGuard,
     TcpMsgHdr, TcpReadHalf, HEADER_MAGIC, HEADER_VERSION, TCP_MESSAGE_LENGTH_LIMIT,
 };
 use crate::metrics::{ActiveConnectionGuard, DataplaneMetrics};
@@ -131,7 +131,6 @@ pub(crate) async fn read_messages(
     read_half: &mut TcpReadHalf,
     idle: &ConnectionIdle,
 ) {
-    let rate_limiter = context.rate_limit.new_rate_limiter();
     let mut message_id = 0;
     // RX is idle only while waiting for the first byte of the next message.
     // Hold the returned guard until this message is queued for the consumer,
@@ -143,7 +142,7 @@ pub(crate) async fn read_messages(
         read_half,
         &context.metrics,
         idle,
-        &rate_limiter,
+        &context.rate_limiters,
     )
     .await
     {
@@ -175,7 +174,7 @@ async fn read_message<'a>(
     read_half: &mut TcpReadHalf,
     metrics: &DataplaneMetrics,
     idle: &'a ConnectionIdle,
-    rate_limiter: &RateLimiter,
+    rate_limiters: &IpRateLimiters,
 ) -> Option<(Bytes, IoGuard<'a>)> {
     let start_time = if enabled!(Level::DEBUG) {
         Some(Instant::now())
@@ -211,6 +210,7 @@ async fn read_message<'a>(
         }
     };
     let reading = idle.reading();
+    let rate_limiter = rate_limiters.get(addr.ip());
     let mut quota_wait = rate_limiter.check().err();
     if quota_wait.is_some() {
         metrics.tcp_receive_rate_limit_waits.inc();
