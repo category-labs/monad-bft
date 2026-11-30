@@ -216,6 +216,19 @@ impl<M> State<M> {
         self.initiated_session_by_peer.contains_key(public_key)
     }
 
+    pub fn can_rekey_transport(
+        &self,
+        public_key: &monad_secp::PubKey,
+        session_id: SessionIndex,
+    ) -> bool {
+        !self.has_initiator_session_by_public_key(public_key)
+            && self
+                .last_established_session_by_public_key
+                .get(public_key)
+                .and_then(|sessions| sessions.initiator.current)
+                .is_some_and(|(current, _)| current == session_id)
+    }
+
     pub fn has_initiator_session_by_socket_and_public_key(
         &self,
         socket_addr: &SocketAddr,

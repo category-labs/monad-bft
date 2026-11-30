@@ -32,7 +32,7 @@ pub struct Config {
     pub keepalive_interval: Duration,
     /// randomization to spread keepalive traffic
     pub keepalive_jitter: Duration,
-    /// time before initiating new handshake to rotate keys
+    /// interval between scheduled handshake attempts to rotate keys
     pub rekey_interval: Duration,
     /// randomization to avoid synchronized rekey storms
     pub rekey_jitter: Duration,
