@@ -25,7 +25,8 @@ use monad_mcp_common::{
 use monad_mcp_node::{
     Component, EpochHandle, Node, NodeOutput, Router,
     cadence::{
-        CadenceMessage, conductor::ConductorMessage, slot::chorus::ChorusMessage, types::ProposalId,
+        CadenceMessage, conductor::ConductorMessage, env::Scheme, slot::chorus::ChorusMessage,
+        types::ProposalId,
     },
     common::{NodeId, ProposalKeyPair},
     component::CadenceWireMsg,
@@ -33,7 +34,7 @@ use monad_mcp_node::{
         CadenceConfig, DAConfig, LedgerConfig, NetworkConfig, NodeConfig, ProposalConfig,
         RepeaterSection, ValidatorConfig,
     },
-    da::{self, ProposalScheme},
+    da,
     network::{WireAppMessage, WireInbound, WireOutbound, node_ids},
 };
 use monad_sim::{CancelToken, ClockDiff, Ctx, Handle, StepLabel, Time};
@@ -108,6 +109,7 @@ pub const CHUNK_KIND: &str = "da-chunk";
 pub fn wire_kind(message: &WireAppMessage) -> &'static str {
     match message {
         WireAppMessage::Chunk(_) => CHUNK_KIND,
+        WireAppMessage::SignedHeader(_) => "da-signed-header",
         WireAppMessage::ChunkRequest(_) => "da-chunk-request",
         WireAppMessage::Tx(_) => "tx",
         WireAppMessage::Cadence(bytes) => cadence_kind(bytes),
@@ -137,16 +139,19 @@ fn cadence_kind(bytes: &[u8]) -> &'static str {
 fn payload_len(message: &WireAppMessage) -> usize {
     match message {
         WireAppMessage::Cadence(bytes)
+        | WireAppMessage::SignedHeader(bytes)
         | WireAppMessage::Chunk(bytes)
         | WireAppMessage::ChunkRequest(bytes)
         | WireAppMessage::Tx(bytes) => bytes.len(),
     }
 }
 
-// a hollow chunk is charged as its d33 chunk
+// a hollow chunk is charged as its d33 chunk, and a hollow signed header
+// as the largest d33 one
 fn charged_len(message: &WireAppMessage) -> usize {
     match message {
-        WireAppMessage::Chunk(bytes) => da::nominal_len(bytes),
+        WireAppMessage::Chunk(bytes) => da::nominal_chunk_len(bytes),
+        WireAppMessage::SignedHeader(bytes) => da::nominal_signed_header_len(bytes),
         message => payload_len(message),
     }
 }
@@ -498,6 +503,7 @@ impl SimNode {
             WireAppMessage::Chunk(bytes) => (1, bytes),
             WireAppMessage::ChunkRequest(bytes) => (2, bytes),
             WireAppMessage::Tx(bytes) => (3, bytes),
+            WireAppMessage::SignedHeader(bytes) => (4, bytes),
         };
         let hasher = &mut self.delivery_hasher;
         hasher.write(&at.0.to_le_bytes());
@@ -686,7 +692,8 @@ pub fn assert_consistent_progress(swarm: &Swarm<SimNode>, horizon: Slot) {
 }
 
 // what one message costs on the wire: the frame (sender id, kind, payload)
-// plus the IPv4 and UDP headers. a hollow chunk costs its d33 chunk.
+// plus the IPv4 and UDP headers. a hollow chunk costs its d33 chunk, and
+// a hollow signed header the largest d33 one.
 pub fn wire_size(message: &WireAppMessage) -> usize {
     9 + charged_len(message) + 20 + 8
 }
@@ -755,10 +762,10 @@ pub fn topology_json(geo: &Geo, clock_offsets: &[ClockDiff]) -> serde_json::Valu
 // the chunk data of a scenario's proposals from the environment variable
 // `var`: `d33` (default, real chunks) or `d33_hollow` (the same messages
 // and sizes without the data; see docs/simulation-data.md)
-pub fn scheme_from_env(var: &str) -> ProposalScheme {
+pub fn scheme_from_env(var: &str) -> Scheme {
     match std::env::var(var).as_deref() {
-        Err(_) | Ok("d33") => ProposalScheme::D33,
-        Ok("d33_hollow") => ProposalScheme::D33Hollow,
+        Err(_) | Ok("d33") => Scheme::D33,
+        Ok("d33_hollow") => Scheme::D33Hollow,
         Ok(other) => panic!("{var} is d33 or d33_hollow, not {other}"),
     }
 }

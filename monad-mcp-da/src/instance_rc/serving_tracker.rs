@@ -73,17 +73,13 @@ impl ServingTracker {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::super::{
-            encoding_scheme::DAEncodingScheme as _,
-            test_util::{NOW, author, context, scheme, timing},
-        },
+        super::super::test_util::{self, NOW, context, timing},
         *,
     };
 
     fn assignment() -> (ChunkAssignment, Option<NodeIndex>) {
         let context = context();
-        let scheme = scheme(&context);
-        let assignment = scheme.chunk_assignment(&author(), &context.validator_data);
+        let assignment = test_util::assignment(&context);
         let self_index = assignment.index_of(&context.self_id);
         (assignment, self_index)
     }

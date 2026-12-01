@@ -17,14 +17,17 @@ use std::collections::BTreeMap;
 
 use super::{
     chunk::{ChunkData, ProposalEnvelope, WireChunkId},
-    types::{NodeId, Outbound, SignedProposalHeader},
+    types::{NodeId, Outbound, ProposalHeader},
+    wire::SignedHeaderMsg,
 };
 
 // recipients in send order, which decides delivery times
 pub type Dissemination = Outbound<ProposalEnvelope, Vec<NodeId>>;
+pub type HeaderDissemination = Outbound<SignedHeaderMsg, Vec<NodeId>>;
 
 pub(crate) struct ChunkEgress {
     released: bool,
+    headers: Vec<HeaderDissemination>,
     pending: Vec<Dissemination>,
 }
 
@@ -34,6 +37,7 @@ impl ChunkEgress {
             // todo: flip to true to rebroadcast immediately as in
             // ChunkSync proposal.
             released: false,
+            headers: Vec::new(),
             pending: Vec::new(),
         }
     }
@@ -42,7 +46,7 @@ impl ChunkEgress {
     pub(crate) fn enqueue(
         &mut self,
         recipients: Vec<NodeId>,
-        header: &SignedProposalHeader,
+        header: &ProposalHeader,
         chunk_id: WireChunkId,
         data: ChunkData,
     ) {
@@ -64,17 +68,12 @@ impl ChunkEgress {
         self.pending.push(dissemination);
     }
 
-    pub(crate) fn enqueue_header(
-        &mut self,
-        recipients: Vec<NodeId>,
-        header: &SignedProposalHeader,
-    ) {
+    pub(crate) fn enqueue_header(&mut self, recipients: Vec<NodeId>, message: SignedHeaderMsg) {
         if recipients.is_empty() {
             return;
         }
-        let envelope = ProposalEnvelope::from_header(header.clone());
-        let dissemination = Dissemination::multicast(recipients, envelope);
-        self.pending.push(dissemination);
+        let dissemination = HeaderDissemination::multicast(recipients, message);
+        self.headers.push(dissemination);
     }
 
     pub(crate) fn release(&mut self) {
@@ -87,21 +86,24 @@ impl ChunkEgress {
         }
         std::mem::take(&mut self.pending)
     }
+
+    pub(crate) fn drain_headers(&mut self) -> Vec<HeaderDissemination> {
+        if !self.released {
+            return vec![];
+        }
+        std::mem::take(&mut self.headers)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         super::{
-            chunk::Chunk,
             test_util::{context, proposal_chunks},
+            wire::Chunk,
         },
         *,
     };
-
-    fn parts(chunk: &Chunk<'_>) -> (SignedProposalHeader, WireChunkId, ChunkData) {
-        chunk.clone().into_parts()
-    }
 
     fn to(ids: impl IntoIterator<Item = u64>) -> Vec<NodeId> {
         ids.into_iter().map(NodeId::dummy).collect()
@@ -113,9 +115,13 @@ mod tests {
         egress
     }
 
-    fn enqueue(egress: &mut ChunkEgress, chunk: &Chunk<'_>, recipients: Vec<NodeId>) {
-        let (header, chunk_id, data) = parts(chunk);
-        egress.enqueue(recipients, &header, chunk_id, data);
+    fn enqueue(egress: &mut ChunkEgress, chunk: &Chunk, recipients: Vec<NodeId>) {
+        egress.enqueue(
+            recipients,
+            &chunk.header,
+            chunk.chunk_id,
+            chunk.data.clone(),
+        );
     }
 
     #[test]
@@ -155,13 +161,16 @@ mod tests {
 
     #[test]
     fn nothing_drains_before_release() {
-        let (_, chunks) = proposal_chunks(&context(), 1);
+        let (header, chunks) = proposal_chunks(&context(), 1);
         let mut egress = ChunkEgress::new();
 
         enqueue(&mut egress, &chunks[0], to([2, 3]));
+        egress.enqueue_header(to([3]), header);
         assert!(egress.drain().is_empty());
+        assert!(egress.drain_headers().is_empty());
 
         egress.release();
         assert_eq!(egress.drain().len(), 1);
+        assert_eq!(egress.drain_headers().len(), 1);
     }
 }

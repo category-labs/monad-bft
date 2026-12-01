@@ -17,11 +17,15 @@ use bytes::BufMut;
 use monad_mcp_cadence::spec as cadence_spec;
 use monad_mcp_common::spec as common_spec;
 
-// the signature field of a packet
+// the signature field of a signed header message
 pub const SIGNATURE_LEN: usize = 65;
 
+// The deepest tree layer that a signed header message carries under this
+// signature: its 32 nodes and the signature fit in one frame.
+pub const FRONTIER_LAYER: u8 = 5;
+
 // the bytes a merkle root serializes to
-pub const ROOT_LEN: usize = 20;
+pub const ROOT_LEN: usize = 32;
 
 pub trait DAMerkleRoot: cadence_spec::MerkleRoot {
     // writes exactly ROOT_LEN bytes
@@ -35,7 +39,7 @@ pub trait DAProposalHeader: cadence_spec::ProposalHeader {
     fn scheme(&self) -> &Self::Scheme;
 }
 
-// the signature field of a packet, which only DA writes
+// the signature field of a signed header message, which only DA writes
 pub trait DAProposalSignature:
     common_spec::ProposalSignature + std::hash::Hash + std::fmt::Debug
 {
@@ -44,19 +48,11 @@ pub trait DAProposalSignature:
     fn from_bytes(field: &[u8]) -> Option<Self>;
 }
 
-// the node id is the compressed public key, as the assignment seed reads it
-pub const NODE_ID_LEN: usize = 33;
-
-pub trait DANodeId: common_spec::NodeId {
-    // writes exactly NODE_ID_LEN bytes
-    fn to_bytes(&self, field: &mut [u8]);
-}
-
 // Statically checks an env's proposal types against the spec
 pub const fn assert_env<
     NodeId,
     MerkleRoot,
-    EncodingScheme,
+    Scheme,
     ProposalHeader,
     SignedProposalHeader,
     ProposalSignature,
@@ -65,8 +61,8 @@ pub const fn assert_env<
 where
     NodeId: common_spec::NodeId,
     MerkleRoot: DAMerkleRoot,
-    ProposalHeader: DAProposalHeader<Root = MerkleRoot, Scheme = EncodingScheme>,
-    SignedProposalHeader: DAProposalHeader<Root = MerkleRoot, Scheme = EncodingScheme>
+    ProposalHeader: DAProposalHeader<Root = MerkleRoot, Scheme = Scheme>,
+    SignedProposalHeader: DAProposalHeader<Root = MerkleRoot, Scheme = Scheme>
         + cadence_spec::SignedProposalHeader<Sig = ProposalSignature>,
     ProposalSignature: DAProposalSignature<NodeId = NodeId>,
     ProposalKeyPair: common_spec::ProposalKeyPair<Signature = ProposalSignature>,

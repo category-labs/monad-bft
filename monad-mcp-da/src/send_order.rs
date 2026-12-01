@@ -38,10 +38,7 @@ mod tests {
     fn a_send_order_is_a_permutation_fixed_by_proposal_and_sender() {
         use super::super::test_util::{context, proposal_chunks};
 
-        let pid = |payload| -> ProposalId {
-            use monad_mcp_cadence::spec::ProposalHeader as _;
-            proposal_chunks(&context(), payload).0.pid()
-        };
+        let pid = |payload| -> ProposalId { proposal_chunks(&context(), payload).0.pid() };
         let order = |pid: &ProposalId, sender: u64| {
             let mut nodes: Vec<u64> = (0..16).collect();
             shuffle_sends(&mut nodes, pid, &NodeId::dummy(sender));
@@ -55,10 +52,10 @@ mod tests {
         assert_eq!(order(&a, 0), order(&a, 0));
         assert_ne!(order(&a, 0), order(&a, 1));
         assert_ne!(order(&a, 0), order(&b, 0));
-        // pinned: blake3, rlp, ChaCha20 and the stub pid (rapidhash v3) are stable,
-        // so the order is the same across processes and releases
+        // pinned: blake3, rlp and ChaCha20 are stable, so the order is the
+        // same across processes and releases
         assert_eq!(order(&a, 0), PINNED);
     }
 
-    const PINNED: [u64; 16] = [3, 15, 10, 9, 8, 0, 13, 11, 6, 14, 12, 7, 2, 1, 4, 5];
+    const PINNED: [u64; 16] = [5, 3, 0, 1, 14, 12, 13, 7, 8, 2, 11, 15, 9, 6, 4, 10];
 }

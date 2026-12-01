@@ -18,20 +18,21 @@ use monad_mcp_common::{Proposal, Slot, Timestamp};
 
 use super::Component;
 use crate::{
-    cadence::{Inbound, SlotLifecycle, slot::chorus::ChorusDACommand},
-    da::{ChunkPull, DAOutput, DARuntime, ProposalEnvelope, ProposalScheme},
+    cadence::{Inbound, SlotLifecycle, env::Scheme, slot::chorus::ChorusDACommand},
+    da::{ChunkPull, DAOutput, DARuntime, ProposalEnvelope, SignedHeaderMsg},
 };
 
 pub type DA = DARuntime;
 
 pub enum DAInput {
+    SignedHeader(Inbound<SignedHeaderMsg>),
     Envelope(Inbound<ProposalEnvelope>),
     ChunkRequest(Inbound<ChunkPull>),
     Lifecycle(SlotLifecycle),
     Command(Slot, ChorusDACommand),
     // our proposal, encoded under the scheme at the time DA handles it
     Propose {
-        scheme: ProposalScheme,
+        scheme: Scheme,
         proposal: Proposal<Bytes>,
     },
 }
@@ -42,6 +43,11 @@ impl Component for DA {
 
     fn handle(&mut self, now: Timestamp, input: DAInput) {
         match input {
+            DAInput::SignedHeader(Inbound { message, .. }) => {
+                if let Err(reason) = self.ingest_signed_header(message) {
+                    tracing::debug!(?reason, "rejected signed header");
+                }
+            }
             DAInput::Envelope(Inbound { sender, message }) => {
                 if let Err(reason) = self.ingest(&sender, message) {
                     tracing::debug!(?reason, "rejected proposal envelope");
@@ -52,7 +58,7 @@ impl Component for DA {
             }
             DAInput::Lifecycle(event) => self.handle_slot_lifecycle(event),
             DAInput::Command(slot, command) => self.handle_command(command, slot, now),
-            DAInput::Propose { scheme, proposal } => self.propose(scheme, proposal, None, now),
+            DAInput::Propose { scheme, proposal } => self.propose(scheme, proposal, None),
         }
     }
 
@@ -99,9 +105,8 @@ mod tests {
                 lane: Lane::new_unchecked(0),
                 payload: Bytes::from(vec![7; len]),
             };
-            let proposal_scheme = ProposalScheme::D33;
             let input = DAInput::Propose {
-                scheme: proposal_scheme,
+                scheme: Scheme::D33,
                 proposal,
             };
             da.handle(now, input);

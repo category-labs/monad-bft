@@ -43,19 +43,15 @@ use super::{
     block_store::{BlockRequestMsg, BlockResponseMsg},
     messages::{FallbackCommitVote, PrepareVote},
 };
-use crate::env::stub::{EncodingScheme, MerkleHash, MerkleRoot, ProposalHeader};
+use crate::env::stub::{MerkleHash, MerkleRoot, ProposalHeader};
 
 /// The pid of a header whose root spells out `n`, so distinct seeds give distinct pids
 fn pid(n: u64) -> ProposalId {
     use crate::spec::ProposalHeader as _;
 
-    let mut hash = [0u8; 20];
+    let mut hash = [0u8; 32];
     hash[..8].copy_from_slice(&n.to_le_bytes());
-    let header = ProposalHeader {
-        root: MerkleRoot(MerkleHash(hash)),
-        scheme: EncodingScheme::dummy(SLOT),
-    };
-    header.pid()
+    ProposalHeader::dummy(SLOT, MerkleRoot(MerkleHash(hash))).pid()
 }
 
 // The `V = Metablock` instantiation the existing suite runs on; the toy-value

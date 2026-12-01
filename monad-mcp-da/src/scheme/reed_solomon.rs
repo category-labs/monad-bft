@@ -55,10 +55,6 @@ impl ReedSolomon {
         self.num_source_chunks
     }
 
-    pub(crate) fn symbol_len(&self) -> usize {
-        self.symbol_len
-    }
-
     fn num_recovery_chunks(&self) -> usize {
         self.num_chunks - self.num_source_chunks
     }

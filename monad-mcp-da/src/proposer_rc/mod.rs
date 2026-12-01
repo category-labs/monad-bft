@@ -15,7 +15,7 @@
 
 mod recovery;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use monad_mcp_cadence::spec::ProposalHeader as _;
 use monad_mcp_common::ValidatorSet;
@@ -24,14 +24,16 @@ use recovery::{Recovery, everything_missing};
 use super::{
     chunk::{ChunkRequest, ChunkRequestType, ChunksSubset, ProposalEnvelope},
     egress::ChunkEgress,
-    encoding_scheme::{InvalidEncoding, Resolved},
     instance_rc::{MissingChunks, RaptorcastInstance},
+    pending_chunk_store::PendingChunkStore,
     runtime::{DAContext, Timing},
+    scheme::{InvalidEncoding, Resolved},
     send_order::shuffle_sends,
     types::{
-        EquivCert, MissingHeaders, NodeId, ProposalDAEvent, ProposalId, SignedProposalHeader,
-        Timestamp, TimestampDelta, ValidatorData,
+        EquivCert, MissingHeaders, NodeId, ProposalDAEvent, ProposalHeader, ProposalId,
+        SignedProposalHeader, Timestamp, TimestampDelta, ValidatorData,
     },
+    wire::SignedHeaderMsg,
 };
 
 // per-(slot, proposer) raptorcast: keyed by proposal pid
@@ -46,8 +48,14 @@ pub struct ProposerRaptorcast {
     pin: Pin,
     first_pull: Timestamp, // nothing is pulled before this timestamp
 
+    // the proposals with a signed header and its frontier
     tracked: HashMap<ProposalId, RaptorcastInstance>,
     headers: Option<HeaderState>,
+
+    // the chunks of the proposals that wait for their signed header
+    pending: HashMap<ProposalId, PendingChunkStore>,
+    // the proposal each sender may add waiting chunks to: the first it sent
+    bound: HashMap<NodeId, ProposalId>,
 
     out_events: Vec<ProposalDAEvent>,
     resolved: Vec<(ProposalId, Resolved)>,
@@ -117,6 +125,8 @@ impl ProposerRaptorcast {
             serve_window: timing.serve_window,
             headers: None,
             tracked: HashMap::new(),
+            pending: HashMap::new(),
+            bound: HashMap::new(),
             pin: Pin::Unseen,
             out_events: Vec::new(),
             resolved: Vec::new(),
@@ -135,7 +145,8 @@ impl ProposerRaptorcast {
         std::mem::take(&mut self.resolved)
     }
 
-    // The caller must ensure the header is authenticated.
+    // The chunks of a proposal with a signed header go to its instance.
+    // Others wait for the signed header.
     pub(crate) fn ingest(
         &mut self,
         envelope: ProposalEnvelope,
@@ -145,25 +156,114 @@ impl ProposerRaptorcast {
     ) {
         let (header, chunks) = envelope.into_parts();
         let pid = header.pid();
-        self.record_header(&header);
-        if !self.tracks(pid) {
-            // an untracked proposal: its chunks are dropped
+        if let Some(instance) = self.tracked.get_mut(&pid) {
+            for (wire_chunk_id, data) in chunks {
+                if let Err(err) = instance.ingest(wire_chunk_id, data, sender, egress) {
+                    tracing::debug!(?pid, wire_chunk_id, ?err, "dropping invalid chunk");
+                };
+            }
+            self.collect_progress(pid, egress);
             return;
         }
 
-        let author = &self.proposer;
-        let serve_window = self.serve_window;
-        let instance = self
-            .tracked
-            .entry(pid)
-            .or_insert_with(|| RaptorcastInstance::new(header, context, author, serve_window));
-
+        let Some(store) = self.pending_store(header, pid, sender, context) else {
+            // an excluded proposal, or a second one of the sender: its
+            // chunks are dropped
+            return;
+        };
         for (wire_chunk_id, data) in chunks {
-            if let Err(err) = instance.ingest(wire_chunk_id, data, sender, egress) {
+            if let Err(err) = store.ingest(wire_chunk_id, data, sender) {
                 tracing::debug!(?pid, wire_chunk_id, ?err, "dropping invalid chunk");
             };
         }
+    }
 
+    // Where the chunks of a proposal wait for its signed header. Before
+    // commit a sender adds to one proposal only, which bounds the stores.
+    fn pending_store(
+        &mut self,
+        header: ProposalHeader,
+        pid: ProposalId,
+        sender: &NodeId,
+        context: &DAContext,
+    ) -> Option<&mut PendingChunkStore> {
+        match &self.pin {
+            Pin::CommittedEmpty => return None,
+            Pin::Committed(recovery) if recovery.pid() != pid => return None,
+            Pin::Committed(_) => {}
+            Pin::Unseen | Pin::Open(_) => {
+                let bound = *self.bound.entry(*sender).or_insert(pid);
+                if bound != pid {
+                    return None;
+                }
+            }
+        }
+        match self.pending.entry(pid) {
+            Entry::Occupied(entry) => Some(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let store = PendingChunkStore::new(header, &self.proposer, context)?;
+                Some(entry.insert(store))
+            }
+        }
+    }
+
+    // The caller must ensure the header is authenticated.
+    pub(crate) fn ingest_signed_header(
+        &mut self,
+        message: SignedHeaderMsg,
+        context: &DAContext,
+        egress: &mut ChunkEgress,
+    ) {
+        let pid = message.pid();
+        self.record_header(&message.signed_header);
+        if !self.tracks(pid) || self.tracked.contains_key(&pid) {
+            return;
+        }
+
+        let SignedHeaderMsg {
+            signed_header,
+            frontier,
+        } = message;
+        let pending = match self.pending.remove(&pid) {
+            Some(pending) => pending,
+            None => {
+                let pending = PendingChunkStore::new(signed_header.header, &self.proposer, context);
+                let Some(pending) = pending else {
+                    return;
+                };
+                pending
+            }
+        };
+        if !pending.admits(&frontier) {
+            tracing::debug!(?pid, "dropping a frontier that is not the header's");
+            self.pending.insert(pid, pending);
+            return;
+        }
+
+        let sig = signed_header.sig;
+        let instance = RaptorcastInstance::new(
+            pending,
+            sig,
+            frontier,
+            &self.self_id,
+            self.serve_window,
+            egress,
+        );
+        self.tracked.insert(pid, instance);
+        self.collect_progress(pid, egress);
+    }
+
+    // A signed header that consensus got without its frontier. The caller
+    // must ensure the header is authenticated.
+    pub(crate) fn note_header(&mut self, header: &SignedProposalHeader) {
+        self.record_header(header);
+        self.tracks(header.pid());
+    }
+
+    fn collect_progress(&mut self, pid: ProposalId, egress: &mut ChunkEgress) {
+        let Some(instance) = self.tracked.get_mut(&pid) else {
+            return;
+        };
         self.out_events.extend(instance.take_obligation_event());
         match instance.try_resolve(egress) {
             None => {}
@@ -247,6 +347,7 @@ impl ProposerRaptorcast {
 
         // discard all other proposals
         self.tracked.retain(|tracked, _| Some(*tracked) == pid);
+        self.pending.retain(|pending, _| Some(*pending) == pid);
 
         self.pin = match (std::mem::take(&mut self.pin), pid) {
             // committed a negative entry
@@ -349,11 +450,12 @@ mod tests {
         super::{
             chunk::{ChunkRequestType, ChunksSubset, WireChunkId},
             egress::Dissemination,
+            scheme::MerkleFrontier,
             test_util::{
                 NOW, author, chunk_id, context, group, inconsistent_proposal_chunks,
                 proposal_chunks, timing,
             },
-            types::TimestampDelta,
+            types::{MerkleHash, TimestampDelta},
         },
         *,
     };
@@ -388,46 +490,131 @@ mod tests {
         egress
     }
 
+    fn raptorcast(context: &DAContext) -> ProposerRaptorcast {
+        ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing())
+    }
+
+    // the signed header message, as authenticated by the slot
+    fn admit(
+        instance: &mut ProposerRaptorcast,
+        header: &SignedHeaderMsg,
+        context: &DAContext,
+        egress: &mut ChunkEgress,
+    ) {
+        instance.ingest_signed_header(header.clone(), context, egress);
+    }
+
     #[test]
     fn first_unpinned_root_is_admitted() {
         let context = context();
         let mut egress = released_egress();
         let (header, _) = proposal_chunks(&context, 1);
 
-        let mut instance =
-            ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing());
-        instance.ingest(
-            ProposalEnvelope::from_header(header.clone()),
-            &author(),
-            &context,
-            &mut egress,
-        );
+        let mut instance = raptorcast(&context);
+        admit(&mut instance, &header, &context, &mut egress);
         let events = instance.drain_events();
 
-        assert!(events.contains(&ProposalDAEvent::HeaderSeen(header)));
+        assert!(events.contains(&ProposalDAEvent::HeaderSeen(header.signed_header.clone())));
     }
 
     #[test]
-    fn header_alone_creates_the_instance() {
+    fn the_signed_header_alone_creates_the_instance() {
         let context = context();
         let mut egress = released_egress();
         let (header, chunks) = proposal_chunks(&context, 1);
 
-        let mut instance =
-            ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing());
-        instance.ingest(
-            ProposalEnvelope::from_header(header.clone()),
-            &author(),
-            &context,
-            &mut egress,
-        );
+        let mut instance = raptorcast(&context);
+        admit(&mut instance, &header, &context, &mut egress);
         let events = instance.drain_events();
-        assert_eq!(events, vec![ProposalDAEvent::HeaderSeen(header.clone())]);
+        let seen = ProposalDAEvent::HeaderSeen(header.signed_header.clone());
+        assert_eq!(events, vec![seen]);
 
         // the instance exists: later chunks decode it
         instance.ingest(group(&chunks[..3]), &author(), &context, &mut egress);
         let events = instance.drain_events();
         assert!(events.contains(&ProposalDAEvent::Decoded(header.pid())));
+    }
+
+    #[test]
+    fn chunks_wait_for_the_signed_header() {
+        let context = context();
+        let mut egress = released_egress();
+        let (header, chunks) = proposal_chunks(&context, 1);
+
+        // our chunk 2 from the author, and node 3's chunk 1 from node 3
+        let mut instance = raptorcast(&context);
+        instance.ingest(group(&chunks[2..3]), &author(), &context, &mut egress);
+        instance.ingest(
+            group(&chunks[1..2]),
+            &NodeId::dummy(3),
+            &context,
+            &mut egress,
+        );
+        assert!(instance.drain_events().is_empty());
+        assert!(decoded_pids(&mut instance).is_empty());
+        assert!(egress.drain().is_empty());
+
+        // the header takes both: ours is relayed, and the two decode
+        admit(&mut instance, &header, &context, &mut egress);
+        assert_eq!(decoded_pids(&mut instance), vec![header.pid()]);
+        let relayed = egress.drain();
+        assert_eq!(relayed[0].message.chunk_data().keys().next(), Some(&2));
+        assert!(instance.pending.is_empty());
+    }
+
+    #[test]
+    fn a_frontier_that_is_not_the_headers_keeps_the_waiting_chunks() {
+        let context = context();
+        let mut egress = released_egress();
+        let (header, chunks) = proposal_chunks(&context, 1);
+
+        let mut instance = raptorcast(&context);
+        instance.ingest(group(&chunks[2..3]), &author(), &context, &mut egress);
+        instance.ingest(
+            group(&chunks[1..2]),
+            &NodeId::dummy(3),
+            &context,
+            &mut egress,
+        );
+
+        // anyone who holds the signed header can attach other nodes to it
+        let forged = MerkleFrontier::new(vec![MerkleHash([7; 32]); 16]).expect("a layer");
+        let forged = SignedHeaderMsg {
+            signed_header: header.signed_header.clone(),
+            frontier: forged,
+        };
+        admit(&mut instance, &forged, &context, &mut egress);
+        assert!(instance.tracked.is_empty());
+
+        admit(&mut instance, &header, &context, &mut egress);
+        assert_eq!(decoded_pids(&mut instance), vec![header.pid()]);
+    }
+
+    #[test]
+    fn before_commit_a_sender_adds_waiting_chunks_to_one_proposal() {
+        let context = context();
+        let mut egress = released_egress();
+        let (header_a, chunks_a) = proposal_chunks(&context, 1);
+        let (header_b, chunks_b) = proposal_chunks(&context, 2);
+        let (a, b) = (header_a.pid(), header_b.pid());
+
+        let mut instance = raptorcast(&context);
+        instance.ingest(group(&chunks_a[2..3]), &author(), &context, &mut egress);
+        instance.ingest(group(&chunks_b[2..3]), &author(), &context, &mut egress);
+        assert!(instance.pending.contains_key(&a));
+        assert!(!instance.pending.contains_key(&b));
+
+        // another sender is free to send the other proposal
+        let node_3 = NodeId::dummy(3);
+        instance.ingest(group(&chunks_b[1..2]), &node_3, &context, &mut egress);
+        assert!(instance.pending.contains_key(&b));
+
+        // committed: the author may send the committed proposal after all
+        instance.pin_final(Some(b));
+        assert!(!instance.pending.contains_key(&a));
+        instance.ingest(group(&chunks_b[2..3]), &author(), &context, &mut egress);
+        admit(&mut instance, &header_b, &context, &mut egress);
+        assert_eq!(decoded_pids(&mut instance), vec![b]);
     }
 
     #[test]
@@ -437,8 +624,8 @@ mod tests {
         let (header, chunks) = inconsistent_proposal_chunks(&context);
         let pid = header.pid();
 
-        let mut instance =
-            ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing());
+        let mut instance = raptorcast(&context);
+        admit(&mut instance, &header, &context, &mut egress);
         instance.ingest(group(&chunks[..3]), &author(), &context, &mut egress);
 
         let events = instance.drain_events();
@@ -453,39 +640,49 @@ mod tests {
         let mut egress = released_egress();
         let (header_a, _) = proposal_chunks(&context, 1);
         let (header_b, chunks_b) = proposal_chunks(&context, 2);
+        let seen_b = ProposalDAEvent::HeaderSeen(header_b.signed_header.clone());
 
-        let mut instance =
-            ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing());
-        instance.ingest(
-            ProposalEnvelope::from_header(header_a),
-            &author(),
-            &context,
-            &mut egress,
-        );
+        let mut instance = raptorcast(&context);
+        admit(&mut instance, &header_a, &context, &mut egress);
         instance.drain_events();
 
-        instance.ingest(
-            ProposalEnvelope::from_header(header_b.clone()),
-            &author(),
-            &context,
-            &mut egress,
-        );
+        admit(&mut instance, &header_b, &context, &mut egress);
         let events = instance.drain_events();
-        assert_eq!(events, vec![ProposalDAEvent::HeaderSeen(header_b.clone())]);
-        instance.ingest(
-            ProposalEnvelope::from_header(header_b.clone()),
-            &author(),
-            &context,
-            &mut egress,
-        );
+        assert_eq!(events, vec![seen_b.clone()]);
+        admit(&mut instance, &header_b, &context, &mut egress);
         let events = instance.drain_events();
         assert!(events.is_empty());
 
         // announced once; the rival's chunks decode it like any tracked root
         instance.ingest(group(&chunks_b), &author(), &context, &mut egress);
         let events = instance.drain_events();
-        assert!(!events.contains(&ProposalDAEvent::HeaderSeen(header_b.clone())));
+        assert!(!events.contains(&seen_b));
         assert_eq!(decoded_pids(&mut instance), vec![header_b.pid()]);
+    }
+
+    #[test]
+    fn a_header_from_consensus_is_announced_without_an_instance() {
+        let context = context();
+        let mut egress = released_egress();
+        let (header, _) = proposal_chunks(&context, 1);
+        let seen = ProposalDAEvent::HeaderSeen(header.signed_header.clone());
+
+        let mut instance = raptorcast(&context);
+        instance.note_header(&header.signed_header);
+        assert_eq!(instance.drain_events(), vec![seen]);
+        assert!(instance.tracked.is_empty());
+
+        // it is the pinned proposal: everyone is asked, and the message
+        // of the header is not announced again
+        let pulled = instance.poll_chunk_requests(after(100), &context);
+        assert!(!pulled.is_empty());
+        for (_, request) in &pulled {
+            assert_eq!(request.pid, header.pid());
+            assert_eq!(request.subset, ChunksSubset::All);
+        }
+        admit(&mut instance, &header, &context, &mut egress);
+        assert!(instance.drain_events().is_empty());
+        assert!(instance.tracked.contains_key(&header.pid()));
     }
 
     #[test]
@@ -494,16 +691,17 @@ mod tests {
         let mut egress = released_egress();
         let (header_a, _) = proposal_chunks(&context, 1);
         let (header_b, _) = proposal_chunks(&context, 2);
-        let (_, chunks_c) = proposal_chunks(&context, 3);
+        let (header_c, chunks_c) = proposal_chunks(&context, 3);
 
-        let mut instance =
-            ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing());
-        instance.ingest(header_only(&header_a), &author(), &context, &mut egress);
-        instance.ingest(header_only(&header_b), &author(), &context, &mut egress);
+        let mut instance = raptorcast(&context);
+        admit(&mut instance, &header_a, &context, &mut egress);
+        admit(&mut instance, &header_b, &context, &mut egress);
         instance.drain_events();
         egress.drain();
 
-        // every chunk of the third root: no event, no decode, nothing relayed
+        // the header and every chunk of the third root: no event, no
+        // decode, nothing relayed
+        admit(&mut instance, &header_c, &context, &mut egress);
         instance.ingest(group(&chunks_c), &author(), &context, &mut egress);
         assert!(instance.drain_events().is_empty());
         assert!(decoded_pids(&mut instance).is_empty());
@@ -518,8 +716,8 @@ mod tests {
 
         // chunk ids 2, 6 and 10 are ours (validator 1); ingesting id 2
         // alone is short of the two chunks decoding needs
-        let mut instance =
-            ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing());
+        let mut instance = raptorcast(&context);
+        admit(&mut instance, &header, &context, &mut egress);
         instance.ingest(group(&chunks[2..3]), &author(), &context, &mut egress);
         assert!(decoded_pids(&mut instance).is_empty());
         // discard the relay of our own chunk
@@ -555,10 +753,6 @@ mod tests {
         NOW + TimestampDelta::from_millis(millis)
     }
 
-    fn header_only(header: &SignedProposalHeader) -> ProposalEnvelope {
-        ProposalEnvelope::from_header(header.clone())
-    }
-
     // the (peer, request) pairs, in a stable order
     fn requests(mut requests: Vec<(NodeId, ChunkRequest)>) -> Vec<(NodeId, ChunkRequest)> {
         requests.sort_by_key(|(to, request)| (*to, request.kind == ChunkRequestType::YourChunks));
@@ -572,9 +766,9 @@ mod tests {
         let (header_a, _) = proposal_chunks(&context, 1);
         let (header_b, chunks_b) = proposal_chunks(&context, 2);
 
-        let mut instance =
-            ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing());
-        instance.ingest(header_only(&header_a), &author(), &context, &mut egress);
+        let mut instance = raptorcast(&context);
+        admit(&mut instance, &header_a, &context, &mut egress);
+        admit(&mut instance, &header_b, &context, &mut egress);
         instance.ingest(group(&chunks_b), &author(), &context, &mut egress);
 
         assert_eq!(decoded_pids(&mut instance), vec![header_b.pid()]);
@@ -591,9 +785,9 @@ mod tests {
         let (header_a, _) = proposal_chunks(&context, 1);
         let (header_b, chunks_b) = proposal_chunks(&context, 2);
 
-        let mut instance =
-            ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing());
-        instance.ingest(header_only(&header_a), &author(), &context, &mut egress);
+        let mut instance = raptorcast(&context);
+        admit(&mut instance, &header_a, &context, &mut egress);
+        admit(&mut instance, &header_b, &context, &mut egress);
         instance.ingest(group(&chunks_b[..3]), &author(), &context, &mut egress);
         assert_eq!(decoded_pids(&mut instance), vec![header_b.pid()]);
 
@@ -610,15 +804,21 @@ mod tests {
         let context = context();
         let mut egress = released_egress();
         let (header_a, chunks_a) = proposal_chunks(&context, 1);
+        let (_, chunks_b) = proposal_chunks(&context, 2);
 
-        let mut instance =
-            ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing());
+        let mut instance = raptorcast(&context);
+        admit(&mut instance, &header_a, &context, &mut egress);
         instance.ingest(group(&chunks_a[..1]), &author(), &context, &mut egress);
+        let node_3 = NodeId::dummy(3);
+        instance.ingest(group(&chunks_b[1..2]), &node_3, &context, &mut egress);
         instance.pin_final(None);
 
         assert!(instance.tracked.is_empty());
+        assert!(instance.pending.is_empty());
         instance.ingest(group(&chunks_a[1..2]), &author(), &context, &mut egress);
+        admit(&mut instance, &header_a, &context, &mut egress);
         assert!(!instance.tracked.contains_key(&header_a.pid()));
+        assert!(instance.pending.is_empty());
     }
 
     #[test]
@@ -632,6 +832,7 @@ mod tests {
         let deadline = after(300);
         let mut instance =
             ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, deadline, timing());
+        admit(&mut instance, &header, &context, &mut egress);
         instance.ingest(group(&chunks[2..3]), &author(), &context, &mut egress);
 
         let pulled = instance.poll_chunk_requests(after(350), &context);
@@ -641,7 +842,7 @@ mod tests {
         let narrowed = |kind, ids: &[WireChunkId]| ChunkRequest {
             pid: header.pid(),
             kind,
-            subset: ChunksSubset::narrowed(ids.iter().map(|id| chunk_id(&context, &header, *id))),
+            subset: ChunksSubset::narrowed(ids.iter().map(|id| chunk_id(&context, *id))),
         };
         let expected = vec![
             (
@@ -682,8 +883,8 @@ mod tests {
         let mut egress = released_egress();
         let (header, chunks) = proposal_chunks(&context, 1);
 
-        let mut instance =
-            ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing());
+        let mut instance = raptorcast(&context);
+        admit(&mut instance, &header, &context, &mut egress);
         instance.ingest(group(&chunks[1..2]), &author(), &context, &mut egress);
         let holders = validators(&context, [2]);
         instance.add_decoded_holders(&holders, &header.pid(), NOW, &context);
@@ -692,7 +893,7 @@ mod tests {
         let my_chunks = ChunkRequest {
             pid: header.pid(),
             kind: ChunkRequestType::MyChunks,
-            subset: ChunksSubset::narrowed([2, 6, 10].map(|id| chunk_id(&context, &header, id))),
+            subset: ChunksSubset::narrowed([2, 6, 10].map(|id| chunk_id(&context, id))),
         };
         assert!(requests(pulled).contains(&(NodeId::dummy(2), my_chunks)));
     }
@@ -704,14 +905,14 @@ mod tests {
         let (header, chunks) = proposal_chunks(&context, 1);
 
         // we own 2, 6 and 10; node 2 owns 3, 7 and 11
-        let mut instance =
-            ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing());
+        let mut instance = raptorcast(&context);
+        admit(&mut instance, &header, &context, &mut egress);
         instance.ingest(group(&chunks[1..2]), &author(), &context, &mut egress);
 
         let request = |kind, ids: &[WireChunkId]| ChunkRequest {
             pid: header.pid(),
             kind,
-            subset: ChunksSubset::narrowed(ids.iter().map(|id| chunk_id(&context, &header, *id))),
+            subset: ChunksSubset::narrowed(ids.iter().map(|id| chunk_id(&context, *id))),
         };
         let my_chunks = (
             NodeId::dummy(2),
@@ -750,7 +951,7 @@ mod tests {
         let (header_a, _) = proposal_chunks(&context, 1);
         let (header_b, _) = proposal_chunks(&context, 2);
 
-        let instance = ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing());
+        let instance = raptorcast(&context);
         let voters = validators(&context, [2, 3]);
         let missing = MissingHeaders::from([(header_a.pid(), voters), (header_b.pid(), voters)]);
         let pulled = instance.pull_header(missing, &context.validator_data);
@@ -777,9 +978,8 @@ mod tests {
         let (header_a, _) = proposal_chunks(&context, 1);
         let (header_b, _) = proposal_chunks(&context, 2);
 
-        let mut instance =
-            ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing());
-        instance.ingest(header_only(&header_a), &author(), &context, &mut egress);
+        let mut instance = raptorcast(&context);
+        admit(&mut instance, &header_a, &context, &mut egress);
 
         let voters = validators(&context, [2, 3]);
         let missing = MissingHeaders::from([(header_a.pid(), voters), (header_b.pid(), voters)]);
@@ -802,13 +1002,13 @@ mod tests {
     fn a_final_pin_on_the_rival_pulls_it_without_waiting_out_the_open_roots_cooldown() {
         let context = context();
         let mut egress = released_egress();
-        let (_, chunks_a) = proposal_chunks(&context, 1);
+        let (header_a, chunks_a) = proposal_chunks(&context, 1);
         let (header_b, _) = proposal_chunks(&context, 2);
 
-        let mut instance =
-            ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing());
+        let mut instance = raptorcast(&context);
+        admit(&mut instance, &header_a, &context, &mut egress);
         instance.ingest(group(&chunks_a[..1]), &author(), &context, &mut egress);
-        instance.ingest(header_only(&header_b), &author(), &context, &mut egress);
+        admit(&mut instance, &header_b, &context, &mut egress);
         assert!(
             !instance
                 .poll_chunk_requests(after(100), &context)
@@ -829,8 +1029,7 @@ mod tests {
         let mut egress = released_egress();
         let (header, chunks) = proposal_chunks(&context, 1);
 
-        let mut instance =
-            ProposerRaptorcast::new(NodeId::dummy(0), context.self_id, NOW, timing());
+        let mut instance = raptorcast(&context);
         instance.pin_final(Some(header.pid()));
         let holders = validators(&context, [2]);
         let mut asked = instance.add_decoded_holders(&holders, &header.pid(), NOW, &context);
@@ -850,13 +1049,9 @@ mod tests {
         ];
         assert_eq!(requests(asked), expected);
 
-        // the first reply carries the header and starts the committed root
-        instance.ingest(
-            group(&chunks[1..2]),
-            &NodeId::dummy(2),
-            &context,
-            &mut egress,
-        );
+        // a reply to a request for all chunks brings the signed header
+        // message, which starts the committed root
+        admit(&mut instance, &header, &context, &mut egress);
         instance.ingest(group(&chunks[..3]), &author(), &context, &mut egress);
         assert_eq!(decoded_pids(&mut instance), vec![header.pid()]);
     }

@@ -1307,12 +1307,12 @@ mod tests {
         },
         *,
     };
-    use crate::env::stub::{EncodingScheme, MerkleHash, MerkleRoot, ProposalHeader};
+    use crate::env::stub::{MerkleHash, MerkleRoot, ProposalHeader};
 
     const SLOT: Slot = Slot(1);
 
     fn root(byte: u8) -> MerkleRoot {
-        MerkleRoot(MerkleHash([byte; 20]))
+        MerkleRoot(MerkleHash([byte; 32]))
     }
 
     fn pid(byte: u8) -> ProposalId {
@@ -1322,10 +1322,7 @@ mod tests {
     // signed by validator 0, the only proposer
     fn header(byte: u8) -> SignedProposalHeader {
         SignedProposalHeader {
-            header: ProposalHeader {
-                root: root(byte),
-                scheme: EncodingScheme::dummy(crate::stub::types::Slot(SLOT.get())),
-            },
+            header: ProposalHeader::dummy(SLOT, root(byte)),
             sig: dummy_signature(NodeId::dummy(0)),
         }
     }
@@ -1850,7 +1847,7 @@ mod rlp_tests {
         },
         *,
     };
-    use crate::env::stub::{EncodingScheme, MerkleHash, MerkleRoot, ProposalHeader};
+    use crate::env::stub::{MerkleHash, MerkleRoot, ProposalHeader};
 
     // the forging constructors build what the honest code would send
     #[test]
@@ -1898,9 +1895,8 @@ mod rlp_tests {
         let slot = Slot(9);
         let key = NodeId::dummy(1).keypair();
         let context = chorus_context(1, slot, 5);
-        let root = MerkleRoot(MerkleHash([7; 20]));
-        let scheme = EncodingScheme::dummy(slot);
-        let positive = Entry::Positive(ProposalHeader { root, scheme }.pid());
+        let root = MerkleRoot(MerkleHash([7; 32]));
+        let positive = Entry::Positive(ProposalHeader::dummy(slot, root).pid());
         let signature = key.sign(&Bytes::from_static(b"test"));
         // One signature suffices for wire tests; validation remains separate.
         let signer = NodeId::dummy(1);
@@ -1920,15 +1916,13 @@ mod rlp_tests {
             verdict: FallbackEntry(Entry::Negative),
             sigcol: fast_qc.sigcol.clone(),
         };
-        let header_at = |lane: u8, root: u8| SignedProposalHeader {
-            header: ProposalHeader {
-                root: MerkleRoot(MerkleHash([root; 20])),
-                scheme: EncodingScheme::Trivial(ProposalScope::new(
-                    crate::stub::types::Slot(9),
-                    Lane::new_unchecked(lane),
-                )),
-            },
-            sig: dummy_signature(NodeId::dummy(1)),
+        let header_at = |lane: u8, root: u8| {
+            let scope = ProposalScope::new(slot, Lane::new_unchecked(lane));
+            let root = MerkleRoot(MerkleHash([root; 32]));
+            SignedProposalHeader {
+                header: ProposalHeader::dummy_at(scope, root),
+                sig: dummy_signature(NodeId::dummy(1)),
+            }
         };
         // Cover every certificate variant and signed fallback entries with/without a header.
         let evidence = vec![
@@ -2014,10 +2008,7 @@ mod rlp_tests {
         let scope = ProposalScope::new(Slot(7), Lane::new_unchecked(3));
         assert_eq!(encode_scope::<Entry>(&scope), [0xc2, 7, 3]);
         assert_roundtrip(&scope);
-        let header = ProposalHeader {
-            root: MerkleRoot(MerkleHash([7; 20])),
-            scheme: EncodingScheme::dummy(Slot(7)),
-        };
+        let header = ProposalHeader::dummy(Slot(7), MerkleRoot(MerkleHash([7; 32])));
         let pid = header.pid();
         assert_eq!(alloy_rlp::encode(pid), alloy_rlp::encode(pid.as_bytes()));
         let entry = Entry::Negative;

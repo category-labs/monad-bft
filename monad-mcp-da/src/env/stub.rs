@@ -19,11 +19,9 @@ pub(crate) use monad_mcp_cadence::stub as cadence;
 pub(crate) use monad_mcp_common::stub as common;
 pub(crate) use monad_mcp_epoch::stub as epoch;
 
-use self::cadence::env::{
-    EncodingScheme, MerkleHash, MerkleRoot, ProposalHeader, SignedProposalHeader,
-};
+use self::cadence::env::{MerkleHash, MerkleRoot, ProposalHeader, Scheme, SignedProposalHeader};
 pub(crate) use self::common::{NodeId, ProposalKeyPair, ProposalSignature};
-use crate::spec::{DAMerkleRoot, DANodeId, DAProposalHeader, DAProposalSignature, SIGNATURE_LEN};
+use crate::spec::{DAMerkleRoot, DAProposalHeader, DAProposalSignature, SIGNATURE_LEN};
 
 // the rlp form, zero padded to the field
 impl DAProposalSignature for ProposalSignature {
@@ -55,34 +53,25 @@ impl DAMerkleRoot for MerkleRoot {
 }
 
 impl DAProposalHeader for ProposalHeader {
-    type Scheme = EncodingScheme;
+    type Scheme = Scheme;
 
-    fn scheme(&self) -> &EncodingScheme {
+    fn scheme(&self) -> &Scheme {
         &self.scheme
     }
 }
 
 impl DAProposalHeader for SignedProposalHeader {
-    type Scheme = EncodingScheme;
+    type Scheme = Scheme;
 
-    fn scheme(&self) -> &EncodingScheme {
+    fn scheme(&self) -> &Scheme {
         &self.header.scheme
-    }
-}
-
-// tag(1) key(8), zero padded to the field. the key sits where the
-// seed derivation reads, after the tag byte.
-impl DANodeId for NodeId {
-    fn to_bytes(&self, field: &mut [u8]) {
-        field.fill(0);
-        field[1..9].copy_from_slice(&u64::from(*self).to_le_bytes());
     }
 }
 
 const _: () = crate::spec::assert_env::<
     NodeId,
     MerkleRoot,
-    EncodingScheme,
+    Scheme,
     ProposalHeader,
     SignedProposalHeader,
     ProposalSignature,

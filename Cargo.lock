@@ -5706,6 +5706,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-rlp",
  "arrayvec",
+ "blake3",
  "bytes",
  "criterion",
  "derive_more",
@@ -5760,7 +5761,6 @@ dependencies = [
  "monad-mcp-common",
  "monad-mcp-da",
  "monad-mcp-epoch",
- "monad-merkle",
  "rand 0.8.5",
  "rand_chacha 0.3.1",
  "reed-solomon-simd",

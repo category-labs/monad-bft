@@ -13,16 +13,15 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 
 use super::{
     assignment::ChunkId,
-    types::{MerkleHash, ProposalId, SignedProposalHeader},
+    scheme::PartialRoot,
+    types::{MerkleHash, ProposalHeader, ProposalId},
+    wire::v2::Chunk,
 };
 
 // a chunk id as carried on the wire, not yet checked against an
@@ -98,7 +97,24 @@ impl ChunkRequest {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ChunkData {
     pub(crate) symbol: Bytes,
+    // the siblings from the leaf up to the frontier, the lowest first
     pub(crate) proof: Box<[MerkleHash]>,
+}
+
+// A chunk whose proof was folded to its partial root, not yet compared
+// with a frontier.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct PartiallyVerifiedChunk {
+    pub(crate) data: ChunkData,
+    pub(crate) leaf: MerkleHash,
+    pub(crate) partial_root: PartialRoot,
+}
+
+// A chunk whose partial root is a node of the signed frontier.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct VerifiedChunk {
+    pub(crate) data: ChunkData,
+    pub(crate) leaf: MerkleHash,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,84 +122,33 @@ pub struct ChunkData {
 pub(crate) enum InvalidChunk {
     // chunk id out of assignment
     InvalidChunkId,
-    // sender is not author or chunk owner
+    // the sender is not the one the chunk must come from
     UnexpectedSender,
-    // the chunk does not bind to the root
+    // the chunk does not bind to the frontier, or its proof has another length
     BadProof,
-    // only possible in case of proposal id collision
     BadSymbolLen,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Chunk<'a> {
-    header: Cow<'a, SignedProposalHeader>,
-    chunk_id: WireChunkId,
-    data: Cow<'a, ChunkData>,
-}
-
-impl Chunk<'static> {
-    pub fn new(header: SignedProposalHeader, chunk_id: WireChunkId, data: ChunkData) -> Self {
-        Self {
-            header: Cow::Owned(header),
-            chunk_id,
-            data: Cow::Owned(data),
-        }
-    }
-}
-
-impl<'a> Chunk<'a> {
-    fn view(header: &'a SignedProposalHeader, chunk_id: WireChunkId, data: &'a ChunkData) -> Self {
-        Self {
-            header: Cow::Borrowed(header),
-            chunk_id,
-            data: Cow::Borrowed(data),
-        }
-    }
-
-    pub fn header(&self) -> &SignedProposalHeader {
-        &self.header
-    }
-
-    pub fn chunk_id(&self) -> WireChunkId {
-        self.chunk_id
-    }
-
-    pub fn data(&self) -> &ChunkData {
-        &self.data
-    }
-
-    pub fn into_parts(self) -> (SignedProposalHeader, WireChunkId, ChunkData) {
-        (
-            self.header.into_owned(),
-            self.chunk_id,
-            self.data.into_owned(),
-        )
-    }
-}
-
-// a partial view of one proposal: its header plus any subset of its
-// chunks. the unit of both dissemination and ingestion.
+// some chunks of one proposal under its unsigned header. the unit of both
+// dissemination and ingestion.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ProposalEnvelope {
-    header: SignedProposalHeader,
+    header: ProposalHeader,
     chunks: BTreeMap<WireChunkId, ChunkData>,
 }
 
 impl ProposalEnvelope {
-    pub(crate) fn new(
-        header: SignedProposalHeader,
-        chunks: BTreeMap<WireChunkId, ChunkData>,
-    ) -> Self {
+    pub(crate) fn new(header: ProposalHeader, chunks: BTreeMap<WireChunkId, ChunkData>) -> Self {
         Self { header, chunks }
     }
 
-    pub fn from_chunk(chunk: Chunk<'_>) -> Self {
-        let (header, chunk_id, data) = chunk.into_parts();
+    pub fn from_chunk(chunk: Chunk) -> Self {
+        let Chunk {
+            header,
+            chunk_id,
+            data,
+        } = chunk;
         Self::new(header, BTreeMap::from([(chunk_id, data)]))
-    }
-
-    pub fn header_only(&self) -> bool {
-        self.chunks.is_empty()
     }
 
     pub fn num_chunks(&self) -> usize {
@@ -191,48 +156,41 @@ impl ProposalEnvelope {
     }
 
     // None unless the envelope holds exactly one chunk
-    pub fn into_chunk(self) -> Option<Chunk<'static>> {
+    pub fn into_chunk(self) -> Option<Chunk> {
         let mut chunks = self.chunks;
         let (chunk_id, data) = chunks.pop_first()?;
         if !chunks.is_empty() {
             return None;
         }
-        Some(Chunk::new(self.header, chunk_id, data))
-    }
-
-    pub fn from_header(header: SignedProposalHeader) -> Self {
-        Self::new(header, BTreeMap::new())
+        Some(Chunk {
+            header: self.header,
+            chunk_id,
+            data,
+        })
     }
 
     // group chunks by header. each header appears once, in the order of
     // its first chunk.
-    pub fn group<'a>(chunks: impl IntoIterator<Item = Chunk<'a>>) -> impl Iterator<Item = Self> {
+    pub fn group(chunks: impl IntoIterator<Item = Chunk>) -> impl Iterator<Item = Self> {
         // usually one or two headers: a linear search, newest group first
-        let mut groups: Vec<(SignedProposalHeader, BTreeMap<WireChunkId, ChunkData>)> = Vec::new();
+        let mut groups: Vec<(ProposalHeader, BTreeMap<WireChunkId, ChunkData>)> = Vec::new();
         for chunk in chunks {
-            let (header, chunk_id, data) = chunk.into_parts();
-            let i = match groups.iter().rposition(|(seen, _)| *seen == header) {
+            let i = match groups.iter().rposition(|(seen, _)| *seen == chunk.header) {
                 Some(i) => i,
                 None => {
-                    groups.push((header, BTreeMap::new()));
+                    groups.push((chunk.header, BTreeMap::new()));
                     groups.len() - 1
                 }
             };
-            groups[i].1.insert(chunk_id, data);
+            groups[i].1.insert(chunk.chunk_id, chunk.data);
         }
         groups
             .into_iter()
             .map(|(header, chunks)| Self::new(header, chunks))
     }
 
-    pub fn header(&self) -> &SignedProposalHeader {
+    pub fn header(&self) -> &ProposalHeader {
         &self.header
-    }
-
-    pub fn chunks(&self) -> impl Iterator<Item = Chunk<'_>> {
-        self.chunks
-            .iter()
-            .map(|(chunk_id, data)| Chunk::view(&self.header, *chunk_id, data))
     }
 
     pub fn chunk_data(&self) -> &BTreeMap<WireChunkId, ChunkData> {
@@ -243,7 +201,7 @@ impl ProposalEnvelope {
         self.chunks.insert(chunk_id, data);
     }
 
-    pub(crate) fn into_parts(self) -> (SignedProposalHeader, BTreeMap<WireChunkId, ChunkData>) {
+    pub(crate) fn into_parts(self) -> (ProposalHeader, BTreeMap<WireChunkId, ChunkData>) {
         (self.header, self.chunks)
     }
 }
@@ -265,40 +223,18 @@ mod tests {
         let mut envelopes: Vec<_> = ProposalEnvelope::group(mixed).collect();
         envelopes.sort_by_key(|envelope| envelope.chunk_data().len());
         assert_eq!(envelopes.len(), 2);
-        assert_eq!(envelopes[0].header(), &header_b);
+        assert_eq!(envelopes[0].header(), &header_b.signed_header.header);
         assert_eq!(envelopes[0].chunk_data().len(), 1);
-        assert_eq!(envelopes[1].header(), &header_a);
+        assert_eq!(envelopes[1].header(), &header_a.signed_header.header);
         assert_eq!(envelopes[1].chunk_data().len(), 2);
     }
 
     #[test]
-    fn an_envelope_views_its_chunks_under_one_header() {
-        let context = context();
-        let (_, chunks) = proposal_chunks(&context, 1);
-        let envelope = group(&chunks[1..4]);
-
-        let views: Vec<_> = envelope.chunks().collect();
-        assert_eq!(views.len(), 3);
-        for (view, owned) in views.iter().zip(&chunks[1..4]) {
-            assert!(std::ptr::eq(view.header(), envelope.header()));
-            assert_eq!(view, owned);
-        }
-
-        let regrouped: Vec<_> = ProposalEnvelope::group(views).collect();
-        assert_eq!(regrouped, vec![envelope.clone()]);
-        assert_eq!(
-            ProposalEnvelope::from_chunk(chunks[2].clone()),
-            group(&chunks[2..3])
-        );
-    }
-
-    #[test]
     fn only_a_single_chunk_envelope_is_a_chunk() {
-        let (header, chunks) = proposal_chunks(&context(), 1);
+        let (_, chunks) = proposal_chunks(&context(), 1);
         let single = ProposalEnvelope::from_chunk(chunks[2].clone());
         assert_eq!(single.into_chunk(), Some(chunks[2].clone()));
         assert_eq!(group(&chunks[1..3]).into_chunk(), None);
-        assert_eq!(ProposalEnvelope::from_header(header).into_chunk(), None);
     }
 
     #[test]

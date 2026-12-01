@@ -21,18 +21,24 @@ pub(crate) use monad_mcp_epoch::stub as epoch;
 pub use self::{proposal::*, vote::*};
 
 mod proposal {
-    use std::{fmt, ops::Range};
+    use std::fmt;
 
     use alloy_rlp::{
         Decodable, Encodable, RlpDecodable, RlpDecodableWrapper, RlpEncodable, RlpEncodableWrapper,
     };
+    use monad_mcp_common::ProposalScope;
     pub use monad_mcp_common::stub::ProposalSignature;
-    use monad_mcp_common::{Lane, ProposalScope, Slot};
 
     use crate::spec;
 
+    const SEED_TAG: &[u8] = b"\x1Emonad/raptorcast/seed/1";
+    const PROPOSAL_TAG: &[u8] = b"\x1Emonad/raptorcast/proposal/1";
+
+    // the bytes of a message length on the wire
+    const MSG_LEN_LEN: usize = 3;
+
     #[derive(Clone, Copy, PartialEq, Eq, Hash, RlpEncodableWrapper, RlpDecodableWrapper)]
-    pub struct MerkleHash(pub [u8; 20]);
+    pub struct MerkleHash(pub [u8; 32]);
 
     impl fmt::Debug for MerkleHash {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -56,10 +62,6 @@ mod proposal {
     #[derive(Clone, Copy, PartialEq, Eq, Hash, RlpEncodableWrapper, RlpDecodableWrapper)]
     pub struct ProposalId([u8; 32]);
 
-    // stub proposal id layout: root(20)+[0u8;4]+H(header)
-    const PID_ROOT: Range<usize> = 0..20;
-    const PID_DIGEST: Range<usize> = 24..32;
-
     impl ProposalId {
         pub fn as_bytes(&self) -> &[u8; 32] {
             &self.0
@@ -68,132 +70,124 @@ mod proposal {
 
     impl fmt::Debug for ProposalId {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            let root = hex::encode(&self.0[PID_ROOT]);
-            let digest = hex::encode(&self.0[PID_DIGEST]);
-            write!(f, "pid:{root}...{digest}")
+            write!(f, "pid:{}", hex::encode(&self.0[..8]))
         }
     }
     impl spec::ProposalId for ProposalId {}
 
-    // the encoding scheme descriptor used by DA. opaque to consensus.
+    // How DA encodes a proposal and assigns its chunks. Opaque to consensus.
+    #[repr(u8)]
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-    pub enum EncodingScheme {
-        D33(D33),
+    pub enum Scheme {
+        D33 = 0x01,
         // d33 without chunk data on the wire, for simulations
         #[cfg(feature = "enable_hollow")]
-        D33Hollow(D33),
-        #[cfg(test)]
-        Trivial(ProposalScope),
+        D33Hollow = 0xf1,
     }
 
-    #[cfg(test)]
-    impl EncodingScheme {
-        pub fn dummy(slot: Slot) -> Self {
-            Self::Trivial(ProposalScope::new(slot, Lane::new_unchecked(0)))
-        }
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, RlpEncodable, RlpDecodable)]
-    pub struct D33 {
-        pub slot: Slot,
-        // the lane the author claims for the slot
-        pub lane: Lane,
-        // the merkle tree depth
-        pub depth: u8,
-        pub msg_len: u32,
-        pub unix_ts: u64,
-    }
-
-    impl EncodingScheme {
-        pub fn slot(&self) -> Slot {
-            match self {
-                Self::D33(d33) => d33.slot,
+    impl Scheme {
+        pub fn from_u8(byte: u8) -> Option<Self> {
+            match byte {
+                0x01 => Some(Self::D33),
                 #[cfg(feature = "enable_hollow")]
-                Self::D33Hollow(d33) => d33.slot,
-                #[cfg(test)]
-                Self::Trivial(scope) => scope.slot,
-            }
-        }
-
-        pub fn lane(&self) -> Lane {
-            match self {
-                Self::D33(d33) => d33.lane,
-                #[cfg(feature = "enable_hollow")]
-                Self::D33Hollow(d33) => d33.lane,
-                #[cfg(test)]
-                Self::Trivial(scope) => scope.lane,
+                0xf1 => Some(Self::D33Hollow),
+                _ => None,
             }
         }
     }
 
-    impl From<D33> for EncodingScheme {
-        fn from(value: D33) -> Self {
-            Self::D33(value)
-        }
-    }
-
-    impl Encodable for EncodingScheme {
+    impl Encodable for Scheme {
         fn encode(&self, out: &mut dyn bytes::BufMut) {
-            match self {
-                Self::D33(f0) => {
-                    let fields: [&dyn Encodable; 2] = [&1u8, f0];
-                    alloy_rlp::encode_list::<_, dyn Encodable>(&fields, out);
-                }
-                #[cfg(feature = "enable_hollow")]
-                Self::D33Hollow(f0) => {
-                    let fields: [&dyn Encodable; 2] = [&2u8, f0];
-                    alloy_rlp::encode_list::<_, dyn Encodable>(&fields, out);
-                }
-                #[cfg(test)]
-                Self::Trivial(f0) => {
-                    let fields: [&dyn Encodable; 2] = [&255u8, f0];
-                    alloy_rlp::encode_list::<_, dyn Encodable>(&fields, out);
-                }
-            }
+            (*self as u8).encode(out);
         }
 
         fn length(&self) -> usize {
-            match self {
-                Self::D33(f0) => {
-                    let fields: [&dyn Encodable; 2] = [&1u8, f0];
-                    alloy_rlp::list_length::<_, dyn Encodable>(&fields)
-                }
-                #[cfg(feature = "enable_hollow")]
-                Self::D33Hollow(f0) => {
-                    let fields: [&dyn Encodable; 2] = [&2u8, f0];
-                    alloy_rlp::list_length::<_, dyn Encodable>(&fields)
-                }
-                #[cfg(test)]
-                Self::Trivial(f0) => {
-                    let fields: [&dyn Encodable; 2] = [&255u8, f0];
-                    alloy_rlp::list_length::<_, dyn Encodable>(&fields)
-                }
+            (*self as u8).length()
+        }
+    }
+
+    impl Decodable for Scheme {
+        fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+            let byte = u8::decode(buf)?;
+            Self::from_u8(byte).ok_or(alloy_rlp::Error::Custom("unknown scheme"))
+        }
+    }
+
+    // What fixes the encoding of a proposal and the assignment of its chunks.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub struct Seed([u8; 32]);
+
+    impl Seed {
+        pub fn new(scheme: Scheme, scope: ProposalScope, msg_len: u32) -> Self {
+            let lane = usize::from(scope.lane) as u8;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(SEED_TAG);
+            hasher.update(&[scheme as u8]);
+            hasher.update(&scope.slot.get().to_le_bytes());
+            hasher.update(&[lane]);
+            hasher.update(&msg_len.to_le_bytes()[..MSG_LEN_LEN]);
+            Self(hasher.finalize().into())
+        }
+
+        pub fn as_bytes(&self) -> &[u8; 32] {
+            &self.0
+        }
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash, Debug, RlpEncodable)]
+    pub struct ProposalHeader {
+        pub scheme: Scheme,
+        pub scope: ProposalScope,
+        // below 2^24, and not zero
+        pub msg_len: u32,
+        pub root: MerkleRoot,
+    }
+
+    impl ProposalHeader {
+        pub fn seed(&self) -> Seed {
+            Seed::new(self.scheme, self.scope, self.msg_len)
+        }
+
+        pub fn is_well_formed(&self) -> bool {
+            self.msg_len != 0 && self.msg_len < 1 << (8 * MSG_LEN_LEN)
+        }
+    }
+
+    #[cfg(test)]
+    impl ProposalHeader {
+        // a header at lane 0 that only its root tells apart
+        pub fn dummy(slot: monad_mcp_common::Slot, root: MerkleRoot) -> Self {
+            let lane = monad_mcp_common::Lane::new_unchecked(0);
+            Self::dummy_at(ProposalScope::new(slot, lane), root)
+        }
+
+        pub fn dummy_at(scope: ProposalScope, root: MerkleRoot) -> Self {
+            Self {
+                scheme: Scheme::D33,
+                scope,
+                msg_len: 1,
+                root,
             }
         }
     }
 
-    impl Decodable for EncodingScheme {
+    impl Decodable for ProposalHeader {
         fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
             let mut payload = alloy_rlp::Header::decode_bytes(buf, true)?;
-            let result = match <u8 as Decodable>::decode(&mut payload)? {
-                1 => Self::D33(<D33 as Decodable>::decode(&mut payload)?),
-                #[cfg(feature = "enable_hollow")]
-                2 => Self::D33Hollow(<D33 as Decodable>::decode(&mut payload)?),
-                #[cfg(test)]
-                255 => Self::Trivial(<ProposalScope as Decodable>::decode(&mut payload)?),
-                _ => return Err(alloy_rlp::Error::Custom("unknown EncodingScheme tag")),
+            let header = Self {
+                scheme: Scheme::decode(&mut payload)?,
+                scope: ProposalScope::decode(&mut payload)?,
+                msg_len: u32::decode(&mut payload)?,
+                root: MerkleRoot::decode(&mut payload)?,
             };
             if !payload.is_empty() {
                 return Err(alloy_rlp::Error::UnexpectedLength);
             }
-            Ok(result)
+            if !header.is_well_formed() {
+                return Err(alloy_rlp::Error::Custom("message length out of range"));
+            }
+            Ok(header)
         }
-    }
-
-    #[derive(Clone, PartialEq, Eq, Hash, Debug, RlpEncodable, RlpDecodable)]
-    pub struct ProposalHeader {
-        pub root: MerkleRoot,
-        pub scheme: EncodingScheme,
     }
 
     #[derive(Clone, PartialEq, Eq, Hash, Debug, RlpEncodable, RlpDecodable)]
@@ -212,21 +206,19 @@ mod proposal {
         type Pid = ProposalId;
 
         fn scope(&self) -> ProposalScope {
-            ProposalScope::new(self.scheme.slot(), self.scheme.lane())
+            self.scope
         }
 
         fn root(&self) -> &MerkleRoot {
             &self.root
         }
 
-        // a non-cryptographic stand-in over the rlp encoding; see
-        // noncrypto_digest
         fn pid(&self) -> ProposalId {
-            let digest = monad_mcp_common::stub::noncrypto_digest(&alloy_rlp::encode(self));
-            let mut pid = [0; 32];
-            pid[PID_ROOT].copy_from_slice(&self.root.0.0);
-            pid[PID_DIGEST].copy_from_slice(&digest.to_le_bytes());
-            ProposalId(pid)
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(PROPOSAL_TAG);
+            hasher.update(self.seed().as_bytes());
+            hasher.update(&self.root.0.0);
+            ProposalId(hasher.finalize().into())
         }
     }
 
@@ -235,7 +227,7 @@ mod proposal {
         type Pid = ProposalId;
 
         fn scope(&self) -> ProposalScope {
-            self.header.scope()
+            self.header.scope
         }
 
         fn root(&self) -> &MerkleRoot {
@@ -696,18 +688,23 @@ mod proposal_id_tests {
     use crate::spec::ProposalHeader as _;
 
     fn header(root: u8, lane: u8) -> ProposalHeader {
-        ProposalHeader {
-            root: MerkleRoot(MerkleHash([root; 20])),
-            scheme: EncodingScheme::Trivial(ProposalScope::new(Slot(1), Lane::new_unchecked(lane))),
-        }
+        let scope = ProposalScope::new(Slot(1), Lane::new_unchecked(lane));
+        ProposalHeader::dummy_at(scope, MerkleRoot(MerkleHash([root; 32])))
     }
 
     #[test]
-    fn an_id_covers_the_scheme_and_the_root_but_not_the_signature() {
+    fn an_id_covers_the_header_but_not_the_signature() {
         let header = header(1, 0);
         assert_eq!(header.pid(), self::header(1, 0).pid());
         assert_ne!(header.pid(), self::header(1, 1).pid());
         assert_ne!(header.pid(), self::header(2, 0).pid());
+        let longer = ProposalHeader {
+            msg_len: 2,
+            ..header
+        };
+        assert_ne!(header.pid(), longer.pid());
+        assert_eq!(header.seed(), self::header(2, 0).seed());
+        assert_ne!(header.seed(), longer.seed());
 
         let key = ProposalKeyPair::dummy(NodeId::dummy(0));
         let signed = |data: u8| SignedProposalHeader {

@@ -38,7 +38,7 @@ mod fixtures {
     use std::sync::Arc;
 
     use cadence::{
-        env::{D33, EncodingScheme, MerkleHash, MerkleRoot, ProposalHeader as Header},
+        env::{MerkleHash, MerkleRoot, ProposalHeader as Header, Scheme},
         slot::{
             context::ChorusConfig,
             fallback::{
@@ -61,17 +61,13 @@ mod fixtures {
 
     /// The pid of a header whose root spells out `n`, so distinct seeds give distinct pids
     fn pid(n: u64) -> ProposalId {
-        let mut hash = [0u8; 20];
+        let mut hash = [0u8; 32];
         hash[..8].copy_from_slice(&n.to_le_bytes());
         let header = Header {
+            scheme: Scheme::D33,
+            scope: ProposalScope::new(SLOT, Lane::new_unchecked(0)),
+            msg_len: 1,
             root: MerkleRoot(MerkleHash(hash)),
-            scheme: EncodingScheme::D33(D33 {
-                slot: SLOT,
-                lane: Lane::new_unchecked(0),
-                depth: 3,
-                msg_len: 1,
-                unix_ts: 0,
-            }),
         };
         header.pid()
     }

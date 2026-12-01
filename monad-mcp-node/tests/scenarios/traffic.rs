@@ -18,7 +18,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use monad_mcp_common::Slot;
-use monad_mcp_node::{Node, common::NodeId, da::ProposalScheme};
+use monad_mcp_node::{Node, cadence::env::Scheme, common::NodeId};
 use monad_sim_swarm::{Network, Swarm};
 
 use crate::harness::{
@@ -40,7 +40,7 @@ fn crash_at(swarm: &mut Swarm<SimNode>, id: u64, slot: u64) {
         .schedule(handle, at, "crash", |node: &mut SimNode, _| node.crash());
 }
 
-fn run(scheme: ProposalScheme) -> Swarm<SimNode> {
+fn run(scheme: Scheme) -> Swarm<SimNode> {
     let node = |id| {
         let mut config = node_config(SEED, id, VALIDATORS);
         config.proposal.max_payload_bytes = Some(16 << 10);
@@ -91,7 +91,7 @@ fn totals(swarm: &Swarm<SimNode>) -> BTreeMap<&'static str, (Traffic, Traffic, T
 // stop.
 #[test]
 fn every_message_sent_is_delivered_or_discarded_by_kind() {
-    let swarm = run(ProposalScheme::D33);
+    let swarm = run(Scheme::D33);
     assert_consistent_progress(&swarm, Slot(STOP - 5));
     let totals = totals(&swarm);
     for kind in ["batch-vote", CHUNK_KIND, "fast-block", "cap-advance"] {
@@ -121,7 +121,7 @@ fn every_message_sent_is_delivered_or_discarded_by_kind() {
 // a hollow chunk is charged as its d33 chunk, and costs fewer wire bytes
 #[test]
 fn hollow_chunks_are_charged_as_full_chunks() {
-    let swarm = run(ProposalScheme::D33Hollow);
+    let swarm = run(Scheme::D33Hollow);
     let (sent, _, _) = totals(&swarm)[CHUNK_KIND];
     assert!(sent.wire < sent.charged, "{sent:?}");
 }

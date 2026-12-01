@@ -158,7 +158,6 @@ impl Decodable for ChunkPull {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use monad_mcp_cadence::spec::ProposalHeader as _;
 
     use super::{
         super::super::test_util::{context, proposal_chunks},

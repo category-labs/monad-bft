@@ -14,92 +14,73 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use super::{
+    scheme,
     types::{NodeId, SignedProposalHeader, ValidatorData},
-    wire,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvalidProposalHeader {
     SlotOutOfRange,
-    // not a canonical scheme signed by a proposer of the slot
+    // not signed by a proposer of the slot, or no tree fits its message
     Unauthenticated,
 }
 
-// The header check that consensus and DA share: the scheme is the one the
-// proposer must choose for the validators, and the proposer signed the header.
+// The header check that consensus and DA share: a tree fits the message
+// among the validators, and the proposer signed the proposal id.
 pub fn validate_header(
     signed: &SignedProposalHeader,
     validators: &ValidatorData,
     proposer: &NodeId,
 ) -> bool {
-    use monad_mcp_cadence::spec::SignedProposalHeader as _;
+    use monad_mcp_cadence::spec::ProposalHeader as _;
     use monad_mcp_common::spec::{ProposalSignature as _, ValidatorData as _};
 
-    use super::encoding_scheme::is_canonical;
-    use crate::spec::DAProposalHeader as _;
-
-    if !is_canonical(signed.scheme(), validators.len()) {
+    let header = &signed.header;
+    if scheme::dimension(header.msg_len, validators.len()).is_none() {
         return false;
     }
-    let preimage = wire::signed_bytes(&signed.header);
-    signed.sig().recover_author(&preimage).as_ref() == Some(proposer)
+    let pid = header.pid();
+    signed.sig.recover_author(pid.as_bytes()).as_ref() == Some(proposer)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         super::{
-            runtime::DAContext,
+            scheme::d33::MAX_MESSAGE_LEN,
             test_util::{
-                SLOT, author, context, d33_scheme_at, proposal_chunks_under, signed_header,
+                SLOT, author, context, proposal_chunks, proposal_chunks_from, signed_header,
             },
-            types::{EncodingScheme, Lane, MerkleRoot, SignedProposalHeader},
+            types::{MerkleHash, MerkleRoot, SignedProposalHeader},
         },
         validate_header,
     };
-    use crate::spec::DAMerkleRoot as _;
-
-    // a d33 proposal of the fixture's message at lane 0, signed by `author_id`
-    fn d33_header(context: &DAContext, author_id: u64) -> SignedProposalHeader {
-        let scheme = d33_scheme_at(context, SLOT, Lane::new_unchecked(0));
-        let (header, _) = proposal_chunks_under(context, scheme, author_id, 1);
-        header
-    }
 
     #[test]
-    fn authentication_needs_a_canonical_scheme_signed_by_a_proposer() {
+    fn authentication_needs_a_fitting_message_signed_by_the_proposer() {
         let context = context();
         let auth = |header: &SignedProposalHeader| {
             validate_header(header, &context.validator_data, &author())
         };
-        let header = d33_header(&context, 0);
+        let (msg, _) = proposal_chunks(&context, 1);
+        let header = msg.signed_header;
         assert!(auth(&header));
 
         // signed by a non-proposer
-        let other = d33_header(&context, 2);
-        assert!(!auth(&other));
+        let (other, _) = proposal_chunks_from(&context, 2, SLOT, 1);
+        assert!(!auth(&other.signed_header));
 
         // the signature no longer covers the header
-        let SignedProposalHeader {
-            header: mut tampered,
-            sig,
-        } = header.clone();
-        tampered.root = MerkleRoot::from_bytes(&[9; 20]).expect("20 bytes");
-        let tampered = SignedProposalHeader {
-            header: tampered,
-            sig,
-        };
+        let mut tampered = header.clone();
+        tampered.header.root = MerkleRoot(MerkleHash([9; 32]));
         assert!(!auth(&tampered));
+        let mut longer = header.clone();
+        longer.header.msg_len += 1;
+        assert!(!auth(&longer));
 
-        // validly signed, but one level deeper than the message needs
-        let SignedProposalHeader {
-            header: mut deeper, ..
-        } = header;
-        let EncodingScheme::D33(d33) = &mut deeper.scheme else {
-            panic!("the fixture's scheme is d33");
-        };
-        d33.depth += 1;
-        let deeper = signed_header(deeper, 0);
-        assert!(!auth(&deeper));
+        // validly signed, but no tree fits the message
+        let mut oversized = header.header;
+        oversized.msg_len = MAX_MESSAGE_LEN as u32 + 1;
+        assert!(!auth(&signed_header(oversized, 0)));
     }
 }

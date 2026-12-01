@@ -25,6 +25,7 @@ use serde::Deserialize;
 use crate::{
     cadence::{
         conductor::{ConductorConfig, ConductorError},
+        env::Scheme,
         slot::chorus::ChorusConfig,
         types::HeaderAuth,
     },
@@ -364,7 +365,7 @@ pub struct ProposalConfig {
     pub withhold_before_deadline: TimestampDelta,
     // "d33". A node built with enable_hollow also takes "d33_hollow".
     #[serde(deserialize_with = "de::proposal_scheme")]
-    pub encoding_scheme: da::ProposalScheme,
+    pub encoding_scheme: Scheme,
 }
 
 impl ProposalConfig {
@@ -437,7 +438,7 @@ impl Default for ProposalConfig {
             max_payload_bytes: None,
             propose_before_deadline: TimestampDelta::from_millis(500),
             withhold_before_deadline: TimestampDelta::ZERO,
-            encoding_scheme: da::ProposalScheme::D33,
+            encoding_scheme: Scheme::D33,
         }
     }
 }
@@ -497,8 +498,8 @@ mod de {
     use serde::{Deserialize, Deserializer};
 
     use crate::{
+        cadence::env::Scheme,
         common::{KeyPair, NodeId, ProposalKeyPair, PubKey},
-        da::ProposalScheme,
     };
 
     pub fn node_id<'de, D: Deserializer<'de>>(d: D) -> Result<NodeId, D::Error> {
@@ -526,7 +527,7 @@ mod de {
         u64::deserialize(d).map(Timestamp::from_millis)
     }
 
-    pub fn proposal_scheme<'de, D: Deserializer<'de>>(d: D) -> Result<ProposalScheme, D::Error> {
+    pub fn proposal_scheme<'de, D: Deserializer<'de>>(d: D) -> Result<Scheme, D::Error> {
         const NAMES: &[&str] = &[
             "d33",
             #[cfg(feature = "enable_hollow")]
@@ -534,9 +535,9 @@ mod de {
         ];
         let name = String::deserialize(d)?;
         match name.as_str() {
-            "d33" => Ok(ProposalScheme::D33),
+            "d33" => Ok(Scheme::D33),
             #[cfg(feature = "enable_hollow")]
-            "d33_hollow" => Ok(ProposalScheme::D33Hollow),
+            "d33_hollow" => Ok(Scheme::D33Hollow),
             other => Err(serde::de::Error::unknown_variant(other, NAMES)),
         }
     }

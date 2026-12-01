@@ -157,20 +157,17 @@ impl FinalizationCollector {
 #[cfg(test)]
 mod tests {
     use monad_mcp_cadence::spec::ProposalHeader as _;
+    use monad_mcp_common::ProposalScope;
 
     use super::*;
-    use crate::cadence::env::{D33, EncodingScheme, MerkleHash, MerkleRoot, ProposalHeader};
+    use crate::cadence::env::{MerkleHash, MerkleRoot, ProposalHeader, Scheme};
 
     fn decode(collector: &mut FinalizationCollector, slot: u64) {
         let header = ProposalHeader {
-            root: MerkleRoot(MerkleHash([slot as u8; 20])),
-            scheme: EncodingScheme::D33(D33 {
-                slot: Slot(slot),
-                lane: Lane::new_unchecked(0),
-                depth: 3,
-                msg_len: 1,
-                unix_ts: 0,
-            }),
+            scheme: Scheme::D33,
+            scope: ProposalScope::new(Slot(slot), Lane::new_unchecked(0)),
+            msg_len: 1,
+            root: MerkleRoot(MerkleHash([slot as u8; 32])),
         };
         let at = Timestamp::from_millis(slot); // demo(tx-timeline)
         let message = Ok(Bytes::from_static(b"m"));

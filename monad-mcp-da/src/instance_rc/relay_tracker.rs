@@ -50,10 +50,7 @@ impl RelayTracker {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::super::{
-            encoding_scheme::DAEncodingScheme as _,
-            test_util::{author, context, scheme},
-        },
+        super::super::test_util::{self, context},
         *,
     };
 
@@ -65,8 +62,7 @@ mod tests {
     // and 10
     fn assignment() -> (ChunkAssignment, Option<NodeIndex>) {
         let context = context();
-        let scheme = scheme(&context);
-        let assignment = scheme.chunk_assignment(&author(), &context.validator_data);
+        let assignment = test_util::assignment(&context);
         let self_index = assignment.index_of(&context.self_id);
         (assignment, self_index)
     }

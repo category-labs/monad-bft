@@ -104,10 +104,10 @@ impl ProposalAvailability {
 #[cfg(test)]
 mod tests {
     use super::{super::super::test_utils::dummy_signature, *};
-    use crate::env::stub::{EncodingScheme, MerkleHash, MerkleRoot, NodeId, ProposalHeader};
+    use crate::env::stub::{MerkleHash, MerkleRoot, NodeId, ProposalHeader};
 
     fn root(byte: u8) -> MerkleRoot {
-        MerkleRoot(MerkleHash([byte; 20]))
+        MerkleRoot(MerkleHash([byte; 32]))
     }
 
     fn pid(byte: u8) -> ProposalId {
@@ -116,10 +116,7 @@ mod tests {
 
     fn header(byte: u8) -> SignedProposalHeader {
         SignedProposalHeader {
-            header: ProposalHeader {
-                root: root(byte),
-                scheme: EncodingScheme::dummy(crate::stub::types::Slot(1)),
-            },
+            header: ProposalHeader::dummy(crate::stub::types::Slot(1), root(byte)),
             sig: dummy_signature(NodeId::dummy(0)),
         }
     }

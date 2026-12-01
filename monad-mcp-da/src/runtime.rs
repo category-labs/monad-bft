@@ -22,16 +22,16 @@ use monad_mcp_cadence::spec::ProposalHeader as _;
 
 use super::{
     chunk::{ChunkRequest, ProposalEnvelope},
-    egress::Dissemination,
-    encoding_scheme::Resolved,
+    egress::{Dissemination, HeaderDissemination},
     header::InvalidProposalHeader,
+    scheme::Resolved,
     slot_rc::SlotRaptorcast,
     types::{
         ChorusDACommand, ChorusDAEvent, EpochHandle, Lane, NodeCredential, NodeId, Outbound,
-        Proposal, ProposalId, ProposalKeyPair, ProposalScope, Qos, Slot, SlotLifecycle,
-        SlotOutOfBound, Timestamp, TimestampDelta, ValidatorData, WirePriority, unix_seconds,
+        Proposal, ProposalId, ProposalKeyPair, ProposalScope, Qos, Scheme, Slot, SlotLifecycle,
+        SlotOutOfBound, Timestamp, TimestampDelta, ValidatorData, WirePriority,
     },
-    wire::proposal::AuthoredProposal,
+    wire::{SignedHeaderMsg, proposal::AuthoredProposal},
 };
 
 // What this node needs to take part in the DA of one slot: its id, its
@@ -50,20 +50,6 @@ pub struct DAConfig {
     pub completed_slot_retention: u64,
     // capital Delta from the paper
     pub delta: TimestampDelta,
-}
-
-// the scheme family our proposals are encoded with
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ProposalScheme {
-    D33,
-    // d33 without chunk data on the wire, for simulations
-    #[cfg(feature = "enable_hollow")]
-    D33Hollow,
-    // a Byzantine proposer for simulations: d33 hollow proposals that
-    // declare a root their message does not encode to, so every node
-    // resolves them invalid. Set in code only, never from a config file.
-    #[cfg(feature = "enable_hollow")]
-    D33HollowInconsistent,
 }
 
 impl DAConfig {
@@ -132,26 +118,42 @@ impl DARuntime {
         Ok(())
     }
 
-    // our proposal. With a send order, the first hop goes out validator by
+    pub fn ingest_signed_header(
+        &mut self,
+        message: SignedHeaderMsg,
+    ) -> Result<(), InvalidProposalHeader> {
+        let slot = message.signed_header.slot();
+        let Some(slot_raptorcast) = self.raptorcast_map.get_mut(&slot) else {
+            return Err(InvalidProposalHeader::SlotOutOfRange);
+        };
+
+        slot_raptorcast.ingest_signed_header(message)?;
+        self.collect(slot);
+        Ok(())
+    }
+
+    // our proposal. The signed header message goes to every validator.
+    // With a send order, the first hop of the chunks goes out validator by
     // validator in that order (`AuthoredProposal::into_disseminations_in`);
     // without, in chunk-id order
-    pub fn propose(
-        &mut self,
-        proposal_scheme: ProposalScheme,
-        proposal: Proposal,
-        send_order: Option<&[NodeId]>,
-        now: Timestamp,
-    ) {
+    pub fn propose(&mut self, scheme: Scheme, proposal: Proposal, send_order: Option<&[NodeId]>) {
         let Ok(context) = self.context_at(proposal.slot) else {
             tracing::warn!(slot = ?proposal.slot, "no validators for the slot of our proposal");
             return;
         };
-        let unix_ts = unix_seconds(now);
-        let authored = AuthoredProposal::build(proposal_scheme, &context, &proposal, unix_ts);
+        let authored = AuthoredProposal::build(scheme, &context, &proposal);
         let Some(mut authored) = authored else {
             tracing::warn!("proposal does not fit the scheme");
             return;
         };
+
+        // our own instance takes the chunks only under the signed header
+        if let Err(reason) = self.ingest_signed_header(authored.signed_header_msg()) {
+            tracing::error!(?reason, "rejected our own signed header");
+        }
+        let header_dissemination = authored.header_dissemination();
+        self.outbox
+            .push_back(DAOutput::SendHeader(header_dissemination));
 
         let self_id = self.credential.node_id;
         if let Some(own_envelope) = authored.split_off(&self_id) {
@@ -202,6 +204,9 @@ impl DARuntime {
         }
         for event in slot_raptorcast.drain_events() {
             outputs.push(DAOutput::Consensus(slot, event));
+        }
+        for message in slot_raptorcast.drain_headers() {
+            outputs.push(DAOutput::SendHeader(message));
         }
         for message in slot_raptorcast.drain_messages() {
             outputs.push(DAOutput::Send(message));
@@ -313,7 +318,10 @@ pub enum DAOutput {
         message: Resolved,
     },
 
-    // deliver a proposal's chunks (possibly only its header) to peers
+    // deliver a proposal's signed header message to peers
+    SendHeader(HeaderDissemination),
+
+    // deliver a proposal's chunks to peers
     Send(Dissemination),
 
     // request chunks from a peer
@@ -338,12 +346,16 @@ mod tests {
 
     // the runtime of validator 1 among 4, where validator 0 proposes
     fn runtime(retention: u64) -> DARuntime {
+        runtime_of(1, retention)
+    }
+
+    fn runtime_of(validator: u64, retention: u64) -> DARuntime {
         let config = DAConfig {
             completed_slot_retention: retention,
             ..da_config()
         };
         let epoch_handle = epoch_handle(4, vec![author()]);
-        DARuntime::new(config, &NodeCredential::dummy(1), epoch_handle)
+        DARuntime::new(config, &NodeCredential::dummy(validator), epoch_handle)
     }
 
     fn open(runtime: &mut DARuntime, slots: impl IntoIterator<Item = u64>) {
@@ -410,6 +422,9 @@ mod tests {
         runtime.handle_command(ChorusDACommand::ReleaseChunks, SLOT, NOW);
         let (header, chunks) = proposal_chunks(&context, 1);
         runtime
+            .ingest_signed_header(header.clone())
+            .expect("signed by the proposer");
+        runtime
             .ingest(&author(), group(&chunks[..3]))
             .expect("valid");
 
@@ -444,6 +459,7 @@ mod tests {
                     assert_eq!(ids, [2, 6]);
                     disseminated_at.push(i);
                 }
+                DAOutput::SendHeader(_) => panic!("no peer asked for the header"),
                 DAOutput::Pull(_) => panic!("nothing to recover"),
             }
         }
@@ -453,6 +469,58 @@ mod tests {
         assert!(consensus_decoded_at > decoded_at);
         assert_eq!(disseminated_at.len(), 1);
         assert!(disseminated_at[0] > decoded_at);
+    }
+
+    #[test]
+    fn our_proposal_leaves_as_a_signed_header_message_and_then_its_chunks() {
+        let mut runtime = runtime_of(0, 1);
+        let context = context();
+        open(&mut runtime, [0, 1]);
+        runtime.handle_command(ChorusDACommand::ReleaseChunks, SLOT, NOW);
+        let (header, chunks) = proposal_chunks(&context, 1);
+        let proposal = Proposal {
+            slot: SLOT,
+            lane: Lane::new_unchecked(0),
+            payload: Bytes::from(vec![1u8; MESSAGE_LEN]),
+        };
+        runtime.propose(Scheme::D33, proposal, None);
+
+        let mut header_at = None;
+        let mut resolved = Vec::new();
+        let mut events = Vec::new();
+        let mut first_hop = Vec::new();
+        for (i, output) in outputs(&mut runtime).into_iter().enumerate() {
+            match output {
+                DAOutput::SendHeader(dissemination) => {
+                    assert_eq!(dissemination.message, header);
+                    assert_eq!(dissemination.qos.priority, WirePriority::High);
+                    let mut to = dissemination.to;
+                    to.sort();
+                    assert_eq!(to, [1, 2, 3].map(NodeId::dummy));
+                    assert!(header_at.replace(i).is_none());
+                }
+                DAOutput::Send(dissemination) => {
+                    assert!(header_at.is_some_and(|header_at| header_at < i));
+                    first_hop.extend(dissemination.message.chunk_data().keys().copied());
+                }
+                DAOutput::Resolved { message, .. } => resolved.push(message),
+                DAOutput::Consensus(_, event) => events.push(event.event),
+                DAOutput::Pull(_) => panic!("nothing to recover"),
+            }
+        }
+
+        // our own instance takes the proposal like one from a peer
+        assert_eq!(resolved, [Ok(Bytes::from(vec![1u8; MESSAGE_LEN]))]);
+        let seen = ProposalDAEvent::HeaderSeen(header.signed_header.clone());
+        assert_eq!(events.first(), Some(&seen));
+        assert!(events.contains(&ProposalDAEvent::Decoded(header.pid())));
+
+        // the others' chunks leave on the first hop, ours by relay. Our
+        // partial chunk 8 covers no node but us.
+        first_hop.sort();
+        let mut sent: Vec<_> = chunks.iter().map(|chunk| chunk.chunk_id).collect();
+        sent.retain(|chunk_id| *chunk_id != 8);
+        assert_eq!(first_hop, sent);
     }
 
     #[test]
@@ -487,6 +555,9 @@ mod tests {
 
         // the tick is due from the start, then every Delta
         assert_eq!(runtime.next_tick(), NOW);
+        runtime
+            .ingest_signed_header(header.clone())
+            .expect("signed by the proposer");
         runtime
             .ingest(&author(), group(&chunks[..1]))
             .expect("valid");

@@ -21,7 +21,7 @@
 use std::time::Duration;
 
 use monad_mcp_common::{Slot, TimestampDelta};
-use monad_mcp_node::{Node, common::NodeId, config::SourceKind, da::ProposalScheme};
+use monad_mcp_node::{Node, cadence::env::Scheme, common::NodeId, config::SourceKind};
 use monad_sim_swarm::{RegionTable, Swarm, normal_clock_offsets};
 
 use crate::harness::{
@@ -35,7 +35,7 @@ const SEED: u64 = 0x5EC;
 const CLOCK_SIGMA: Duration = Duration::from_millis(4);
 const NODES: usize = VALIDATORS as usize;
 
-fn run(scheme: ProposalScheme, recording: bool) -> Swarm<SimNode> {
+fn run(scheme: Scheme, recording: bool) -> Swarm<SimNode> {
     let mut geo = geo(&RegionTable::public_internet(), VALIDATORS, SEED);
     geo.network = first_hop_priority(geo.network);
     let offsets = normal_clock_offsets(SEED, NODES, CLOCK_SIGMA);
@@ -94,19 +94,19 @@ fn check_records(swarm: &Swarm<SimNode>) {
 
 #[test]
 fn records_are_consistent_and_change_nothing() {
-    let recorded = run(ProposalScheme::D33, true);
+    let recorded = run(Scheme::D33, true);
     check_records(&recorded);
     for id in recorded.node_ids() {
         let paths = recorded.with_node(&id, |node| node.paths().len());
         assert!(paths as u64 >= SLOTS / 2);
     }
-    let plain = run(ProposalScheme::D33, false);
+    let plain = run(Scheme::D33, false);
     assert_eq!(run_digest(&recorded), run_digest(&plain));
 }
 
 #[test]
 fn hollow_runs_record_the_same_way() {
-    check_records(&run(ProposalScheme::D33Hollow, true));
+    check_records(&run(Scheme::D33Hollow, true));
 }
 
 #[test]

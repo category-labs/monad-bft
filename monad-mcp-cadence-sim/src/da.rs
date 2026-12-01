@@ -44,13 +44,13 @@ use std::{
 
 use bytes::Bytes;
 use cadence::{
-    env::{D33, EncodingScheme, MerkleHash},
+    env::{MerkleHash, Scheme},
     slot::chorus::{ChorusDAEvent, ProposalDAEvent},
     types::{HeaderAuth, MerkleRoot, ProposalHeader, ProposalId, SignedProposalHeader},
 };
 use monad_mcp_cadence::{spec::proposal::ProposalHeader as _, stub as cadence};
 use monad_mcp_common::{
-    Lane, Proposal, Slot,
+    Lane, Proposal, ProposalScope, Slot,
     spec::{ProposalKeyPair as _, ProposalSignature as _},
     stub::{NodeId, ProposalKeyPair},
 };
@@ -66,7 +66,7 @@ pub struct DaAnnouncement {
 
 impl DaAnnouncement {
     pub fn slot(&self) -> Slot {
-        self.header.header.scheme.slot()
+        self.header.header.scope.slot
     }
 
     pub fn root(&self) -> MerkleRoot {
@@ -236,14 +236,10 @@ pub fn mock_header(
 ) -> SignedProposalHeader {
     SignedProposalHeader {
         header: ProposalHeader {
+            scheme: Scheme::D33,
+            scope: ProposalScope::new(slot, lane),
+            msg_len: u32::try_from(payload.len()).expect("mock payload fits in u32"),
             root: mock_root(payload),
-            scheme: EncodingScheme::D33(D33 {
-                slot,
-                lane,
-                depth: 0,
-                msg_len: u32::try_from(payload.len()).expect("mock payload fits in u32"),
-                unix_ts: 0,
-            }),
         },
         // the mock signs no data: only the signer is read
         sig: ProposalKeyPair::dummy(proposer).sign(&[]),
@@ -259,7 +255,7 @@ pub fn mock_root(payload: &Bytes) -> MerkleRoot {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     let digest = hash.to_be_bytes();
-    let mut bytes = [0u8; 20];
+    let mut bytes = [0u8; 32];
     for (i, byte) in bytes.iter_mut().enumerate() {
         *byte = digest[i % digest.len()];
     }

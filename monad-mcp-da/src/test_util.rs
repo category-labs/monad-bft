@@ -21,22 +21,22 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-#[cfg(feature = "enable_hollow")]
-use super::encoding_scheme::Hollow;
 use super::{
     assignment::{ChunkAssignment, ChunkId, PacketLossResistance},
-    chunk::{Chunk, ProposalEnvelope, WireChunkId},
-    encoding_scheme::{
-        self, DAEncodingScheme, Encoded,
-        d33::{self, D33Encoded},
-    },
+    chunk::{ProposalEnvelope, WireChunkId},
+    egress::ChunkEgress,
     epoch::election::{Election as _, FixedProposerSchedule},
+    instance_rc::RaptorcastInstance,
+    layout::ProposalLayout,
+    pending_chunk_store::PendingChunkStore,
     runtime::{DAConfig, DAContext, Timing},
+    scheme::{self, ChunkingDimension, Encoded, Resolved, d33::D33Encoded},
     types::{
-        D33, EncodingScheme, EpochHandle, Lane, NodeId, ProposalHeader, ProposalKeyPair,
-        ProposerSet, SignedProposalHeader, Slot, Stake, Timestamp, TimestampDelta, ValidatorData,
+        EpochHandle, Lane, MerkleHash, MerkleRoot, NodeId, Proposal, ProposalHeader,
+        ProposalKeyPair, ProposalScope, ProposerSet, Scheme, SignedProposalHeader, Slot, Stake,
+        Timestamp, TimestampDelta, ValidatorData,
     },
-    wire,
+    wire::{Chunk, SignedHeaderMsg, proposal::AuthoredProposal},
 };
 
 pub(crate) const SLOT: Slot = Slot(1);
@@ -53,7 +53,9 @@ pub(crate) fn da_config() -> DAConfig {
 pub(crate) fn timing() -> Timing {
     da_config().timing()
 }
-pub(crate) const MESSAGE_LEN: usize = 1500;
+// two source chunks, and a length whose seed deals the default fixture in
+// the order that `proposal_chunks_from` states
+pub(crate) const MESSAGE_LEN: usize = 1488;
 pub(crate) const PACKET_LOSS_RESISTANCE: PacketLossResistance = PacketLossResistance::new(11, 10);
 
 pub(crate) fn author() -> NodeId {
@@ -104,50 +106,68 @@ pub(crate) fn epoch_handle(num_validators: u64, proposers: Vec<NodeId>) -> Epoch
     EpochHandle::new(validator_data(num_validators), election)
 }
 
-// the scheme a proposer picks for a MESSAGE_LEN message in the epoch
-pub(crate) fn scheme(context: &DAContext) -> D33 {
-    scheme_at(context, SLOT)
+// a d33 header of a MESSAGE_LEN message, with no encoding under its root
+pub(crate) fn header_at(slot: Slot, lane: Lane) -> ProposalHeader {
+    ProposalHeader {
+        scheme: Scheme::D33,
+        scope: ProposalScope::new(slot, lane),
+        msg_len: MESSAGE_LEN as u32,
+        root: MerkleRoot(MerkleHash([0; 32])),
+    }
 }
 
-pub(crate) fn scheme_at(context: &DAContext, slot: Slot) -> D33 {
-    d33_scheme_at(context, slot, Lane::new_unchecked(0))
-}
-
-// the d33 scheme a proposer at `lane` picks for a MESSAGE_LEN message
-pub(crate) fn d33_scheme_at(context: &DAContext, slot: Slot, lane: Lane) -> D33 {
+// the dimension of a MESSAGE_LEN message among the validators
+pub(crate) fn dimension(context: &DAContext) -> ChunkingDimension {
     use monad_mcp_common::spec::ValidatorData as _;
 
     let num_validators = context.validator_data.len();
-    d33::for_message(slot, MESSAGE_LEN, 0, lane, num_validators).expect("fits a depth")
+    scheme::dimension(MESSAGE_LEN as u32, num_validators).expect("fits a depth")
 }
 
-// the default fixture's scheme with the chunk data taken out
-#[cfg(feature = "enable_hollow")]
-pub(crate) fn hollow_scheme(context: &DAContext) -> Hollow<D33> {
-    Hollow::new(scheme(context))
+// the default fixture's assignment: of the author's proposal at lane 0
+pub(crate) fn assignment(context: &DAContext) -> ChunkAssignment {
+    let seed = header_at(SLOT, Lane::new_unchecked(0)).seed();
+    scheme::assignment(
+        &seed,
+        &dimension(context),
+        &author(),
+        &context.validator_data,
+    )
 }
 
 // the header as validator `author_id` signs it
 pub(crate) fn signed_header(header: ProposalHeader, author_id: u64) -> SignedProposalHeader {
+    use monad_mcp_cadence::spec::ProposalHeader as _;
     use monad_mcp_common::spec::ProposalKeyPair as _;
 
-    let signed = wire::signed_bytes(&header);
-    let sig = ProposalKeyPair::dummy(NodeId::dummy(author_id)).sign(&signed);
+    let key_pair = ProposalKeyPair::dummy(NodeId::dummy(author_id));
+    let sig = key_pair.sign(header.pid().as_bytes());
     SignedProposalHeader { header, sig }
 }
 
-// the header and every chunk of an encoding, in wire id order
-fn chunks_of(
-    encoded: &impl Encoded,
-    assignment: &ChunkAssignment,
-    header: SignedProposalHeader,
-) -> (SignedProposalHeader, Vec<Chunk<'static>>) {
-    let mut chunks = Vec::new();
-    for chunk_id in assignment.chunk_ids() {
-        let data = encoded.chunk_data(chunk_id);
-        chunks.push(Chunk::new(header.clone(), chunk_id.to_wire(), data));
+// the signed header message and every chunk of an authored proposal, in
+// wire id order
+fn chunks_of(authored: &AuthoredProposal) -> (SignedHeaderMsg, Vec<Chunk>) {
+    let (header, chunks) = authored.envelope().into_parts();
+    let mut all = Vec::with_capacity(chunks.len());
+    for (chunk_id, data) in chunks {
+        all.push(Chunk {
+            header: header.clone(),
+            chunk_id,
+            data,
+        });
     }
-    (header, chunks)
+    (authored.signed_header_msg(), all)
+}
+
+// what validator `author_id` sees among the validators of `context`
+fn authoring(context: &DAContext, author_id: u64) -> DAContext {
+    let author = NodeId::dummy(author_id);
+    DAContext {
+        self_id: author,
+        key_pair: Arc::new(ProposalKeyPair::dummy(author)),
+        validator_data: context.validator_data.clone(),
+    }
 }
 
 // encode a distinct proposal per payload byte, authored by validator
@@ -162,82 +182,112 @@ pub(crate) fn proposal_chunks_from(
     author_id: u64,
     slot: Slot,
     payload: u8,
-) -> (SignedProposalHeader, Vec<Chunk<'static>>) {
-    proposal_chunks_under(context, scheme_at(context, slot), author_id, payload)
+) -> (SignedHeaderMsg, Vec<Chunk>) {
+    let scope = ProposalScope::new(slot, Lane::new_unchecked(0));
+    proposal_chunks_under(context, Scheme::D33, scope, author_id, payload)
 }
 
-// the proposal under a given scheme for a MESSAGE_LEN message
-pub(crate) fn proposal_chunks_under<S>(
+// the proposal of a MESSAGE_LEN message under a given scheme and scope
+pub(crate) fn proposal_chunks_under(
     context: &DAContext,
-    scheme: S,
+    scheme: Scheme,
+    scope: ProposalScope,
     author_id: u64,
     payload: u8,
-) -> (SignedProposalHeader, Vec<Chunk<'static>>)
-where
-    S: DAEncodingScheme + Into<EncodingScheme>,
-{
-    let author = NodeId::dummy(author_id);
-    let assignment = scheme.chunk_assignment(&author, &context.validator_data);
-    let message = Bytes::from(vec![payload; MESSAGE_LEN]);
-    let encoded = scheme.encode(&message, assignment.num_chunks());
-    let encoded = encoded.expect("a message of the scheme's length");
-    let header = ProposalHeader {
-        root: encoded.root(),
-        scheme: scheme.into(),
+) -> (SignedHeaderMsg, Vec<Chunk>) {
+    let proposal = Proposal {
+        slot: scope.slot,
+        lane: scope.lane,
+        payload: Bytes::from(vec![payload; MESSAGE_LEN]),
     };
-    chunks_of(&encoded, &assignment, signed_header(header, author_id))
+    let authoring = authoring(context, author_id);
+    let authored = AuthoredProposal::build(scheme, &authoring, &proposal);
+    chunks_of(&authored.expect("the fixture's message fits"))
 }
 
-pub(crate) fn proposal_chunks(
+pub(crate) fn proposal_chunks(context: &DAContext, payload: u8) -> (SignedHeaderMsg, Vec<Chunk>) {
+    proposal_chunks_from(context, 0, SLOT, payload)
+}
+
+// the default fixture's proposal with the chunk data taken out
+#[cfg(feature = "enable_hollow")]
+pub(crate) fn hollow_proposal_chunks(
     context: &DAContext,
     payload: u8,
-) -> (SignedProposalHeader, Vec<Chunk<'static>>) {
-    proposal_chunks_from(context, 0, SLOT, payload)
+) -> (SignedHeaderMsg, Vec<Chunk>) {
+    let scope = ProposalScope::new(SLOT, Lane::new_unchecked(0));
+    proposal_chunks_under(context, Scheme::D33Hollow, scope, 0, payload)
 }
 
 // a proposal whose chunks all verify under its root but do not decode
 // to a message that re-encodes to it: the first half of the symbols
 // carry one payload, the second half another
-pub(crate) fn inconsistent_proposal_chunks(
-    context: &DAContext,
-) -> (SignedProposalHeader, Vec<Chunk<'static>>) {
-    use super::wire::{DAHeaderScheme as _, PacketLayout as _};
-
-    let d33 = scheme(context);
-    let assignment = d33.chunk_assignment(&author(), &context.validator_data);
+pub(crate) fn inconsistent_proposal_chunks(context: &DAContext) -> (SignedHeaderMsg, Vec<Chunk>) {
+    let dimension = dimension(context);
+    let assignment = assignment(context);
     let num_chunks = assignment.num_chunks();
-    let symbol_len = d33.v1_layout().symbol_len();
+    let mut header = header_at(SLOT, Lane::new_unchecked(0));
 
     let mut symbols = Vec::with_capacity(num_chunks);
     for i in 0..num_chunks {
         let payload = if i < num_chunks / 2 { 1 } else { 2 };
-        symbols.push(Bytes::from(vec![payload; symbol_len]));
+        symbols.push(Bytes::from(vec![payload; dimension.symbol_len()]));
     }
-    let encoded = D33Encoded::from_symbols(&d33, symbols);
-    let header = ProposalHeader {
-        root: encoded.root(),
-        scheme: d33.into(),
-    };
-    chunks_of(&encoded, &assignment, signed_header(header, 0))
+    let encoded = D33Encoded::from_symbols(symbols, &header.seed(), &dimension);
+    header.root = encoded.root();
+
+    let layout = ProposalLayout::new(header, &author(), &context.validator_data);
+    let layout = layout.expect("the fixture's message fits");
+    let key_pair = ProposalKeyPair::dummy(author());
+    let authored = AuthoredProposal::new(layout, Box::new(encoded), &key_pair);
+    chunks_of(&authored)
 }
 
-// the verified id of a wire chunk id under the header's assignment
-pub(crate) fn chunk_id(
-    context: &DAContext,
-    header: &SignedProposalHeader,
-    wire: WireChunkId,
-) -> ChunkId {
-    let validator_data = &context.validator_data;
-    let (assignment, _) = encoding_scheme::instantiate(&header.header, &author(), validator_data);
-    assignment
+// the verified id of a wire chunk id under the default fixture's assignment
+pub(crate) fn chunk_id(context: &DAContext, wire: WireChunkId) -> ChunkId {
+    assignment(context)
         .resolve_chunk_id(wire)
         .expect("in range")
         .chunk_id()
 }
 
-pub(crate) fn group(chunks: &[Chunk<'_>]) -> ProposalEnvelope {
+pub(crate) fn group(chunks: &[Chunk]) -> ProposalEnvelope {
     let mut groups = ProposalEnvelope::group(chunks.iter().cloned());
     let envelope = groups.next().expect("nonempty chunks");
     assert!(groups.next().is_none(), "chunks share a header");
     envelope
+}
+
+// what a node of `context` resolves when it gets the signed header message
+// and then every chunk of the proposal from its author
+pub(crate) fn resolve_from_author(
+    context: &DAContext,
+    authored: &AuthoredProposal,
+) -> Vec<Resolved> {
+    let SignedHeaderMsg {
+        signed_header,
+        frontier,
+    } = authored.signed_header_msg();
+    let author = context.self_id;
+    let pending = PendingChunkStore::new(signed_header.header, &author, context);
+    let pending = pending.expect("the fixture's message fits");
+    let mut egress = ChunkEgress::new();
+    let serve_window = timing().serve_window;
+    let mut instance = RaptorcastInstance::new(
+        pending,
+        signed_header.sig,
+        frontier,
+        &context.self_id,
+        serve_window,
+        &mut egress,
+    );
+
+    let (_, chunks) = authored.envelope().into_parts();
+    let mut resolved = Vec::new();
+    for (wire_chunk_id, data) in chunks {
+        let ingested = instance.ingest(wire_chunk_id, data, &author, &mut egress);
+        ingested.expect("a chunk of the proposal");
+        resolved.extend(instance.try_resolve(&mut egress));
+    }
+    resolved
 }

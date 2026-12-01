@@ -18,19 +18,30 @@
 use std::time::Duration;
 
 use monad_mcp_common::Slot;
-use monad_mcp_node::{Node, common::NodeId, da::ProposalScheme};
+use monad_mcp_node::{Node, cadence::env::Scheme, common::NodeId, component::DAInput, da};
 use monad_sim_swarm::Network;
 
-use crate::harness::{
-    SLOT_INTERVAL, SimNode, assert_consistent_progress, deadline_of_slot, node_config,
-    parallel_from_env, start_swarm, time_of,
+use crate::{
+    harness::{
+        SLOT_INTERVAL, SimNode, assert_consistent_progress, deadline_of_slot, node_config,
+        parallel_from_env, start_swarm, time_of,
+    },
+    tamper::{Routed, Tampered},
 };
+
+// makes the message of every proposal on its way to DA an invalid encoding
+fn taint_proposals(routed: Routed) -> Vec<Routed> {
+    if let Routed::DA(DAInput::Propose { proposal, .. }) = &routed {
+        da::taint(&proposal.payload);
+    }
+    vec![routed]
+}
 
 // A proposer whose chunks form no codeword: every chunk is valid under
 // its root, so validators receive their chunks and vote, and its lanes
 // commit; then every node finds at decoding that the message does not
 // encode to the root. With hollow chunks, the proposer declares a root its
-// message does not encode to (ProposalScheme::D33HollowInconsistent).
+// message does not encode to: its router taints each message (da::taint).
 // Every node must resolve those lanes invalid alike and keep finalizing.
 #[test]
 fn the_lanes_of_an_inconsistent_proposer_resolve_invalid_on_every_node() {
@@ -46,13 +57,15 @@ fn the_lanes_of_an_inconsistent_proposer_resolve_invalid_on_every_node() {
         let node_id = NodeId::dummy(id);
         let mut config = node_config(SEED, id, VALIDATORS);
         config.proposal.max_payload_bytes = Some(MAX_PROPOSAL_LEN);
-        config.proposal.encoding_scheme = if id == BYZANTINE {
-            ProposalScheme::D33HollowInconsistent
-        } else {
-            ProposalScheme::D33Hollow
-        };
+        config.proposal.encoding_scheme = Scheme::D33Hollow;
         let node = Node::new(&config).expect("config builds");
-        nodes.push((node_id, SimNode::new(node_id, node)));
+        let node = if id == BYZANTINE {
+            let tainting = |router| Tampered::from(router).tamper_post(taint_proposals);
+            SimNode::new(node_id, node.map_router(tainting))
+        } else {
+            SimNode::new(node_id, node)
+        };
+        nodes.push((node_id, node));
     }
 
     let mut swarm = start_swarm(SEED, network, nodes, parallel_from_env());

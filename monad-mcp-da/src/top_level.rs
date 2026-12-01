@@ -18,11 +18,13 @@ use super::env::{cadence, common, epoch};
 mod assignment;
 pub(crate) mod chunk;
 mod egress;
-pub(crate) mod encoding_scheme;
 mod header;
 mod instance_rc;
+mod layout;
+mod pending_chunk_store;
 mod proposer_rc;
 mod runtime;
+pub(crate) mod scheme;
 mod send_order;
 mod slot_rc;
 pub(crate) mod types;
@@ -31,14 +33,16 @@ pub(crate) mod wire;
 #[cfg(test)]
 pub(crate) mod test_util;
 
-pub use chunk::{Chunk, ChunkRequest, ProposalEnvelope};
-pub use egress::Dissemination;
-pub use encoding_scheme::{InvalidEncoding, Resolved};
+pub use chunk::{ChunkRequest, ProposalEnvelope};
+pub use egress::{Dissemination, HeaderDissemination};
 pub use header::{InvalidProposalHeader, validate_header};
-pub use runtime::{ChunkPull, DAConfig, DAContext, DAOutput, DARuntime, ProposalScheme};
+pub use runtime::{ChunkPull, DAConfig, DAContext, DAOutput, DARuntime};
 #[cfg(feature = "enable_hollow")]
-pub use wire::nominal_len;
+pub use scheme::hollow::taint;
+pub use scheme::{InvalidEncoding, MerkleFrontier, Resolved};
+#[cfg(feature = "enable_hollow")]
+pub use wire::v2::{nominal_chunk_len, nominal_signed_header_len};
 pub use wire::{
-    MalformedPacket, proposal::AuthoredProposal, read_chunk, read_envelope, signed_bytes,
-    write_chunk, write_envelope,
+    Chunk, MalformedPacket, SignedHeaderMsg, proposal::AuthoredProposal, read_envelope,
+    write_envelope,
 };

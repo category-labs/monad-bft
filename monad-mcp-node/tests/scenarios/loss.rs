@@ -16,7 +16,7 @@
 use std::time::Duration;
 
 use monad_mcp_common::Slot;
-use monad_mcp_node::{Node, common::NodeId, da::ProposalScheme};
+use monad_mcp_node::{Node, cadence::env::Scheme, common::NodeId};
 use monad_sim_swarm::Network;
 
 use crate::harness::{
@@ -28,16 +28,16 @@ use crate::harness::{
 // probability: the live 6 keep finalizing
 #[test]
 fn six_of_eight_finalize_through_ten_percent_loss() {
-    six_of_eight_finalize_under(ProposalScheme::D33);
+    six_of_eight_finalize_under(Scheme::D33);
 }
 
 // recovery from loss works the same without chunk data on the wire
 #[test]
 fn six_of_eight_finalize_hollow_chunks_through_ten_percent_loss() {
-    six_of_eight_finalize_under(ProposalScheme::D33Hollow);
+    six_of_eight_finalize_under(Scheme::D33Hollow);
 }
 
-fn six_of_eight_finalize_under(scheme: ProposalScheme) {
+fn six_of_eight_finalize_under(scheme: Scheme) {
     const VALIDATORS: u64 = 8;
     const DOWN: u64 = 2;
     const SLOTS: u64 = 500;

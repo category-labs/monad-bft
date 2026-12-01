@@ -15,10 +15,13 @@
 
 use bytes::Bytes;
 
-use super::super::{
-    assignment::ChunkId,
-    chunk::{ChunkData, InvalidChunk},
-    types::MerkleRoot,
+use super::{
+    super::{
+        assignment::ChunkId,
+        chunk::{ChunkData, VerifiedChunk},
+        types::MerkleRoot,
+    },
+    MerkleFrontier,
 };
 
 // decoded proposal does not reencode back to root
@@ -30,29 +33,29 @@ pub type Resolved = Result<Bytes, InvalidEncoding>;
 // every chunk of one message, under their root
 pub(crate) trait Encoded {
     fn root(&self) -> MerkleRoot;
+    // the layer of the tree that the signed header message carries
+    fn frontier(&self) -> MerkleFrontier;
     fn chunk_data(&self, chunk_id: ChunkId) -> ChunkData;
 }
 
-// the chunks received under one root, and the rule that finishes them
+// the chunks received of one proposal, and the rule that finishes them
 pub(crate) trait Decoder {
     type Encoded: Encoded;
 
-    fn root(&self) -> MerkleRoot;
     fn contains(&self, chunk_id: ChunkId) -> bool;
     // None unless contained
     fn chunk_data(&self, chunk_id: ChunkId) -> Option<ChunkData>;
 
-    // takes a chunk that binds to the root. the caller must pass a
-    // chunk id not yet contained.
-    fn ingest(&mut self, chunk_id: ChunkId, data: ChunkData) -> Result<(), InvalidChunk>;
+    // the caller must pass a chunk id not yet contained.
+    fn insert(&mut self, chunk_id: ChunkId, chunk: VerifiedChunk);
 
     // once enough chunks arrived: the message they decode to, and its
     // encoding
     fn try_decode(&mut self) -> Option<(Bytes, Self::Encoded)>;
 }
 
-// the chunks of one proposal under its root: complete once encoded,
-// received one by one until they decode
+// the chunks of one proposal: complete once encoded, received one by
+// one until they decode
 pub(crate) enum Chunks<D: Decoder> {
     Decoding(D),
     // any chunk is derivable
@@ -68,11 +71,11 @@ pub(crate) trait ProposalChunks: Send {
     fn contains(&self, chunk_id: ChunkId) -> bool;
 
     // true when the chunk is new. nothing is new once resolved.
-    fn ingest(&mut self, chunk_id: ChunkId, data: ChunkData) -> Result<bool, InvalidChunk>;
+    fn insert(&mut self, chunk_id: ChunkId, chunk: VerifiedChunk) -> bool;
 
     // once: the message when enough chunks arrived, or invalid when it
     // does not encode to the root
-    fn try_resolve(&mut self) -> Option<Resolved>;
+    fn try_resolve(&mut self, root: &MerkleRoot) -> Option<Resolved>;
     fn is_resolved(&self) -> bool;
 
     // None unless contained
@@ -91,23 +94,23 @@ where
         }
     }
 
-    fn ingest(&mut self, chunk_id: ChunkId, data: ChunkData) -> Result<bool, InvalidChunk> {
+    fn insert(&mut self, chunk_id: ChunkId, chunk: VerifiedChunk) -> bool {
         let Self::Decoding(decoder) = self else {
-            return Ok(false);
+            return false;
         };
         if decoder.contains(chunk_id) {
-            return Ok(false);
+            return false;
         }
-        decoder.ingest(chunk_id, data)?;
-        Ok(true)
+        decoder.insert(chunk_id, chunk);
+        true
     }
 
-    fn try_resolve(&mut self) -> Option<Resolved> {
+    fn try_resolve(&mut self, root: &MerkleRoot) -> Option<Resolved> {
         let Self::Decoding(decoder) = self else {
             return None;
         };
         let (message, encoded) = decoder.try_decode()?;
-        if encoded.root() == decoder.root() {
+        if encoded.root() == *root {
             *self = Self::Encoded(encoded);
             return Some(Ok(message));
         }

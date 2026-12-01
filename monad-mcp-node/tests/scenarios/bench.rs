@@ -38,7 +38,7 @@
 
 use std::time::{Duration, Instant};
 
-use monad_mcp_node::{Node, common::NodeId, config::SourceKind, da::ProposalScheme};
+use monad_mcp_node::{Node, cadence::env::Scheme, common::NodeId, config::SourceKind};
 use monad_sim::{DEFAULT_GROUPS, Grouping};
 use monad_sim_swarm::{Network, Parallel, RegionTable, Swarm};
 
@@ -61,7 +61,7 @@ fn one(name: &str, default: u64) -> u64 {
     list(name, &[default])[0]
 }
 
-fn scheme() -> ProposalScheme {
+fn scheme() -> Scheme {
     scheme_from_env("BENCH_SCHEME")
 }
 

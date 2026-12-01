@@ -15,8 +15,7 @@
 
 use bytes::Bytes;
 pub(crate) use monad_mcp_common::{
-    Lane, Lanes, MAX_PROPOSER_SET_SIZE, Outbound, ProposalScope, Qos, Slot, Timestamp,
-    TimestampDelta, WirePriority,
+    Lane, Lanes, Outbound, ProposalScope, Qos, Slot, Timestamp, TimestampDelta, WirePriority,
 };
 
 pub(crate) use super::common::{
@@ -26,7 +25,7 @@ pub(crate) use super::common::{
 pub use super::{
     cadence::{
         SlotLifecycle,
-        env::{D33, EncodingScheme, MerkleHash},
+        env::{MerkleHash, Scheme, Seed},
         slot::chorus::{ChorusDACommand, ChorusDAEvent, MissingHeaders, ProposalDAEvent},
         types::{EquivCert, MerkleRoot, ProposalHeader, ProposalId, SignedProposalHeader},
     },
@@ -35,8 +34,3 @@ pub use super::{
 
 // a proposal's payload is opaque bytes to DA
 pub type Proposal = monad_mcp_common::Proposal<Bytes>;
-
-pub(crate) fn unix_seconds(now: Timestamp) -> u64 {
-    let nanos_per_second = u128::from(TimestampDelta::NANOS_PER_MILLISECOND) * 1_000;
-    (now.as_nanos() / nanos_per_second) as u64
-}

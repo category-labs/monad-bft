@@ -39,6 +39,7 @@ const CADENCE: u8 = 1;
 const CHUNK: u8 = 2;
 const CHUNK_REQUEST: u8 = 3;
 const TX: u8 = 4;
+const SIGNED_HEADER: u8 = 5;
 
 const SENDER_LEN: usize = 8;
 const HEADER_LEN: usize = SENDER_LEN + 1;
@@ -142,6 +143,7 @@ impl UdpTransport {
 fn parts(message: &WireAppMessage) -> (u8, &Bytes) {
     match message {
         AppMessage::Cadence(payload) => (CADENCE, payload),
+        AppMessage::SignedHeader(payload) => (SIGNED_HEADER, payload),
         AppMessage::Chunk(payload) => (CHUNK, payload),
         AppMessage::ChunkRequest(payload) => (CHUNK_REQUEST, payload),
         AppMessage::Tx(payload) => (TX, payload),
@@ -151,6 +153,7 @@ fn parts(message: &WireAppMessage) -> (u8, &Bytes) {
 fn from_parts(kind: u8, payload: Bytes) -> Option<WireAppMessage> {
     match kind {
         CADENCE => Some(AppMessage::Cadence(payload)),
+        SIGNED_HEADER => Some(AppMessage::SignedHeader(payload)),
         CHUNK => Some(AppMessage::Chunk(payload)),
         CHUNK_REQUEST => Some(AppMessage::ChunkRequest(payload)),
         TX => Some(AppMessage::Tx(payload)),
@@ -190,6 +193,7 @@ mod tests {
         let payload = Bytes::from_static(b"hello");
         let messages = [
             WireAppMessage::Cadence(payload.clone()),
+            WireAppMessage::SignedHeader(payload.clone()),
             WireAppMessage::Chunk(payload.clone()),
             WireAppMessage::ChunkRequest(payload.clone()),
             WireAppMessage::Tx(payload.clone()),

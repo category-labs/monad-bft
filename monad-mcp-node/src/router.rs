@@ -16,12 +16,12 @@
 use monad_mcp_common::{Inbound, Outbound, ProposalScope, Recipients, Timestamp};
 
 use crate::{
-    cadence::SlotLifecycle,
+    cadence::{SlotLifecycle, env::Scheme},
     component::{
         CadenceInput, CadenceOutput, DAInput, FinalizationInput, ProposingInput, ProposingOutput,
     },
     config::NodeConfig,
-    da::{DAOutput, ProposalScheme},
+    da::DAOutput,
     epoch::EpochHandle,
     finalization::FinalizedSlot,
     network::{
@@ -72,7 +72,7 @@ pub trait Router<W> {
 
 pub struct NodeRouter {
     // the scheme our proposals go to DA under
-    proposal_scheme: ProposalScheme,
+    proposal_scheme: Scheme,
 }
 
 impl NodeRouter {
@@ -147,6 +147,10 @@ impl NodeRouter {
                 let input = CadenceInput::Message(Inbound { sender, message });
                 sink.send(Routed::Cadence(input));
             }
+            AppMessage::SignedHeader(message) => {
+                let input = DAInput::SignedHeader(Inbound { sender, message });
+                sink.send(Routed::DA(input));
+            }
             AppMessage::Chunk(message) => {
                 let input = DAInput::Envelope(Inbound { sender, message });
                 sink.send(Routed::DA(input));
@@ -188,7 +192,7 @@ impl<W> Router<W> for NodeRouter {
 }
 
 fn route_proposal<W>(
-    proposal_scheme: ProposalScheme,
+    proposal_scheme: Scheme,
     output: ProposingOutput,
     sink: &mut impl Sink<Routed<W>>,
 ) {
@@ -230,6 +234,13 @@ fn route_da<W>(now: Timestamp, output: DAOutput, sink: &mut impl Sink<Routed<W>>
             sink.send(Routed::Finalization(input));
         }
         // todo: DA names its recipients by node id for now
+        DAOutput::SendHeader(dissemination) => {
+            let Outbound { to, message, qos } = dissemination;
+            let to = Recipients::Nodes(to);
+            let message = AppMessage::SignedHeader(message);
+            let outbound = Outbound { to, message, qos };
+            sink.send(Routed::Network(NetworkInput::Send(outbound)));
+        }
         DAOutput::Send(dissemination) => {
             let Outbound { to, message, qos } = dissemination;
             let to = Recipients::Nodes(to);

@@ -413,6 +413,8 @@ impl ChunkAssignment {
             .filter(move |routing| routing.owner_index() == node)
     }
 
+    // Unused while d33 gives every node a chunk. Such a node still needs the signed header.
+    #[allow(dead_code)]
     pub(crate) fn unassigned_nodes(&self) -> &[NodeIndex] {
         &self.unassigned_nodes
     }

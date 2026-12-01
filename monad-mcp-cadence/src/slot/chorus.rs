@@ -791,17 +791,14 @@ mod tests {
             types::{Lanes, VoteMsg, VotePool},
         };
         use crate::{
-            env::stub::{EncodingScheme, MerkleHash, MerkleRoot, ProposalHeader},
+            env::stub::{MerkleHash, MerkleRoot, ProposalHeader},
             spec::ProposalHeader as _,
         };
 
         let mut chorus = Chorus::new(chorus_context(1, Slot(1), 1));
 
         // a commit qc on an undecoded proposal, signed by validators 0, 2, 3
-        let header = ProposalHeader {
-            root: MerkleRoot(MerkleHash([1; 20])),
-            scheme: EncodingScheme::dummy(Slot(1)),
-        };
+        let header = ProposalHeader::dummy(Slot(1), MerkleRoot(MerkleHash([1; 32])));
         let pid = header.pid();
         let entries = Lanes::new(1, |_| Entry::Positive(pid));
         let mut pool = VotePool::new(Slot(1), Arc::new(ValidatorData::dummy(4)));
