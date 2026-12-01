@@ -43,6 +43,7 @@ pub struct ValidatedHandshakeResponse {
 
 pub struct InitiatorState<M = ()> {
     handshake_state: handshake::HandshakeState,
+    pub(crate) failed_responses: u8,
     common: SessionState,
     buffered_messages: VecDeque<(Bytes, M)>,
     buffered_bytes: usize,
@@ -85,6 +86,7 @@ impl<M> InitiatorState<M> {
 
         let mut session = InitiatorState {
             handshake_state,
+            failed_responses: 0,
             common,
             buffered_messages: VecDeque::new(),
             buffered_bytes: 0,
@@ -126,7 +128,8 @@ impl<M> InitiatorState<M> {
             msg,
             &config.psk,
         )
-        .map_err(SessionError::HandshakeError)?;
+        .map_err(SessionError::HandshakeError)
+        .inspect_err(|_| self.failed_responses = self.failed_responses.saturating_add(1))?;
 
         Ok(ValidatedHandshakeResponse {
             transport_keys,

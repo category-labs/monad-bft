@@ -74,6 +74,8 @@ pub struct MetricNames {
     pub error_handshake_init_validation: &'static MetricDef,
     pub error_cookie_reply: &'static MetricDef,
     pub error_handshake_response_validation: &'static MetricDef,
+    pub error_response_unmatched: &'static MetricDef,
+    pub error_response_attempts_exhausted: &'static MetricDef,
 
     pub enqueued_handshake_init: &'static MetricDef,
     pub enqueued_handshake_response: &'static MetricDef,
@@ -119,7 +121,7 @@ impl MetricNames {
         ]
     }
 
-    pub(crate) fn api_metric_defs(&'static self) -> [&'static MetricDef; 42] {
+    pub(crate) fn api_metric_defs(&'static self) -> [&'static MetricDef; 44] {
         [
             self.state_timers_size,
             self.state_packet_queue_size,
@@ -155,6 +157,8 @@ impl MetricNames {
             self.error_handshake_init_validation,
             self.error_cookie_reply,
             self.error_handshake_response_validation,
+            self.error_response_unmatched,
+            self.error_response_attempts_exhausted,
             self.enqueued_handshake_init,
             self.enqueued_handshake_response,
             self.enqueued_cookie_reply,
@@ -421,6 +425,14 @@ macro_rules! define_metric_names {
                     ".error.handshake_response_validation"
                 ),
                 "malformed or invalid handshake response",
+            ),
+            error_response_unmatched: &monad_executor::MetricDef::new(
+                concat!("monad.wireauth.", $transport, ".error.response_unmatched"),
+                "responses without a pending initiator at the source address",
+            ),
+            error_response_attempts_exhausted: &monad_executor::MetricDef::new(
+                concat!("monad.wireauth.", $transport, ".error.response_attempts_exhausted"),
+                "responses dropped after the pending handshake exhausted its validation attempts",
             ),
 
             enqueued_handshake_init: &monad_executor::MetricDef::new(

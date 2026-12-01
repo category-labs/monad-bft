@@ -30,12 +30,14 @@ use crate::{
     context::Context,
     cookie::Cookies,
     error::{Error, Result},
-    filter::{Filter, FilterAction, HandshakeKind},
-    messages::MacMessage,
+    filter::{Filter, FilterAction},
     metrics::{init_api_executor_metrics, MetricNames},
-    protocol::messages::{
-        ControlPacket, CookieReply, DataPacket, DataPacketHeader, HandshakeInitiation,
-        HandshakeResponse, Plaintext,
+    protocol::{
+        crypto::verify_mac1,
+        messages::{
+            ControlPacket, CookieReply, DataPacket, DataPacketHeader, HandshakeInitiation,
+            HandshakeResponse, Plaintext,
+        },
     },
     session::{
         InitiatorState, RenewedTimer, ResponderState, SessionError, SessionIndex, TransportState,
@@ -377,14 +379,16 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
     ) -> Result<(SessionIndex, Duration, HandshakeInitiation)> {
         debug!(%remote_addr, ?remote_static_key, cookie = cookie.is_some(), ?retry_attempts, "init session");
 
-        // reservation should be committed when code is no longer fallible
-        let reservation = self.state.reserve_session_index().ok_or_else(|| {
-            self.metrics
-                .gauge(self.metric_names.error_session_exhausted)
-                .inc();
-            Error::SessionIndexExhausted
-        })?;
-        trace!(local_session_id=?reservation.index(), "allocating session index for new connection");
+        let local_index = self
+            .state
+            .allocate_session_index(self.context.rng())
+            .ok_or_else(|| {
+                self.metrics
+                    .gauge(self.metric_names.error_session_exhausted)
+                    .inc();
+                Error::SessionIndexExhausted
+            })?;
+        trace!(local_session_id=?local_index, "allocated session index for new connection");
         let system_time = self.context.system_time();
         let duration_since_start = self.context.duration_since_start();
         let (session, (timer, message)) = InitiatorState::new(
@@ -392,20 +396,17 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
             system_time,
             duration_since_start,
             &self.config,
-            reservation.index(),
+            local_index,
             self.local_static_key.as_ref(),
             remote_static_key,
             remote_addr,
             cookie,
             retry_attempts,
         );
-        let index = reservation.index();
-        reservation.commit();
-
         self.state
-            .insert_initiator(index, session, remote_static_key);
+            .insert_initiator(local_index, session, remote_static_key);
 
-        Ok((index, timer, message))
+        Ok((local_index, timer, message))
     }
 
     fn promote_transport(
@@ -416,17 +417,7 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
         let remote_public_key = transport.remote_public_key;
         let remote_addr = transport.remote_addr;
         if let Err(err) = self.state.insert_transport(session_id, transport) {
-            match &err {
-                Error::TooManyTransportSessions { .. } => self
-                    .metrics
-                    .gauge(self.metric_names.error_transport_session_limit)
-                    .inc(),
-                Error::TooManyEstablishedPeersForIp { .. } => self
-                    .metrics
-                    .gauge(self.metric_names.error_established_peer_limit)
-                    .inc(),
-                _ => {}
-            }
+            self.record_transport_capacity_error(&err);
             self.state
                 .terminate_session(session_id, &remote_public_key, remote_addr);
             return Err(err);
@@ -434,17 +425,27 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
         Ok(())
     }
 
-    fn is_under_load(
+    fn record_transport_capacity_error(&mut self, error: &Error) {
+        let metric = match error {
+            Error::TooManyTransportSessions { .. } => {
+                self.metric_names.error_transport_session_limit
+            }
+            Error::TooManyEstablishedPeersForIp { .. } => {
+                self.metric_names.error_established_peer_limit
+            }
+            _ => return,
+        };
+        self.metrics.gauge(metric).inc();
+    }
+
+    fn admit_handshake_init(
         &mut self,
-        handshake_kind: HandshakeKind,
+        message: &HandshakeInitiation,
         remote_addr: SocketAddr,
-        sender_index: u32,
-        message: &impl MacMessage,
     ) -> bool {
         let duration_since_start = self.context.duration_since_start();
         let action = self.filter.apply(
             &self.state,
-            handshake_kind,
             remote_addr,
             duration_since_start,
             self.cookies
@@ -455,6 +456,7 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
         match action {
             FilterAction::Pass => true,
             FilterAction::SendCookie => {
+                let sender_index = message.sender_index.get();
                 debug!(?remote_addr, sender_index, "sending cookie reply");
                 let reply = self.cookies.create(
                     remote_addr.ip(),
@@ -480,22 +482,15 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
         handshake_packet: &mut HandshakeInitiation,
         remote_addr: SocketAddr,
     ) -> Result<()> {
-        crate::protocol::crypto::verify_mac1(
-            handshake_packet,
-            &self.local_static_key.as_ref().pubkey(),
-        )
-        .inspect_err(|_| {
-            self.metrics
-                .gauge(self.metric_names.error_mac1_verification_failed)
-                .inc();
-        })?;
+        verify_mac1(handshake_packet, &self.local_static_key.as_ref().pubkey()).inspect_err(
+            |_| {
+                self.metrics
+                    .gauge(self.metric_names.error_mac1_verification_failed)
+                    .inc();
+            },
+        )?;
 
-        if !self.is_under_load(
-            HandshakeKind::Initiation,
-            remote_addr,
-            handshake_packet.sender_index.get(),
-            handshake_packet,
-        ) {
+        if !self.admit_handshake_init(handshake_packet, remote_addr) {
             debug!(?remote_addr, "handshake initiation dropped under load");
             return Ok(());
         }
@@ -525,17 +520,15 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
 
         let stored_cookie = self.state.lookup_cookie(&remote_key);
 
-        // Reservation should be committed only when code is no longer fallible
-        // TODO(dshulyak): Get rid of reservation; code was refactored to be non-fallible when index is allocated
-        let reservation = self.state.reserve_session_index().ok_or_else(|| {
-            self.metrics
-                .gauge(self.metric_names.error_session_exhausted)
-                .inc();
-            Error::SessionIndexExhausted
-        })?;
-        let local_index = reservation.index();
-        reservation.commit();
-
+        let local_index = self
+            .state
+            .allocate_session_index(self.context.rng())
+            .ok_or_else(|| {
+                self.metrics
+                    .gauge(self.metric_names.error_session_exhausted)
+                    .inc();
+                Error::SessionIndexExhausted
+            })?;
         let (session, timer, message) = ResponderState::new(
             self.context.rng(),
             duration_since_start,
@@ -712,56 +705,62 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
         response: &mut HandshakeResponse,
         remote_addr: SocketAddr,
     ) -> Result<()> {
-        crate::protocol::crypto::verify_mac1(response, &self.local_static_key.as_ref().pubkey())
-            .inspect_err(|_| {
-                self.metrics
-                    .gauge(self.metric_names.error_mac1_verification_failed)
-                    .inc();
-            })?;
-
-        if !self.is_under_load(
-            HandshakeKind::Response,
-            remote_addr,
-            response.sender_index.get(),
-            response,
-        ) {
-            debug!(?remote_addr, "handshake response dropped under load");
-            return Ok(());
-        }
+        verify_mac1(response, &self.local_static_key.as_ref().pubkey()).inspect_err(|_| {
+            self.metrics
+                .gauge(self.metric_names.error_mac1_verification_failed)
+                .inc();
+        })?;
 
         let receiver_session_index = response.receiver_index.into();
 
-        let validated_response = {
-            let initiator = self
-                .state
-                .get_initiator_mut(&receiver_session_index)
-                .ok_or_else(|| {
-                    self.metrics
-                        .gauge(self.metric_names.error_session_index_not_found)
-                        .inc();
-                    Error::InvalidReceiverIndex {
-                        index: receiver_session_index,
-                    }
-                })?;
-            let expected_remote_addr = initiator.remote_addr;
-            if remote_addr != expected_remote_addr {
+        let initiator = self
+            .state
+            .get_initiator(&receiver_session_index)
+            .ok_or_else(|| {
+                self.metrics
+                    .gauge(self.metric_names.error_response_unmatched)
+                    .inc();
+                self.metrics
+                    .gauge(self.metric_names.error_session_index_not_found)
+                    .inc();
+                Error::InvalidReceiverIndex {
+                    index: receiver_session_index,
+                }
+            })?;
+        if remote_addr != initiator.remote_addr {
+            self.metrics
+                .gauge(self.metric_names.error_response_unmatched)
+                .inc();
+            self.metrics
+                .gauge(self.metric_names.error_handshake_response_validation)
+                .inc();
+            return Err(Error::HandshakeResponseAddressMismatch {
+                expected: initiator.remote_addr,
+                actual: remote_addr,
+            });
+        }
+        if initiator.failed_responses >= self.config.max_failed_responses_per_handshake {
+            self.metrics
+                .gauge(self.metric_names.error_response_attempts_exhausted)
+                .inc();
+            return Err(Error::HandshakeResponseAttemptsExhausted {
+                index: receiver_session_index,
+            });
+        }
+        self.state
+            .check_transport_capacity(remote_addr.ip(), &initiator.remote_public_key)
+            .inspect_err(|err| self.record_transport_capacity_error(err))?;
+
+        let validated_response = self
+            .state
+            .get_initiator_mut(&receiver_session_index)
+            .expect("initiator was accessed above")
+            .validate_response(&self.config, self.local_static_key.as_ref(), response)
+            .inspect_err(|_| {
                 self.metrics
                     .gauge(self.metric_names.error_handshake_response_validation)
                     .inc();
-                return Err(Error::HandshakeResponseAddressMismatch {
-                    expected: expected_remote_addr,
-                    actual: remote_addr,
-                });
-            }
-
-            initiator
-                .validate_response(&self.config, self.local_static_key.as_ref(), response)
-                .inspect_err(|_| {
-                    self.metrics
-                        .gauge(self.metric_names.error_handshake_response_validation)
-                        .inc();
-                })?
-        };
+            })?;
 
         // Remove the pending initiator only after validating the response;
         // failures after this point must not be triggerable by unauthenticated peers.
@@ -1051,7 +1050,7 @@ mod tests {
     use crate::{
         protocol::{
             cookies, crypto, handshake,
-            messages::{Packet, TYPE_COOKIE_REPLY, TYPE_HANDSHAKE_RESPONSE},
+            messages::{MacMessage, Packet, TYPE_COOKIE_REPLY, TYPE_HANDSHAKE_RESPONSE},
         },
         TestContext, DEFAULT_METRICS,
     };
@@ -1254,13 +1253,15 @@ mod tests {
                     Err(error) => panic!("unexpected connect failure: {error}"),
                 }
 
-                // Every identity also sends an unsolicited encrypted cookie. These
-                // receiver indices are far above the indices allocated in this test.
-                let unsolicited = cookie_reply(
-                    &public,
-                    u32::MAX - attempted_peers as u32,
-                    initiation.mac1.as_ref(),
-                );
+                // Every identity also sends an unsolicited encrypted cookie.
+                let mut unsolicited_index = u32::MAX - attempted_peers as u32;
+                while api.state.get_initiator(&unsolicited_index.into()).is_some()
+                    || api.state.get_responder(&unsolicited_index.into()).is_some()
+                {
+                    unsolicited_index = unsolicited_index.wrapping_sub(1);
+                }
+                let unsolicited =
+                    cookie_reply(&public, unsolicited_index, initiation.mac1.as_ref());
                 dispatch(&mut api, &unsolicited, addr);
                 cookie_deliveries += 1;
                 unsolicited_deliveries += 1;
@@ -1291,7 +1292,11 @@ mod tests {
             context.duration_since_start() - cookie_received_at,
             config.session_timeout
         );
-        api.tick();
+        let now = context.convert_duration_since_start_to_deadline(context.duration_since_start());
+        // Many sessions share this deadline. Drain every batch of expired timers.
+        while api.next_deadline().is_some_and(|deadline| deadline <= now) {
+            api.tick();
+        }
         let (addr, retry_bytes) = api.next_packet().expect("honest handshake must retry");
         assert_eq!(addr, honest_addr);
         let retry = <&HandshakeInitiation>::try_from(retry_bytes.as_ref()).unwrap();
@@ -1311,10 +1316,6 @@ mod tests {
         }
         assert_eq!(response_bytes[0], TYPE_HANDSHAKE_RESPONSE);
         let response = <&HandshakeResponse>::try_from(response_bytes.as_ref()).unwrap();
-        // The attack may have exhausted the local unverified budget; use its next
-        // reset to complete the handshake without another cookie round trip.
-        context.advance_time(Duration::from_millis(100));
-        api.tick();
         dispatch(&mut api, response, honest_addr);
         assert!(api.is_connected_public_key(&honest_public));
     }

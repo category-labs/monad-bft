@@ -57,6 +57,9 @@ pub enum Error {
         actual: SocketAddr,
     },
 
+    #[error("handshake response attempts exhausted for receiver index {index}")]
+    HandshakeResponseAttemptsExhausted { index: SessionIndex },
+
     #[error("timestamp replay detected: received timestamp is not newer than expected")]
     TimestampReplay,
 

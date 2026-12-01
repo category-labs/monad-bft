@@ -22,6 +22,8 @@ use std::{
 
 use lru::LruCache;
 use monad_executor::ExecutorMetrics;
+use monad_secp::PubKey;
+use secp256k1::rand::CryptoRng;
 
 use crate::{
     error::{Error, Result},
@@ -94,27 +96,6 @@ impl EstablishedSessions {
     }
 }
 
-pub(crate) struct SessionIndexReservation<'a, M> {
-    state: &'a mut State<M>,
-    index: SessionIndex,
-}
-
-impl<M> SessionIndexReservation<'_, M> {
-    pub(crate) fn index(&self) -> SessionIndex {
-        self.index
-    }
-
-    pub(crate) fn commit(self) {
-        self.state.next_session_index = self.index;
-        self.state.next_session_index.increment();
-        self.state.allocated_indices.insert(self.index);
-        self.state
-            .metrics
-            .gauge(self.state.metric_names.state_allocated_indices)
-            .set(self.state.allocated_indices.len() as u64);
-    }
-}
-
 pub struct State<M = ()> {
     initiating_sessions: HashMap<SessionIndex, InitiatorState<M>>,
     responding_sessions: HashMap<SessionIndex, ResponderState>,
@@ -123,7 +104,6 @@ pub struct State<M = ()> {
     last_established_session_by_public_key: HashMap<monad_secp::PubKey, EstablishedSessions>,
     last_established_session_by_socket: HashMap<SocketAddr, EstablishedSessions>,
     allocated_indices: HashSet<SessionIndex>,
-    next_session_index: SessionIndex,
     initiated_session_by_peer: HashMap<monad_secp::PubKey, SessionIndex>,
     accepted_sessions_by_peer: BTreeSet<(monad_secp::PubKey, SessionIndex)>,
     ip_session_counts: HashMap<IpAddr, usize>,
@@ -162,7 +142,6 @@ impl<M> State<M> {
             last_established_session_by_public_key: HashMap::new(),
             last_established_session_by_socket: HashMap::new(),
             allocated_indices: HashSet::new(),
-            next_session_index: SessionIndex::new(0),
             initiated_session_by_peer: HashMap::new(),
             accepted_sessions_by_peer: BTreeSet::new(),
             ip_session_counts: HashMap::new(),
@@ -283,21 +262,20 @@ impl<M> State<M> {
         self.transport_sessions.get_mut(&session_id)
     }
 
-    pub(crate) fn reserve_session_index(&mut self) -> Option<SessionIndexReservation<'_, M>> {
-        let start_index = self.next_session_index;
-        let mut candidate = self.next_session_index;
-
+    pub(crate) fn allocate_session_index(
+        &mut self,
+        rng: &mut impl CryptoRng,
+    ) -> Option<SessionIndex> {
+        if self.allocated_indices.len() as u64 > u64::from(u32::MAX) {
+            return None;
+        }
         loop {
-            if !self.allocated_indices.contains(&candidate) {
-                return Some(SessionIndexReservation {
-                    state: self,
-                    index: candidate,
-                });
-            }
-
-            candidate.increment();
-            if candidate == start_index {
-                return None;
+            let index = SessionIndex::new(rng.next_u32());
+            if self.allocated_indices.insert(index) {
+                self.metrics
+                    .gauge(self.metric_names.state_allocated_indices)
+                    .set(self.allocated_indices.len() as u64);
+                return Some(index);
             }
         }
     }
@@ -312,20 +290,7 @@ impl<M> State<M> {
         let created = transport.created;
         let is_initiator = transport.is_initiator;
 
-        // Check both limits before changing session indexes or evicting older transports.
-        // TODO(dshulyak): Allow replacement rekeys at the transport limit when evicting
-        // an old session would keep the transport count unchanged.
-        if self.transport_sessions.len() >= self.max_transport_sessions {
-            return Err(Error::TooManyTransportSessions {
-                limit: self.max_transport_sessions,
-            });
-        }
-        if !self.can_establish_peer(&remote_addr.ip(), remote_public_key) {
-            return Err(Error::TooManyEstablishedPeersForIp {
-                ip: remote_addr.ip(),
-                limit: self.max_established_peers_per_ip,
-            });
-        }
+        self.check_transport_capacity(remote_addr.ip(), remote_public_key)?;
 
         if is_initiator {
             self.metrics
@@ -525,8 +490,7 @@ impl<M> State<M> {
             .set(self.accepted_sessions_by_peer.len() as u64);
     }
 
-    #[cfg(test)]
-    pub fn get_initiator(&self, session_index: &SessionIndex) -> Option<&InitiatorState<M>> {
+    pub(crate) fn get_initiator(&self, session_index: &SessionIndex) -> Option<&InitiatorState<M>> {
         self.initiating_sessions.get(session_index)
     }
 
@@ -747,7 +711,24 @@ impl<M> State<M> {
         self.transport_sessions.len()
     }
 
-    fn can_establish_peer(&self, ip: &IpAddr, public_key: &monad_secp::PubKey) -> bool {
+    pub(crate) fn check_transport_capacity(&self, ip: IpAddr, public_key: &PubKey) -> Result<()> {
+        // TODO(dshulyak): Allow replacement rekeys at the transport limit when evicting
+        // an old session would keep the transport count unchanged.
+        if self.transport_sessions.len() >= self.max_transport_sessions {
+            return Err(Error::TooManyTransportSessions {
+                limit: self.max_transport_sessions,
+            });
+        }
+        if !self.can_establish_peer(&ip, public_key) {
+            return Err(Error::TooManyEstablishedPeersForIp {
+                ip,
+                limit: self.max_established_peers_per_ip,
+            });
+        }
+        Ok(())
+    }
+
+    fn can_establish_peer(&self, ip: &IpAddr, public_key: &PubKey) -> bool {
         // Existing peers may rekey at capacity because:
         // 1. Each public key has two roles: initiator and responder.
         // 2. Each role retains only current and previous sessions.
@@ -787,8 +768,6 @@ pub(crate) fn insert_test_responder_session(
     let remote_public_key = remote_keypair.pubkey();
     let local_keypair = monad_secp::KeyPair::generate(&mut rng);
     let config = Config::default();
-    let reservation = state.reserve_session_index().unwrap();
-    let local_index = reservation.index();
     let (_, (_, mut initiation)) = InitiatorState::<()>::new(
         &mut rng,
         std::time::SystemTime::now(),
@@ -802,6 +781,7 @@ pub(crate) fn insert_test_responder_session(
         0,
     );
     let validated = ResponderState::validate_init(&local_keypair, &mut initiation).unwrap();
+    let local_index = state.allocate_session_index(&mut rng).unwrap();
     let (responder, _, _) = ResponderState::new(
         &mut rng,
         Duration::ZERO,
@@ -811,7 +791,6 @@ pub(crate) fn insert_test_responder_session(
         validated,
         remote_addr,
     );
-    reservation.commit();
     state.insert_responder(local_index, responder, remote_public_key);
     local_index
 }
@@ -831,8 +810,7 @@ pub(crate) fn insert_test_transport_session(
     let mut rng = rng();
     let keypair = monad_secp::KeyPair::generate(&mut rng);
     let remote_public_key = keypair.pubkey();
-    let reservation = state.reserve_session_index().unwrap();
-    let local_index = reservation.index();
+    let local_index = state.allocate_session_index(&mut rng).unwrap();
     let hash1 = HashOutput([0u8; 32]);
     let hash2 = HashOutput([1u8; 32]);
     let common = SessionState::new(
@@ -850,7 +828,6 @@ pub(crate) fn insert_test_transport_session(
         CipherKey::from(&hash2),
         common,
     );
-    reservation.commit();
     state.insert_transport(local_index, transport).unwrap();
     local_index
 }
@@ -862,7 +839,8 @@ mod tests {
         time::SystemTime,
     };
 
-    use secp256k1::rand::rng;
+    use proptest::prelude::*;
+    use secp256k1::rand::{rng, rngs::StdRng, RngCore, SeedableRng};
 
     use super::*;
     use crate::{config::Config, metrics::DEFAULT_METRICS};
@@ -971,46 +949,33 @@ mod tests {
         .0
     }
 
-    #[test]
-    fn test_allocate_session_index() {
-        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
-
-        let reservation0 = state.reserve_session_index().unwrap();
-        let idx0 = reservation0.index();
-        reservation0.commit();
-
-        let reservation1 = state.reserve_session_index().unwrap();
-        let idx1 = reservation1.index();
-        reservation1.commit();
-
-        let reservation2 = state.reserve_session_index().unwrap();
-        let idx2 = reservation2.index();
-        reservation2.commit();
-
-        assert_eq!(idx0, SessionIndex::new(0));
-        assert_eq!(idx1, SessionIndex::new(1));
-        assert_eq!(idx2, SessionIndex::new(2));
-        assert!(state.allocated_indices.contains(&idx0));
-        assert!(state.allocated_indices.contains(&idx1));
-        assert!(state.allocated_indices.contains(&idx2));
+    proptest! {
+        #[test]
+        fn allocated_session_indices_are_unique(seed in any::<u64>(), count in 1usize..256) {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut state = State::new(DEFAULT_METRICS, 1);
+            let mut indices = HashSet::with_capacity(count);
+            for _ in 0..count {
+                let index = state.allocate_session_index(&mut rng).unwrap();
+                prop_assert!(indices.insert(index));
+            }
+            prop_assert_eq!(state.allocated_indices, indices);
+        }
     }
 
     #[test]
     fn test_allocate_session_index_skips_allocated() {
         let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
 
-        let reservation0 = state.reserve_session_index().unwrap();
-        let idx0 = reservation0.index();
-        reservation0.commit();
+        let mut rng = StdRng::seed_from_u64(42);
+        let first_index = state.allocate_session_index(&mut rng).unwrap();
+        let next_index = SessionIndex::new(rng.next_u32());
 
-        state.allocated_indices.remove(&idx0);
-        state.next_session_index = SessionIndex::new(0);
-
-        let reservation1 = state.reserve_session_index().unwrap();
-        let idx1 = reservation1.index();
-        reservation1.commit();
-
-        assert_eq!(idx1, SessionIndex::new(0));
+        let mut replay_rng = StdRng::seed_from_u64(42);
+        let second_index = state.allocate_session_index(&mut replay_rng).unwrap();
+        assert_eq!(second_index, next_index);
+        assert_ne!(second_index, first_index);
+        assert_eq!(state.allocated_indices.len(), 2);
     }
 
     #[test]
@@ -1412,13 +1377,10 @@ mod tests {
         let public_key = keypair.pubkey();
         let key_bytes = public_key;
         let remote_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 51820);
-        let session_id = SessionIndex::new(100);
+        let session_id = state.allocate_session_index(&mut rng).unwrap();
 
         let transport = create_test_transport(session_id, &public_key, remote_addr, true);
         state.insert_transport(session_id, transport).unwrap();
-
-        let reservation = state.reserve_session_index().unwrap();
-        reservation.commit();
 
         state.terminate_session(session_id, &key_bytes, remote_addr);
 
@@ -1602,49 +1564,5 @@ mod tests {
         let public_key = keypair.pubkey();
         let key_bytes = public_key;
         assert!(state.get_max_timestamp(&key_bytes).is_none());
-    }
-
-    #[test]
-    fn test_reserve_success_and_commit() {
-        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
-
-        let index = {
-            let reservation = state.reserve_session_index().unwrap();
-            reservation.index()
-        };
-        assert_eq!(index, SessionIndex::new(0));
-        assert_eq!(state.next_session_index, SessionIndex::new(0));
-
-        let reservation = state.reserve_session_index().unwrap();
-        assert_eq!(reservation.index(), SessionIndex::new(0));
-        reservation.commit();
-        assert_eq!(state.next_session_index, SessionIndex::new(1));
-        assert!(state.allocated_indices.contains(&SessionIndex::new(0)));
-
-        let reservation2 = state.reserve_session_index().unwrap();
-        let index2 = reservation2.index();
-        assert_eq!(index2, SessionIndex::new(1));
-        reservation2.commit();
-        assert_eq!(state.next_session_index, SessionIndex::new(2));
-        assert!(state.allocated_indices.contains(&SessionIndex::new(1)));
-    }
-
-    #[test]
-    fn test_reserve_drop_without_commit() {
-        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
-
-        {
-            let _reservation = state.reserve_session_index().unwrap();
-            assert_eq!(state.next_session_index, SessionIndex::new(0));
-        }
-
-        assert_eq!(state.next_session_index, SessionIndex::new(0));
-
-        let reservation2 = state.reserve_session_index().unwrap();
-        let index2 = reservation2.index();
-        assert_eq!(index2, SessionIndex::new(0));
-        reservation2.commit();
-        assert_eq!(state.next_session_index, SessionIndex::new(1));
-        assert!(state.allocated_indices.contains(&SessionIndex::new(0)));
     }
 }

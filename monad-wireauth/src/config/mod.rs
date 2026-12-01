@@ -24,6 +24,9 @@ pub const DEFAULT_RETRY_ATTEMPTS: u64 = 3;
 pub struct Config {
     /// wait for a handshake response before an initiating session expires
     pub initiation_timeout: Duration,
+    /// Failed response validations allowed for each outbound handshake attempt.
+    /// Zero rejects every handshake response.
+    pub max_failed_responses_per_handshake: u8,
     /// idle time before session expires (reset on any packet exchange)
     pub session_timeout: Duration,
     /// randomization to prevent thundering herd on timeout
@@ -83,6 +86,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             initiation_timeout: Duration::from_secs(2),
+            max_failed_responses_per_handshake: 3,
             session_timeout: Duration::from_secs(10),
             session_timeout_jitter: Duration::from_secs(1),
             keepalive_interval: Duration::from_secs(3),

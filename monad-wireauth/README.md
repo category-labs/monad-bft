@@ -22,7 +22,7 @@ session management layer:
 
 high-level api with dos protection:
 
-the filter operates using two global handshake rate limits plus transport and pending session caps:
+The handshake initiation filter applies two global rate limits plus transport and pending session caps.
 
 | condition | action |
 |-----------|--------|
@@ -35,7 +35,9 @@ the filter operates using two global handshake rate limits plus transport and pe
 
 defaults: `total_transport_sessions`=40,000, `max_pending_accepted_sessions`=20,000, `max_pending_initiated_sessions`=1,000, `max_established_peers_per_ip`=8, `session_timeout`=10s (plus jitter), `handshake_cookie_unverified_rate_limit`=500/sec, `handshake_cookie_verified_rate_limit`=1,000/sec, `ip_rate_limit_window`=10s, `ip_history_capacity`=1,000,000, `connect_rate_limit`=300/sec
 
-the `total_transport_sessions` limit only counts established transport sessions. the filter drops new handshakes at this threshold, and promotion checks it again so already-pending handshakes cannot exceed it. accepted and initiated pending handshakes have separate admission budgets, so an incoming flood cannot consume the slots reserved for outgoing connections. Responses may complete existing pending sessions even when either budget is full, subject to the other filters. the per-IP cap counts distinct authenticated public keys when a handshake becomes established. Rekeys and opposite-direction sessions for the same key share one allowance; it is released only after the last established session for that key and IP is removed.
+The `total_transport_sessions` limit counts established transport sessions. The filter drops new initiations at this threshold, and promotion checks it again. Accepted and initiated pending handshakes have separate admission budgets. The per-IP cap counts distinct authenticated public keys when a handshake becomes established. Rekeys and opposite-direction sessions for the same key share one slot until the last established session for that key and IP is removed.
+
+After MAC1 verification, a handshake response must match a pending outbound handshake's receiver index and source socket address. Local session indices are random 32-bit values and unique across live sessions. Matching responses bypass the initiation filter and check both established transport limits before validation. Each outbound handshake permits up to `max_failed_responses_per_handshake` failed validations, defaulting to three. A timer-driven retry starts a new handshake with a fresh index and a fresh validation budget. Responders still attach cached response cookies and accept cookie replies during the mixed-version rollout.
 
 Allowing an existing identity through at capacity does not admit another peer. The
 session table is keyed by public key across all sockets and retains only the current
@@ -152,6 +154,8 @@ session_decrypt         time:   [166.11 ns 168.75 ns 171.20 ns]
 | `monad.wireauth.error.handshake_init_responder_new` | failed to create responder state machine |
 | `monad.wireauth.error.cookie_reply` | cookie reply validation or generation failed |
 | `monad.wireauth.error.handshake_response_validation` | malformed or invalid handshake response |
+| `monad.wireauth.error.response_unmatched` | response without a pending outbound handshake at its source address |
+| `monad.wireauth.error.response_attempts_exhausted` | response dropped after a pending handshake exhausted its validation budget |
 
 ### enqueued messages
 
@@ -173,6 +177,7 @@ session_decrypt         time:   [166.11 ns 168.75 ns 171.20 ns]
 
 | parameter | type | default | description |
 |-----------|------|---------|-------------|
+| `max_failed_responses_per_handshake` | u8 | 3 | failed validations before ignoring further responses for an outbound handshake |
 | `session_timeout` | Duration | 10s | idle time before session expires (reset on any packet exchange) |
 | `session_timeout_jitter` | Duration | 1s | randomization to prevent thundering herd on timeout |
 | `keepalive_interval` | Duration | 3s | send empty packet after this idle time to maintain session |

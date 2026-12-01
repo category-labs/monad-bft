@@ -34,10 +34,6 @@ impl SessionIndex {
     pub fn as_u32(&self) -> u32 {
         self.0
     }
-
-    pub fn increment(&mut self) {
-        self.0 = self.0.wrapping_add(1);
-    }
 }
 
 impl From<u32> for SessionIndex {

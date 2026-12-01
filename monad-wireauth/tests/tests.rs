@@ -15,13 +15,15 @@
 
 use std::{convert::TryFrom, net::SocketAddr, time::Duration};
 
+use monad_secp::KeyPair;
 use monad_wireauth::{
     messages::{CookieReply, DataPacketHeader, HandshakeInitiation, HandshakeResponse, Packet},
-    Config, Context, TestContext, API, DEFAULT_METRICS, DEFAULT_RETRY_ATTEMPTS,
+    Config, Context, Error, Result, TestContext, API, DEFAULT_METRICS, DEFAULT_RETRY_ATTEMPTS,
 };
 use secp256k1::rand::rng;
 use tracing_subscriber::EnvFilter;
 use zerocopy::IntoBytes;
+use zeroize::Zeroizing;
 
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()
@@ -74,6 +76,14 @@ fn dispatch(manager: &mut API<TestContext>, packet: &[u8], from: SocketAddr) -> 
             Some(plaintext.as_slice().to_vec())
         }
     }
+}
+
+fn dispatch_response(peer: &mut API<TestContext>, response: &[u8], from: SocketAddr) -> Result<()> {
+    let mut packet = response.to_vec();
+    let Packet::Control(control) = Packet::try_from(packet.as_mut_slice()).unwrap() else {
+        panic!("expected handshake response");
+    };
+    peer.dispatch_control(control, from)
 }
 
 fn encrypt(
@@ -240,10 +250,11 @@ fn test_cookie_reply_on_init() {
         session_timeout_jitter: Duration::ZERO, // to avoid randomness in tests
         ..Config::default()
     };
-    let session_timeout = config.session_timeout;
+    let initiation_timeout = config.initiation_timeout;
 
     let mut rng = rng();
     let keypair1 = monad_secp::KeyPair::generate(&mut rng);
+    let public_key1 = keypair1.pubkey();
     let context1 = TestContext::new();
     let mut peer1 = API::new(DEFAULT_METRICS, config.clone(), keypair1, context1.clone());
 
@@ -267,13 +278,26 @@ fn test_cookie_reply_on_init() {
     dispatch(&mut peer1, &cookie, peer2_addr);
 
     // 4. advance time past session timeout, tick triggers retry with cached cookie
-    context1.advance_time(session_timeout);
+    context1.advance_time(initiation_timeout);
     peer1.tick();
 
     // 5. peer1 sends init with valid mac2 (using cached cookie)
     let init3 = collect::<HandshakeInitiation>(&mut peer1);
     dispatch(&mut peer2, &init3, peer1_addr);
-    let _resp2 = collect::<HandshakeResponse>(&mut peer2);
+    let response = collect::<HandshakeResponse>(&mut peer2);
+    dispatch_response(&mut peer1, &response, peer2_addr).unwrap();
+    let confirmation = collect::<DataPacketHeader>(&mut peer1);
+    dispatch(&mut peer2, &confirmation, peer1_addr);
+    assert!(peer1.is_connected_public_key(&public_key2));
+    assert!(peer2.is_connected_public_key(&public_key1));
+    assert_eq!(
+        metric_value(&peer1, DEFAULT_METRICS.enqueued_cookie_reply.name),
+        0
+    );
+    assert_eq!(
+        metric_value(&peer2, DEFAULT_METRICS.enqueued_cookie_reply.name),
+        1
+    );
 }
 
 #[test]
@@ -365,6 +389,8 @@ fn test_handshake_response_reuses_cached_cookie_without_session_state() {
     let init = collect::<HandshakeInitiation>(&mut peer1);
     dispatch(&mut peer2, &init, peer1_addr);
     let response = collect::<HandshakeResponse>(&mut peer2);
+    let response_packet = <&HandshakeResponse>::try_from(response.as_slice()).unwrap();
+    assert_ne!(response_packet.mac2.0, [0; 16]);
     dispatch(&mut peer1, &response, peer2_addr);
 
     let confirm = collect::<DataPacketHeader>(&mut peer1);
@@ -1038,25 +1064,26 @@ fn test_handshake_response_address_mismatch_rejected() {
     dispatch(&mut peer2, &init, peer1_addr);
 
     let response = collect::<HandshakeResponse>(&mut peer2);
-    let mut response_packet = response.clone();
-    let parsed_packet = Packet::try_from(&mut response_packet[..]).unwrap();
-    let err = match parsed_packet {
-        Packet::Control(control) => peer1.dispatch_control(control, spoofed_addr).unwrap_err(),
-        Packet::Data(_) => panic!("expected control packet"),
-    };
+    let err = dispatch_response(&mut peer1, &response, spoofed_addr).unwrap_err();
     assert!(matches!(
         err,
-        monad_wireauth::Error::HandshakeResponseAddressMismatch { expected, actual }
+        Error::HandshakeResponseAddressMismatch { expected, actual }
         if expected == peer2_addr && actual == spoofed_addr
     ));
+    assert_eq!(
+        metric_value(&peer1, DEFAULT_METRICS.error_response_unmatched.name),
+        1
+    );
+    assert_eq!(metric_value(&peer1, DEFAULT_METRICS.filter_pass.name), 0);
+    assert_eq!(
+        metric_value(&peer1, DEFAULT_METRICS.filter_send_cookie.name),
+        0
+    );
+    assert_eq!(metric_value(&peer1, DEFAULT_METRICS.filter_drop.name), 0);
+    assert!(peer1.next_packet().is_none());
 
     // Same response succeeds from the expected source address.
-    let mut response_packet = response;
-    let parsed_packet = Packet::try_from(&mut response_packet[..]).unwrap();
-    match parsed_packet {
-        Packet::Control(control) => peer1.dispatch_control(control, peer2_addr).unwrap(),
-        Packet::Data(_) => panic!("expected control packet"),
-    }
+    dispatch_response(&mut peer1, &response, peer2_addr).unwrap();
 
     let mut plaintext = b"hello after address check".to_vec();
     let packet = encrypt(&mut peer1, &peer2_pubkey, &mut plaintext);
@@ -1065,70 +1092,120 @@ fn test_handshake_response_address_mismatch_rejected() {
 }
 
 #[rstest::rstest]
-#[case(1)]
-#[case(1_000)]
-fn test_stale_handshake_response_does_not_poison_pending_initiator(
-    #[case] max_pending_initiated_sessions: usize,
+#[case(2, None)]
+#[case(3, None)]
+#[case(1, Some(1))]
+fn test_handshake_response_validation_budget(
+    #[case] failures: u8,
+    #[case] configured_limit: Option<u8>,
 ) {
-    init_tracing();
-    let config = Config {
-        max_pending_initiated_sessions,
+    let mut config = Config {
+        max_pending_initiated_sessions: 1,
+        session_timeout_jitter: Duration::ZERO,
         ..Config::default()
     };
-    let stale_peer1_keypair = monad_secp::KeyPair::from_ikm(b"initiator key").unwrap();
-    let peer1_keypair = monad_secp::KeyPair::from_ikm(b"initiator key").unwrap();
+    if let Some(limit) = configured_limit {
+        config.max_failed_responses_per_handshake = limit;
+    }
+    let limit = config.max_failed_responses_per_handshake;
+    let initiation_timeout = config.initiation_timeout;
     let peer1_context = TestContext::new();
-    peer1_context.advance_time(Duration::from_secs(1));
-
-    let mut stale_peer1 = API::new(
+    let peer1_keypair = KeyPair::generate(&mut rng());
+    let peer1_pubkey = peer1_keypair.pubkey();
+    let mut peer1 = API::new(
         DEFAULT_METRICS,
-        config.clone(),
-        stale_peer1_keypair,
+        config,
+        peer1_keypair,
+        peer1_context.clone(),
+    );
+    let responder_keypair = KeyPair::from_ikm(b"response budget responder").unwrap();
+    let peer2_pubkey = responder_keypair.pubkey();
+    let mut peer2 = API::new(
+        DEFAULT_METRICS,
+        Config::default(),
+        responder_keypair,
         TestContext::new(),
     );
-    let mut peer1 = API::new(DEFAULT_METRICS, config, peer1_keypair, peer1_context);
-    let (mut peer2, peer2_pubkey, _, _) = create_manager();
+    let mut mismatched_responder = API::new(
+        DEFAULT_METRICS,
+        Config {
+            psk: Zeroizing::new([1; 32]),
+            ..Config::default()
+        },
+        KeyPair::from_ikm(b"response budget responder").unwrap(),
+        TestContext::new(),
+    );
     let peer1_addr: SocketAddr = "127.0.0.1:8001".parse().unwrap();
     let peer2_addr: SocketAddr = "127.0.0.1:8002".parse().unwrap();
 
-    // stale_peer1 creates a valid but obsolete initiation from the same static key.
-    stale_peer1
-        .connect(peer2_pubkey, peer2_addr, DEFAULT_RETRY_ATTEMPTS)
-        .unwrap();
-    let stale_init = collect::<HandshakeInitiation>(&mut stale_peer1);
-    dispatch(&mut peer2, &stale_init, peer1_addr);
-    let stale_response = collect::<HandshakeResponse>(&mut peer2);
-
-    // peer1 creates the real pending initiation with the same receiver index and a newer timestamp.
     peer1
         .connect(peer2_pubkey, peer2_addr, DEFAULT_RETRY_ATTEMPTS)
         .unwrap();
     let init = collect::<HandshakeInitiation>(&mut peer1);
+    dispatch(&mut mismatched_responder, &init, peer1_addr);
+    let invalid_response = collect::<HandshakeResponse>(&mut mismatched_responder);
     dispatch(&mut peer2, &init, peer1_addr);
     let response = collect::<HandshakeResponse>(&mut peer2);
 
-    // the stale response passes source address, receiver index, and mac1 checks before auth fails.
-    let mut stale_response_packet = stale_response;
-    let parsed_packet = Packet::try_from(&mut stale_response_packet[..]).unwrap();
-    let err = match parsed_packet {
-        Packet::Control(control) => peer1.dispatch_control(control, peer2_addr).unwrap_err(),
-        Packet::Data(_) => panic!("expected control packet"),
-    };
-    assert!(matches!(err, monad_wireauth::Error::Session(_)));
-
-    // the authentic response still succeeds because the stale response did not mutate state.
-    let mut response_packet = response;
-    let parsed_packet = Packet::try_from(&mut response_packet[..]).unwrap();
-    match parsed_packet {
-        Packet::Control(control) => peer1.dispatch_control(control, peer2_addr).unwrap(),
-        Packet::Data(_) => panic!("expected control packet"),
+    for _ in 0..failures {
+        assert!(matches!(
+            dispatch_response(&mut peer1, &invalid_response, peer2_addr),
+            Err(Error::Session(_))
+        ));
+        assert!(peer1.next_packet().is_none());
     }
+    let result = dispatch_response(&mut peer1, &response, peer2_addr);
+    if failures < limit {
+        result.unwrap();
+    } else {
+        assert!(matches!(
+            result,
+            Err(Error::HandshakeResponseAttemptsExhausted { .. })
+        ));
+        assert!(peer1.next_packet().is_none());
+        assert!(!peer1.is_connected_public_key(&peer2_pubkey));
+        assert_eq!(
+            metric_value(
+                &peer1,
+                DEFAULT_METRICS.error_response_attempts_exhausted.name
+            ),
+            1
+        );
+        peer1_context.advance_time(initiation_timeout);
+        peer1.tick();
+        let retry = collect::<HandshakeInitiation>(&mut peer1);
 
-    // data can flow on the session established by the authentic response.
-    let mut plaintext = b"handshake survives stale response".to_vec();
-    let packet = encrypt(&mut peer1, &peer2_pubkey, &mut plaintext);
-    let decrypted = decrypt(&mut peer2, &packet, peer1_addr);
-    assert_eq!(decrypted, b"handshake survives stale response");
+        assert!(matches!(
+            dispatch_response(&mut peer1, &response, peer2_addr),
+            Err(Error::InvalidReceiverIndex { .. })
+        ));
+        assert_eq!(
+            metric_value(&peer1, DEFAULT_METRICS.error_response_unmatched.name),
+            1
+        );
+        assert!(peer1.next_packet().is_none());
+
+        dispatch(&mut peer2, &retry, peer1_addr);
+        let retry_response = collect::<HandshakeResponse>(&mut peer2);
+        dispatch_response(&mut peer1, &retry_response, peer2_addr).unwrap();
+    }
+    assert_eq!(
+        metric_value(
+            &peer1,
+            DEFAULT_METRICS.error_handshake_response_validation.name
+        ),
+        u64::from(failures)
+    );
+    assert_eq!(metric_value(&peer1, DEFAULT_METRICS.filter_pass.name), 0);
+    assert_eq!(
+        metric_value(&peer1, DEFAULT_METRICS.filter_send_cookie.name),
+        0
+    );
+    assert_eq!(metric_value(&peer1, DEFAULT_METRICS.filter_drop.name), 0);
+    let confirmation = collect::<DataPacketHeader>(&mut peer1);
+    dispatch(&mut peer2, &confirmation, peer1_addr);
+    assert!(peer1.is_connected_public_key(&peer2_pubkey));
+    assert!(peer2.is_connected_public_key(&peer1_pubkey));
 }
 
 #[test]
@@ -1730,10 +1807,17 @@ fn test_existing_peer_exception_bounds_established_sessions(
     let decrypt_errors = victim.metric(DEFAULT_METRICS.error_decrypt);
 
     let mut extra = LimitPeer::new("10.0.0.2:9999", Config::default());
-    let result = if victim_initiates {
-        victim.establish(&mut extra)
+    let (result, held_response) = if victim_initiates {
+        victim
+            .api
+            .connect(extra.public_key, extra.addr, DEFAULT_RETRY_ATTEMPTS)
+            .unwrap();
+        let init = collect::<HandshakeInitiation>(&mut victim.api);
+        extra.receive(init, victim.addr).unwrap();
+        let response = collect::<HandshakeResponse>(&mut extra.api);
+        (victim.receive(response.clone(), extra.addr), Some(response))
     } else {
-        extra.establish(&mut victim)
+        (extra.establish(&mut victim), None)
     };
     assert!(
         matches!(result, Err(monad_wireauth::Error::TooManyEstablishedPeersForIp { limit: actual, .. }) if actual == limit)
@@ -1745,20 +1829,66 @@ fn test_existing_peer_exception_bounds_established_sessions(
     );
     assert_eq!(victim.metric(DEFAULT_METRICS.error_session_exhausted), 0);
     assert_eq!(victim.metric(DEFAULT_METRICS.error_decrypt), decrypt_errors);
-    assert_eq!(victim.metric(DEFAULT_METRICS.state_initiating_sessions), 0);
+    let pending = u64::from(victim_initiates);
+    assert_eq!(
+        victim.metric(DEFAULT_METRICS.state_initiating_sessions),
+        pending
+    );
     assert_eq!(victim.metric(DEFAULT_METRICS.state_responding_sessions), 0);
     assert_eq!(
         victim.metric(DEFAULT_METRICS.state_allocated_indices),
-        expected_transports
+        expected_transports + pending
     );
 
     victim.api.disconnect(&peers[0].public_key);
-    if victim_initiates {
-        victim.establish(&mut extra).unwrap();
+    if let Some(response) = held_response {
+        victim.receive(response, extra.addr).unwrap();
+        let confirmation = collect::<DataPacketHeader>(&mut victim.api);
+        extra.receive(confirmation, victim.addr).unwrap();
     } else {
         extra.establish(&mut victim).unwrap();
     }
     assert!(victim.api.is_connected_public_key(&extra.public_key));
+}
+
+#[test]
+fn test_response_at_transport_capacity_preserves_pending_handshake() {
+    let mut initiator = LimitPeer::new(
+        "10.0.0.1:8000",
+        Config {
+            total_transport_sessions: 1,
+            ..Config::default()
+        },
+    );
+    let mut connected = LimitPeer::new("10.0.0.2:8000", Config::default());
+    let mut responder = LimitPeer::new("10.0.0.3:8000", Config::default());
+    initiator.establish(&mut connected).unwrap();
+
+    initiator
+        .api
+        .connect(responder.public_key, responder.addr, DEFAULT_RETRY_ATTEMPTS)
+        .unwrap();
+    let init = collect::<HandshakeInitiation>(&mut initiator.api);
+    responder.receive(init, initiator.addr).unwrap();
+    let response = collect::<HandshakeResponse>(&mut responder.api);
+
+    assert!(matches!(
+        initiator.receive(response.clone(), responder.addr),
+        Err(Error::TooManyTransportSessions { limit: 1 })
+    ));
+    assert_eq!(
+        initiator.metric(DEFAULT_METRICS.error_transport_session_limit),
+        1
+    );
+    assert_eq!(
+        initiator.metric(DEFAULT_METRICS.state_initiating_sessions),
+        1
+    );
+    assert!(initiator.api.next_packet().is_none());
+
+    initiator.api.disconnect(&connected.public_key);
+    initiator.receive(response, responder.addr).unwrap();
+    assert!(initiator.api.is_connected_public_key(&responder.public_key));
 }
 
 #[rstest::rstest]

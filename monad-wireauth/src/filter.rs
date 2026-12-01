@@ -35,12 +35,6 @@ pub enum FilterAction {
     Drop,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HandshakeKind {
-    Initiation,
-    Response,
-}
-
 // Filter ...
 // NOTE that rate limiting for ipv6 is not properly supported
 pub struct Filter {
@@ -123,7 +117,6 @@ impl Filter {
     pub fn apply<M>(
         &mut self,
         state: &State<M>,
-        handshake_kind: HandshakeKind,
         remote_addr: SocketAddr,
         duration_since_start: Duration,
         cookie_valid: bool,
@@ -134,11 +127,8 @@ impl Filter {
 
         let action = self
             .check_total_transport_sessions(transport_sessions, remote_addr)
-            .or_else(|| match handshake_kind {
-                HandshakeKind::Initiation => self
-                    .check_pending_accepted_session_limit(pending_accepted_sessions, remote_addr),
-                // Responses promote an existing pending session without allocating a new one.
-                HandshakeKind::Response => None,
+            .or_else(|| {
+                self.check_pending_accepted_session_limit(pending_accepted_sessions, remote_addr)
             })
             .unwrap_or_else(|| {
                 if cookie_valid {
@@ -284,13 +274,7 @@ mod tests {
         let mut filter = default_filter();
         let state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let addr = "127.0.0.1:8080".parse().unwrap();
-        let action = filter.apply(
-            &state,
-            HandshakeKind::Initiation,
-            addr,
-            Duration::ZERO,
-            false,
-        );
+        let action = filter.apply(&state, addr, Duration::ZERO, false);
         assert_eq!(action, FilterAction::Pass);
     }
 
@@ -313,13 +297,7 @@ mod tests {
             insert_test_transport_session(&mut state, addr);
         }
         let addr = "127.0.0.1:8080".parse().unwrap();
-        let action = filter.apply(
-            &state,
-            HandshakeKind::Initiation,
-            addr,
-            Duration::ZERO,
-            false,
-        );
+        let action = filter.apply(&state, addr, Duration::ZERO, false);
         assert_eq!(action, FilterAction::Drop);
     }
 
@@ -342,67 +320,8 @@ mod tests {
             insert_test_responder_session(&mut state, addr);
         }
         let addr = "127.0.0.1:8080".parse().unwrap();
-        let action = filter.apply(
-            &state,
-            HandshakeKind::Initiation,
-            addr,
-            Duration::ZERO,
-            false,
-        );
+        let action = filter.apply(&state, addr, Duration::ZERO, false);
         assert_eq!(action, FilterAction::Drop);
-    }
-
-    #[test]
-    fn test_responses_at_accepted_capacity_retain_other_limits() {
-        let mut filter = Filter::new(
-            DEFAULT_METRICS,
-            0,
-            2,
-            Duration::from_secs(60),
-            Duration::from_secs(10),
-            1_000,
-            1,
-            1,
-        );
-        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
-        let addr = "127.0.0.1:8080".parse().unwrap();
-        insert_test_responder_session(&mut state, addr);
-
-        // A full accepted pool does not bypass cookie challenges.
-        assert_eq!(
-            filter.apply(&state, HandshakeKind::Response, addr, Duration::ZERO, false),
-            FilterAction::SendCookie
-        );
-        assert_eq!(filter.cookie_unverified_counter, 0);
-        assert_eq!(
-            filter.apply(&state, HandshakeKind::Response, addr, Duration::ZERO, true),
-            FilterAction::Pass
-        );
-        // The same source still faces the IP cooldown, without consuming budget.
-        assert_eq!(
-            filter.apply(&state, HandshakeKind::Response, addr, Duration::ZERO, true),
-            FilterAction::Drop
-        );
-        assert_eq!(filter.cookie_verified_counter, 1);
-
-        let other = "127.0.0.2:8080".parse().unwrap();
-        assert_eq!(
-            filter.apply(&state, HandshakeKind::Response, other, Duration::ZERO, true),
-            FilterAction::Pass
-        );
-        let third = "127.0.0.3:8080".parse().unwrap();
-        assert_eq!(
-            filter.apply(&state, HandshakeKind::Response, third, Duration::ZERO, true),
-            FilterAction::Drop
-        );
-        assert_eq!(filter.cookie_verified_counter, 2);
-
-        // The transport watermark still rejects responses before cookie handling.
-        insert_test_transport_session(&mut state, other);
-        assert_eq!(
-            filter.apply(&state, HandshakeKind::Response, addr, Duration::ZERO, false),
-            FilterAction::Drop
-        );
     }
 
     #[test]
@@ -421,22 +340,10 @@ mod tests {
         let state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let addr = "127.0.0.1:8080".parse().unwrap();
         for _ in 0..unverified_rate_limit {
-            let action = filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::ZERO,
-                false,
-            );
+            let action = filter.apply(&state, addr, Duration::ZERO, false);
             assert_eq!(action, FilterAction::Pass);
         }
-        let action = filter.apply(
-            &state,
-            HandshakeKind::Initiation,
-            addr,
-            Duration::ZERO,
-            false,
-        );
+        let action = filter.apply(&state, addr, Duration::ZERO, false);
         assert_eq!(action, FilterAction::SendCookie);
         assert_eq!(filter.cookie_unverified_counter, unverified_rate_limit);
     }
@@ -458,44 +365,20 @@ mod tests {
         let state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let addr = "127.0.0.1:8080".parse().unwrap();
         for _ in 0..handshake_rate_limit {
-            let action = filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::ZERO,
-                false,
-            );
+            let action = filter.apply(&state, addr, Duration::ZERO, false);
             assert_eq!(action, FilterAction::Pass);
         }
 
-        let action = filter.apply(
-            &state,
-            HandshakeKind::Initiation,
-            addr,
-            Duration::ZERO,
-            false,
-        );
+        let action = filter.apply(&state, addr, Duration::ZERO, false);
         assert_eq!(action, FilterAction::SendCookie);
 
         for i in 0..verified_rate_limit {
             let verified_addr: SocketAddr = format!("127.0.0.{}:8080", i + 2).parse().unwrap();
-            let action = filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                verified_addr,
-                Duration::from_secs(61),
-                true,
-            );
+            let action = filter.apply(&state, verified_addr, Duration::from_secs(61), true);
             assert_eq!(action, FilterAction::Pass);
         }
 
-        let action = filter.apply(
-            &state,
-            HandshakeKind::Initiation,
-            addr,
-            Duration::ZERO,
-            false,
-        );
+        let action = filter.apply(&state, addr, Duration::ZERO, false);
         assert_eq!(action, FilterAction::SendCookie);
     }
 
@@ -515,18 +398,11 @@ mod tests {
         let state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         for i in 0..verified_rate_limit {
             let addr: SocketAddr = format!("127.0.0.{}:8080", i + 2).parse().unwrap();
-            let action = filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::from_secs(61),
-                true,
-            );
+            let action = filter.apply(&state, addr, Duration::from_secs(61), true);
             assert_eq!(action, FilterAction::Pass);
         }
         let action = filter.apply(
             &state,
-            HandshakeKind::Initiation,
             "127.0.0.100:8080".parse().unwrap(),
             Duration::from_secs(61),
             true,
@@ -550,33 +426,15 @@ mod tests {
         let addr = "127.0.0.1:8080".parse().unwrap();
 
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::ZERO,
-                false
-            ),
+            filter.apply(&state, addr, Duration::ZERO, false),
             FilterAction::Pass
         );
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::ZERO,
-                false
-            ),
+            filter.apply(&state, addr, Duration::ZERO, false),
             FilterAction::Pass
         );
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::ZERO,
-                false
-            ),
+            filter.apply(&state, addr, Duration::ZERO, false),
             FilterAction::SendCookie
         );
     }
@@ -597,22 +455,10 @@ mod tests {
         let state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let addr = "127.0.0.1:8080".parse().unwrap();
         for _ in 0..handshake_rate_limit {
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::ZERO,
-                false,
-            );
+            filter.apply(&state, addr, Duration::ZERO, false);
         }
         filter.tick(Duration::from_secs(1));
-        let action = filter.apply(
-            &state,
-            HandshakeKind::Initiation,
-            addr,
-            Duration::ZERO,
-            false,
-        );
+        let action = filter.apply(&state, addr, Duration::ZERO, false);
         assert_eq!(action, FilterAction::Pass);
     }
 
@@ -632,22 +478,10 @@ mod tests {
         let state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let addr = "127.0.0.1:8080".parse().unwrap();
         for _ in 0..handshake_rate_limit {
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::ZERO,
-                false,
-            );
+            filter.apply(&state, addr, Duration::ZERO, false);
         }
         filter.tick(Duration::from_secs(5));
-        let action = filter.apply(
-            &state,
-            HandshakeKind::Initiation,
-            addr,
-            Duration::from_secs(5),
-            false,
-        );
+        let action = filter.apply(&state, addr, Duration::from_secs(5), false);
         assert_eq!(action, FilterAction::SendCookie);
     }
 
@@ -667,41 +501,22 @@ mod tests {
         let state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let addr = "127.0.0.1:8080".parse().unwrap();
         for _ in 0..handshake_rate_limit {
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::ZERO,
-                false,
-            );
+            filter.apply(&state, addr, Duration::ZERO, false);
         }
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::ZERO,
-                false
-            ),
+            filter.apply(&state, addr, Duration::ZERO, false),
             FilterAction::SendCookie
         );
         for i in 0..handshake_rate_limit {
             let verified_addr: SocketAddr = format!("127.0.0.{}:8080", i + 2).parse().unwrap();
             assert_eq!(
-                filter.apply(
-                    &state,
-                    HandshakeKind::Initiation,
-                    verified_addr,
-                    Duration::from_secs(61),
-                    true,
-                ),
+                filter.apply(&state, verified_addr, Duration::from_secs(61), true,),
                 FilterAction::Pass
             );
         }
         assert_eq!(
             filter.apply(
                 &state,
-                HandshakeKind::Initiation,
                 "127.0.0.100:8080".parse().unwrap(),
                 Duration::from_secs(61),
                 true,
@@ -726,43 +541,19 @@ mod tests {
         let addr = "127.0.0.1:8080".parse().unwrap();
 
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::ZERO,
-                false
-            ),
+            filter.apply(&state, addr, Duration::ZERO, false),
             FilterAction::Pass
         );
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::from_secs(1),
-                false
-            ),
+            filter.apply(&state, addr, Duration::from_secs(1), false),
             FilterAction::Pass
         );
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::from_secs(2),
-                true
-            ),
+            filter.apply(&state, addr, Duration::from_secs(2), true),
             FilterAction::Pass
         );
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::from_secs(3),
-                true
-            ),
+            filter.apply(&state, addr, Duration::from_secs(3), true),
             FilterAction::Drop
         );
     }
@@ -784,7 +575,6 @@ mod tests {
         assert_eq!(
             filter.apply(
                 &state,
-                HandshakeKind::Initiation,
                 "127.0.0.1:8080".parse().unwrap(),
                 Duration::ZERO,
                 true,
@@ -794,7 +584,6 @@ mod tests {
         assert_eq!(
             filter.apply(
                 &state,
-                HandshakeKind::Initiation,
                 "127.0.0.1:8080".parse().unwrap(),
                 Duration::from_secs(1),
                 true,
@@ -805,7 +594,6 @@ mod tests {
         assert_eq!(
             filter.apply(
                 &state,
-                HandshakeKind::Initiation,
                 "127.0.0.2:8080".parse().unwrap(),
                 Duration::from_secs(2),
                 true,
@@ -815,7 +603,6 @@ mod tests {
         assert_eq!(
             filter.apply(
                 &state,
-                HandshakeKind::Initiation,
                 "127.0.0.3:8080".parse().unwrap(),
                 Duration::from_secs(3),
                 true,
@@ -841,35 +628,17 @@ mod tests {
         let addr = "127.0.0.1:8080".parse().unwrap();
 
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::ZERO,
-                false
-            ),
+            filter.apply(&state, addr, Duration::ZERO, false),
             FilterAction::Pass
         );
         assert_eq!(filter.cookie_unverified_counter, 1);
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::from_secs(1),
-                false
-            ),
+            filter.apply(&state, addr, Duration::from_secs(1), false),
             FilterAction::SendCookie
         );
         assert_eq!(filter.cookie_unverified_counter, 1);
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::from_secs(2),
-                false
-            ),
+            filter.apply(&state, addr, Duration::from_secs(2), false),
             FilterAction::SendCookie
         );
         assert_eq!(filter.cookie_unverified_counter, 1);
@@ -894,53 +663,23 @@ mod tests {
         let addr3: SocketAddr = "127.0.0.3:8080".parse().unwrap();
 
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr1,
-                Duration::ZERO,
-                true
-            ),
+            filter.apply(&state, addr1, Duration::ZERO, true),
             FilterAction::Pass
         );
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr2,
-                Duration::from_secs(20),
-                true
-            ),
+            filter.apply(&state, addr2, Duration::from_secs(20), true),
             FilterAction::Pass
         );
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr1,
-                Duration::from_secs(25),
-                true
-            ),
+            filter.apply(&state, addr1, Duration::from_secs(25), true),
             FilterAction::Drop
         );
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr3,
-                Duration::from_secs(40),
-                true
-            ),
+            filter.apply(&state, addr3, Duration::from_secs(40), true),
             FilterAction::Pass
         );
         assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr2,
-                Duration::from_secs(41),
-                true
-            ),
+            filter.apply(&state, addr2, Duration::from_secs(41), true),
             FilterAction::Drop
         );
     }
