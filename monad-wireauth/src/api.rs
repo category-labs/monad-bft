@@ -381,17 +381,16 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
     ) -> Result<(SessionIndex, Duration, HandshakeInitiation)> {
         debug!(%remote_addr, ?remote_static_key, cookie = cookie.is_some(), ?retry_attempts, "init session");
 
-        // reservation should be committed when code is no longer fallible
-        let reservation = self
+        let index = self
             .state
-            .reserve_random_session_index(self.context.rng())
+            .allocate_session_index(self.context.rng())
             .ok_or_else(|| {
                 self.metrics
                     .gauge(self.metric_names.error_session_exhausted)
                     .inc();
                 Error::SessionIndexExhausted
             })?;
-        trace!(local_session_id=?reservation.index(), "allocating session index for new connection");
+        trace!(local_session_id=?index, "allocating session index for new connection");
         let system_time = self.context.system_time();
         let duration_since_start = self.context.duration_since_start();
         let (session, (timer, message)) = InitiatorState::new(
@@ -399,15 +398,13 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
             system_time,
             duration_since_start,
             &self.config,
-            reservation.index(),
+            index,
             self.local_static_key.as_ref(),
             remote_static_key,
             remote_addr,
             cookie,
             retry_attempts,
         );
-        let index = reservation.index();
-        reservation.commit();
 
         self.state
             .insert_initiator(index, session, remote_static_key);
@@ -531,19 +528,15 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
 
         let stored_cookie = self.state.lookup_cookie(&remote_key);
 
-        // Reservation should be committed only when code is no longer fallible
-        // TODO(dshulyak): Get rid of reservation; code was refactored to be non-fallible when index is allocated
-        let reservation = self
+        let local_index = self
             .state
-            .reserve_random_session_index(self.context.rng())
+            .allocate_session_index(self.context.rng())
             .ok_or_else(|| {
                 self.metrics
                     .gauge(self.metric_names.error_session_exhausted)
                     .inc();
                 Error::SessionIndexExhausted
             })?;
-        let local_index = reservation.index();
-        reservation.commit();
 
         let (session, timer, message) = ResponderState::new(
             self.context.rng(),

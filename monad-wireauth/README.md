@@ -143,7 +143,7 @@ session_decrypt         time:   [166.11 ns 168.75 ns 171.20 ns]
 | `monad.wireauth.error.encrypt_by_public_key` | encryption failures when looking up by public key |
 | `monad.wireauth.error.encrypt_by_socket` | encryption failures when looking up by socket address |
 | `monad.wireauth.error.dispatch_control` | control message processing failures |
-| `monad.wireauth.error.session_exhausted` | rejected due to hitting max session limit |
+| `monad.wireauth.error.session_exhausted` | failed to allocate a unique session index in 32 draws |
 | `monad.wireauth.error.mac1_verification_failed` | handshake mac1 authentication failed |
 | `monad.wireauth.error.timestamp_replay` | handshake timestamp older than previous attempt |
 | `monad.wireauth.error.session_not_found` | operation on non-existent session |
