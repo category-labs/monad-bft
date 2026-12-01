@@ -1099,7 +1099,7 @@ fn test_stale_handshake_response_does_not_poison_pending_initiator(
     dispatch(&mut peer2, &stale_init, peer1_addr);
     let stale_response = collect::<HandshakeResponse>(&mut peer2);
 
-    // peer1 creates the real pending initiation with the same receiver index and a newer timestamp.
+    // peer1 creates the real pending initiation with a newer timestamp.
     peer1
         .connect(peer2_pubkey, peer2_addr, DEFAULT_RETRY_ATTEMPTS)
         .unwrap();
@@ -1109,6 +1109,26 @@ fn test_stale_handshake_response_does_not_poison_pending_initiator(
 
     // the stale response passes source address, receiver index, and mac1 checks before auth fails.
     let mut stale_response_packet = stale_response;
+    {
+        let init = <&HandshakeInitiation>::try_from(&init[..]).unwrap();
+        let stale = <&mut HandshakeResponse>::try_from(&mut stale_response_packet[..]).unwrap();
+        stale.receiver_index = init.sender_index;
+        let peer1_pubkey = monad_secp::KeyPair::from_ikm(b"initiator key")
+            .unwrap()
+            .pubkey();
+        let mac1_key = blake3::hash(
+            &[
+                monad_wireauth::crypto::LABEL_MAC1,
+                &peer1_pubkey.bytes_compressed(),
+            ]
+            .concat(),
+        );
+        let mac1 = blake3::keyed_hash(
+            mac1_key.as_bytes(),
+            &stale.as_bytes()[..HandshakeResponse::MAC1_OFFSET],
+        );
+        stale.mac1 = <[u8; 16]>::try_from(&mac1.as_bytes()[..16]).unwrap().into();
+    }
     let parsed_packet = Packet::try_from(&mut stale_response_packet[..]).unwrap();
     let err = match parsed_packet {
         Packet::Control(control) => peer1.dispatch_control(control, peer2_addr).unwrap_err(),
@@ -1129,6 +1149,76 @@ fn test_stale_handshake_response_does_not_poison_pending_initiator(
     let packet = encrypt(&mut peer1, &peer2_pubkey, &mut plaintext);
     let decrypted = decrypt(&mut peer2, &packet, peer1_addr);
     assert_eq!(decrypted, b"handshake survives stale response");
+}
+
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
+fn test_first_matching_response_skips_filter(#[case] forged_first: bool) {
+    let config = Config {
+        handshake_cookie_unverified_rate_limit: 0,
+        ..Config::default()
+    };
+    let mut peer1 = API::new(
+        DEFAULT_METRICS,
+        config,
+        monad_secp::KeyPair::generate(&mut rng()),
+        TestContext::new(),
+    );
+    let responder_key = || monad_secp::KeyPair::from_ikm(b"first response responder").unwrap();
+    let peer2_pubkey = responder_key().pubkey();
+    let mut peer2 = API::new(
+        DEFAULT_METRICS,
+        Config::default(),
+        responder_key(),
+        TestContext::new(),
+    );
+    let mut forger = API::new(
+        DEFAULT_METRICS,
+        Config {
+            psk: zeroize::Zeroizing::new([1; 32]),
+            ..Config::default()
+        },
+        responder_key(),
+        TestContext::new(),
+    );
+    let peer1_addr: SocketAddr = "127.0.0.1:8001".parse().unwrap();
+    let peer2_addr: SocketAddr = "127.0.0.1:8002".parse().unwrap();
+
+    peer1
+        .connect(peer2_pubkey, peer2_addr, DEFAULT_RETRY_ATTEMPTS)
+        .unwrap();
+    let init = collect::<HandshakeInitiation>(&mut peer1);
+    dispatch(&mut forger, &init, peer1_addr);
+    let forged = collect::<HandshakeResponse>(&mut forger);
+    dispatch(&mut peer2, &init, peer1_addr);
+    let response = collect::<HandshakeResponse>(&mut peer2);
+
+    if forged_first {
+        dispatch(&mut peer1, &forged, peer2_addr);
+        assert!(peer1.next_packet().is_none());
+        assert!(peer1.has_initiator_session_by_public_key(&peer2_pubkey));
+    }
+    dispatch(&mut peer1, &response, peer2_addr);
+    assert_eq!(
+        metric_value(&peer1, DEFAULT_METRICS.filter_send_cookie.name),
+        u64::from(forged_first)
+    );
+    assert_eq!(
+        metric_value(
+            &peer1,
+            DEFAULT_METRICS.error_handshake_response_validation.name
+        ),
+        u64::from(forged_first)
+    );
+    if forged_first {
+        collect::<CookieReply>(&mut peer1);
+        assert!(!peer1.is_connected_public_key(&peer2_pubkey));
+        assert!(peer1.has_initiator_session_by_public_key(&peer2_pubkey));
+    } else {
+        collect::<DataPacketHeader>(&mut peer1);
+        assert!(peer1.is_connected_public_key(&peer2_pubkey));
+    }
 }
 
 #[test]

@@ -283,6 +283,14 @@ impl<M> State<M> {
         self.transport_sessions.get_mut(&session_id)
     }
 
+    pub(crate) fn reserve_random_session_index(
+        &mut self,
+        rng: &mut impl secp256k1::rand::Rng,
+    ) -> Option<SessionIndexReservation<'_, M>> {
+        self.next_session_index = SessionIndex::new(rng.next_u32());
+        self.reserve_session_index()
+    }
+
     pub(crate) fn reserve_session_index(&mut self) -> Option<SessionIndexReservation<'_, M>> {
         let start_index = self.next_session_index;
         let mut candidate = self.next_session_index;

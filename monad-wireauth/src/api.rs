@@ -38,7 +38,8 @@ use crate::{
         HandshakeResponse, Plaintext,
     },
     session::{
-        InitiatorState, RenewedTimer, ResponderState, SessionError, SessionIndex, TransportState,
+        initiator::ResponseAdmission, InitiatorState, RenewedTimer, ResponderState, SessionError,
+        SessionIndex, TransportState,
     },
     state::State,
 };
@@ -378,12 +379,15 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
         debug!(%remote_addr, ?remote_static_key, cookie = cookie.is_some(), ?retry_attempts, "init session");
 
         // reservation should be committed when code is no longer fallible
-        let reservation = self.state.reserve_session_index().ok_or_else(|| {
-            self.metrics
-                .gauge(self.metric_names.error_session_exhausted)
-                .inc();
-            Error::SessionIndexExhausted
-        })?;
+        let reservation = self
+            .state
+            .reserve_random_session_index(self.context.rng())
+            .ok_or_else(|| {
+                self.metrics
+                    .gauge(self.metric_names.error_session_exhausted)
+                    .inc();
+                Error::SessionIndexExhausted
+            })?;
         trace!(local_session_id=?reservation.index(), "allocating session index for new connection");
         let system_time = self.context.system_time();
         let duration_since_start = self.context.duration_since_start();
@@ -527,12 +531,15 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
 
         // Reservation should be committed only when code is no longer fallible
         // TODO(dshulyak): Get rid of reservation; code was refactored to be non-fallible when index is allocated
-        let reservation = self.state.reserve_session_index().ok_or_else(|| {
-            self.metrics
-                .gauge(self.metric_names.error_session_exhausted)
-                .inc();
-            Error::SessionIndexExhausted
-        })?;
+        let reservation = self
+            .state
+            .reserve_random_session_index(self.context.rng())
+            .ok_or_else(|| {
+                self.metrics
+                    .gauge(self.metric_names.error_session_exhausted)
+                    .inc();
+                Error::SessionIndexExhausted
+            })?;
         let local_index = reservation.index();
         reservation.commit();
 
@@ -719,19 +726,9 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
                     .inc();
             })?;
 
-        if !self.is_under_load(
-            HandshakeKind::Response,
-            remote_addr,
-            response.sender_index.get(),
-            response,
-        ) {
-            debug!(?remote_addr, "handshake response dropped under load");
-            return Ok(());
-        }
-
         let receiver_session_index = response.receiver_index.into();
 
-        let validated_response = {
+        let response_admission = {
             let initiator = self
                 .state
                 .get_initiator_mut(&receiver_session_index)
@@ -753,8 +750,25 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
                     actual: remote_addr,
                 });
             }
+            initiator.response_admission()
+        };
 
-            initiator
+        if response_admission == ResponseAdmission::Filtered
+            && !self.is_under_load(
+                HandshakeKind::Response,
+                remote_addr,
+                response.sender_index.get(),
+                response,
+            )
+        {
+            debug!(?remote_addr, "handshake response dropped under load");
+            return Ok(());
+        }
+
+        let validated_response = {
+            self.state
+                .get_initiator_mut(&receiver_session_index)
+                .expect("initiator was accessed above")
                 .validate_response(&self.config, self.local_static_key.as_ref(), response)
                 .inspect_err(|_| {
                     self.metrics
@@ -1291,8 +1305,12 @@ mod tests {
             context.duration_since_start() - cookie_received_at,
             config.session_timeout
         );
-        api.tick();
-        let (addr, retry_bytes) = api.next_packet().expect("honest handshake must retry");
+        let (addr, retry_bytes) = (0..=ATTACK_PEERS / config.max_expired_timers_per_tick)
+            .find_map(|_| {
+                api.tick();
+                api.next_packet()
+            })
+            .expect("honest handshake must retry");
         assert_eq!(addr, honest_addr);
         let retry = <&HandshakeInitiation>::try_from(retry_bytes.as_ref()).unwrap();
         assert_eq!(
