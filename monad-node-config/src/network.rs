@@ -58,6 +58,9 @@ pub struct NodeNetworkConfig {
     #[serde(default = "default_tcp_rate_limit_burst")]
     pub tcp_rate_limit_burst: u32,
 
+    #[serde(default = "default_udp_handshake_workers")]
+    pub udp_handshake_workers: usize,
+
     #[serde(default = "default_signature_verifications_per_second")]
     pub signature_verifications_per_second: u32,
 
@@ -104,6 +107,10 @@ fn default_tcp_rate_limit_rps() -> u32 {
 
 fn default_tcp_rate_limit_burst() -> u32 {
     200
+}
+
+fn default_udp_handshake_workers() -> usize {
+    1
 }
 
 fn default_signature_verifications_per_second() -> u32 {

@@ -38,15 +38,6 @@ pub struct Config {
     pub rekey_jitter: Duration,
     /// absolute session lifetime regardless of activity (forces rekey)
     pub max_session_duration: Duration,
-    /// global rate limit (per reset interval) for handshake initiations without a valid cookie.
-    /// this budget is intended for "unproven" sources and prevents them from starving cookie-valid
-    /// handshakes.
-    pub handshake_cookie_unverified_rate_limit: u64,
-    /// global rate limit (per reset interval) for handshake initiations with a valid cookie.
-    /// this budget is intended for "proven" sources.
-    pub handshake_cookie_verified_rate_limit: u64,
-    /// window for handshake rate limiting
-    pub handshake_rate_reset_interval: Duration,
     /// max outbound connect attempts per second (dos protection)
     pub connect_rate_limit: u64,
     /// window for outbound connect rate limiting
@@ -90,17 +81,12 @@ impl Default for Config {
             rekey_interval: Duration::from_secs(6 * 60 * 60),
             rekey_jitter: Duration::from_secs(60),
             max_session_duration: Duration::from_secs(6 * 60 * 60 + 5 * 60),
-            handshake_cookie_unverified_rate_limit: 500,
-            handshake_cookie_verified_rate_limit: 1000,
-            handshake_rate_reset_interval: Duration::from_secs(1),
             connect_rate_limit: 300,
             connect_rate_reset_interval: Duration::from_secs(1),
             cookie_refresh_duration: Duration::from_secs(120),
             // Retain fresh cookies through the normal retry window. Eviction needs
             // this many other distinct peer keys touched by lookups or inserts.
-            // Over 11s (timeout + jitter), new admissions have up to 12 rate-limit
-            // batches of 500 unverified + 1,000 verified handshakes + 300 connects:
-            // 21,600 opportunities. Existing sessions can also touch cached keys.
+            // Existing sessions can also touch cached keys.
             // Retries/rekeys reuse peer keys but bypass the initiated-session cap,
             // so these limits do not guarantee a retention time for every state.
             // Duplicate cookie replies cannot refresh recency. Revisit sizing when

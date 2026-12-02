@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{convert::TryFrom, net::SocketAddr, sync::Arc, time::Instant};
+use std::{convert::TryFrom, future::Future, net::SocketAddr, sync::Arc, time::Instant};
 
 use bytes::Bytes;
 use monad_crypto::certificate_signature::PubKey;
@@ -85,6 +85,8 @@ pub trait AuthenticationProtocol {
 
     fn next_deadline(&self) -> Option<Instant>;
 
+    fn ready(&mut self) -> impl Future<Output = ()>;
+
     fn metrics(&self) -> ExecutorMetricsChain<'_>;
 }
 
@@ -102,6 +104,11 @@ impl WireAuthProtocol {
         Self {
             api: monad_wireauth::API::new(metric_names, config, signing_key, context),
         }
+    }
+
+    pub fn with_handshake_worker(mut self, worker: monad_wireauth::HandshakeWorker) -> Self {
+        self.api = self.api.with_handshake_worker(worker);
+        self
     }
 }
 
@@ -176,6 +183,10 @@ impl AuthenticationProtocol for WireAuthProtocol {
 
     fn next_deadline(&self) -> Option<Instant> {
         self.api.next_deadline()
+    }
+
+    fn ready(&mut self) -> impl Future<Output = ()> {
+        self.api.ready()
     }
 
     fn is_connected_public_key(&self, public_key: &Self::PublicKey) -> bool {
@@ -296,6 +307,10 @@ impl<P: PubKey> AuthenticationProtocol for NoopAuthProtocol<P> {
 
     fn next_deadline(&self) -> Option<Instant> {
         None
+    }
+
+    fn ready(&mut self) -> impl Future<Output = ()> {
+        std::future::pending()
     }
 
     fn is_connected_public_key(&self, _public_key: &Self::PublicKey) -> bool {

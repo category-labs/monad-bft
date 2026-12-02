@@ -22,18 +22,32 @@ session management layer:
 
 high-level api with dos protection:
 
-the filter operates using two global handshake rate limits plus transport and pending session caps:
+the filter applies transport and pending session caps, then decides between validating a handshake and answering with a cookie reply, following WireGuard:
 
 | condition | action |
 |-----------|--------|
-| cookie invalid and handshakes >= `handshake_cookie_unverified_rate_limit` | send cookie reply |
-| cookie valid and handshakes >= `handshake_cookie_verified_rate_limit` | drop request |
-| cookie valid and last verified request from the same ip is within `ip_rate_limit_window` | drop request |
 | transport sessions >= `total_transport_sessions` | drop request |
 | new handshake initiation and pending accepted sessions >= `max_pending_accepted_sessions` | drop request |
-| otherwise | accept request |
+| cookie valid and last verified request from the same ip is within `ip_rate_limit_window` | drop request |
+| cookie valid | validate |
+| cookie invalid and the handshake worker is under load | send cookie reply |
+| cookie invalid | validate |
 
-defaults: `total_transport_sessions`=40,000, `max_pending_accepted_sessions`=20,000, `max_pending_initiated_sessions`=1,000, `max_established_peers_per_ip`=8, `session_timeout`=10s (plus jitter), `handshake_cookie_unverified_rate_limit`=500/sec, `handshake_cookie_verified_rate_limit`=1,000/sec, `ip_rate_limit_window`=10s, `ip_history_capacity`=1,000,000, `connect_rate_limit`=300/sec
+defaults: `total_transport_sessions`=40,000, `max_pending_accepted_sessions`=20,000, `max_pending_initiated_sessions`=1,000, `max_established_peers_per_ip`=8, `session_timeout`=10s (plus jitter), `ip_rate_limit_window`=10s, `ip_history_capacity`=1,000,000, `connect_rate_limit`=300/sec
+
+### Handshake worker
+
+Handshake cryptography for received packets runs on a `HandshakeWorker`, off the thread that owns the `API`. The worker starts one tokio runtime with a configurable number of threads and one task per thread. Each task owns a cookie queue and a regular queue and always serves the cookie queue first. The owner checks MAC1, the cookie and the filter, then sends the packet to the next task in round-robin order, using a shared atomic counter and skipping tasks whose queue is full. When every queue is full, the packet is dropped. The owner keeps all session state: the worker validates initiations and prepares responses without a session index, and the owner checks the timestamp, allocates the index, finishes the MACs and installs the session. `API::ready()` applies worker results and ticks deadlines; callers await it and then send `next_packet()`. `API::new` uses an inline worker that processes handshakes on the calling thread and is never under load.
+
+The worker is under load when its regular queues together are at least half full. Under load, a handshake without a valid cookie gets a cookie reply instead of being queued, so further work requires a cookie, and cookie-valid handshakes are limited to one per source IP per `ip_rate_limit_window`. Responses to our own initiations skip this decision for their first attempt.
+
+One worker thread handles about 6,200 responder handshakes per second (AMD EPYC 4584PX): each costs four secp256k1 ECDH operations (33 µs each) and one key generation (16 µs). Throughput scales linearly with threads. The owner spends about 2.5-6.5 µs per handshake, mostly on thread wake-ups.
+
+The number of source IPs an attacker needs to keep the worker saturated is set by the per-IP window. One IP without cookies can fill half of the regular queues, which only switches the node to requiring cookies. After that each IP is admitted once per `ip_rate_limit_window`, so saturating the worker takes about
+
+    IPs = workers × 6,200 × ip_rate_limit_window (seconds)
+
+which is about 62,000 IPs per worker at the default 10 s window. A longer window or more workers raises the number linearly; a shorter window lowers it, at the cost of slower retries for honest peers behind one IP.
 
 the `total_transport_sessions` limit only counts established transport sessions. the filter drops new handshakes at this threshold, and promotion checks it again so already-pending handshakes cannot exceed it. accepted and initiated pending handshakes have separate admission budgets, so an incoming flood cannot consume the slots reserved for outgoing connections. Responses may complete existing pending sessions even when either budget is full, subject to the other filters. session indices are random, and a response must match a pending outgoing handshake by index and source address. the first matching response for a handshake skips the filter; if it fails validation, later responses for that handshake go through the filter. the per-IP cap counts distinct authenticated public keys when a handshake becomes established. Rekeys and opposite-direction sessions for the same key share one allowance; it is released only after the last established session for that key and IP is removed.
 
@@ -101,7 +115,7 @@ session_decrypt         time:   [166.11 ns 168.75 ns 171.20 ns]
 |--------|-------------|
 | `monad.wireauth.filter.ip_request_history_size` | lru cache tracking recent verified handshake requests per ip |
 | `monad.wireauth.filter.pass` | handshake requests that passed all filters |
-| `monad.wireauth.filter.send_cookie` | cookie challenges sent due to the unverified handshake rate limit |
+| `monad.wireauth.filter.send_cookie` | cookie challenges sent because the handshake worker is under load |
 | `monad.wireauth.filter.drop` | handshake requests rejected due to rate limits |
 | `monad.wireauth.rate_limit.connect` | outbound connect attempts rejected due to rate limits |
 | `monad.wireauth.filter.pending_accepted_session_limit` | incoming initiations rejected because the accepted pending pool is full |
@@ -180,9 +194,6 @@ session_decrypt         time:   [166.11 ns 168.75 ns 171.20 ns]
 | `rekey_interval` | Duration | 6h | time before initiating new handshake to rotate keys |
 | `rekey_jitter` | Duration | 60s | randomization to avoid synchronized rekey storms |
 | `max_session_duration` | Duration | 6h5m | absolute session lifetime regardless of activity (forces rekey) |
-| `handshake_cookie_unverified_rate_limit` | u64 | 500 | max handshake initiations per second without a valid cookie |
-| `handshake_cookie_verified_rate_limit` | u64 | 1000 | max handshake initiations per second with a valid cookie |
-| `handshake_rate_reset_interval` | Duration | 1s | window for handshake rate limiting |
 | `connect_rate_limit` | u64 | 300 | max outbound connect attempts per second (dos protection) |
 | `connect_rate_reset_interval` | Duration | 1s | window for outbound connect rate limiting |
 | `cookie_refresh_duration` | Duration | 120s | cookie validity period (responder rotates cookie key) |

@@ -104,18 +104,18 @@ pub fn ecdh(private_key: &monad_secp::KeyPair, public_key: &monad_secp::PubKey) 
 
 pub fn verify_mac1<M: crate::messages::MacMessage>(
     message: &M,
-    static_public: &monad_secp::PubKey,
+    static_public: &[u8; PUBLIC_KEY_SIZE],
 ) -> Result<(), CryptoError> {
-    let mac_key = hash!(LABEL_MAC1, &static_public.bytes_compressed());
+    let mac_key = hash!(LABEL_MAC1, static_public);
     verify_keyed_hash(&mac_key, message.mac1_input(), message.mac1().as_ref())
 }
 
 pub fn verify_mac2<M: crate::messages::MacMessage>(
     message: &M,
-    static_public: &monad_secp::PubKey,
+    static_public: &[u8; PUBLIC_KEY_SIZE],
     cookie: &[u8; 16],
 ) -> Result<(), CryptoError> {
-    let cookie_key = hash!(LABEL_COOKIE, &static_public.bytes_compressed());
+    let cookie_key = hash!(LABEL_COOKIE, static_public);
     let expected_mac2: MacTag =
         keyed_hash!(cookie_key.as_ref(), message.mac2_input(), cookie).into();
     if message.mac2() == &expected_mac2 {

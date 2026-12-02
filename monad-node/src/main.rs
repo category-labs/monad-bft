@@ -161,6 +161,9 @@ fn main() {
     }
 }
 
+const WIREAUTH_COOKIE_QUEUE_CAPACITY: usize = 1024;
+const WIREAUTH_REGULAR_QUEUE_CAPACITY: usize = 4096;
+
 async fn run(node_state: NodeState) -> Result<(), ()> {
     let locked_epoch_validators = node_state
         .validators_config
@@ -850,17 +853,26 @@ where
 
     let shared_key = Arc::new(identity);
     let wireauth_config = monad_wireauth::Config::default();
+    let handshake_worker = monad_wireauth::HandshakeWorker::spawn(
+        shared_key.clone(),
+        network_config.udp_handshake_workers,
+        WIREAUTH_COOKIE_QUEUE_CAPACITY,
+        WIREAUTH_REGULAR_QUEUE_CAPACITY,
+    )
+    .expect("failed to spawn the wireauth handshake worker");
     let auth_protocol = WireAuthProtocol::new(
         &monad_raptorcast::auth::metrics::UDP_METRICS,
         wireauth_config.clone(),
         shared_key.clone(),
-    );
+    )
+    .with_handshake_worker(handshake_worker.clone());
     let direct_udp_auth_protocol = direct_udp_bind_address.map(|_| {
         WireAuthProtocol::new(
             &monad_raptorcast::auth::metrics::DIRECT_UDP_METRICS,
             wireauth_config.clone(),
             shared_key.clone(),
         )
+        .with_handshake_worker(handshake_worker)
     });
 
     MultiRouter::new(

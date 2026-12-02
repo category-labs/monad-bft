@@ -22,6 +22,7 @@ pub struct Cookies {
     cookie_secret: [u8; 32],
     nonce: u128,
     local_static_public: monad_secp::PubKey,
+    local_serialized_public: [u8; monad_secp::COMPRESSED_PUBLIC_KEY_SIZE],
     refresh_duration: Duration,
 }
 
@@ -42,6 +43,7 @@ impl Cookies {
             nonce_secret,
             nonce: 0,
             local_static_public,
+            local_serialized_public: local_static_public.bytes_compressed(),
             refresh_duration,
         }
     }
@@ -82,7 +84,7 @@ impl Cookies {
             &self.cookie_secret,
             time_counter,
             remote_ip,
-            &self.local_static_public,
+            &self.local_serialized_public,
             message,
         )
         .map_err(Into::into)

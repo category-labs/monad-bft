@@ -233,10 +233,8 @@ fn test_encrypt_by_pubkey_and_socket() {
 #[test]
 fn test_cookie_reply_on_init() {
     init_tracing();
-    // 1. create managers with zero unverified budget to trigger an immediate cookie reply
+    // 1. create managers under load to trigger an immediate cookie reply
     let config = Config {
-        handshake_cookie_unverified_rate_limit: 0,
-        handshake_cookie_verified_rate_limit: 10,
         session_timeout_jitter: Duration::ZERO, // to avoid randomness in tests
         ..Config::default()
     };
@@ -245,12 +243,14 @@ fn test_cookie_reply_on_init() {
     let mut rng = rng();
     let keypair1 = monad_secp::KeyPair::generate(&mut rng);
     let context1 = TestContext::new();
-    let mut peer1 = API::new(DEFAULT_METRICS, config.clone(), keypair1, context1.clone());
+    let mut peer1 = API::new(DEFAULT_METRICS, config.clone(), keypair1, context1.clone())
+        .with_handshake_worker(monad_wireauth::HandshakeWorker::inline_under_load());
 
     let keypair2 = monad_secp::KeyPair::generate(&mut rng);
     let public_key2 = keypair2.pubkey();
     let context2 = TestContext::new();
-    let mut peer2 = API::new(DEFAULT_METRICS, config, keypair2, context2);
+    let mut peer2 = API::new(DEFAULT_METRICS, config, keypair2, context2)
+        .with_handshake_worker(monad_wireauth::HandshakeWorker::inline_under_load());
 
     let peer1_addr: SocketAddr = "192.0.0.1:8001".parse().unwrap();
     let peer2_addr: SocketAddr = "192.0.0.2:8002".parse().unwrap();
@@ -279,21 +279,19 @@ fn test_cookie_reply_on_init() {
 #[test]
 fn test_connect_reuses_cookie_from_cache_after_disconnect() {
     init_tracing();
-    let config = Config {
-        handshake_cookie_unverified_rate_limit: 0,
-        handshake_cookie_verified_rate_limit: 10,
-        ..Config::default()
-    };
+    let config = Config::default();
 
     let mut rng = rng();
     let keypair1 = monad_secp::KeyPair::generate(&mut rng);
     let context1 = TestContext::new();
-    let mut peer1 = API::new(DEFAULT_METRICS, config.clone(), keypair1, context1);
+    let mut peer1 = API::new(DEFAULT_METRICS, config.clone(), keypair1, context1)
+        .with_handshake_worker(monad_wireauth::HandshakeWorker::inline_under_load());
 
     let keypair2 = monad_secp::KeyPair::generate(&mut rng);
     let peer2_pubkey = keypair2.pubkey();
     let context2 = TestContext::new();
-    let mut peer2 = API::new(DEFAULT_METRICS, config, keypair2, context2);
+    let mut peer2 = API::new(DEFAULT_METRICS, config, keypair2, context2)
+        .with_handshake_worker(monad_wireauth::HandshakeWorker::inline_under_load());
 
     let peer1_addr: SocketAddr = "192.0.0.1:8001".parse().unwrap();
     let peer2_addr: SocketAddr = "192.0.0.2:8002".parse().unwrap();
@@ -321,22 +319,20 @@ fn test_connect_reuses_cookie_from_cache_after_disconnect() {
 #[test]
 fn test_handshake_response_reuses_cached_cookie_without_session_state() {
     init_tracing();
-    let config = Config {
-        handshake_cookie_unverified_rate_limit: 0,
-        handshake_cookie_verified_rate_limit: 10,
-        ..Config::default()
-    };
+    let config = Config::default();
 
     let mut rng = rng();
     let keypair1 = monad_secp::KeyPair::generate(&mut rng);
     let peer1_pubkey = keypair1.pubkey();
     let context1 = TestContext::new();
-    let mut peer1 = API::new(DEFAULT_METRICS, config.clone(), keypair1, context1);
+    let mut peer1 = API::new(DEFAULT_METRICS, config.clone(), keypair1, context1)
+        .with_handshake_worker(monad_wireauth::HandshakeWorker::inline_under_load());
 
     let keypair2 = monad_secp::KeyPair::generate(&mut rng);
     let peer2_pubkey = keypair2.pubkey();
     let context2 = TestContext::new();
-    let mut peer2 = API::new(DEFAULT_METRICS, config, keypair2, context2);
+    let mut peer2 = API::new(DEFAULT_METRICS, config, keypair2, context2)
+        .with_handshake_worker(monad_wireauth::HandshakeWorker::inline_under_load());
 
     let peer1_addr: SocketAddr = "192.0.0.1:8001".parse().unwrap();
     let peer2_addr: SocketAddr = "192.0.0.2:8002".parse().unwrap();
@@ -533,67 +529,14 @@ fn test_random_packet_error() {
 }
 
 #[test]
-fn test_filter_drop_rate_limit() {
-    init_tracing();
-    // 1. create manager with low handshake rate limit (3 per interval)
-    let config = Config {
-        handshake_cookie_unverified_rate_limit: 3,
-        handshake_cookie_verified_rate_limit: 3,
-        ..Config::default()
-    };
-
-    let mut rng = rng();
-    let responder_keypair = monad_secp::KeyPair::generate(&mut rng);
-    let responder_public = responder_keypair.pubkey();
-    let responder_ctx = TestContext::new();
-    let mut responder = API::new(
-        DEFAULT_METRICS,
-        config.clone(),
-        responder_keypair,
-        responder_ctx,
-    );
-    let responder_addr: SocketAddr = "127.0.0.1:9000".parse().unwrap();
-
-    // 2. exceed rate limit with 4 inits (limit is 3)
-    for i in 0..4 {
-        let initiator_keypair = monad_secp::KeyPair::generate(&mut rng);
-        let initiator_ctx = TestContext::new();
-        let mut initiator = API::new(
-            DEFAULT_METRICS,
-            config.clone(),
-            initiator_keypair,
-            initiator_ctx,
-        );
-        let initiator_addr: SocketAddr = format!("127.0.0.1:800{}", i).parse().unwrap();
-
-        initiator
-            .connect(responder_public, responder_addr, DEFAULT_RETRY_ATTEMPTS)
-            .unwrap();
-
-        let init = collect::<HandshakeInitiation>(&mut initiator);
-        dispatch(&mut responder, &init, initiator_addr);
-    }
-
-    // 3. verify 3 handshake responses + 1 cookie reply (4th init is challenged, not silently dropped)
-    let mut pkts = vec![];
-    while let Some(pkt) = responder.next_packet() {
-        pkts.push(pkt);
-    }
-    assert_eq!(pkts.len(), 4);
-}
-
-#[test]
 fn test_next_deadline() {
     init_tracing();
-    let (mut peer1, _, peer1_ctx, config) = create_manager();
+    let (mut peer1, _, peer1_ctx, _) = create_manager();
     let (_, peer2_pubkey, _, _) = create_manager();
     let peer2_addr: SocketAddr = "127.0.0.1:8002".parse().unwrap();
 
-    // 1. create manager and verify initial filter reset deadline
-    let initial_deadline = peer1.next_deadline();
-    let expected_filter_deadline =
-        peer1_ctx.convert_duration_since_start_to_deadline(config.handshake_rate_reset_interval);
-    assert_eq!(initial_deadline, Some(expected_filter_deadline));
+    // 1. a manager without sessions has no deadline
+    assert_eq!(peer1.next_deadline(), None);
 
     // 2. initiate connection and verify session deadline is set
     peer1
@@ -625,30 +568,7 @@ fn test_next_deadline() {
 }
 
 #[test]
-fn test_next_deadline_includes_filter_reset() {
-    init_tracing();
-    let mut rng = rng();
-    // 1. create manager with custom filter reset interval (5 seconds)
-    let filter_reset_interval = Duration::from_secs(5);
-    let config = Config {
-        handshake_rate_reset_interval: filter_reset_interval,
-        ..Config::default()
-    };
-
-    let peer_keypair = monad_secp::KeyPair::generate(&mut rng);
-    let peer_ctx = TestContext::new();
-    let peer = API::new(DEFAULT_METRICS, config, peer_keypair, peer_ctx.clone());
-
-    // 2. verify next_deadline returns filter reset deadline
-    let deadline = peer.next_deadline();
-    assert!(deadline.is_some());
-    let expected_deadline =
-        peer_ctx.convert_duration_since_start_to_deadline(filter_reset_interval);
-    assert_eq!(deadline.unwrap(), expected_deadline);
-}
-
-#[test]
-fn test_next_deadline_returns_minimum_of_session_and_filter() {
+fn test_next_deadline_returns_session_deadline() {
     init_tracing();
     let mut rng = rng();
     let config = Config::default();
@@ -1155,16 +1075,13 @@ fn test_stale_handshake_response_does_not_poison_pending_initiator(
 #[case(false)]
 #[case(true)]
 fn test_first_matching_response_skips_filter(#[case] forged_first: bool) {
-    let config = Config {
-        handshake_cookie_unverified_rate_limit: 0,
-        ..Config::default()
-    };
     let mut peer1 = API::new(
         DEFAULT_METRICS,
-        config,
+        Config::default(),
         monad_secp::KeyPair::generate(&mut rng()),
         TestContext::new(),
-    );
+    )
+    .with_handshake_worker(monad_wireauth::HandshakeWorker::inline_under_load());
     let responder_key = || monad_secp::KeyPair::from_ikm(b"first response responder").unwrap();
     let peer2_pubkey = responder_key().pubkey();
     let mut peer2 = API::new(
@@ -1219,6 +1136,80 @@ fn test_first_matching_response_skips_filter(#[case] forged_first: bool) {
         collect::<DataPacketHeader>(&mut peer1);
         assert!(peer1.is_connected_public_key(&peer2_pubkey));
     }
+}
+
+type WorkerApi = API<monad_wireauth::StdContext, std::sync::Arc<monad_secp::KeyPair>>;
+
+fn worker_api() -> (WorkerApi, monad_secp::PubKey) {
+    let key = std::sync::Arc::new(monad_secp::KeyPair::generate(&mut rng()));
+    let public_key = key.pubkey();
+    let worker = monad_wireauth::HandshakeWorker::spawn(key.clone(), 2, 16, 16).unwrap();
+    let api = API::new(
+        DEFAULT_METRICS,
+        Config::default(),
+        key,
+        monad_wireauth::StdContext::new(),
+    )
+    .with_handshake_worker(worker);
+    (api, public_key)
+}
+
+fn worker_dispatch(api: &mut WorkerApi, packet: &[u8], from: SocketAddr) {
+    let mut packet = packet.to_vec();
+    match Packet::try_from(packet.as_mut_slice()).unwrap() {
+        Packet::Control(control) => api.dispatch_control(control, from).unwrap(),
+        Packet::Data(data) => {
+            api.decrypt(data, from).unwrap();
+        }
+    }
+}
+
+async fn worker_packet(api: &mut WorkerApi) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some((_, packet)) = api.next_packet() {
+                return packet.to_vec();
+            }
+            api.ready().await;
+        }
+    })
+    .await
+    .expect("worker result")
+}
+
+#[tokio::test]
+async fn test_handshake_completes_through_worker() {
+    let (mut peer1, peer1_pubkey) = worker_api();
+    let (mut peer2, peer2_pubkey) = worker_api();
+    let peer1_addr: SocketAddr = "127.0.0.1:8001".parse().unwrap();
+    let peer2_addr: SocketAddr = "127.0.0.1:8002".parse().unwrap();
+
+    peer1.connect(peer2_pubkey, peer2_addr, 0).unwrap();
+    let init = peer1.next_packet().unwrap().1;
+    worker_dispatch(&mut peer2, &init, peer1_addr);
+    assert!(peer2.next_packet().is_none());
+    let response = worker_packet(&mut peer2).await;
+    assert!(<&HandshakeResponse>::try_from(&response[..]).is_ok());
+
+    worker_dispatch(&mut peer1, &response, peer2_addr);
+    worker_dispatch(&mut peer1, &response, peer2_addr);
+    assert!(peer1.next_packet().is_none());
+    assert!(!peer1.is_connected_public_key(&peer2_pubkey));
+    let confirmation = worker_packet(&mut peer1).await;
+    assert!(peer1.is_connected_public_key(&peer2_pubkey));
+
+    worker_dispatch(&mut peer2, &confirmation, peer1_addr);
+    assert!(peer2.is_connected_public_key(&peer1_pubkey));
+    assert_eq!(
+        peer1
+            .metrics()
+            .into_inner()
+            .into_iter()
+            .find(|(name, _, _)| *name == DEFAULT_METRICS.error_handshake_response_validation.name)
+            .unwrap()
+            .1,
+        0
+    );
 }
 
 #[test]

@@ -15,6 +15,7 @@ lru = { workspace = true }
 secp256k1 = { workspace = true, features = ["rand", "global-context"] }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }
 zerocopy = { workspace = true, features = ["derive"] }
 zeroize = { workspace = true, features = ["derive"] }

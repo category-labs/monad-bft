@@ -13,13 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{
-    future::Future,
-    net::SocketAddr,
-    pin::Pin,
-    task::{Context, Poll},
-    time::Instant,
-};
+use std::{future::Future, net::SocketAddr};
 
 use bytes::{Bytes, BytesMut};
 use monad_crypto::certificate_signature::PubKey;
@@ -28,8 +22,7 @@ use monad_executor::{ExecutorMetrics, ExecutorMetricsChain, MetricDef};
 use monad_peer_score::IdentityScore;
 use monad_types::{NodeId, UdpPriority};
 use thiserror::Error;
-use tokio::time::Sleep;
-use tracing::{debug, trace, warn};
+use tracing::{debug, warn};
 use zerocopy::IntoBytes;
 
 use super::{
@@ -73,7 +66,6 @@ where
 {
     socket: UdpSocketHandle,
     auth_protocol: AP,
-    auth_timer: Option<(Pin<Box<Sleep>>, Instant)>,
     metrics: ExecutorMetrics,
     bytes_written_metric: &'static MetricDef,
     bytes_read_metric: &'static MetricDef,
@@ -87,7 +79,6 @@ where
         Self {
             socket,
             auth_protocol,
-            auth_timer: None,
             metrics: init_socket_executor_metrics(),
             bytes_written_metric: GAUGE_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BYTES_WRITTEN,
             bytes_read_metric: GAUGE_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BYTES_READ,
@@ -161,13 +152,8 @@ where
 
     pub async fn recv(&mut self) -> Result<AuthRecvMsg<AP::PublicKey>, AP::Error> {
         loop {
-            let timer = AuthenticatedTimerFuture {
-                auth_protocol: &mut self.auth_protocol,
-                auth_timer: &mut self.auth_timer,
-            };
-
             tokio::select! {
-                () = timer => {
+                () = self.auth_protocol.ready() => {
                     self.flush();
                     continue;
                 }
@@ -230,11 +216,8 @@ where
         }
     }
 
-    pub fn timer(&mut self) -> AuthenticatedTimerFuture<'_, AP> {
-        AuthenticatedTimerFuture {
-            auth_protocol: &mut self.auth_protocol,
-            auth_timer: &mut self.auth_timer,
-        }
+    pub fn ready(&mut self) -> impl Future<Output = ()> + '_ {
+        self.auth_protocol.ready()
     }
 
     pub fn metrics(&self) -> ExecutorMetricsChain<'_> {
@@ -450,57 +433,6 @@ where
         identities: impl IntoIterator<Item = NodeId<AP::PublicKey>>,
     ) {
         self.framer.set_dedicated_identities(identities);
-    }
-}
-
-pub struct AuthenticatedTimerFuture<'a, AP: AuthenticationProtocol> {
-    auth_protocol: &'a mut AP,
-    auth_timer: &'a mut Option<(Pin<Box<Sleep>>, Instant)>,
-}
-
-impl<AP: AuthenticationProtocol> Future for AuthenticatedTimerFuture<'_, AP> {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        trace!("polling wireauth timer");
-
-        loop {
-            let Some(deadline) = self.auth_protocol.next_deadline() else {
-                return Poll::Pending;
-            };
-
-            let now = Instant::now();
-            if deadline <= now {
-                if let Some(d) = now.checked_duration_since(deadline) {
-                    if d > std::time::Duration::from_millis(100) {
-                        warn!(delta_ms = d.as_millis(), "slow polling wireauth timer");
-                    }
-                }
-
-                self.auth_protocol.tick();
-                return Poll::Ready(());
-            }
-
-            // refresh the socket timer when wireauth's next deadline moves earlier.
-            let should_update_timer = self
-                .auth_timer
-                .as_ref()
-                .is_none_or(|(_, stored_deadline)| deadline < *stored_deadline);
-            if should_update_timer {
-                *self.auth_timer = Some((
-                    Box::pin(tokio::time::sleep_until(deadline.into())),
-                    deadline,
-                ));
-            }
-
-            match self.auth_timer.as_mut() {
-                Some((sleep, _)) => match sleep.as_mut().poll(cx) {
-                    Poll::Ready(()) => *self.auth_timer = None,
-                    Poll::Pending => return Poll::Pending,
-                },
-                None => return Poll::Pending,
-            }
-        }
     }
 }
 
@@ -877,7 +809,6 @@ mod tests {
 
         let local_keypair = keypair(1);
         let config = Config {
-            handshake_rate_reset_interval: Duration::from_millis(10),
             initiation_timeout: Duration::from_millis(4),
             session_timeout_jitter: Duration::ZERO,
             ..Default::default()
@@ -890,12 +821,11 @@ mod tests {
         );
         let mut handle = AuthenticatedSocketHandle::new(authenticated_socket, auth_protocol);
 
-        assert_eq!(poll!(pin!(handle.timer())), Poll::Pending);
+        assert_eq!(poll!(pin!(handle.ready())), Poll::Pending);
 
         tokio::time::sleep(Duration::from_millis(11)).await;
 
-        assert_eq!(poll!(pin!(handle.timer())), Poll::Ready(()));
-        assert_eq!(poll!(pin!(handle.timer())), Poll::Pending);
+        assert_eq!(poll!(pin!(handle.ready())), Poll::Pending);
 
         // this ensures that timer is updated with a shorter deadline
         let remote_keypair = keypair(2);
@@ -904,7 +834,7 @@ mod tests {
             .connect(&remote_keypair.pubkey(), remote_addr, 1)
             .expect("connect failed");
         tokio::time::sleep(Duration::from_millis(5)).await;
-        assert_eq!(poll!(pin!(handle.timer())), Poll::Ready(()));
+        assert_eq!(poll!(pin!(handle.ready())), Poll::Ready(()));
     }
 
     #[tokio::test]
