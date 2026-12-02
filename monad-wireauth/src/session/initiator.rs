@@ -41,16 +41,47 @@ pub struct ValidatedHandshakeResponse {
     remote_index: SessionIndex,
 }
 
+pub fn validate_handshake_response(
+    local_static_key: &monad_secp::KeyPair,
+    psk: &[u8; 32],
+    handshake_state: &handshake::HandshakeState,
+    msg: &mut HandshakeResponse,
+) -> Result<ValidatedHandshakeResponse, SessionError> {
+    let initiator_ephemeral_private = handshake_state
+        .ephemeral_private
+        .as_ref()
+        .expect("ephemeral private key must be set");
+    let transport_keys = handshake::accept_handshake_response(
+        local_static_key,
+        initiator_ephemeral_private,
+        &handshake_state.hash,
+        &handshake_state.chaining_key,
+        msg,
+        psk,
+    )
+    .map_err(SessionError::HandshakeError)?;
+
+    Ok(ValidatedHandshakeResponse {
+        transport_keys,
+        remote_index: msg.sender_index.into(),
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResponseAdmission {
     Unfiltered,
     Filtered,
 }
 
+enum ResponseState {
+    Unfiltered(Box<handshake::HandshakeState>),
+    Validating,
+    Filtered(Box<handshake::HandshakeState>),
+}
+
 pub struct InitiatorState<M = ()> {
-    handshake_state: handshake::HandshakeState,
     common: SessionState,
-    response_admission: ResponseAdmission,
+    response_state: ResponseState,
     buffered_messages: VecDeque<(Bytes, M)>,
     buffered_bytes: usize,
 }
@@ -91,9 +122,8 @@ impl<M> InitiatorState<M> {
         common.last_handshake_mac1 = Some(mac1);
 
         let mut session = InitiatorState {
-            handshake_state,
             common,
-            response_admission: ResponseAdmission::Unfiltered,
+            response_state: ResponseState::Unfiltered(Box::new(handshake_state)),
             buffered_messages: VecDeque::new(),
             buffered_bytes: 0,
         };
@@ -115,36 +145,30 @@ impl<M> InitiatorState<M> {
         (session, (timer, init_msg))
     }
 
-    pub fn validate_response(
-        &mut self,
-        config: &Config,
-        local_static_key: &monad_secp::KeyPair,
-        msg: &mut HandshakeResponse,
-    ) -> Result<ValidatedHandshakeResponse, SessionError> {
-        let initiator_ephemeral_private = self
-            .handshake_state
-            .ephemeral_private
-            .as_ref()
-            .expect("ephemeral private key must be set");
-        let transport_keys = handshake::accept_handshake_response(
-            local_static_key,
-            initiator_ephemeral_private,
-            &self.handshake_state.hash,
-            &self.handshake_state.chaining_key,
-            msg,
-            &config.psk,
-        )
-        .map_err(SessionError::HandshakeError)
-        .inspect_err(|_| self.response_admission = ResponseAdmission::Filtered)?;
-
-        Ok(ValidatedHandshakeResponse {
-            transport_keys,
-            remote_index: msg.sender_index.into(),
-        })
+    pub fn response_admission(&self) -> Option<ResponseAdmission> {
+        match self.response_state {
+            ResponseState::Unfiltered(_) => Some(ResponseAdmission::Unfiltered),
+            ResponseState::Validating => None,
+            ResponseState::Filtered(_) => Some(ResponseAdmission::Filtered),
+        }
     }
 
-    pub fn response_admission(&self) -> ResponseAdmission {
-        self.response_admission
+    pub fn take_handshake_state(&mut self) -> Option<Box<handshake::HandshakeState>> {
+        match std::mem::replace(&mut self.response_state, ResponseState::Validating) {
+            ResponseState::Unfiltered(state) | ResponseState::Filtered(state) => Some(state),
+            ResponseState::Validating => None,
+        }
+    }
+
+    pub fn restore_handshake_state(
+        &mut self,
+        state: Box<handshake::HandshakeState>,
+        admission: ResponseAdmission,
+    ) {
+        self.response_state = match admission {
+            ResponseAdmission::Unfiltered => ResponseState::Unfiltered(state),
+            ResponseAdmission::Filtered => ResponseState::Filtered(state),
+        };
     }
 
     pub fn establish<R: secp256k1::rand::Rng>(

@@ -273,7 +273,7 @@ macro_rules! define_metric_names {
             ),
             filter_send_cookie: &monad_executor::MetricDef::new(
                 concat!("monad.wireauth.", $transport, ".filter.send_cookie"),
-                "cookie challenges sent due to the unverified handshake rate limit",
+                "cookie challenges sent because the handshake worker is under load",
             ),
             filter_drop: &monad_executor::MetricDef::new(
                 concat!("monad.wireauth.", $transport, ".filter.drop"),

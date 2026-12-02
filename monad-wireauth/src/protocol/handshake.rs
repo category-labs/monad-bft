@@ -272,15 +272,34 @@ pub fn send_handshake_response<R: secp256k1::rand::Rng + secp256k1::rand::Crypto
         encrypt_in_place(&(&key).into(), &(0u64).into(), &mut [], state.hash.as_ref());
     state.hash = hash!(state.hash.as_ref(), &msg.encrypted_nothing_tag).into();
 
+    finalize_handshake_response(
+        &mut msg,
+        local_session_index,
+        initiator_static_public,
+        stored_cookie,
+    );
+
+    (msg, derive_transport_keys(&state.chaining_key, false))
+}
+
+pub fn finalize_handshake_response(
+    msg: &mut HandshakeResponse,
+    local_session_index: u32,
+    initiator_static_public: &monad_secp::PubKey,
+    stored_cookie: Option<&[u8; 16]>,
+) {
+    msg.sender_index = local_session_index.into();
+
     let mac_key = hash!(LABEL_MAC1, &initiator_static_public.bytes_compressed());
     msg.mac1 = keyed_hash!(mac_key.as_ref(), msg.mac1_input()).into();
 
-    if let Some(cookie) = stored_cookie {
-        let cookie_key = hash!(LABEL_COOKIE, &initiator_static_public.bytes_compressed());
-        msg.mac2 = keyed_hash!(cookie_key.as_ref(), msg.mac2_input(), cookie).into();
-    }
-
-    (msg, derive_transport_keys(&state.chaining_key, false))
+    msg.mac2 = match stored_cookie {
+        Some(cookie) => {
+            let cookie_key = hash!(LABEL_COOKIE, &initiator_static_public.bytes_compressed());
+            keyed_hash!(cookie_key.as_ref(), msg.mac2_input(), cookie).into()
+        }
+        None => [0u8; MAC_TAG_SIZE].into(),
+    };
 }
 
 pub fn accept_handshake_response(

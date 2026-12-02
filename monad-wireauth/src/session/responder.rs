@@ -39,6 +39,33 @@ pub struct ValidatedHandshakeInit {
     pub(crate) timestamp: Tai64N,
 }
 
+pub struct PreparedResponder {
+    pub(crate) remote_public_key: monad_secp::PubKey,
+    pub(crate) timestamp: Tai64N,
+    remote_index: SessionIndex,
+    response: HandshakeResponse,
+    transport_keys: TransportKeys,
+}
+
+impl PreparedResponder {
+    pub fn new<R: secp256k1::rand::Rng + secp256k1::rand::CryptoRng>(
+        rng: &mut R,
+        psk: &[u8; 32],
+        validated_init: ValidatedHandshakeInit,
+    ) -> Self {
+        let mut handshake_state = validated_init.handshake_state;
+        let (response, transport_keys) =
+            handshake::send_handshake_response(rng, 0, &mut handshake_state, psk, None);
+        Self {
+            remote_public_key: validated_init.remote_public_key,
+            timestamp: validated_init.timestamp,
+            remote_index: handshake_state.receiver_index.into(),
+            response,
+            transport_keys,
+        }
+    }
+}
+
 pub struct ResponderState {
     pub transport: TransportState,
 }
@@ -77,6 +104,7 @@ impl ResponderState {
         })
     }
 
+    #[cfg(test)]
     pub fn new<R: secp256k1::rand::Rng + secp256k1::rand::CryptoRng>(
         rng: &mut R,
         duration_since_start: Duration,
@@ -86,12 +114,38 @@ impl ResponderState {
         validated_init: ValidatedHandshakeInit,
         remote_addr: SocketAddr,
     ) -> (ResponderState, Duration, HandshakeResponse) {
-        let mut handshake_state = validated_init.handshake_state;
-        let (response_msg, transport_keys) = handshake::send_handshake_response(
+        let prepared = PreparedResponder::new(rng, &config.psk, validated_init);
+        Self::from_prepared(
             rng,
+            duration_since_start,
+            config,
+            local_session_index,
+            stored_cookie,
+            prepared,
+            remote_addr,
+        )
+    }
+
+    pub fn from_prepared<R: secp256k1::rand::Rng>(
+        rng: &mut R,
+        duration_since_start: Duration,
+        config: &Config,
+        local_session_index: SessionIndex,
+        stored_cookie: Option<&[u8; 16]>,
+        prepared: PreparedResponder,
+        remote_addr: SocketAddr,
+    ) -> (ResponderState, Duration, HandshakeResponse) {
+        let PreparedResponder {
+            remote_public_key,
+            timestamp,
+            remote_index,
+            response: mut response_msg,
+            transport_keys,
+        } = prepared;
+        handshake::finalize_handshake_response(
+            &mut response_msg,
             local_session_index.as_u32(),
-            &mut handshake_state,
-            &config.psk,
+            &remote_public_key,
             stored_cookie,
         );
 
@@ -99,11 +153,11 @@ impl ResponderState {
 
         let mut common = SessionState::new(
             remote_addr,
-            validated_init.remote_public_key,
+            remote_public_key,
             local_session_index,
             duration_since_start,
             0,
-            Some(validated_init.timestamp),
+            Some(timestamp),
             false,
         );
         common.last_handshake_mac1 = Some(response_mac1);
@@ -117,7 +171,7 @@ impl ResponderState {
             .expect("expected at least one timer to be set");
 
         let transport = TransportState::new(
-            handshake_state.receiver_index.into(),
+            remote_index,
             transport_keys.send_key,
             transport_keys.recv_key,
             common,

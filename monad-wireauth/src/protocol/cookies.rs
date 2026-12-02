@@ -98,7 +98,7 @@ pub fn verify_cookie<M: crate::messages::MacMessage>(
     cookie_secret: &[u8; 32],
     nonce: u64,
     remote_ip: IpAddr,
-    static_public: &monad_secp::PubKey,
+    static_public: &[u8; PUBLIC_KEY_SIZE],
     message: &M,
 ) -> Result<(), CookieError> {
     let expected_cookie = generate_cookie(cookie_secret, nonce, remote_ip);
@@ -279,7 +279,13 @@ mod tests {
             ..Default::default()
         };
 
-        let result = verify_cookie(&cookie_secret, nonce, ip, &responder_public, &msg);
+        let result = verify_cookie(
+            &cookie_secret,
+            nonce,
+            ip,
+            &responder_public.bytes_compressed(),
+            &msg,
+        );
         assert!(result.is_err());
     }
 
@@ -303,7 +309,13 @@ mod tests {
             crate::keyed_hash!(cookie_key.as_ref(), msg.mac2_input(), &cookie).into();
         msg.mac2 = mac2;
 
-        let result = verify_cookie(&cookie_secret, nonce, ip, &responder_public, &msg);
+        let result = verify_cookie(
+            &cookie_secret,
+            nonce,
+            ip,
+            &responder_public.bytes_compressed(),
+            &msg,
+        );
         assert!(result.is_ok());
     }
 
@@ -322,7 +334,13 @@ mod tests {
             ..Default::default()
         };
 
-        let result = verify_cookie(&cookie_secret, nonce, ip, &responder_public, &msg);
+        let result = verify_cookie(
+            &cookie_secret,
+            nonce,
+            ip,
+            &responder_public.bytes_compressed(),
+            &msg,
+        );
         assert!(result.is_err());
     }
 
@@ -345,7 +363,13 @@ mod tests {
         let mac2 = crate::keyed_hash!(cookie_key.as_ref(), msg.mac2_input(), &cookie).into();
         msg.mac2 = mac2;
 
-        let result = verify_cookie(&cookie_secret, nonce, ip, &initiator_public, &msg);
+        let result = verify_cookie(
+            &cookie_secret,
+            nonce,
+            ip,
+            &initiator_public.bytes_compressed(),
+            &msg,
+        );
         assert!(result.is_ok());
     }
 
@@ -364,7 +388,13 @@ mod tests {
             ..Default::default()
         };
 
-        let result = verify_cookie(&cookie_secret, nonce, ip, &initiator_public, &msg);
+        let result = verify_cookie(
+            &cookie_secret,
+            nonce,
+            ip,
+            &initiator_public.bytes_compressed(),
+            &msg,
+        );
         assert!(result.is_err());
     }
 }
