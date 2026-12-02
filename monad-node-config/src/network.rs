@@ -58,6 +58,27 @@ pub struct NodeNetworkConfig {
     #[serde(default = "default_tcp_rate_limit_burst")]
     pub tcp_rate_limit_burst: u32,
 
+    /// Maximum established WireAuth sessions per UDP socket.
+    ///
+    /// At the default 40,000 sessions, one table used about 176 MiB of heap
+    /// on x86-64 with jemalloc, including the default caches. The measurement
+    /// used two sessions per peer key, one peer key per remote IP, and no
+    /// pending handshakes or queued payloads.
+    #[serde(default = "default_udp_sessions_limit")]
+    pub udp_sessions_limit: usize,
+
+    /// Maximum inbound WireAuth handshakes waiting for the first authenticated packet.
+    #[serde(default = "default_udp_pending_accepted_sessions_limit")]
+    pub udp_pending_accepted_sessions_limit: usize,
+
+    /// Maximum pending WireAuth handshakes admitted by explicit outbound connects.
+    #[serde(default = "default_udp_pending_initiated_sessions_limit")]
+    pub udp_pending_initiated_sessions_limit: usize,
+
+    /// Maximum distinct established WireAuth peer keys per remote IP per UDP socket.
+    #[serde(default = "default_udp_per_ip_peers_limit")]
+    pub udp_per_ip_peers_limit: usize,
+
     #[serde(default = "default_signature_verifications_per_second")]
     pub signature_verifications_per_second: u32,
 
@@ -106,6 +127,22 @@ fn default_tcp_rate_limit_burst() -> u32 {
     200
 }
 
+fn default_udp_sessions_limit() -> usize {
+    40_000
+}
+
+fn default_udp_pending_accepted_sessions_limit() -> usize {
+    20_000
+}
+
+fn default_udp_pending_initiated_sessions_limit() -> usize {
+    1_000
+}
+
+fn default_udp_per_ip_peers_limit() -> usize {
+    8
+}
+
 fn default_signature_verifications_per_second() -> u32 {
     4_000
 }
@@ -146,5 +183,28 @@ mod tests {
         let config = parse("max_mbps = 2000\npeer_max_mbps = 500\nudp_tx_workers = 8");
         assert_eq!((config.max_mbps, config.peer_max_mbps), (2_000, 500));
         assert_eq!(config.udp_tx_workers, 8);
+    }
+
+    #[test]
+    fn wireauth_limits_are_configurable() {
+        let config = parse("max_mbps = 2000");
+        assert_eq!(config.udp_sessions_limit, 40_000);
+        assert_eq!(config.udp_pending_accepted_sessions_limit, 20_000);
+        assert_eq!(config.udp_pending_initiated_sessions_limit, 1_000);
+        assert_eq!(config.udp_per_ip_peers_limit, 8);
+
+        let config = parse(
+            r#"
+            max_mbps = 2000
+            udp_sessions_limit = 1000
+            udp_pending_accepted_sessions_limit = 300
+            udp_pending_initiated_sessions_limit = 25
+            udp_per_ip_peers_limit = 2
+            "#,
+        );
+        assert_eq!(config.udp_sessions_limit, 1_000);
+        assert_eq!(config.udp_pending_accepted_sessions_limit, 300);
+        assert_eq!(config.udp_pending_initiated_sessions_limit, 25);
+        assert_eq!(config.udp_per_ip_peers_limit, 2);
     }
 }
