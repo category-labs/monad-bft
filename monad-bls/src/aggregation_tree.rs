@@ -15,11 +15,12 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    fmt::{Debug, Formatter, Result as FmtResult},
     marker::PhantomData,
 };
 
 use alloy_rlp::{encode_list, BytesMut, Decodable, Encodable, RlpDecodable, RlpEncodable};
-use bitvec::prelude::*;
+use bitvec::{bitvec, field::BitField, order::Lsb0, vec::BitVec};
 use monad_crypto::{certificate_signature::PubKey, signing_domain::SigningDomain};
 use monad_types::NodeId;
 use monad_validator::{
@@ -270,8 +271,18 @@ fn merge_nodes<PT: PubKey>(
     cert
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SignerMap(pub BitVec<u8, Lsb0>);
+
+impl Debug for SignerMap {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str("0x")?;
+        for bits in self.0.chunks(8) {
+            write!(f, "{:02x}", bits.load_le::<u8>())?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, RlpEncodable, RlpDecodable)]
 pub struct BlsSignatureCollection<PT: PubKey> {
@@ -282,10 +293,10 @@ pub struct BlsSignatureCollection<PT: PubKey> {
     pub(crate) _phantom: PhantomData<PT>,
 }
 
-impl<PT: PubKey> std::fmt::Debug for BlsSignatureCollection<PT> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<PT: PubKey> Debug for BlsSignatureCollection<PT> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("BlsSignatureCollection")
-            .field("signers", &format_args!("{:?}", &self.signers))
+            .field("signers", &self.signers)
             .field("sig", &self.sig)
             .finish()
     }
@@ -1068,6 +1079,14 @@ mod test {
             sigcol.verify::<SigningDomainType>(&valmap, msg_hash.as_ref()),
             Err(SignatureCollectionError::InvalidSignaturesVerify)
         ));
+    }
+
+    #[test]
+    fn test_signer_map_debug_ignores_padding_bits() {
+        let mut bits = BitVec::from_vec(vec![0xa5, 0xff]);
+        bits.truncate(9);
+
+        assert_eq!(format!("{:?}", SignerMap(bits)), "0xa501");
     }
 
     #[test]

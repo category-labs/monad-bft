@@ -81,7 +81,7 @@ use tokio::{
     signal::unix::{signal, SignalKind},
     time::{interval, MissedTickBehavior},
 };
-use tracing::{error, event, info, warn, Instrument, Level};
+use tracing::{debug, enabled, error, event, field, info, trace_span, warn, Instrument, Level};
 
 use self::{
     cli::Cli,
@@ -587,17 +587,6 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
                     event!(Level::ERROR, "parent executor returned none!");
                     return Err(());
                 };
-                let event_debug = {
-                    let _timer = DropTimer::start(Duration::from_millis(1), |elapsed| {
-                        warn!(
-                            ?elapsed,
-                            ?event,
-                            "long time to format event"
-                        )
-                    });
-                    format!("{:?}", event)
-                };
-
                 {
                     let _ledger_span = ledger_span.enter();
                     if event.is_wal_logged() {
@@ -619,16 +608,17 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
                     }
                 }
 
+                let debug_event = enabled!(Level::DEBUG).then(|| event.lossy_clone());
                 let commands = {
-                    let _timer = DropTimer::start(Duration::from_millis(50), |elapsed| {
-                        warn!(
-                            ?elapsed,
-                            event =? event_debug,
-                            "long time to update event"
-                        )
-                    });
                     let _ledger_span = ledger_span.enter();
-                    let _event_span = tracing::trace_span!("event_span", ?event).entered();
+                    let _event_span = trace_span!("event_span").entered();
+                    let _timer = DropTimer::start(Duration::from_millis(50), |elapsed| {
+                        let event = debug_event
+                            .as_ref()
+                            .filter(|_| enabled!(Level::DEBUG))
+                            .map(field::debug);
+                        warn!(?elapsed, event, "long time to update event");
+                    });
                     let start = Instant::now();
                     let cmds = state.update(event);
                     total_state_update_elapsed += start.elapsed();
@@ -641,10 +631,12 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
                     let _timer = DropTimer::start(Duration::from_millis(50), |elapsed| {
                         warn!(
                             ?elapsed,
-                            event =? event_debug,
                             num_commands,
                             "long time to execute commands"
-                        )
+                        );
+                        if let Some(event) = &debug_event {
+                            debug!(?elapsed, num_commands, ?event, "slow command execution");
+                        }
                     });
                     let _ledger_span = ledger_span.enter();
                     let _exec_span = tracing::trace_span!("exec_span", num_commands).entered();
