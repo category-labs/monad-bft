@@ -59,7 +59,19 @@ pub(crate) struct Parts<W> {
 }
 
 impl<W> Node<NodeRouter, W> {
+    // a node that starts at genesis, with every slot ahead of it
     pub fn new(config: &NodeConfig) -> Result<Self, RunError> {
+        Self::starting_at(config, Timestamp::GENESIS)
+    }
+
+    // A node started at `now` takes part from the first slot that starts at
+    // or after `now` (slot 0 before genesis). The slots before are closed
+    // without finalizing, and a peer's cap advance catches the node up.
+    // Without this, a node started long after genesis would open and decline
+    // every slot since genesis in one step. A stand-in until a chain
+    // certificate or persisted state says where a restarted validator
+    // resumes.
+    pub fn starting_at(config: &NodeConfig, now: Timestamp) -> Result<Self, RunError> {
         config.validate()?;
         let credential = config.credential();
         let epoch_manager = config.epoch_manager()?;
@@ -77,7 +89,10 @@ impl<W> Node<NodeRouter, W> {
         let slot_config = config.cadence.chorus(&credential, header_auth);
         let slot_manager = SlotManager::new(slot_config, epoch_handle.clone());
         let conductor_config = config.cadence.conductor(config.genesis_deadline)?;
-        let conductor = GateConductor::genesis(conductor_config, epoch_handle.clone());
+        let first_slot = conductor_config
+            .first_slot_starting_from(now)
+            .ok_or("the present is past the slot range")?;
+        let conductor = GateConductor::resume(conductor_config, epoch_handle.clone(), first_slot);
         let cadence = Cadence::new(slot_manager, conductor, epoch_handle.clone());
 
         let da_config = config.da.runtime(config.cadence.delta);
@@ -259,5 +274,49 @@ impl<W: Wire<NodeAppMessage>> Sink<Routed<W>> for NodeSink<'_, W> {
 fn handle_if_due<C: Component>(component: &mut C, now: Timestamp) {
     if component.next_due().is_some_and(|due| due <= now) {
         component.handle_due(now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // a single validator started a day after genesis finalizes the slots of
+    // the present, not those since genesis
+    #[test]
+    fn a_node_started_late_takes_part_from_the_present() {
+        let genesis = Timestamp::from_millis(10_000);
+        let config = NodeConfig::single_node(0, genesis, "unused-ledger");
+        let start = Timestamp::from_millis(10_000 + 86_400_000);
+        let end = Timestamp::from_millis(10_000 + 86_401_000);
+        let mut node: Node = Node::starting_at(&config, start).unwrap();
+        let first = config
+            .cadence
+            .conductor(genesis)
+            .unwrap()
+            .first_slot_starting_from(start)
+            .unwrap();
+        assert!(first.get() > 800_000);
+
+        let mut now = start;
+        let mut sent = 0;
+        let mut finalized = Vec::new();
+        while let Some(due) = node.next_due()
+            && due <= end
+        {
+            now = now.max(due);
+            node.handle_due(now);
+            while let Some(output) = node.poll() {
+                match output {
+                    NodeOutput::Transport(_) => sent += 1,
+                    NodeOutput::Ledger(slot) => finalized.push(slot.slot),
+                }
+            }
+        }
+
+        assert!(!finalized.is_empty());
+        assert!(finalized.iter().all(|slot| *slot >= first));
+        // a second of slots, not a day of declines
+        assert!(sent < 1_000, "{sent} messages sent");
     }
 }
