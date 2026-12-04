@@ -13,71 +13,92 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! Exercises the cadence conductor (window management + deadline-agreement
-//! driven window rollover) using the no-op ACS, which decides on its own
-//! proposal without communicating. Two scenarios are tested: one with the
-//! production Chorus implementation and one with a dummy slot consensus
-//! implementation.
+//! Exercises the gate conductor: slots on the fixed schedule
+//! `D_s = D_0 + s·τ`, opened at `D_s − OPEN_LEAD` and at most `B` past the
+//! completed prefix, declined at their deadline if not open. Steady state
+//! with the production Chorus and with a dummy slot consensus, a node cut
+//! off that catches up by the cap jump, and a global stall that every node
+//! declines through.
 
 mod helper;
 
-use std::{num::NonZeroU64, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use cadence::{
-    conductor::{CadenceConductor, ConductorConfig, acs::nop::NopAcs},
+    conductor::{GateConductor, GateConfig},
     slot::{
-        chorus::{Chorus, ChorusConfig},
+        chorus::{Chorus, ChorusConfig, Entry, SlotFinalization},
         dummy::{DummySlotConsensus, DummySlotConsensusConfig},
     },
 };
 use helper::{expect_finalized, expect_finalized_at};
 use monad_mcp_cadence::stub as cadence;
-use monad_mcp_cadence_sim::CadenceSwarmBuilder;
+use monad_mcp_cadence_sim::{
+    CadenceSwarm, CadenceSwarmBuilder, LogEvent, MockDa, Stall, header_auth,
+};
 use monad_mcp_common::{
-    SlotDeadline, Timestamp, TimestampDelta,
+    Slot, Timestamp, TimestampDelta,
     stub::{NodeCredential, NodeId, ValidatorData},
 };
 use monad_mcp_epoch::stub::{
     EpochHandle,
-    election::{CreditLotterySchedule, ProposerScheduleConfig, RotatingProposerSchedule},
+    election::{
+        CreditLotterySchedule, ProposerScheduleConfig, RotatingProposerSchedule,
+        RoundRobinLeaderSchedule,
+    },
 };
+use monad_mcp_proposing::stub::{FixedLeadConfig, FixedLeadPlanner};
 use monad_sim::Time;
 use monad_sim_swarm::Network;
 
 const NODES: u64 = 4;
-const SLOTS_PER_WINDOW: NonZeroU64 = NonZeroU64::new(4).unwrap(); // W
-const LAG_THRESHOLD: NonZeroU64 = SLOTS_PER_WINDOW; // one window behind triggers a cap jump
-const SYNC_BOUNDARY_SLOTS: NonZeroU64 = NonZeroU64::new(2).unwrap(); // p; must be <= W
 const SLOT_INTERVAL: u64 = 100; // tau
 const LATENCY: u64 = 50; // networking latency
 const DELTA: u64 = 100; // Chorus latency bound (Delta); Chorus variant only
 const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(100);
+// start(s) = D_s − OPEN_LEAD = s · tau
+const OPEN_LEAD: u64 = 100;
+// B. The fast path finalizes two latencies after the deadline, so
+// OPEN_LEAD + 2 · LATENCY ≤ B · tau holds with room
+const CONCURRENCY: NonZeroU64 = NonZeroU64::new(4).unwrap();
+const LAG_THRESHOLD: NonZeroU64 = NonZeroU64::new(4).unwrap();
+// the proposer seals this long before the deadline; below OPEN_LEAD
+const SEAL_LEAD: u64 = 60;
 
-// The conductor and ACS are the same across both cases; only the inner
-// slot consensus changes. The no-op ACS decides on the natural (genesis
-// anchored) deadline schedule, so slot k's deadline is
-// GENESIS_DEADLINE + k * tau = 100 + k * 100.
-type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
-
-fn conductor(epoch_handle: &EpochHandle) -> Conductor {
-    let config = ConductorConfig::new(
-        SLOTS_PER_WINDOW,
-        SYNC_BOUNDARY_SLOTS,
-        TimestampDelta::from_millis(SLOT_INTERVAL),
+fn conductor(epoch_handle: &EpochHandle) -> GateConductor {
+    let config = GateConfig::new(
         GENESIS_DEADLINE,
+        TimestampDelta::from_millis(SLOT_INTERVAL),
+        TimestampDelta::from_millis(OPEN_LEAD),
+        CONCURRENCY,
         LAG_THRESHOLD,
     )
     .unwrap();
-    Conductor::genesis(config, epoch_handle.clone(), ()).unwrap()
+    GateConductor::genesis(config, epoch_handle.clone())
 }
 
-// Slot k's deadline under the natural genesis-anchored schedule:
-// deadline(k) = GENESIS_DEADLINE + k * tau. The no-op ACS decides this
-// schedule for every window, so it also holds across window rollovers.
-fn slot_deadline(slot: u64) -> Timestamp {
+// D_s = GENESIS_DEADLINE + s · tau
+fn deadline(slot: u64) -> Timestamp {
     GENESIS_DEADLINE
         .checked_add_deltas(TimestampDelta::from_millis(SLOT_INTERVAL), slot)
         .unwrap()
+}
+
+fn start(slot: u64) -> Timestamp {
+    deadline(slot).saturating_sub_delta(TimestampDelta::from_millis(OPEN_LEAD))
+}
+
+fn millis(millis: u64) -> TimestampDelta {
+    TimestampDelta::from_millis(millis)
+}
+
+fn time(millis: u64) -> Time {
+    Time(0) + Duration::from_millis(millis)
 }
 
 // NODES dummy validators, with one lane under the credit lottery
@@ -96,23 +117,66 @@ fn epoch_handle() -> EpochHandle {
 
 fn chorus_config(id: u64) -> ChorusConfig {
     ChorusConfig {
-        delta: TimestampDelta::from_millis(DELTA),
+        delta: millis(DELTA),
         credential: NodeCredential::dummy(id),
         header_auth: Arc::new(|_, _, _| false),
     }
 }
 
+fn chorus_swarm(network: Network<NodeId, ChorusSimMessage>) -> CadenceSwarm<Chorus, GateConductor> {
+    let mut builder = CadenceSwarmBuilder::<Chorus, _>::new();
+    builder.set_network(network);
+
+    let epoch_handle = epoch_handle();
+    for i in 0..NODES {
+        let id = NodeId::dummy(i);
+        let conductor = conductor(&epoch_handle);
+        builder.add_node(id, conductor, chorus_config(i), epoch_handle.clone());
+    }
+    builder.build()
+}
+
+type ChorusSimMessage =
+    monad_mcp_cadence_sim::SimMessage<cadence::CadenceWireMsg<Chorus, GateConductor>>;
+
+fn reliable<M>() -> Network<NodeId, M> {
+    Network::reliable(millis(LATENCY).as_duration())
+}
+
+// Every node opens every slot at its start, never declines, and finalizes it
+// `after` its deadline.
+fn expect_steady_state<S>(
+    swarm: &CadenceSwarm<S, GateConductor>,
+    slots: std::ops::RangeInclusive<u64>,
+    after: TimestampDelta,
+) where
+    S: cadence::SlotConsensus + 'static,
+    cadence::CadenceRuntime<S, GateConductor>: Send,
+    cadence::CadenceWireMsg<S, GateConductor>: Send,
+{
+    for node_id in (0..NODES).map(NodeId::dummy) {
+        expect_finalized(swarm, node_id, slots.clone());
+        expect_finalized_at(
+            swarm,
+            node_id,
+            slots.clone().map(|slot| deadline(slot) + after),
+        );
+
+        let opened = swarm.log().get_opened(node_id);
+        let opened = opened
+            .into_iter()
+            .filter(|(_, slot)| slots.contains(&slot.get()));
+        let expected = slots.clone().map(|slot| (start(slot), Slot(slot)));
+        assert_eq!(opened.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+    }
+}
+
 #[test]
-fn full_window_rolls_over_with_dummy_slot_consensus() {
+fn steady_state_finalizes_every_slot_on_schedule_with_dummy_slot_consensus() {
     // Dummy: each node votes on its slot deadline and finalizes once the
-    // quorum of votes arrives, i.e. one latency after the deadline.
-    //   window 0 deadlines 100, 200, 300, 400 -> finalize 150, 250, 350, 450.
-    //   Sync boundary p=2 crossed when slot 1 finalizes (t=250); the no-op
-    //   ACS immediately decides the natural window 1 deadline schedule, so
-    //   window 1 opens with deadlines 500, 600, ... and slots 4, 5 finalize
-    //   at 550, 650.
+    // quorum of votes arrives, one latency after the deadline.
     let mut builder = CadenceSwarmBuilder::<DummySlotConsensus, _>::new();
-    builder.set_latency(TimestampDelta::from_millis(LATENCY).as_duration());
+    builder.set_network(reliable());
 
     let epoch_handle = epoch_handle();
     for i in 0..NODES {
@@ -130,81 +194,36 @@ fn full_window_rolls_over_with_dummy_slot_consensus() {
     }
 
     let mut swarm = builder.build();
-    swarm.run_until(Timestamp::from_millis(700));
+    swarm.run_until(deadline(9) + millis(LATENCY));
 
-    for i in 0..NODES {
-        let node_id = NodeId::dummy(i);
-        expect_finalized(&swarm, node_id, [0, 1, 2, 3, 4, 5]);
-        // finalized(k) = deadline(k) + latency = 150, 250, 350, 450, 550, 650
-        expect_finalized_at(
-            &swarm,
-            node_id,
-            [0, 1, 2, 3, 4, 5]
-                .map(|slot| slot_deadline(slot) + TimestampDelta::from_millis(LATENCY)),
-        );
-    }
+    expect_steady_state(&swarm, 0..=9, millis(LATENCY));
 }
 
 #[test]
-fn full_window_rolls_over_with_chorus() {
-    // Production Chorus inner: the fast path finalizes two latencies after the
-    // slot deadline (batch votes at +1 latency form the fast block, commit
-    // votes at +2 latencies form the fast-commit QC).
-    //   window 0 deadlines 100, 200, 300, 400 -> finalize 200, 300, 400, 500.
-    //   Sync boundary p=2 crossed when slot 1 finalizes (t=300); the no-op
-    //   ACS immediately decides the natural window 1 deadline schedule, so
-    //   window 1 opens with deadlines 500, 600, ... and slots 4, 5 finalize
-    //   at 600, 700.
-    let mut builder = CadenceSwarmBuilder::<Chorus, _>::new();
-    builder.set_latency(TimestampDelta::from_millis(LATENCY).as_duration());
+fn steady_state_finalizes_every_slot_on_schedule_with_chorus() {
+    // The fast path finalizes two latencies after the slot deadline: batch
+    // votes at +1 latency form the fast block, commit votes at +2 latencies
+    // the fast commit certificate.
+    let mut swarm = chorus_swarm(reliable());
+    swarm.run_until(deadline(9) + millis(2 * LATENCY));
 
-    let epoch_handle = epoch_handle();
-    for i in 0..NODES {
-        let id = NodeId::dummy(i);
-        let conductor = conductor(&epoch_handle);
-        builder.add_node(id, conductor, chorus_config(i), epoch_handle.clone());
-    }
-
-    let mut swarm = builder.build();
-    swarm.run_until(Timestamp::from_millis(750));
-
-    for i in 0..NODES {
-        let node_id = NodeId::dummy(i);
-        expect_finalized(&swarm, node_id, [0, 1, 2, 3, 4, 5]);
-        // finalized(k) = deadline(k) + 2 * latency = 200, 300, 400, 500, 600, 700
-        expect_finalized_at(
-            &swarm,
-            node_id,
-            [0, 1, 2, 3, 4, 5]
-                .map(|slot| slot_deadline(slot) + TimestampDelta::from_millis(2 * LATENCY)),
-        );
-    }
+    expect_steady_state(&swarm, 0..=9, millis(2 * LATENCY));
 }
 
-/// A node partitioned for the whole of window 0 finalizes nothing of its own,
-/// then jumps its cap off the majority's `CapAdvance` once the partition lifts.
+/// A node cut off from the start opens its first B slots, declines the rest
+/// at their deadlines, and jumps its cap off the majority's `CapAdvance` once
+/// the partition lifts.
 #[test]
-fn a_partitioned_node_jumps_its_cap_to_the_majority() {
+fn a_partitioned_node_catches_up_by_the_cap_jump() {
     let laggard = NodeId::dummy(NODES - 1);
     let majority = (0..NODES - 1).map(NodeId::dummy);
-    // covers every window-0 slot; the first announcement the laggard can hear
-    // is the one for cap 6 at t = 700
-    let partition = Time(0)..(Time(0) + Duration::from_millis(680));
-    let network = Network::reliable(TimestampDelta::from_millis(LATENCY).as_duration())
-        .partition(partition, [[laggard]]);
+    // the first announcement the laggard can hear is the one for cap 6, sent
+    // when slot 5 finalizes at 700
+    let partition = Time(0)..time(680);
+    let network = reliable().partition(partition, [[laggard]]);
 
-    let mut builder = CadenceSwarmBuilder::<Chorus, _>::new();
-    builder.set_network(network);
-
-    let epoch_handle = epoch_handle();
-    for i in 0..NODES {
-        let id = NodeId::dummy(i);
-        let conductor = conductor(&epoch_handle);
-        builder.add_node(id, conductor, chorus_config(i), epoch_handle.clone());
-    }
-
-    let mut swarm = builder.build();
-    swarm.run_until(Timestamp::from_millis(1150));
+    let mut swarm = chorus_swarm(network);
+    swarm.run_until(deadline(9) + millis(2 * LATENCY));
 
     // the three connected nodes keep the fast path throughout
     for node_id in majority {
@@ -212,16 +231,166 @@ fn a_partitioned_node_jumps_its_cap_to_the_majority() {
         expect_finalized_at(
             &swarm,
             node_id,
-            (0..=9).map(|slot| slot_deadline(slot) + TimestampDelta::from_millis(2 * LATENCY)),
+            (0..=9).map(|slot| deadline(slot) + millis(2 * LATENCY)),
         );
     }
 
-    // the laggard finalizes nothing below the cap it jumped to, then runs in
-    // lockstep with the majority from that slot on
-    expect_finalized(&swarm, laggard, 6..=9);
-    expect_finalized_at(
-        &swarm,
-        laggard,
-        (6..=9).map(|slot| slot_deadline(slot) + TimestampDelta::from_millis(2 * LATENCY)),
+    // the gate stopped at B slots past the empty prefix
+    let opened = swarm.log().get_opened(laggard);
+    let first: Vec<_> = opened.iter().take(4).copied().collect();
+    assert_eq!(
+        first,
+        (0..4)
+            .map(|slot| (start(slot), Slot(slot)))
+            .collect::<Vec<_>>()
     );
+
+    // Slot 5, declined at 600, finalizes empty from the majority's
+    // certificate before the jump arrives; the jump closes everything
+    // below 6, and the laggard runs in lockstep from there.
+    let finalized = swarm.log().get_finalized(laggard);
+    let expected: Vec<_> = [(750, 5)]
+        .into_iter()
+        .map(|(at, slot)| (Timestamp::from_millis(at), Slot(slot)))
+        .chain((6..=9).map(|slot| (deadline(slot) + millis(2 * LATENCY), Slot(slot))))
+        .collect();
+    assert_eq!(finalized, expected);
+
+    // slot 6, declined at its deadline, is opened by the jump, late
+    let opened_after_jump: Vec<_> = opened.iter().skip(4).copied().collect();
+    assert_eq!(opened_after_jump[0], (Timestamp::from_millis(750), Slot(6)));
+}
+
+// Per-node record of the finalized entries: (node, slot) -> entries by lane.
+type EntriesLog = Arc<Mutex<BTreeMap<(NodeId, Slot), Vec<Entry>>>>;
+
+// Chorus with proposers: round robin, one lane, slot s proposed by
+// validator s mod NODES.
+fn proposer_swarm(
+    network: Network<NodeId, ChorusSimMessage>,
+) -> (CadenceSwarm<Chorus, GateConductor>, EntriesLog) {
+    let config = ProposerScheduleConfig {
+        concurrent_proposers: 1,
+        observation_cutoff: 0,
+        rotation_slack: 1,
+        slots_per_epoch: 1_000, // never crossed in this test
+    };
+    let validators = ValidatorData::dummy(NODES);
+    let algorithm = RoundRobinLeaderSchedule::new(&config);
+    let election = RotatingProposerSchedule::new(config, algorithm, &validators).unwrap();
+    let epoch_handle = EpochHandle::new(validators, election);
+
+    let entries: EntriesLog = Arc::default();
+    let mut builder = CadenceSwarmBuilder::<Chorus, _>::new();
+    builder.set_network(network);
+    for i in 0..NODES {
+        let id = NodeId::dummy(i);
+        let header_auth = header_auth();
+        let da = MockDa::new(id, epoch_handle.clone(), header_auth.clone());
+        let slot_config = ChorusConfig {
+            delta: millis(DELTA),
+            credential: NodeCredential::dummy(i),
+            header_auth,
+        };
+        let planner = FixedLeadPlanner::new(
+            id,
+            epoch_handle.clone(),
+            FixedLeadConfig {
+                lead: millis(SEAL_LEAD),
+                min_lead: millis(SEAL_LEAD / 2),
+                observation_cutoff: 0,
+            },
+        );
+        let log = entries.clone();
+        let observer = move |_now: Timestamp, slot: Slot, data: &SlotFinalization| {
+            let entries = data
+                .pids()
+                .into_iter()
+                .map(|pid| pid.map_or(Entry::Negative, Entry::Positive));
+            let previous = log
+                .lock()
+                .expect("entries log poisoned")
+                .insert((id, slot), entries.collect());
+            assert!(previous.is_none(), "slot finalized twice");
+        };
+        builder.add_proposer_node(
+            id,
+            conductor(&epoch_handle),
+            slot_config,
+            epoch_handle.clone(),
+            planner,
+            da,
+            observer,
+        );
+    }
+    (builder.build(), entries)
+}
+
+// the most slots opened and not finalized at any moment
+fn max_open(swarm: &CadenceSwarm<Chorus, GateConductor>, node: NodeId) -> usize {
+    let mut open = BTreeSet::new();
+    let mut max = 0;
+    for (_, slot, event) in swarm.log().get_history(node) {
+        match event {
+            LogEvent::Opened => open.insert(slot),
+            LogEvent::Finalized => open.remove(&slot),
+        };
+        max = max.max(open.len());
+    }
+    max
+}
+
+/// No message gets through between 330 and GST = 1030; whatever is sent in
+/// between arrives at 1080. The gate stops at B slots past the completed
+/// prefix, every node declines the slots after them at their deadlines, and
+/// after GST the declined slots finalize empty while the schedule carries on
+/// with proposals.
+#[test]
+fn a_global_stall_is_declined_and_finalizes_empty() {
+    let stall = Stall {
+        window: time(330)..time(1030),
+        latency: millis(LATENCY).as_duration(),
+    };
+    let (mut swarm, entries) = proposer_swarm(Network::custom(stall));
+    swarm.run_until(deadline(16) + millis(2 * LATENCY));
+
+    let entries = entries.lock().expect("entries log poisoned");
+    let positive = |entries: &Vec<Entry>| entries.iter().any(|e| matches!(e, Entry::Positive(_)));
+    for node in (0..NODES).map(NodeId::dummy) {
+        // no gaps: every slot finalizes, in the end
+        let mut finalized = swarm.log().get_finalized_slots(node);
+        finalized.sort();
+        assert_eq!(
+            finalized,
+            (0..=16).map(Slot).collect::<Vec<_>>(),
+            "{node:?}"
+        );
+
+        // Slots 6 to 10 had their deadline while the gate waited on slot 2:
+        // declined, not opened before the deadline.
+        let opened = swarm.log().get_opened(node);
+        for slot in 6..=10 {
+            let early = opened
+                .iter()
+                .any(|(at, s)| s.get() == slot && *at < deadline(slot));
+            assert!(!early, "{node:?} opened {slot} before its deadline");
+        }
+        assert!(max_open(&swarm, node) <= CONCURRENCY.get() as usize);
+
+        // Slot 2 was sealed and voted on before the stall. Slots 3 to 5 were
+        // sealed during it, so only their proposers had the proposal at the
+        // deadline; slots 6 to 10 were declined by everyone.
+        assert!(positive(&entries[&(node, Slot(2))]));
+        for slot in 3..=10 {
+            let entries = &entries[&(node, Slot(slot))];
+            assert!(!positive(entries), "{node:?}: slot {slot} not empty");
+        }
+        // the schedule carries on with proposals
+        for slot in 12..=16 {
+            assert!(
+                positive(&entries[&(node, Slot(slot))]),
+                "{node:?}: slot {slot} empty"
+            );
+        }
+    }
 }

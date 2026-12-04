@@ -89,29 +89,23 @@ mod rlp_tests {
 
     use super::{
         super::{
-            conductor::{
-                CapAdvance, ConductorMessage, cadence::WindowId,
-                deadline_agreement::DeadlineAgreementMessage,
-            },
+            conductor::{CapAdvance, ConductorMessage},
             test_utils::{assert_roundtrip, dummy_index},
-            types::{Slot, SlotScoped, Timestamp},
+            types::{Slot, SlotScoped},
         },
         *,
     };
 
     #[test]
     fn cadence_wire_layout_and_byte_traits() {
-        type M = CadenceMessage<u64, DeadlineAgreementMessage<Timestamp>>;
+        type M = CadenceMessage<u64, ConductorMessage>;
         let slot = M::Slot(42);
         assert_eq!(alloy_rlp::encode(&slot), [0xc2, 1, 42]);
-        let conductor = M::Conductor(DeadlineAgreementMessage {
-            window: WindowId(3),
-            acs_message: Timestamp::from_nanos(42),
-        });
-        assert_eq!(alloy_rlp::encode(&conductor), [0xc4, 2, 0xc2, 3, 42]);
-        let cap_advance = ConductorMessage::<Timestamp>::CapAdvance(CapAdvance { cap: Slot(9) });
+        let cap_advance = ConductorMessage::CapAdvance(CapAdvance { cap: Slot(9) });
         assert_eq!(alloy_rlp::encode(&cap_advance), [0xc3, 2, 0xc1, 9]);
         assert_roundtrip(&cap_advance);
+        let conductor = M::Conductor(cap_advance);
+        assert_eq!(alloy_rlp::encode(&conductor), [0xc5, 2, 0xc3, 2, 0xc1, 9]);
         for message in [slot, conductor] {
             assert_roundtrip(&message);
             let bytes = bytes::Bytes::from(alloy_rlp::encode(&message));
@@ -120,6 +114,8 @@ mod rlp_tests {
             extra.push(0);
             assert!(alloy_rlp::decode_exact::<M>(&bytes::Bytes::from(extra)).is_err());
         }
+        // tag 1, the deadline agreement's, is gone from the wire
+        assert!(alloy_rlp::decode_exact::<M>(&[0xc5, 2, 0xc3, 1, 0xc1, 3][..]).is_err());
     }
 
     fn chorus_message(slot: Slot) -> super::super::slot::chorus::ChorusMessage {
@@ -142,75 +138,29 @@ mod rlp_tests {
 
     #[test]
     fn concrete_cadence_slot_and_conductor_byte_roundtrips() {
-        use monad_mcp_common::SlotDeadline;
-
         use super::super::{
-            conductor::{CadenceConductor, acs::median::MedianAcs},
-            slot::chorus::Chorus,
-            test_utils::assert_roundtrip,
+            conductor::GateConductor, slot::chorus::Chorus, test_utils::assert_roundtrip,
         };
-        type Wire = CadenceWireMsg<Chorus, CadenceConductor<MedianAcs<SlotDeadline>>>;
+        type Wire = CadenceWireMsg<Chorus, GateConductor>;
 
         let slot = Slot(7);
         let message = chorus_message(slot);
         assert_roundtrip(&message);
-        assert_roundtrip(&Wire::Slot(message));
+        assert_roundtrip(&Wire::Slot(message.clone()));
 
-        for nanos in [0, 127, 128, u128::MAX] {
-            let message = ConductorMessage::DeadlineAgreement(DeadlineAgreementMessage {
-                window: WindowId(3),
-                acs_message: Timestamp::from_nanos(nanos),
-            });
-            assert_roundtrip(&message);
-            assert_roundtrip(&Wire::Conductor(message));
-        }
-
-        for cap in [0, 127, 128, u64::MAX - 1] {
-            let message = ConductorMessage::<Timestamp>::CapAdvance(CapAdvance { cap: Slot(cap) });
-            assert_roundtrip(&message);
-            assert_roundtrip(&Wire::Conductor(message));
-        }
-    }
-
-    #[test]
-    fn nop_conductor_still_allows_slot_message_serialization() {
-        use monad_mcp_common::SlotDeadline;
-
-        use super::super::{
-            conductor::{CadenceConductor, acs::nop::NopAcs},
-            slot::chorus::Chorus,
-        };
-        type Wire = CadenceWireMsg<Chorus, CadenceConductor<NopAcs<SlotDeadline>>>;
-
-        let slot = Slot(7);
-        let message = chorus_message(slot);
         let wire = Wire::Slot(message.clone());
         let bytes = bytes::Bytes::from(alloy_rlp::encode(&wire));
-        assert_eq!(bytes.len(), wire.length());
         let Wire::Slot(decoded_message) = alloy_rlp::decode_exact::<Wire>(&bytes).unwrap() else {
             panic!("expected a slot message");
         };
         assert_eq!(decoded_message.slot(), slot);
         assert_eq!(decoded_message, message);
 
-        for end in 0..bytes.len() {
-            assert!(alloy_rlp::decode_exact::<Wire>(&bytes.slice(..end)).is_err());
+        for cap in [0, 127, 128, u64::MAX - 1] {
+            let message = ConductorMessage::CapAdvance(CapAdvance { cap: Slot(cap) });
+            assert_roundtrip(&message);
+            assert_roundtrip(&Wire::Conductor(message));
         }
-        let mut extra = bytes.to_vec();
-        extra.push(0x42);
-        assert!(alloy_rlp::decode_exact::<Wire>(&bytes::Bytes::from(extra)).is_err());
-        // [Conductor, [DeadlineAgreement, [window]]] cannot supply a NoMessage value.
-        assert!(
-            alloy_rlp::decode_exact::<Wire>(&bytes::Bytes::from_static(&[
-                0xc5, 2, 0xc3, 1, 0xc1, 3
-            ]))
-            .is_err()
-        );
-        // The cap-advance variant carries no ACS message, so it still decodes.
-        assert!(matches!(
-            alloy_rlp::decode_exact::<Wire>(&bytes::Bytes::from_static(&[0xc5, 2, 0xc3, 2, 0xc1, 9])).unwrap(),
-            Wire::Conductor(ConductorMessage::CapAdvance(CapAdvance { cap })) if cap == Slot(9)
-        ));
     }
 
     #[test]

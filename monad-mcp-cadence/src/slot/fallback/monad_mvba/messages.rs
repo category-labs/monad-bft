@@ -600,15 +600,13 @@ mod signing_tests {
 
 #[cfg(test)]
 mod rlp_tests {
-    use monad_mcp_common::SlotDeadline;
 
     use super::{
         super::{
             super::{
                 super::{
                     super::{
-                        conductor::{CadenceConductor, acs::median::MedianAcs},
-                        message::CadenceWireMsg,
+                        conductor::GateConductor, message::CadenceWireMsg,
                         test_utils::assert_roundtrip,
                     },
                     chorus,
@@ -620,7 +618,7 @@ mod rlp_tests {
         },
         *,
     };
-    type Wire = CadenceWireMsg<chorus::Chorus, CadenceConductor<MedianAcs<SlotDeadline>>>;
+    type Wire = CadenceWireMsg<chorus::Chorus, GateConductor>;
 
     #[test]
     fn every_mvba_variant_and_optional_certificate_roundtrips() {

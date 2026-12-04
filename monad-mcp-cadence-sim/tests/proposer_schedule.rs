@@ -23,14 +23,14 @@ mod helper;
 use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 use cadence::{
-    conductor::{CadenceConductor, ConductorConfig, acs::nop::NopAcs},
+    conductor::{GateConductor, GateConfig},
     slot::chorus::{Chorus, ChorusConfig},
 };
 use helper::{expect_finalized, expect_finalized_at};
 use monad_mcp_cadence::stub as cadence;
 use monad_mcp_cadence_sim::CadenceSwarmBuilder;
 use monad_mcp_common::{
-    Lane, Slot, SlotDeadline, Timestamp, TimestampDelta,
+    Lane, Slot, Timestamp, TimestampDelta,
     stub::{NodeCredential, NodeId, Stake, ValidatorData},
 };
 use monad_mcp_epoch::stub::{
@@ -39,9 +39,11 @@ use monad_mcp_epoch::stub::{
 };
 
 const NODES: u64 = 8;
-const SLOTS_PER_WINDOW: NonZeroU64 = NonZeroU64::new(4).unwrap(); // W
-const LAG_THRESHOLD: NonZeroU64 = SLOTS_PER_WINDOW; // one window behind triggers a cap jump
-const SYNC_BOUNDARY_SLOTS: NonZeroU64 = NonZeroU64::new(2).unwrap(); // p; must be <= W
+const LAG_THRESHOLD: NonZeroU64 = NonZeroU64::new(4).unwrap(); // slots behind that trigger a cap jump
+// B: enough that steady state never waits on completion
+const CONCURRENCY: NonZeroU64 = NonZeroU64::new(8).unwrap();
+// start(s) = D_s − OPEN_LEAD
+const OPEN_LEAD: TimestampDelta = TimestampDelta::from_millis(100);
 const SLOT_INTERVAL: u64 = 100; // tau
 const LATENCY: u64 = 50; // networking latency
 const DELTA: u64 = 100; // Chorus latency bound (Delta)
@@ -50,18 +52,18 @@ const CONCURRENT_PROPOSERS: usize = 4; // K
 const SLOTS: u64 = 12; // three epochs of four slots
 const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(100);
 
-type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
+type Conductor = GateConductor;
 
 fn conductor(epoch_handle: &EpochHandle) -> Conductor {
-    let config = ConductorConfig::new(
-        SLOTS_PER_WINDOW,
-        SYNC_BOUNDARY_SLOTS,
-        TimestampDelta::from_millis(SLOT_INTERVAL),
+    let config = GateConfig::new(
         GENESIS_DEADLINE,
+        TimestampDelta::from_millis(SLOT_INTERVAL),
+        OPEN_LEAD,
+        CONCURRENCY,
         LAG_THRESHOLD,
     )
     .unwrap();
-    Conductor::genesis(config, epoch_handle.clone(), ()).unwrap()
+    GateConductor::genesis(config, epoch_handle.clone())
 }
 
 // Non-uniform stakes: the heaviest validator holds 20/90 ≈ 22% of the

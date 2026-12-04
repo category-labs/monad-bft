@@ -13,17 +13,10 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::collections::BTreeMap;
-
-pub mod acs;
-pub mod cadence;
-pub mod deadline_agreement;
 pub mod dummy;
+pub mod gate;
 
-pub use cadence::{
-    CadenceConductor, CapAdvance, ConductorConfig, ConductorError, ConductorMessage,
-};
-pub use deadline_agreement::{DeadlineAgreementManager, DeadlineAgreementMessage};
+pub use gate::{CapAdvance, ConductorError, ConductorMessage, GateConductor, GateConfig};
 
 use super::{
     message::Outbound,
@@ -38,7 +31,7 @@ where
     type Message;
 
     fn handle_message(&mut self, at: Timestamp, sender: NodeId, message: Self::Message);
-    fn handle_alarm(&mut self, alarm: Self::Alarm);
+    fn handle_alarm(&mut self, at: Timestamp, alarm: Self::Alarm);
     fn handle_slot_finalization(&mut self, at: Timestamp, slot: Slot);
 
     fn poll(&mut self) -> Option<ConductorOutput<Self>>;
@@ -52,9 +45,11 @@ where
     Send(Outbound<C::Message>),
     ScheduleAlarm(Timestamp, C::Alarm),
 
-    // Open a batch of slots each with its deadline.
-    // Invariant: the slots must be contiguous.
-    OpenSlots(BTreeMap<Slot, Timestamp>),
+    // Participate in a slot, with its deadline. Slots open in order.
+    OpenSlot { slot: Slot, deadline: Timestamp },
+
+    // The deadline of a slot that is not open passed: decline it.
+    DeclineSlot { slot: Slot, deadline: Timestamp },
 
     // Close all slots strictly earlier than the cap.
     CloseSlots { cap: Slot },

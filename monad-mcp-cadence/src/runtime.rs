@@ -102,7 +102,7 @@ where
     fn handle_wake(&mut self, wake: PendingWake<S::Timer, C::Alarm>) {
         match wake {
             PendingWake::Alarm(alarm) => {
-                self.conductor.handle_alarm(alarm);
+                self.conductor.handle_alarm(self.clock, alarm);
             }
             PendingWake::Deadline(slot)
                 if let Some(instance) = self.slot_manager.slot_instance(slot) =>
@@ -216,18 +216,21 @@ where
                 let advance = SlotLifecycle::CapAdvance { cap };
                 self.outputs.push_back(CadenceOutput::Lifecycle(advance));
             }
-            ConductorOutput::OpenSlots(slots) => {
-                for (slot, deadline) in slots {
-                    let Some(instance) = self.slot_manager.get_or_create(slot) else {
-                        continue;
-                    };
-                    let late_by = self.clock.duration_since(deadline);
-                    let late_by = late_by.unwrap_or(TimestampDelta::ZERO);
-                    instance.participate(late_by);
-                    // a deadline already passed fires at once
-                    self.timers.schedule(deadline, PendingWake::Deadline(slot));
-                    let opened = SlotLifecycle::Opened { slot, deadline };
-                    self.outputs.push_back(CadenceOutput::Lifecycle(opened));
+            ConductorOutput::OpenSlot { slot, deadline } => {
+                let Some(instance) = self.slot_manager.get_or_create(slot) else {
+                    return;
+                };
+                let late_by = self.clock.duration_since(deadline);
+                let late_by = late_by.unwrap_or(TimestampDelta::ZERO);
+                instance.participate(late_by);
+                // a deadline already passed fires at once
+                self.timers.schedule(deadline, PendingWake::Deadline(slot));
+                let opened = SlotLifecycle::Opened { slot, deadline };
+                self.outputs.push_back(CadenceOutput::Lifecycle(opened));
+            }
+            ConductorOutput::DeclineSlot { slot, deadline: _ } => {
+                if let Some(instance) = self.slot_manager.get_or_create(slot) {
+                    instance.handle_deadline();
                 }
             }
         }
@@ -277,5 +280,132 @@ where
 
     fn next_due(&self) -> Option<Timestamp> {
         self.timers.next_due()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use super::{
+        super::{
+            conductor::{GateConductor, GateConfig},
+            slot::chorus::{
+                Chorus, ChorusConfig, ChorusDAEvent, ChorusMessage, Entry, ProposalDAEvent,
+            },
+            test_utils::{accept_dummy_signature, dummy_signature, epoch_handle},
+            types::{Lane, NodeCredential, SignedProposalHeader, TimestampDelta},
+        },
+        *,
+    };
+    use crate::{
+        env::stub::{EncodingScheme, MerkleHash, MerkleRoot, ProposalHeader},
+        spec::ProposalHeader as _,
+    };
+
+    // validator 1 among 4; validator 0 proposes at the only lane. Slot s has
+    // its deadline at (s + 1) · 100 ms and opens 50 ms before it, at most
+    // two slots past the completed prefix.
+    fn runtime() -> CadenceRuntime<Chorus, GateConductor> {
+        let epoch_handle = epoch_handle(4, 1);
+        let config = GateConfig::new(
+            Timestamp::from_millis(100),
+            TimestampDelta::from_millis(100),
+            TimestampDelta::from_millis(50),
+            NonZeroU64::new(2).unwrap(),
+            NonZeroU64::new(10).unwrap(),
+        )
+        .unwrap();
+        let conductor = GateConductor::genesis(config, epoch_handle.clone());
+        let chorus = ChorusConfig {
+            delta: TimestampDelta::from_millis(100),
+            credential: NodeCredential::dummy(1),
+            header_auth: accept_dummy_signature(),
+        };
+        let slot_manager = SlotManager::new(chorus, epoch_handle.clone());
+        CadenceRuntime::new(slot_manager, conductor, epoch_handle)
+    }
+
+    fn header(slot: Slot) -> SignedProposalHeader {
+        SignedProposalHeader {
+            header: ProposalHeader {
+                root: MerkleRoot(MerkleHash([1; 20])),
+                scheme: EncodingScheme::dummy(slot),
+            },
+            sig: dummy_signature(NodeId::dummy(0)),
+        }
+    }
+
+    fn make_available(runtime: &mut CadenceRuntime<Chorus, GateConductor>, at: u64, slot: Slot) {
+        let header = header(slot);
+        let pid = header.pid();
+        let j = Lane::new_unchecked(0);
+        let now = Timestamp::from_millis(at);
+        for event in [
+            ProposalDAEvent::HeaderSeen(header),
+            ProposalDAEvent::Decoded(pid),
+        ] {
+            runtime.handle_input(now, (slot, ChorusDAEvent { j, event }));
+        }
+    }
+
+    // the entries of the batch votes sent, per slot
+    fn batch_votes(runtime: &mut CadenceRuntime<Chorus, GateConductor>) -> Vec<(Slot, Vec<Entry>)> {
+        let mut votes = Vec::new();
+        while let Some(outbound) = runtime.poll_msg() {
+            if let CadenceMessage::Slot(ChorusMessage::BatchVote(vote)) = outbound.message {
+                let entries = vote.entries().map(|(_, entry)| entry.clone()).collect();
+                votes.push((vote.slot(), entries));
+            }
+        }
+        votes
+    }
+
+    fn opened(runtime: &mut CadenceRuntime<Chorus, GateConductor>) -> Vec<Slot> {
+        let mut opened = Vec::new();
+        while let Some(output) = runtime.poll_output() {
+            if let CadenceOutput::Lifecycle(SlotLifecycle::Opened { slot, .. }) = output {
+                opened.push(slot);
+            }
+        }
+        opened
+    }
+
+    #[test]
+    fn availability_before_the_slot_opens_is_kept_for_the_vote() {
+        let mut runtime = runtime();
+
+        // slot 0 opens at 50 ms; its proposal is available before
+        make_available(&mut runtime, 10, Slot(0));
+        assert!(opened(&mut runtime).is_empty());
+
+        runtime.handle_due(Timestamp::from_millis(50));
+        assert_eq!(opened(&mut runtime), [Slot(0)]);
+
+        runtime.handle_due(Timestamp::from_millis(100));
+        let positive = Entry::Positive(header(Slot(0)).pid());
+        assert_eq!(batch_votes(&mut runtime), [(Slot(0), vec![positive])]);
+    }
+
+    #[test]
+    fn an_unopened_slot_is_declined_at_its_deadline() {
+        let mut runtime = runtime();
+
+        // slots 0 and 1 open; slot 2 waits for slot 0, which never completes
+        make_available(&mut runtime, 10, Slot(2));
+        runtime.handle_due(Timestamp::from_millis(300));
+        assert_eq!(opened(&mut runtime), [Slot(0), Slot(1)]);
+
+        // slot 2 votes negative, although its proposal is available
+        let votes = batch_votes(&mut runtime);
+        let negative = vec![Entry::Negative];
+        assert_eq!(
+            votes,
+            [
+                (Slot(0), negative.clone()),
+                (Slot(1), negative.clone()),
+                (Slot(2), negative)
+            ]
+        );
     }
 }

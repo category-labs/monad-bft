@@ -24,7 +24,7 @@ use serde::Deserialize;
 
 use crate::{
     cadence::{
-        conductor::{ConductorConfig, ConductorError},
+        conductor::{ConductorError, GateConfig},
         slot::chorus::ChorusConfig,
         types::HeaderAuth,
     },
@@ -223,12 +223,22 @@ pub struct CadenceConfig {
     pub delta: TimestampDelta,
     #[serde(deserialize_with = "de::millis")]
     pub slot_interval: TimestampDelta,
-    pub slots_per_window: NonZeroU64,
-    pub sync_boundary_slots: NonZeroU64,
+    // How long before its deadline a slot opens. At least the proposal's
+    // propose_before_deadline, so that chunks find the slot open.
+    #[serde(deserialize_with = "de::millis")]
+    pub open_lead: TimestampDelta,
+    // B: a slot opens only once every slot B or more below it is completed.
+    // Absent: the least B with open_lead + Λ ≤ B · slot_interval.
+    pub concurrency: Option<NonZeroU64>,
     // How far a peer's announced cap must lead the local one before it is
-    // trusted as a jump; one window by default.
+    // trusted as a jump.
     pub lag_threshold: NonZeroU64,
 }
+
+// Λ, the time a slot takes to finalize after max(GST, D_s), in multiples of
+// delta: 8Δ in the model at zero local-step latency, plus one MVBA view
+// (3Δ) for the fallback agreement.
+const LAMBDA_DELTAS: u64 = 11;
 
 impl Default for CadenceConfig {
     fn default() -> Self {
@@ -236,8 +246,9 @@ impl Default for CadenceConfig {
             // todo: set proper default parameters
             delta: TimestampDelta::from_millis(150),
             slot_interval: TimestampDelta::from_millis(100),
-            slots_per_window: NonZeroU64::new(100).expect("nonzero"),
-            sync_boundary_slots: NonZeroU64::new(80).expect("nonzero"),
+            // the default propose_before_deadline
+            open_lead: TimestampDelta::from_millis(500),
+            concurrency: None,
             lag_threshold: NonZeroU64::new(20).expect("nonzero"),
         }
     }
@@ -253,15 +264,23 @@ impl CadenceConfig {
         }
     }
 
-    pub fn conductor(
-        &self,
-        genesis_deadline: Timestamp,
-    ) -> Result<ConductorConfig, ConductorError> {
-        ConductorConfig::new(
-            self.slots_per_window,
-            self.sync_boundary_slots,
-            self.slot_interval,
+    // B as configured, or the least B with open_lead + Λ ≤ B · slot_interval
+    pub fn concurrency(&self) -> NonZeroU64 {
+        if let Some(concurrency) = self.concurrency {
+            return concurrency;
+        }
+        let lambda = self.delta.as_nanos().saturating_mul(LAMBDA_DELTAS);
+        let span = self.open_lead.as_nanos().saturating_add(lambda);
+        let slots = span.div_ceil(self.slot_interval.as_nanos().max(1));
+        NonZeroU64::new(slots).unwrap_or(NonZeroU64::MIN)
+    }
+
+    pub fn conductor(&self, genesis_deadline: Timestamp) -> Result<GateConfig, ConductorError> {
+        GateConfig::new(
             genesis_deadline,
+            self.slot_interval,
+            self.open_lead,
+            self.concurrency(),
             self.lag_threshold,
         )
     }
@@ -763,6 +782,21 @@ max_txs = 7
         assert!(config.validate().is_err());
         config.proposal.max_payload_bytes = Some(ProposalConfig::MAX_PROPOSAL_SIZE_LIMIT + 1);
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn the_default_concurrency_covers_the_open_lead_and_lambda() {
+        // (500 ms + 11 · 150 ms) / 100 ms = 21.5
+        let config = CadenceConfig::default();
+        assert_eq!(config.concurrency().get(), 22);
+
+        let config: CadenceConfig = toml::from_str("concurrency = 5").unwrap();
+        assert_eq!(config.concurrency().get(), 5);
+
+        let config: CadenceConfig =
+            toml::from_str("delta = 200\nslot_interval = 1000\nopen_lead = 300").unwrap();
+        assert_eq!(config.concurrency().get(), 3);
+        assert_eq!(config.open_lead, TimestampDelta::from_millis(300));
     }
 
     #[test]

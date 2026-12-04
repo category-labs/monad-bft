@@ -13,10 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{
-    collections::{BTreeMap, VecDeque},
-    num::NonZeroU64,
-};
+use std::{collections::VecDeque, num::NonZeroU64};
 
 use alloy_rlp::{Decodable, Encodable};
 
@@ -103,27 +100,24 @@ impl Conductor for DummyConductor {
         // ignored by the dummy implementation
     }
 
-    fn handle_alarm(&mut self, window_id: WindowId) {
+    fn handle_alarm(&mut self, _at: Timestamp, window_id: WindowId) {
         let window_start = self.window_start(window_id);
-
-        let slots: BTreeMap<_, _> = (0..self.slots_per_window.get())
-            .map(|i| {
-                let slot = Slot(window_id * self.slots_per_window.get() + i);
-                let deadline = window_start
-                    + self.slot_interval.checked_mul(i).expect("no overflow")
-                    + self.deadline_offset;
-                (slot, deadline)
-            })
-            .collect();
-
-        let cap = Slot(window_id * self.slots_per_window.get());
         let next_window = window_id + 1;
 
         self.outputs.push_back(ConductorOutput::ScheduleAlarm(
             self.window_start(next_window),
             next_window,
         ));
-        self.outputs.push_back(ConductorOutput::OpenSlots(slots));
+        for i in 0..self.slots_per_window.get() {
+            let slot = Slot(window_id * self.slots_per_window.get() + i);
+            let deadline = window_start
+                + self.slot_interval.checked_mul(i).expect("no overflow")
+                + self.deadline_offset;
+            self.outputs
+                .push_back(ConductorOutput::OpenSlot { slot, deadline });
+        }
+
+        let cap = Slot(window_id * self.slots_per_window.get());
         self.outputs.push_back(ConductorOutput::CloseSlots { cap });
     }
 }

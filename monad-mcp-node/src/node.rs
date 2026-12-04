@@ -23,7 +23,7 @@ use monad_mcp_common::{Slot, Timestamp, spec::ValidatorData as _};
 
 use crate::{
     RunError,
-    cadence::{SlotManager, conductor::CadenceConductor, types::HeaderAuth},
+    cadence::{SlotManager, conductor::GateConductor, types::HeaderAuth},
     component::{Cadence, Component, DA, MempoolProposing, Proposing, RandomProposing},
     config::{NodeConfig, SourceKind},
     da::{DARuntime, validate_header},
@@ -77,7 +77,7 @@ impl<W> Node<NodeRouter, W> {
         let slot_config = config.cadence.chorus(&credential, header_auth);
         let slot_manager = SlotManager::new(slot_config, epoch_handle.clone());
         let conductor_config = config.cadence.conductor(config.genesis_deadline)?;
-        let conductor = CadenceConductor::genesis(conductor_config, epoch_handle.clone(), ())?;
+        let conductor = GateConductor::genesis(conductor_config, epoch_handle.clone());
         let cadence = Cadence::new(slot_manager, conductor, epoch_handle.clone());
 
         let da_config = config.da.runtime(config.cadence.delta);
