@@ -29,6 +29,7 @@
 //! [`CadenceSwarmBuilder::observe_outputs`]: crate::CadenceSwarmBuilder::observe_outputs
 
 use std::{
+    any::Any,
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     io::Write as _,
@@ -50,7 +51,7 @@ use rand::Rng;
 use rand_chacha::ChaChaRng;
 
 use crate::{
-    node::{SimMessage, time_of},
+    node::{SimMessage, time_of, to_timestamp},
     swarm::OutputObserver,
 };
 
@@ -126,6 +127,22 @@ pub struct Episode {
     pub effect: Effect,
 }
 
+/// What a tamper rule does to one message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tampering {
+    /// lost
+    Drop,
+    /// delivered no earlier than this time (nor earlier than without it)
+    HoldUntil(Timestamp),
+}
+
+/// A per-message rule of a [`PartialSync`] network: given the link's
+/// endpoints, the send time and the message (a `&SimMessage<M>`, to be
+/// downcast), what to do with it, if anything. Applied after the episodes,
+/// never to a node's messages to itself.
+pub type TamperFn =
+    Arc<dyn Fn(&NodeId, &NodeId, Timestamp, &dyn Any) -> Option<Tampering> + Send + Sync>;
+
 /// Messages sent by one node, counted when they go on the wire (dropped ones
 /// included); a node's messages to itself are not counted.
 #[derive(Clone, Copy, Default, Debug)]
@@ -166,6 +183,7 @@ pub struct PartialSync {
     episodes: Vec<Episode>,
     // a held message is released at GST + latency + U(0, spread)
     release_spread: Option<Duration>,
+    tampers: Vec<(String, TamperFn)>,
     counter: MessageCounter,
 }
 
@@ -176,6 +194,7 @@ impl PartialSync {
             inbound: BTreeMap::new(),
             episodes: Vec::new(),
             release_spread: None,
+            tampers: Vec::new(),
             counter: MessageCounter::default(),
         }
     }
@@ -199,6 +218,20 @@ impl PartialSync {
         self
     }
 
+    /// Add a per-message rule (see [`TamperFn`]); `label` goes into the
+    /// description.
+    pub fn tamper(
+        mut self,
+        label: impl Into<String>,
+        rule: impl Fn(&NodeId, &NodeId, Timestamp, &dyn Any) -> Option<Tampering>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.tampers.push((label.into(), Arc::new(rule)));
+        self
+    }
+
     pub fn episodes(&self) -> &[Episode] {
         &self.episodes
     }
@@ -215,6 +248,9 @@ impl PartialSync {
         if let Some(spread) = self.release_spread {
             let _ = write!(out, " release+U(0..{})ms", spread.as_millis());
         }
+        for (label, _) in &self.tampers {
+            let _ = write!(out, " tamper[{label}]");
+        }
         out
     }
 
@@ -227,7 +263,12 @@ impl PartialSync {
     }
 
     // the delay of one message sent on `link`, None if it is dropped
-    fn delay(&self, link: &Link<NodeId>, rng: &mut ChaChaRng) -> Option<Duration> {
+    fn delay(
+        &self,
+        link: &Link<NodeId>,
+        message: &dyn Any,
+        rng: &mut ChaChaRng,
+    ) -> Option<Duration> {
         let latency = self.link_latency(&link.to).sample(rng);
         // a node's messages to itself never cross the network
         if link.from == link.to {
@@ -248,6 +289,14 @@ impl PartialSync {
                     }
                     arrival = arrival.max(release);
                 }
+            }
+        }
+        let sent = to_timestamp(link.now);
+        for (_, rule) in &self.tampers {
+            match rule(&link.from, &link.to, sent, message) {
+                None => {}
+                Some(Tampering::Drop) => return None,
+                Some(Tampering::HoldUntil(at)) => arrival = arrival.max(time_of(at)),
             }
         }
         Some(arrival.abs_diff(link.now))
@@ -280,7 +329,9 @@ impl<M: Send + 'static> SenderModel<NodeId, SimMessage<M>> for PartialSync {
             let after_gst = self.gst().is_some_and(|gst| link.now >= time_of(gst));
             self.counter.record(link.from, message, after_gst);
         }
-        self.delay(link, rng).into_iter().collect()
+        self.delay(link, message as &dyn Any, rng)
+            .into_iter()
+            .collect()
     }
 }
 
@@ -476,6 +527,8 @@ pub struct Report {
     pub all: NodeMetrics,
     pub disturbance: Option<DisturbanceMetrics>,
     pub safe: Result<(), String>,
+    /// scenario-specific metrics: (key, JSON value)
+    pub extra: Vec<(String, String)>,
 }
 
 fn ms(delta: i128) -> f64 {
@@ -587,8 +640,14 @@ impl Report {
                 all,
                 disturbance,
                 safe,
+                extra: Vec::new(),
             }
         })
+    }
+
+    /// Add a scenario-specific metric; `json` is its JSON value.
+    pub fn extra(&mut self, key: impl Into<String>, json: impl Into<String>) {
+        self.extra.push((key.into(), json.into()));
     }
 
     pub fn table(&self) -> String {
@@ -649,6 +708,9 @@ impl Report {
                 d.episode_slots,
             );
         }
+        for (key, value) in &self.extra {
+            let _ = writeln!(out, "{key}: {value}");
+        }
         if let Err(violation) = &self.safe {
             let _ = writeln!(out, "SAFETY VIOLATION: {violation}");
         }
@@ -697,13 +759,18 @@ impl Report {
         });
         format!(
             "{{\"scenario\":\"{}\",\"params\":\"{}\",\"safe\":{},\"all\":{},\"nodes\":[{}],\
-             \"disturbance\":{}}}",
+             \"disturbance\":{},\"extra\":{{{}}}}}",
             self.name,
             self.params,
             self.safe.is_ok(),
             node_json(&self.all),
             nodes.join(","),
             disturbance,
+            self.extra
+                .iter()
+                .map(|(key, value)| format!("\"{key}\":{value}"))
+                .collect::<Vec<_>>()
+                .join(","),
         )
     }
 
