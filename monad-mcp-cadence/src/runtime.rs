@@ -60,6 +60,12 @@ where
 }
 
 // Invariant: a slot's Finalized precedes its Lifecycle(Completed).
+//
+// A slot that finalizes while declined has Lifecycle(Declined), Finalized
+// and Completed but no Opened, before or after: the gate passes over a
+// completed slot without opening it, as the participate, complete and
+// abandon of §2.5 in one step that sends nothing. A consumer must not take
+// Opened as a prerequisite of Finalized.
 pub enum CadenceOutput<S: SlotConsensus> {
     Lifecycle(SlotLifecycle),
     Local(Slot, S::LocalOut),
