@@ -39,7 +39,9 @@ use cadence::{
 use helper::{expect_finalized, expect_finalized_at};
 use monad_mcp_cadence::stub as cadence;
 use monad_mcp_cadence_sim::{
-    CadenceSwarm, CadenceSwarmBuilder, LogEvent, MockDa, Stall, header_auth,
+    CadenceSwarm, CadenceSwarmBuilder, LogEvent, MockDa,
+    eval::{Effect, Episode, Latency, PartialSync, Scope},
+    header_auth,
 };
 use monad_mcp_common::{
     Slot, Timestamp, TimestampDelta,
@@ -347,11 +349,14 @@ fn max_open(swarm: &CadenceSwarm<Chorus, GateConductor>, node: NodeId) -> usize 
 /// with proposals.
 #[test]
 fn a_global_stall_is_declined_and_finalizes_empty() {
-    let stall = Stall {
-        window: time(330)..time(1030),
-        latency: millis(LATENCY).as_duration(),
+    let stall = Episode {
+        window: Timestamp::from_millis(330)..Timestamp::from_millis(1030),
+        scope: Scope::All,
+        effect: Effect::Delay,
     };
-    let (mut swarm, entries) = proposer_swarm(Network::custom(stall));
+    let latency = Latency::Constant(millis(LATENCY).as_duration());
+    let network = PartialSync::new(latency).episode(stall).into_network();
+    let (mut swarm, entries) = proposer_swarm(network);
     swarm.run_until(deadline(16) + millis(2 * LATENCY));
 
     let entries = entries.lock().expect("entries log poisoned");

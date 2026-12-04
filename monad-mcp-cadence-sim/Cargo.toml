@@ -11,6 +11,7 @@ monad-mcp-epoch = { workspace = true, features = ["enable_stub"] }
 monad-mcp-proposing = { workspace = true, features = ["enable_stub"] }
 monad-sim = { workspace = true }
 monad-sim-swarm = { workspace = true }
+rand = { workspace = true }
 rand_chacha = { workspace = true }
 tracing = { workspace = true }
 

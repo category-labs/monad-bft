@@ -41,6 +41,11 @@ use crate::{
 
 type CadenceNode<S, C> = SimNode<CadenceRuntime<S, C>>;
 
+/// Sees every local output of one node's runtime, before the built-in wiring
+/// handles it (see [`CadenceSwarmBuilder::observe_outputs`]).
+pub type OutputObserver<S> = Box<dyn FnMut(Timestamp, &CadenceOutput<S>) + Send>;
+type ObserverFactory<S> = Box<dyn FnMut(NodeId) -> OutputObserver<S>>;
+
 pub struct CadenceSwarmBuilder<S: SlotConsensus, C: Conductor> {
     seed: u64,
     network: Network<NodeId, SimMessage<CadenceWireMsg<S, C>>>,
@@ -49,6 +54,7 @@ pub struct CadenceSwarmBuilder<S: SlotConsensus, C: Conductor> {
     validators: Option<Arc<ValidatorData>>,
     track_logs: bool,
     log: FinalizationLog,
+    observe: Option<ObserverFactory<S>>,
 }
 
 impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
@@ -60,6 +66,7 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
             validators: None,
             track_logs: true,
             log: FinalizationLog::new(),
+            observe: None,
         }
     }
 
@@ -86,6 +93,19 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
         self.track_logs = track;
     }
 
+    /// Every node added after this call gets an observer from `factory`,
+    /// which sees all of the node's local outputs (lifecycle, finalizations).
+    pub fn observe_outputs(
+        &mut self,
+        factory: impl FnMut(NodeId) -> OutputObserver<S> + 'static,
+    ) {
+        self.observe = Some(Box::new(factory));
+    }
+
+    fn observer(&mut self, id: NodeId) -> Option<OutputObserver<S>> {
+        self.observe.as_mut().map(|factory| factory(id))
+    }
+
     pub fn add_node(
         &mut self,
         id: NodeId,
@@ -104,7 +124,11 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
         let runtime = CadenceRuntime::new(slot_manager, conductor, epoch_handle);
 
         let mut record = self.track_logs.then(|| self.log.allocate(id));
+        let mut observe = self.observer(id);
         let on_output = move |now: Timestamp, output: CadenceOutput<S>| {
+            if let Some(observe) = &mut observe {
+                observe(now, &output);
+            }
             if let Some(record) = &mut record {
                 record(now, &output);
             }
@@ -146,7 +170,11 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
         let runtime = CadenceRuntime::new(slot_manager, conductor, epoch_handle);
 
         let mut record = self.track_logs.then(|| self.log.allocate(id));
+        let mut observe = self.observer(id);
         let on_output = move |now: Timestamp, output: CadenceOutput<S>| {
+            if let Some(observe) = &mut observe {
+                observe(now, &output);
+            }
             if let Some(record) = &mut record {
                 record(now, &output);
             }

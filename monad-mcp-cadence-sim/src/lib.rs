@@ -14,10 +14,10 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 mod da;
+pub mod eval;
 mod mvba;
 mod node;
 mod proposing;
-mod stall;
 mod swarm;
 
 pub use da::{
@@ -26,5 +26,4 @@ pub use da::{
 pub use mvba::{Decision, Message, MonadMvba, MvbaSwarm, MvbaSwarmBuilder, at_millis};
 pub use node::{SimMessage, SimNode};
 pub use proposing::MockSource;
-pub use stall::Stall;
-pub use swarm::{CadenceSwarm, CadenceSwarmBuilder, FinalizationLog, LogEvent};
+pub use swarm::{CadenceSwarm, CadenceSwarmBuilder, FinalizationLog, LogEvent, OutputObserver};
