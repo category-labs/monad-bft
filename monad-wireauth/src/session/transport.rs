@@ -21,7 +21,10 @@ use std::{
 use tracing::debug;
 
 use super::{
-    common::{MessageEvent, RekeyEvent, RenewedTimer, SessionError, SessionState, TerminatedEvent},
+    common::{
+        add_jitter, MessageEvent, RekeyEvent, RenewedTimer, SessionError, SessionState,
+        TerminatedEvent,
+    },
     replay_filter::ReplayFilter,
 };
 use crate::{
@@ -241,7 +244,14 @@ impl TransportState {
             .rekey_deadline
             .is_some_and(|deadline| deadline <= duration_since_start);
         if rekey_expired {
-            self.common.clear_rekey();
+            if config.rekey_interval.is_zero() {
+                self.common.clear_rekey();
+            } else {
+                self.common.reset_rekey(
+                    duration_since_start,
+                    add_jitter(rng, config.rekey_interval, config.rekey_jitter),
+                );
+            }
             debug!(
                 remote_addr = ?self.common.remote_addr,
                 "rekey timer expired"

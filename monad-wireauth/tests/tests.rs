@@ -1650,6 +1650,107 @@ impl LimitPeer {
     }
 }
 
+#[test]
+fn test_rekey_retries_after_lost_initiation() {
+    let rekey_interval = Duration::from_secs(4);
+    let initiation_timeout = Duration::from_secs(1);
+    let config = Config {
+        rekey_interval,
+        rekey_jitter: Duration::ZERO,
+        initiation_timeout,
+        session_timeout: Duration::from_secs(60),
+        session_timeout_jitter: Duration::ZERO,
+        keepalive_interval: Duration::from_secs(30),
+        ..Config::default()
+    };
+    let mut initiator = LimitPeer::new("10.0.0.1:9000", config.clone());
+    let mut responder = LimitPeer::new("10.0.0.2:9000", config);
+    initiator
+        .api
+        .connect(responder.public_key, responder.addr, 0)
+        .unwrap();
+    initiator.finish(&mut responder).unwrap();
+
+    initiator.context.advance_time(rekey_interval);
+    responder.context.advance_time(rekey_interval);
+    initiator.api.tick();
+    // Lose the first scheduled renewal. The established session still carries traffic.
+    collect::<HandshakeInitiation>(&mut initiator.api);
+    let packet = encrypt(
+        &mut initiator.api,
+        &responder.public_key,
+        &mut b"request".to_owned(),
+    );
+    let old_header = <&DataPacketHeader>::try_from(packet.as_slice()).unwrap();
+    assert_eq!(
+        decrypt(&mut responder.api, &packet, initiator.addr),
+        b"request"
+    );
+    let reply = encrypt(
+        &mut responder.api,
+        &initiator.public_key,
+        &mut b"reply".to_owned(),
+    );
+    assert_eq!(
+        decrypt(&mut initiator.api, &reply, responder.addr),
+        b"reply"
+    );
+
+    initiator.context.advance_time(initiation_timeout);
+    responder.context.advance_time(initiation_timeout);
+    initiator.api.tick();
+    assert!(!initiator
+        .api
+        .has_initiator_session_by_public_key(&responder.public_key));
+    assert!(initiator.api.next_packet().is_none());
+
+    let until_next_rekey = rekey_interval - initiation_timeout;
+    initiator.context.advance_time(until_next_rekey);
+    responder.context.advance_time(until_next_rekey);
+    initiator.api.tick();
+    assert!(
+        initiator
+            .api
+            .has_initiator_session_by_public_key(&responder.public_key),
+        "the established session should retry renewal at the next rekey interval"
+    );
+    // Delay the handshake to stagger the two transports' rekey deadlines.
+    let handshake_delay = Duration::from_millis(100);
+    initiator.context.advance_time(handshake_delay);
+    responder.context.advance_time(handshake_delay);
+    initiator.finish(&mut responder).unwrap();
+
+    let renewed = encrypt(
+        &mut initiator.api,
+        &responder.public_key,
+        &mut b"renewed".to_owned(),
+    );
+    let new_header = <&DataPacketHeader>::try_from(renewed.as_slice()).unwrap();
+    assert_ne!(new_header.receiver_index, old_header.receiver_index);
+    assert_eq!(
+        decrypt(&mut responder.api, &renewed, initiator.addr),
+        b"renewed"
+    );
+
+    assert_eq!(
+        initiator.metric(DEFAULT_METRICS.state_transport_sessions),
+        2
+    );
+    initiator
+        .context
+        .advance_time(rekey_interval - handshake_delay);
+    initiator.api.tick();
+    assert!(
+        initiator.api.next_packet().is_none(),
+        "the previous transport must not initiate a renewal at its deadline"
+    );
+
+    initiator.context.advance_time(handshake_delay);
+    initiator.api.tick();
+    collect::<HandshakeInitiation>(&mut initiator.api);
+    assert!(initiator.api.next_packet().is_none());
+}
+
 #[rstest::rstest]
 #[case(Some(1), true)]
 #[case(Some(1), false)]
