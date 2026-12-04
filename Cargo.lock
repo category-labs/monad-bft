@@ -5729,6 +5729,7 @@ dependencies = [
  "monad-mcp-proposing",
  "monad-sim",
  "monad-sim-swarm",
+ "rand_chacha 0.3.1",
  "tracing",
 ]
 

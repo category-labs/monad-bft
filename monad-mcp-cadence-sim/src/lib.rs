@@ -17,6 +17,7 @@ mod da;
 mod mvba;
 mod node;
 mod proposing;
+mod stall;
 mod swarm;
 
 pub use da::{
@@ -25,4 +26,5 @@ pub use da::{
 pub use mvba::{Decision, Message, MonadMvba, MvbaSwarm, MvbaSwarmBuilder, at_millis};
 pub use node::{SimMessage, SimNode};
 pub use proposing::MockSource;
-pub use swarm::{CadenceSwarm, CadenceSwarmBuilder, FinalizationLog};
+pub use stall::Stall;
+pub use swarm::{CadenceSwarm, CadenceSwarmBuilder, FinalizationLog, LogEvent};
