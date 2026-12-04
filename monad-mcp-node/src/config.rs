@@ -237,7 +237,11 @@ pub struct CadenceConfig {
 
 // Λ, the time a slot takes to finalize after max(GST, D_s), in multiples of
 // delta: 8Δ in the model at zero local-step latency, plus one MVBA view
-// (3Δ) for the fallback agreement.
+// (3Δ) for the fallback agreement. One view is the good case: a fallback
+// that needs more views (a faulty or slow leader) takes longer, and a slot
+// can then hold the gate past B·τ. B, derived from Λ below, decides only
+// how soon the gate opens slots again after such a delay and whether slots
+// open at their start (liveness and latency); safety does not depend on it.
 const LAMBDA_DELTAS: u64 = 11;
 
 impl Default for CadenceConfig {
