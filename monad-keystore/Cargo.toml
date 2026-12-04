@@ -12,6 +12,12 @@ bench = false
 name = "monad-keystore"
 bench = false
 
+[features]
+# Enables upgrading v1 keystores to v3 (`monad-keystore upgrade-pq-seed`).
+# Off by default: released binaries only read v3, so a node can still be
+# rolled back to a release without v3 support.
+pq-seed-upgrade = []
+
 [dependencies]
 monad-bls = { workspace = true }
 monad-crypto = { workspace = true }
