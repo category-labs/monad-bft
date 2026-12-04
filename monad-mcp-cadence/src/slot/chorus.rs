@@ -396,17 +396,25 @@ impl SlotConsensus for Chorus {
         }
 
         self.participating = true;
+        // The fast path's phase moves to the commit vote with the block it
+        // returns, so every path below acts on it.
         let fast_block = self.fast.participate();
-        if self.decided || !self.deadline_passed {
+        if self.decided {
+            // finalized while declined: participating sends nothing (§2.5),
+            // and a decided instance holds no fast block with a positive
+            // entry (one would contradict the empty commit certificate)
             self.drain_da_commands();
             return;
         }
+        if self.deadline_passed {
+            // participating after a decline: the fallback timer stays
+            // relative to the deadline
+            let transition = self.context.delta.saturating_sub(late_by);
+            self.schedule_timer(transition, TimerEvent::FallbackTransition);
+        }
 
-        // participating after a decline: the fallback timer stays relative
-        // to the deadline
-        let transition = self.context.delta.saturating_sub(late_by);
-        self.schedule_timer(transition, TimerEvent::FallbackTransition);
-
+        // What was held for participation, also before the deadline: peers'
+        // votes or certificates can arrive before this validator's deadline.
         if let Some(finalization) = self.held_finalization.take() {
             match finalization {
                 SlotFinalization::Fast { qc } => self.finalize_fast(qc),
@@ -675,12 +683,22 @@ impl Chorus {
     }
 
     /// The MVBA arms its own timers and asks for its own sends; this layer only
-    /// converts them, and finalizes once a commit certificate is complete
+    /// converts them, and finalizes once a commit certificate is complete.
+    ///
+    /// Not participating, the MVBA still takes in its messages, to have them
+    /// at participation, but nothing it asks to send leaves (Quiescence,
+    /// §2.2): a declined validator sends only messages of the empty outcome.
+    /// Without an input, what it would send are answers to block requests and
+    /// its own block requests; peers repeat theirs, and its own are asked
+    /// again on its retransmit timer.
     fn drain_fallback(&mut self) {
         // drained first: finalize -> abandon clears the MVBA's output queue,
         // which holds the decide-broadcast certificate
         while let Some(output) = self.fallback.poll() {
             match output {
+                MVBAOutput::Send(_) if !self.participating => {
+                    tracing::trace!(slot = ?self.context.slot, "mvba send withheld, not participating");
+                }
                 MVBAOutput::Send(outbound) => self.send(outbound.map(Into::into)),
                 MVBAOutput::ScheduleTimer {
                     duration,
@@ -1265,6 +1283,80 @@ mod tests {
         // the deadline timer that follows does nothing
         chorus.handle_deadline();
         assert!(drain(&mut chorus).is_empty());
+    }
+
+    // peers' votes can form a positive fast block before this validator's
+    // deadline; participating then commit-votes it
+    #[test]
+    fn a_fast_block_formed_before_the_deadline_is_commit_voted_on_participation() {
+        let mut chorus = instance_with_proposal(1);
+        for id in [0, 2, 3] {
+            chorus.handle_message(NodeId::dummy(id), positive_vote(id));
+        }
+        let outputs = drain(&mut chorus);
+        assert!(sent(&outputs).is_empty());
+
+        chorus.participate(TimestampDelta::ZERO);
+        let outputs = drain(&mut chorus);
+        let sent = sent(&outputs);
+        assert!(
+            sent.iter()
+                .any(|m| matches!(m, ChorusMessage::FastCommitVote(_)))
+        );
+        assert!(
+            sent.iter()
+                .any(|m| matches!(m, ChorusMessage::FastBlock(_)))
+        );
+        let optimistic =
+            |output: &SlotOutput<Chorus>| matches!(output, SlotOutput::CommitOptimistic(_));
+        assert!(outputs.iter().any(optimistic));
+    }
+
+    // a positive commit certificate adopted before the deadline is held, and
+    // finalized on participation
+    #[test]
+    fn a_commit_qc_held_before_the_deadline_finalizes_on_participation() {
+        let mut chorus = instance_with_proposal(1);
+        let qc = commit_qc(Entry::Positive(pid()));
+        chorus.handle_message(NodeId::dummy(0), ChorusMessage::FastCommitQc(qc));
+        assert!(!finalized(&drain(&mut chorus)));
+
+        chorus.participate(TimestampDelta::ZERO);
+        assert!(finalized(&drain(&mut chorus)));
+    }
+
+    // Quiescence: what the MVBA asks to send while the validator does not
+    // participate stays back; its request goes out on the retransmit timer
+    // once it participates
+    #[test]
+    fn a_declined_slot_sends_no_mvba_message() {
+        let mut chorus = instance_with_proposal(1);
+        chorus.handle_deadline();
+        drain(&mut chorus);
+
+        let entries = Lanes::new(1, |_| Entry::Positive(pid()));
+        chorus.fallback.want_block(&entries);
+        chorus.drain_fallback();
+        let outputs = drain(&mut chorus);
+        assert!(sent(&outputs).is_empty());
+        let retransmit = TimerEvent::Fallback(monad_mvba::TimerEvent::BlockRetransmit(entries));
+        assert!(
+            timers(&outputs)
+                .iter()
+                .any(|(_, timer)| *timer == retransmit)
+        );
+
+        chorus.participate(TimestampDelta::from_millis(30));
+        drain(&mut chorus);
+        chorus.handle_timer(retransmit);
+        let outputs = drain(&mut chorus);
+        let request = |m: &&ChorusMessage| {
+            matches!(
+                m,
+                ChorusMessage::Fallback(monad_mvba::MvbaMessage::BlockRequest(_))
+            )
+        };
+        assert!(sent(&outputs).iter().any(request));
     }
 
     #[test]
