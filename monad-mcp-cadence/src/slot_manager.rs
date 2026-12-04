@@ -20,6 +20,15 @@ use super::{
     types::{EpochHandle, Slot},
 };
 
+// Local inputs are kept for a slot without an instance only below
+// cap + PENDING_HORIZON, and at most PENDING_PER_SLOT of them per slot: a
+// source of inputs for slots far ahead cannot grow the buffer without bound.
+// In the node, availability events come only for slots opened or declined,
+// which have an instance; the buffer serves runtimes that feed inputs
+// ahead of the slot.
+const PENDING_HORIZON: u64 = 256;
+const PENDING_PER_SLOT: usize = 64;
+
 pub struct SlotManager<S>
 where
     S: SlotConsensus,
@@ -30,7 +39,7 @@ where
     cap: Slot,
 
     // local inputs for slots without an instance yet, replayed into the
-    // instance on creation
+    // instance on creation; bounded by PENDING_HORIZON and PENDING_PER_SLOT
     pending_inputs: BTreeMap<Slot, Vec<S::LocalIn>>,
 
     config: S::Config,
@@ -88,16 +97,27 @@ where
     }
 
     /// Hands a local input to the slot's instance, or keeps it for the
-    /// instance to come. Dropped for a closed slot.
+    /// instance to come. Dropped for a closed slot, and, for a slot without
+    /// an instance, past the bounds of the buffer.
     pub fn handle_input(&mut self, slot: Slot, input: S::LocalIn) {
         if slot < self.cap || self.closed_slots.contains(&slot) {
             return;
         }
 
-        match self.slots.get_mut(&slot) {
-            Some(instance) => instance.handle_input(input),
-            None => self.pending_inputs.entry(slot).or_default().push(input),
+        if let Some(instance) = self.slots.get_mut(&slot) {
+            instance.handle_input(input);
+            return;
         }
+        if slot.get() >= self.cap.get().saturating_add(PENDING_HORIZON) {
+            tracing::debug!(?slot, cap = ?self.cap, "dropping an input for a slot far ahead");
+            return;
+        }
+        let pending = self.pending_inputs.entry(slot).or_default();
+        if pending.len() >= PENDING_PER_SLOT {
+            tracing::debug!(?slot, "dropping an input past the buffer for the slot");
+            return;
+        }
+        pending.push(input);
     }
 
     pub fn poll_any(&mut self) -> Option<(Slot, SlotOutput<S>)> {
@@ -129,5 +149,58 @@ where
         }
 
         self.closed_slots.insert(slot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{
+        super::{
+            slot::dummy::{DummySlotConsensus, DummySlotConsensusConfig},
+            test_utils::epoch_handle,
+            types::KeyPair,
+        },
+        *,
+    };
+
+    fn manager() -> SlotManager<DummySlotConsensus> {
+        let config = DummySlotConsensusConfig {
+            quorum: 3,
+            key: Arc::new(KeyPair::dummy(0)),
+        };
+        SlotManager::new(config, epoch_handle(4, 1))
+    }
+
+    fn pending(manager: &SlotManager<DummySlotConsensus>, slot: u64) -> usize {
+        manager.pending_inputs.get(&Slot(slot)).map_or(0, Vec::len)
+    }
+
+    #[test]
+    fn inputs_for_slots_without_an_instance_are_bounded() {
+        let mut manager = manager();
+        manager.advance_cap(Slot(10));
+
+        // per slot
+        for _ in 0..PENDING_PER_SLOT + 5 {
+            manager.handle_input(Slot(11), ());
+        }
+        assert_eq!(pending(&manager, 11), PENDING_PER_SLOT);
+
+        // ahead of the cap
+        let last = 10 + PENDING_HORIZON - 1;
+        manager.handle_input(Slot(last), ());
+        manager.handle_input(Slot(last + 1), ());
+        assert_eq!(pending(&manager, last), 1);
+        assert_eq!(pending(&manager, last + 1), 0);
+
+        // below the cap
+        manager.handle_input(Slot(9), ());
+        assert_eq!(pending(&manager, 9), 0);
+
+        // replayed into the instance on creation
+        assert!(manager.get_or_create(Slot(11)).is_some());
+        assert_eq!(pending(&manager, 11), 0);
     }
 }
