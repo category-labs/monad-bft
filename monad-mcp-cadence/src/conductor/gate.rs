@@ -107,8 +107,11 @@ pub struct GateConfig {
     // `B`: a slot opens only once every slot `B` or more below it is
     // completed. Assumes `open_lead + Λ ≤ B·τ`.
     concurrency: NonZeroU64,
-    // Minimum distance a peer's announced cap must be ahead of the local cap
-    // before it is applied as a jump.
+    // Minimum number of slots below a peer's announced cap that are not
+    // completed locally before the cap is applied as a jump. Counting missing
+    // slots rather than the distance between caps keeps a node that is only
+    // finishing one slot from being jumped past it when a backlog of declined
+    // slots finalizes in a burst.
     lag_threshold: NonZeroU64,
 }
 
@@ -217,6 +220,14 @@ impl CompletionTracker {
         self.cap
     }
 
+    // Number of slots in `[cap, until)` not completed.
+    fn missing_below(&self, until: Slot) -> u64 {
+        let Some(span) = until.slots_since(self.cap) else {
+            return 0;
+        };
+        span - self.completed.range(..until).count() as u64
+    }
+
     fn is_completed(&self, slot: Slot) -> bool {
         slot < self.cap || self.completed.contains(&slot)
     }
@@ -249,7 +260,7 @@ impl CompletionTracker {
     // completions the jump subsumes. Retained completions can carry the
     // returned cap past `cap`.
     fn jump_to(&mut self, cap: Slot) -> Result<Slot, ConductorError> {
-        // the only caller jumps on a peer cap at least `lag_threshold` ahead
+        // the only caller jumps on a peer cap with `lag_threshold` slots missing below
         assert!(cap > self.cap, "jump target must be above the local cap");
 
         self.cap = cap;
@@ -460,16 +471,13 @@ impl GateConductor {
         validators.index_of(node_id)
     }
 
-    // A peer cap at least `lag_threshold` ahead is trusted as a certificate:
-    // the slots it skips close without ever finalizing locally. This will be
-    // converted to handle_chain_certificate after proper chain certificate
-    // implementation
+    // A peer cap below which at least `lag_threshold` slots are not completed
+    // locally is trusted as a certificate: the slots it skips close without
+    // ever finalizing locally. This will be converted to
+    // handle_chain_certificate after proper chain certificate implementation
     fn handle_cap_advance(&mut self, at: Timestamp, cap: Slot) -> Result<(), ConductorError> {
         let local_cap = self.completion_tracker.cap();
-        let threshold = local_cap
-            .checked_add(self.config.lag_threshold().get())
-            .ok_or(ConductorError::ArithmeticOverflow)?;
-        if cap < threshold {
+        if self.completion_tracker.missing_below(cap) < self.config.lag_threshold().get() {
             return Ok(());
         }
 
@@ -847,6 +855,24 @@ mod tests {
         drain(&mut conductor);
 
         assert!(cap_advance(&mut conductor, LAG_THRESHOLD.get() - 1, 50).is_empty());
+        assert_eq!(conductor.completed_cap(), Slot(0));
+    }
+
+    // a node finishing one slot while the slots after it completed is not
+    // jumped past it, however far the peer cap is ahead
+    #[test]
+    fn a_cap_advance_counts_missing_slots_not_distance() {
+        let mut conductor = conductor();
+        drain(&mut conductor);
+        // at 300 every deadline up to slot 20 has passed: 0..4 open, the rest declined
+        let _ = alarm(&mut conductor, 300);
+        for slot in 1..=LAG_THRESHOLD.get() + 1 {
+            let _ = finalize(&mut conductor, slot, 300);
+        }
+        assert_eq!(conductor.completed_cap(), Slot(0));
+
+        let peer_cap = LAG_THRESHOLD.get() + 2;
+        assert!(closed_caps(&cap_advance(&mut conductor, peer_cap, 301)).is_empty());
         assert_eq!(conductor.completed_cap(), Slot(0));
     }
 
