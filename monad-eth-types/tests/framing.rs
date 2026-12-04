@@ -128,7 +128,7 @@ fn transaction_database_and_archive_formats_preserve_identity_and_sender() {
 #[test]
 fn receipt_database_and_archive_formats_preserve_extensions_and_log_index() {
     for ty in [TxType::Legacy, TxType::Eip1559, TxType::Monad] {
-        let receipt = ReceiptEnvelope::from_typed(ty, Receipt::default().with_bloom());
+        let receipt = ReceiptEnvelope::try_from_typed(ty, Receipt::default().with_bloom()).unwrap();
         let raw = receipt.encoded_2718();
         let network = alloy_rlp::encode(&receipt);
         let value = ReceiptWithLogIndex {
@@ -154,7 +154,7 @@ fn transaction_database_decoder_bounds_both_record_and_envelope() {
 #[test]
 fn receipt_database_decoder_bounds_both_record_and_envelope() {
     for ty in [TxType::Legacy, TxType::Eip1559, TxType::Monad] {
-        let receipt = ReceiptEnvelope::from_typed(ty, Receipt::default().with_bloom());
+        let receipt = ReceiptEnvelope::try_from_typed(ty, Receipt::default().with_bloom()).unwrap();
         assert_record_bounds::<ReceiptWithLogIndex>(
             &receipt.encoded_2718(),
             &alloy_rlp::encode(receipt),

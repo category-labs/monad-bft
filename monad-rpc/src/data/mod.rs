@@ -18,14 +18,10 @@ use std::{
     sync::Arc,
 };
 
-use alloy_consensus::{
-    transaction::Recovered, Header as RlpHeader, ReceiptWithBloom, Transaction as _,
-};
+use alloy_consensus::{transaction::Recovered, Header as RlpHeader, Transaction as _};
 use alloy_primitives::{Bloom, FixedBytes, TxHash, TxKind, U256};
 use alloy_rlp::Encodable;
-use alloy_rpc_types::{
-    BlockTransactions, Filter, FilterBlockOption, FilteredParams, Header, Log, Receipt,
-};
+use alloy_rpc_types::{BlockTransactions, Filter, FilterBlockOption, FilteredParams, Header, Log};
 use futures::{stream, Stream, StreamExt, TryStreamExt};
 use itertools::Either;
 use monad_archive::{
@@ -37,7 +33,7 @@ use monad_eth_types::{
 };
 use monad_transaction::{
     rpc::{Block, Transaction, TransactionReceipt},
-    ReceiptEnvelope,
+    ReceiptEnvelope, TxType,
 };
 use monad_triedb_utils::triedb_env::{BlockKey, FinalizedBlockKey, ProposedBlockKey, Triedb};
 use monad_types::{BlockId, Hash, SeqNum};
@@ -1371,23 +1367,17 @@ pub fn parse_receipt_envelope(
         })
         .collect();
 
-    let receipt_with_bloom = ReceiptWithBloom {
-        receipt: Receipt {
-            status: receipt.status().into(),
-            cumulative_gas_used: receipt.cumulative_gas_used(),
-            logs,
-        },
-        logs_bloom: *receipt.logs_bloom(),
+    let ty = match receipt.tx_type() {
+        TxType::Eip4844 => TxType::Eip1559,
+        ty => ty,
     };
-
-    match receipt {
-        ReceiptEnvelope::Legacy(_) => ReceiptEnvelope::Legacy(receipt_with_bloom),
-        ReceiptEnvelope::Eip2930(_) => ReceiptEnvelope::Eip2930(receipt_with_bloom),
-        ReceiptEnvelope::Eip1559(_) => ReceiptEnvelope::Eip1559(receipt_with_bloom),
-        ReceiptEnvelope::Eip7702(_) => ReceiptEnvelope::Eip7702(receipt_with_bloom),
-        ReceiptEnvelope::Monad(_) => ReceiptEnvelope::Monad(receipt_with_bloom),
-        _ => ReceiptEnvelope::Eip1559(receipt_with_bloom),
-    }
+    ReceiptEnvelope::from_status(
+        ty,
+        receipt.status(),
+        receipt.cumulative_gas_used(),
+        logs,
+        *receipt.logs_bloom(),
+    )
 }
 
 pub fn parse_tx_receipt(

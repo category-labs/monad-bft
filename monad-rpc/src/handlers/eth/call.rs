@@ -71,8 +71,53 @@ pub struct CallRequest {
     pub max_fee_per_blob_gas: Option<U256>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blob_versioned_hashes: Option<Vec<U256>>,
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    #[serde(flatten, with = "call_type")]
     pub transaction_type: Option<U8>,
+}
+
+mod call_type {
+    use std::collections::BTreeMap;
+
+    use alloy_primitives::U8;
+    use serde::{de::IgnoredAny, Deserialize, Serialize};
+
+    #[derive(Deserialize, Serialize)]
+    struct TypeAndExtensions {
+        #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+        transaction_type: Option<U8>,
+        #[serde(flatten, skip_serializing)]
+        extensions: BTreeMap<String, IgnoredAny>,
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<U8>, D::Error> {
+        let fields = TypeAndExtensions::deserialize(deserializer)?;
+        if fields.transaction_type == Some(U8::from(monad_transaction::MONAD_TX_TYPE)) {
+            // The untagged GasPriceDetails leaves its fee keys in the flattened map.
+            if let Some(key) = fields
+                .extensions
+                .keys()
+                .find(|key| !matches!(key.as_str(), "maxFeePerGas" | "maxPriorityFeePerGas"))
+            {
+                return Err(serde::de::Error::custom(format!(
+                    "unsupported native field: {key}"
+                )));
+            }
+        }
+        Ok(fields.transaction_type)
+    }
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        transaction_type: &Option<U8>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        TypeAndExtensions {
+            transaction_type: *transaction_type,
+            extensions: BTreeMap::new(),
+        }
+        .serialize(serializer)
+    }
 }
 
 impl schemars::JsonSchema for CallRequest {
@@ -1880,6 +1925,50 @@ mod native_request_tests {
             "maxPriorityFeePerGas": "0x1", "value": "0x0", "input": "0x"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn unsupported_fields_are_rejected_only_for_native_calls() {
+        let base = serde_json::json!({
+            "chainId": "0x4eaf", "to": "0x1111111111111111111111111111111111111111",
+            "maxFeePerGas": "0x5", "maxPriorityFeePerGas": "0x2",
+            "input": "0x01", "data": "0x01", "accessList": []
+        });
+        for (field, value) in [
+            (
+                "sponsor",
+                serde_json::json!("0x1111111111111111111111111111111111111111"),
+            ),
+            ("payer", serde_json::Value::Null),
+            ("auxiliaryData", serde_json::json!(["0x12"])),
+            ("calls", serde_json::json!([])),
+            ("unknownFeature", serde_json::json!({})),
+        ] {
+            let mut json = base.clone();
+            json[field] = value;
+            for ty in [None, Some("0x2"), Some("0x40")] {
+                if let Some(ty) = ty {
+                    json["type"] = serde_json::json!(ty);
+                }
+                let request = serde_json::from_value::<CallRequest>(json.clone());
+                if ty == Some("0x40") {
+                    let err = request.unwrap_err();
+                    assert!(err.to_string().contains(field), "{err}");
+                } else {
+                    let request = request.unwrap();
+                    let encoded = serde_json::to_value(&request).unwrap();
+                    assert_eq!(encoded.get("type").and_then(|ty| ty.as_str()), ty);
+                    assert!(encoded.get(field).is_none());
+                    assert!(!TxEnvelope::try_from(request).unwrap().is_monad());
+                }
+            }
+        }
+        let mut valid = base;
+        valid["type"] = serde_json::json!("0x40");
+        let mut request: CallRequest = serde_json::from_value(valid).unwrap();
+        assert_eq!(serde_json::to_value(&request).unwrap()["type"], "0x40");
+        request.fill_gas_prices(U256::ONE).unwrap();
+        assert!(TxEnvelope::try_from(request).unwrap().is_monad());
     }
 
     #[test]

@@ -21,7 +21,7 @@ use super::*;
 
 fn receipt(ty: TxType, logs: Vec<PrimitiveLog>, index: u64) -> ReceiptWithLogIndex {
     ReceiptWithLogIndex {
-        receipt: ReceiptEnvelope::from_typed(
+        receipt: ReceiptEnvelope::try_from_typed(
             ty,
             alloy_consensus::Receipt {
                 status: true.into(),
@@ -29,7 +29,8 @@ fn receipt(ty: TxType, logs: Vec<PrimitiveLog>, index: u64) -> ReceiptWithLogInd
                 logs,
             }
             .with_bloom(),
-        ),
+        )
+        .unwrap(),
         starting_log_index: index,
     }
 }
