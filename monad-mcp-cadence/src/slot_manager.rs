@@ -29,6 +29,10 @@ where
     closed_slots: BTreeSet<Slot>,
     cap: Slot,
 
+    // local inputs for slots without an instance yet, replayed into the
+    // instance on creation
+    pending_inputs: BTreeMap<Slot, Vec<S::LocalIn>>,
+
     config: S::Config,
     epoch_handle: EpochHandle,
 }
@@ -42,38 +46,58 @@ where
             slots: BTreeMap::new(),
             closed_slots: BTreeSet::new(),
             cap: Slot::MIN,
-            // pending: PendingSlotBuffers,
+            pending_inputs: BTreeMap::new(),
             config,
             epoch_handle,
         }
     }
 
-    pub fn open(&mut self, slot: Slot) {
+    /// The instance of a slot, created if it has none. An instance exists
+    /// from the earlier of opening and declining until the cap passes it.
+    pub fn get_or_create(&mut self, slot: Slot) -> Option<&mut S> {
         if slot < self.cap {
-            tracing::warn!("Refuse to open a slot below the cap: {:?}", slot);
-            return;
+            tracing::warn!("Refuse to create a slot below the cap: {:?}", slot);
+            return None;
         } else if self.closed_slots.contains(&slot) {
-            tracing::warn!("Refuse to open an already-closed slot: {:?}", slot);
-            return;
-        } else if self.slots.contains_key(&slot) {
-            tracing::warn!("Refuse to open an already-open slot: {:?}", slot);
-            return;
+            tracing::warn!("Refuse to create an already-closed slot: {:?}", slot);
+            return None;
         }
 
-        let Ok(context) = S::context_at(&self.config, slot, &self.epoch_handle) else {
-            tracing::warn!("Refuse to open a slot out of bound: {:?}", slot);
-            return;
-        };
-        self.slots.insert(slot, S::new(context));
+        if !self.slots.contains_key(&slot) {
+            let Ok(context) = S::context_at(&self.config, slot, &self.epoch_handle) else {
+                tracing::warn!("Refuse to create a slot out of bound: {:?}", slot);
+                return None;
+            };
+            let mut instance = S::new(context);
+            for input in self.pending_inputs.remove(&slot).into_iter().flatten() {
+                instance.handle_input(input);
+            }
+            self.slots.insert(slot, instance);
+        }
+
+        self.slots.get_mut(&slot)
     }
 
-    /// The instance for an open, not-yet-closed slot, if any.
+    /// The instance for a created, not-yet-closed slot, if any.
     pub fn slot_instance(&mut self, slot: Slot) -> Option<&mut S> {
         if slot < self.cap || self.closed_slots.contains(&slot) {
             return None;
         }
 
         self.slots.get_mut(&slot)
+    }
+
+    /// Hands a local input to the slot's instance, or keeps it for the
+    /// instance to come. Dropped for a closed slot.
+    pub fn handle_input(&mut self, slot: Slot, input: S::LocalIn) {
+        if slot < self.cap || self.closed_slots.contains(&slot) {
+            return;
+        }
+
+        match self.slots.get_mut(&slot) {
+            Some(instance) => instance.handle_input(input),
+            None => self.pending_inputs.entry(slot).or_default().push(input),
+        }
     }
 
     pub fn poll_any(&mut self) -> Option<(Slot, SlotOutput<S>)> {
@@ -95,9 +119,8 @@ where
         // maybe signal slot close events
         drop(expired_slots);
 
-        let retained_slots = self.closed_slots.split_off(&cap);
-        let expired_slots = std::mem::replace(&mut self.closed_slots, retained_slots);
-        drop(expired_slots);
+        self.closed_slots = self.closed_slots.split_off(&cap);
+        self.pending_inputs = self.pending_inputs.split_off(&cap);
     }
 
     pub fn close(&mut self, slot: Slot) {

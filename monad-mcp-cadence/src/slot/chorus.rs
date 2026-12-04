@@ -148,6 +148,14 @@ impl SlotFinalization {
         }
     }
 
+    // the empty outcome of a fast commit: negative in every lane
+    fn is_fast_and_empty(&self) -> bool {
+        match self {
+            Self::Fast { qc } => qc.verdict.is_empty(),
+            Self::Fallback { .. } => false,
+        }
+    }
+
     pub fn pids(&self) -> Lanes<Option<ProposalId>> {
         let entries = match self {
             Self::Fast { qc } => &qc.verdict.entries,
@@ -232,6 +240,14 @@ pub enum ChorusLocalOut {
 }
 
 /// The single-slot MCP consensus algorithm from the paper.
+///
+/// An instance that does not participate (the slot is not open) declines
+/// the slot at its deadline. Declined, it takes in every message and
+/// availability event, but only acts on the empty outcome: it votes
+/// negative for every proposer, commit-votes and broadcasts only an
+/// all-negative fast block, and finalizes only on an all-negative fast
+/// commit certificate. Everything else waits for `participate`: a positive
+/// finalization is held, and there is no fallback step.
 pub struct Chorus {
     context: Arc<ChorusContext>,
 
@@ -245,6 +261,16 @@ pub struct Chorus {
     // Decided but slot not yet closed, ignore all subsequent messages
     // and timer events.
     decided: bool,
+    // the slot is open
+    participating: bool,
+    // the deadline was handled, as a vote or a decline
+    deadline_passed: bool,
+    // Not participating: a finalization other than the empty fast commit,
+    // finalized on participation. The first one wins; they agree.
+    held_finalization: Option<SlotFinalization>,
+    // Not participating: a peer's enter-fallback certificate, acted on at
+    // participation.
+    held_enter_fallback_cert: Option<EnterFallbackCert>,
     // FallbackDecisionDelayElapsed fires without enough evidence, for log throttling
     fallback_waits: u32,
     // FallbackTransitionTimeout fires without 2f+1 admitted votes, for log throttling
@@ -280,6 +306,10 @@ impl SlotConsensus for Chorus {
             fallback,
             outputs: Default::default(),
             decided: false,
+            participating: false,
+            deadline_passed: false,
+            held_finalization: None,
+            held_enter_fallback_cert: None,
             fallback_waits: 0,
             transition_waits: 0,
         }
@@ -343,28 +373,7 @@ impl SlotConsensus for Chorus {
                 self.finalize_fast(qc);
             }
             ChorusMessage::EnterFallbackCert(cert) => {
-                // a peer certified that 2f+1 validators entered
-                // fallback. enter too, building our block from local
-                // evidence. if we don't have enough evidence, we will
-                // resort to retry mechanism in FallbackDeadline.
-                // an unsolicited certificate is checked before it is acted
-                // on: entering the fallback path on a forged one would leave
-                // this validator alone in an MVBA nobody else runs.
-
-                // TODO: the retry re-derives the cert from our own vote pool
-                // and this one is dropped; if the votes never arrive we hold a
-                // valid cert yet never enter. Keep it for the deadline path.
-                if self.fast.enter_fallback_cert_is_valid(&cert) {
-                    match self.fast.try_build_fallback_block() {
-                        Some(block) => {
-                            self.enter_fallback(Some(cert), block);
-                        }
-                        None => {
-                            let (_, uncertified) = self.fast.fallback_wait_state();
-                            tracing::debug!(slot = ?self.context.slot, ?uncertified, "peer enter-fallback cert held, evidence incomplete");
-                        }
-                    }
-                }
+                self.handle_enter_fallback_cert(cert);
             }
 
             ChorusMessage::Fallback(message) => {
@@ -376,15 +385,63 @@ impl SlotConsensus for Chorus {
         self.drain_da_commands();
     }
 
-    fn handle_deadline(&mut self) {
-        if self.decided {
+    fn participate(&mut self, late_by: TimestampDelta) {
+        if self.participating {
+            return;
+        }
+        // opened after a deadline that was not handled: it declined at the
+        // deadline, as far as anyone can tell
+        if !self.deadline_passed && late_by > TimestampDelta::ZERO {
+            self.handle_deadline();
+        }
+
+        self.participating = true;
+        let fast_block = self.fast.participate();
+        if self.decided || !self.deadline_passed {
+            self.drain_da_commands();
             return;
         }
 
-        self.schedule_timer(self.context.delta, TimerEvent::FallbackTransition);
+        // participating after a decline: the fallback timer stays relative
+        // to the deadline
+        let transition = self.context.delta.saturating_sub(late_by);
+        self.schedule_timer(transition, TimerEvent::FallbackTransition);
+
+        if let Some(finalization) = self.held_finalization.take() {
+            match finalization {
+                SlotFinalization::Fast { qc } => self.finalize_fast(qc),
+                finalization => self.finalize(finalization),
+            }
+        } else if let Some(fast_block) = fast_block {
+            self.commit_fast_block(fast_block);
+        }
+        if let Some(cert) = self.held_enter_fallback_cert.take()
+            && !self.decided
+        {
+            self.handle_enter_fallback_cert(cert);
+        }
+
+        self.drain_da_commands();
+    }
+
+    fn handle_deadline(&mut self) {
+        if self.decided || self.deadline_passed {
+            return;
+        }
+        self.deadline_passed = true;
+
+        if self.participating {
+            self.schedule_timer(self.context.delta, TimerEvent::FallbackTransition);
+        }
 
         if let Some(batch_vote) = self.fast.on_deadline() {
-            tracing::debug!(slot = ?self.context.slot, votes = %batch_vote.shape(), "deadline reached, batch vote cast");
+            let slot = self.context.slot;
+            match self.participating {
+                true => {
+                    tracing::debug!(?slot, votes = %batch_vote.shape(), "deadline reached, batch vote cast")
+                }
+                false => tracing::debug!(?slot, "slot declined, negative vote cast"),
+            }
             self.broadcast(batch_vote);
         }
 
@@ -392,6 +449,16 @@ impl SlotConsensus for Chorus {
     }
 
     fn handle_timer(&mut self, event: Self::Timer) {
+        // a declined slot has no fallback step
+        if !self.participating
+            && matches!(
+                event,
+                TimerEvent::FallbackTransition | TimerEvent::FallbackDecision
+            )
+        {
+            return;
+        }
+
         match event {
             // D_s + Delta, then every Delta if there is not enough votes yet
             TimerEvent::FallbackTransition => {
@@ -469,6 +536,36 @@ impl SlotConsensus for Chorus {
 }
 
 impl Chorus {
+    // A peer certified that 2f+1 validators entered fallback. Enter too,
+    // building our block from local evidence. If we don't have enough
+    // evidence, we will resort to retry mechanism in FallbackDeadline. An
+    // unsolicited certificate is checked before it is acted on: entering the
+    // fallback path on a forged one would leave this validator alone in an
+    // MVBA nobody else runs.
+    //
+    // TODO: the retry re-derives the cert from our own vote pool and this one
+    // is dropped; if the votes never arrive we hold a valid cert yet never
+    // enter. Keep it for the deadline path.
+    fn handle_enter_fallback_cert(&mut self, cert: EnterFallbackCert) {
+        if !self.fast.enter_fallback_cert_is_valid(&cert) {
+            return;
+        }
+        if !self.participating {
+            self.held_enter_fallback_cert.get_or_insert(cert);
+            return;
+        }
+
+        match self.fast.try_build_fallback_block() {
+            Some(block) => {
+                self.enter_fallback(Some(cert), block);
+            }
+            None => {
+                let (_, uncertified) = self.fast.fallback_wait_state();
+                tracing::debug!(slot = ?self.context.slot, ?uncertified, "peer enter-fallback cert held, evidence incomplete");
+            }
+        }
+    }
+
     // speculatively commit a newly completed fast block, cast our
     // commit vote, and disseminate the block for peers to adopt
     fn commit_fast_block(&mut self, fast_block: FastBlock) {
@@ -482,6 +579,10 @@ impl Chorus {
     // A decided slot drops its messages, so a late peer finalizes from the
     // repeats of the certificate.
     fn finalize_fast(&mut self, qc: FastCommitQc) {
+        if !self.participating && !qc.verdict.is_empty() {
+            self.hold(SlotFinalization::Fast { qc });
+            return;
+        }
         let certificate = Outbound::broadcast(qc.clone().into());
         let certificate = certificate.repeat_until(RepeatUntil::CapAdvanced(self.context.slot));
         self.send(certificate);
@@ -547,12 +648,23 @@ impl Chorus {
             // idempotent
             return;
         }
+        if !self.participating && !cert.is_fast_and_empty() {
+            self.hold(cert);
+            return;
+        }
 
         self.pin_final(&cert);
 
         self.decided = true;
         self.fallback.abandon();
         self.push(SlotOutput::Finalize(cert));
+    }
+
+    fn hold(&mut self, cert: SlotFinalization) {
+        if self.held_finalization.is_none() {
+            tracing::debug!(slot = ?self.context.slot, path = ?cert.path(), "finalization held until the slot opens");
+        }
+        self.held_finalization.get_or_insert(cert);
     }
 
     /// `propose` is idempotent, so a second certificate changes nothing.
@@ -687,16 +799,25 @@ mod tests {
 
     use super::{
         super::{
-            super::test_utils::{chorus_context, dummy_index},
-            types::{NodeId, Slot, ValidatorData},
+            super::test_utils::{
+                accept_dummy_signature, chorus_context, chorus_context_with, dummy_index,
+                dummy_signature,
+            },
+            fast::FastCommitVote,
+            types::{NodeId, Slot, ValidatorData, VoteMsg, VotePool},
         },
         *,
+    };
+    use crate::{
+        env::stub::{EncodingScheme, MerkleHash, MerkleRoot, ProposalHeader},
+        spec::ProposalHeader as _,
     };
 
     #[test]
     fn deadline_releases_chunks() {
         let mut chorus = Chorus::new(chorus_context(0, Slot(1), 2));
 
+        chorus.participate(TimestampDelta::ZERO);
         chorus.handle_deadline();
 
         let mut commands = Vec::new();
@@ -734,7 +855,9 @@ mod tests {
     // the instance of dummy validator `id` among 4, where validator 0
     // proposes at the only lane
     fn instance(id: u64) -> Chorus {
-        Chorus::new(chorus_context(id, Slot(1), 1))
+        let mut chorus = Chorus::new(chorus_context(id, Slot(1), 1));
+        chorus.participate(TimestampDelta::ZERO);
+        chorus
     }
 
     // the batch vote that the instance casts at its deadline
@@ -784,16 +907,7 @@ mod tests {
 
     #[test]
     fn commit_certificate_pins_before_finalizing() {
-        use super::super::{
-            fast::{Entry, FastCommitVote},
-            types::{Lanes, VoteMsg, VotePool},
-        };
-        use crate::{
-            env::stub::{EncodingScheme, MerkleHash, MerkleRoot, ProposalHeader},
-            spec::ProposalHeader as _,
-        };
-
-        let mut chorus = Chorus::new(chorus_context(1, Slot(1), 1));
+        let mut chorus = instance(1);
 
         // a commit qc on an undecoded proposal, signed by validators 0, 2, 3
         let header = ProposalHeader {
@@ -856,7 +970,7 @@ mod tests {
     // settles D+delta arms D+2delta, once
     #[test]
     fn a_delayed_transition_arms_the_decision_timer_once() {
-        let mut chorus = Chorus::new(chorus_context(0, Slot(1), 1));
+        let mut chorus = instance(0);
 
         chorus.handle_deadline();
         assert_eq!(
@@ -885,5 +999,284 @@ mod tests {
             scheduled_timers(&mut chorus),
             vec![TimerEvent::FallbackDecision]
         );
+    }
+
+    // ---- a declined slot ----
+
+    const DELTA: TimestampDelta = TimestampDelta::from_millis(100);
+
+    // signed by validator 0, the proposer of the only lane
+    fn header() -> SignedProposalHeader {
+        SignedProposalHeader {
+            header: ProposalHeader {
+                root: MerkleRoot(MerkleHash([1; 20])),
+                scheme: EncodingScheme::dummy(Slot(1)),
+            },
+            sig: dummy_signature(NodeId::dummy(0)),
+        }
+    }
+
+    fn pid() -> ProposalId {
+        header().pid()
+    }
+
+    // validator `id`, for whom the proposal of the only lane is decoded
+    fn instance_with_proposal(id: u64) -> Chorus {
+        let context = chorus_context_with(id, Slot(1), 1, accept_dummy_signature());
+        let mut chorus = Chorus::new(context);
+        let j = Lane::new_unchecked(0);
+        chorus.handle_input(ChorusDAEvent {
+            j,
+            event: ProposalDAEvent::HeaderSeen(header()),
+        });
+        chorus.handle_input(ChorusDAEvent {
+            j,
+            event: ProposalDAEvent::Decoded(pid()),
+        });
+        drain(&mut chorus);
+        chorus
+    }
+
+    fn drain(chorus: &mut Chorus) -> Vec<SlotOutput<Chorus>> {
+        std::iter::from_fn(|| chorus.poll()).collect()
+    }
+
+    fn sent(outputs: &[SlotOutput<Chorus>]) -> Vec<&ChorusMessage> {
+        let sent = outputs.iter().filter_map(|output| match output {
+            SlotOutput::Send(outbound) => Some(&outbound.message),
+            _ => None,
+        });
+        sent.collect()
+    }
+
+    fn timers(outputs: &[SlotOutput<Chorus>]) -> Vec<(TimestampDelta, TimerEvent)> {
+        let timers = outputs.iter().filter_map(|output| match output {
+            SlotOutput::ScheduleTimer(delta, timer) => Some((*delta, timer.clone())),
+            _ => None,
+        });
+        timers.collect()
+    }
+
+    fn finalized(outputs: &[SlotOutput<Chorus>]) -> bool {
+        let mut outputs = outputs.iter();
+        outputs.any(|output| matches!(output, SlotOutput::Finalize(_)))
+    }
+
+    fn released_chunks(outputs: &[SlotOutput<Chorus>]) -> bool {
+        let release = ChorusLocalOut::DA(ChorusDACommand::ReleaseChunks);
+        let mut outputs = outputs.iter();
+        outputs.any(|output| matches!(output, SlotOutput::Local(out) if *out == release))
+    }
+
+    fn batch_vote_entries(outputs: &[SlotOutput<Chorus>]) -> Vec<Entry> {
+        let vote = sent(outputs).into_iter().find_map(|message| match message {
+            ChorusMessage::BatchVote(vote) => Some(vote),
+            _ => None,
+        });
+        let vote = vote.expect("a batch vote");
+        vote.entries().map(|(_, entry)| entry.clone()).collect()
+    }
+
+    // a fast commit qc on `entry` in the only lane, by validators 0, 2, 3
+    fn commit_qc(entry: Entry) -> FastCommitQc {
+        let entries = Lanes::new(1, |_| entry.clone());
+        let mut pool = VotePool::new(Slot(1), Arc::new(ValidatorData::dummy(4)));
+        for index in [0, 2, 3] {
+            let voter = NodeId::dummy(index);
+            let vote = FastCommitVote {
+                entries: entries.clone(),
+            };
+            pool.add_vote(
+                dummy_index(voter),
+                VoteMsg::new_signed(Slot(1), vote, &voter.keypair()),
+            );
+        }
+        pool.tally().strong_qc().expect("three of four votes")
+    }
+
+    // the positive batch vote of validator `id`, who participates
+    fn positive_vote(id: u64) -> ChorusMessage {
+        let mut voter = instance_with_proposal(id);
+        voter.participate(TimestampDelta::ZERO);
+        voter.handle_deadline();
+        let outputs = drain(&mut voter);
+        assert_eq!(batch_vote_entries(&outputs), [Entry::Positive(pid())]);
+        let vote = sent(&outputs)
+            .into_iter()
+            .find(|message| matches!(message, ChorusMessage::BatchVote(_)));
+        vote.expect("a batch vote").clone()
+    }
+
+    #[test]
+    fn a_declined_slot_votes_negative_and_arms_no_timer() {
+        let mut chorus = instance_with_proposal(1);
+
+        chorus.handle_deadline();
+        let outputs = drain(&mut chorus);
+        // the proposal is decoded, but declining records nothing
+        assert_eq!(batch_vote_entries(&outputs), [Entry::Negative]);
+        assert!(timers(&outputs).is_empty());
+        assert!(!released_chunks(&outputs));
+
+        // a second deadline does nothing
+        chorus.handle_deadline();
+        assert!(drain(&mut chorus).is_empty());
+
+        // a declined slot has no fallback step
+        chorus.handle_timer(TimerEvent::FallbackTransition);
+        chorus.handle_timer(TimerEvent::FallbackDecision);
+        assert!(drain(&mut chorus).is_empty());
+    }
+
+    #[test]
+    fn a_declined_slot_commit_votes_an_empty_fast_block() {
+        let mut declined = Chorus::new(chorus_context(1, Slot(1), 1));
+        declined.handle_deadline();
+        drain(&mut declined);
+
+        for id in [0, 2, 3] {
+            let vote = batch_vote(&mut instance(id));
+            declined.handle_message(NodeId::dummy(id), vote);
+        }
+        let outputs = drain(&mut declined);
+        let sent = sent(&outputs);
+        assert!(
+            sent.iter()
+                .any(|m| matches!(m, ChorusMessage::FastCommitVote(_)))
+        );
+        assert!(
+            sent.iter()
+                .any(|m| matches!(m, ChorusMessage::FastBlock(_)))
+        );
+    }
+
+    #[test]
+    fn a_declined_slot_finalizes_on_an_empty_fast_commit_qc() {
+        let mut chorus = Chorus::new(chorus_context(1, Slot(1), 1));
+        chorus.handle_deadline();
+        drain(&mut chorus);
+
+        let qc = commit_qc(Entry::Negative);
+        chorus.handle_message(NodeId::dummy(0), ChorusMessage::FastCommitQc(qc.clone()));
+        let outputs = drain(&mut chorus);
+        assert!(finalized(&outputs));
+        // and passes the certificate on
+        assert_eq!(sent(&outputs), [&ChorusMessage::FastCommitQc(qc)]);
+    }
+
+    #[test]
+    fn a_positive_commit_qc_is_held_and_finalized_on_participation() {
+        let mut chorus = instance_with_proposal(1);
+        chorus.handle_deadline();
+        drain(&mut chorus);
+
+        let qc = commit_qc(Entry::Positive(pid()));
+        chorus.handle_message(NodeId::dummy(0), ChorusMessage::FastCommitQc(qc.clone()));
+        let outputs = drain(&mut chorus);
+        assert!(!finalized(&outputs));
+        assert!(sent(&outputs).is_empty());
+
+        chorus.participate(TimestampDelta::from_millis(30));
+        let outputs = drain(&mut chorus);
+        assert!(finalized(&outputs));
+        assert!(sent(&outputs).contains(&&ChorusMessage::FastCommitQc(qc)));
+    }
+
+    #[test]
+    fn a_positive_fast_block_is_commit_voted_only_after_participation() {
+        let mut chorus = instance_with_proposal(1);
+        chorus.handle_deadline();
+        drain(&mut chorus);
+
+        for id in [0, 2, 3] {
+            chorus.handle_message(NodeId::dummy(id), positive_vote(id));
+        }
+        let outputs = drain(&mut chorus);
+        let commit_vote = |m: &&ChorusMessage| matches!(m, ChorusMessage::FastCommitVote(_));
+        assert!(!sent(&outputs).iter().any(commit_vote));
+        assert!(
+            !sent(&outputs)
+                .iter()
+                .any(|m| matches!(m, ChorusMessage::FastBlock(_)))
+        );
+
+        chorus.participate(TimestampDelta::from_millis(30));
+        let outputs = drain(&mut chorus);
+        assert!(sent(&outputs).iter().any(commit_vote));
+        assert!(
+            sent(&outputs)
+                .iter()
+                .any(|m| matches!(m, ChorusMessage::FastBlock(_)))
+        );
+        let optimistic =
+            |output: &SlotOutput<Chorus>| matches!(output, SlotOutput::CommitOptimistic(_));
+        assert!(outputs.iter().any(optimistic));
+    }
+
+    #[test]
+    fn participating_after_a_decline_arms_the_transition_relative_to_the_deadline() {
+        let mut chorus = instance_with_proposal(1);
+        chorus.handle_deadline();
+        drain(&mut chorus);
+
+        let late_by = TimestampDelta::from_millis(30);
+        chorus.participate(late_by);
+        let outputs = drain(&mut chorus);
+        assert_eq!(
+            timers(&outputs),
+            [(
+                DELTA.saturating_sub(late_by),
+                TimerEvent::FallbackTransition
+            )]
+        );
+        assert!(released_chunks(&outputs));
+        // the vote stays the one cast
+        assert!(sent(&outputs).is_empty());
+
+        // later than delta, the transition is due at once
+        let mut chorus = Chorus::new(chorus_context(1, Slot(1), 1));
+        chorus.handle_deadline();
+        drain(&mut chorus);
+        chorus.participate(TimestampDelta::from_millis(250));
+        let outputs = drain(&mut chorus);
+        assert_eq!(
+            timers(&outputs),
+            [(TimestampDelta::ZERO, TimerEvent::FallbackTransition)]
+        );
+    }
+
+    #[test]
+    fn opening_after_an_unhandled_deadline_declines_first() {
+        let mut chorus = instance_with_proposal(1);
+
+        let late_by = TimestampDelta::from_millis(30);
+        chorus.participate(late_by);
+        let outputs = drain(&mut chorus);
+        // the chunk arrived, but the deadline passed before participation
+        assert_eq!(batch_vote_entries(&outputs), [Entry::Negative]);
+        assert_eq!(
+            timers(&outputs),
+            [(
+                DELTA.saturating_sub(late_by),
+                TimerEvent::FallbackTransition
+            )]
+        );
+
+        // the deadline timer that follows does nothing
+        chorus.handle_deadline();
+        assert!(drain(&mut chorus).is_empty());
+    }
+
+    #[test]
+    fn participating_before_the_deadline_votes_with_the_recorded_proposal() {
+        let mut chorus = instance_with_proposal(1);
+        chorus.participate(TimestampDelta::ZERO);
+        assert!(timers(&drain(&mut chorus)).is_empty());
+
+        chorus.handle_deadline();
+        let outputs = drain(&mut chorus);
+        assert_eq!(batch_vote_entries(&outputs), [Entry::Positive(pid())]);
+        assert_eq!(timers(&outputs), [(DELTA, TimerEvent::FallbackTransition)]);
+        assert!(released_chunks(&outputs));
     }
 }

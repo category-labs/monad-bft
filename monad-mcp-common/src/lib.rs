@@ -426,6 +426,10 @@ impl TimestampDelta {
     pub fn checked_mul(self, rhs: u64) -> Option<Self> {
         self.0.checked_mul(rhs).map(Self)
     }
+
+    pub fn saturating_sub(self, rhs: Self) -> Self {
+        Self(self.0.saturating_sub(rhs.0))
+    }
 }
 
 impl std::ops::Mul<usize> for TimestampDelta {

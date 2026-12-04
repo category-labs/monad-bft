@@ -23,7 +23,7 @@ use super::{
     slot::{SlotConsensus, SlotOutput},
     slot_manager::SlotManager,
     timers::Timers,
-    types::{EpochHandle, NodeId, Slot, SlotLifecycle, SlotScoped, Timestamp},
+    types::{EpochHandle, NodeId, Slot, SlotLifecycle, SlotScoped, Timestamp, TimestampDelta},
 };
 
 // A Runtime is a process that exchanges messages with peers, takes local
@@ -218,7 +218,13 @@ where
             }
             ConductorOutput::OpenSlots(slots) => {
                 for (slot, deadline) in slots {
-                    self.slot_manager.open(slot);
+                    let Some(instance) = self.slot_manager.get_or_create(slot) else {
+                        continue;
+                    };
+                    let late_by = self.clock.duration_since(deadline);
+                    let late_by = late_by.unwrap_or(TimestampDelta::ZERO);
+                    instance.participate(late_by);
+                    // a deadline already passed fires at once
                     self.timers.schedule(deadline, PendingWake::Deadline(slot));
                     let opened = SlotLifecycle::Opened { slot, deadline };
                     self.outputs.push_back(CadenceOutput::Lifecycle(opened));
@@ -250,13 +256,9 @@ where
 
     fn handle_input(&mut self, now: Timestamp, (slot, event): (Slot, S::LocalIn)) {
         self.advance_clock(now);
-
-        if let Some(instance) = self.slot_manager.slot_instance(slot) {
-            // q: do we need to buffer the da events? da begins to
-            // accept chunk ingestion at the same time as slot
-            // consensus, which normally is already conservative.
-            instance.handle_input(event);
-        }
+        // kept for a slot without an instance yet: a chunk that arrives
+        // before the slot opens is recorded when it opens
+        self.slot_manager.handle_input(slot, event);
         self.step();
     }
 
