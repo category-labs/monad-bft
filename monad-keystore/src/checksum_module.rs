@@ -28,15 +28,25 @@ pub enum ChecksumError {
 
 impl ChecksumHash {
     pub fn generate_checksum(&self, key: &[u8], cipher_message: &[u8]) -> Vec<u8> {
+        self.generate_checksum_with_domain(&[], key, cipher_message)
+    }
+
+    /// Checksum over `domain || key[16..] || cipher_message`. An empty
+    /// `domain` gives the same checksum as [Self::generate_checksum].
+    pub fn generate_checksum_with_domain(
+        &self,
+        domain: &[u8],
+        key: &[u8],
+        cipher_message: &[u8],
+    ) -> Vec<u8> {
         assert!(key.len() == 32);
 
         match self {
             ChecksumHash::SHA256 => {
-                let mut to_hash = key[16..].to_vec();
-                to_hash.extend(cipher_message.to_owned());
-
                 let mut sha256 = Sha256Hash::new();
-                sha256.update(to_hash);
+                sha256.update(domain);
+                sha256.update(&key[16..]);
+                sha256.update(cipher_message);
                 sha256.hash().0.to_vec()
             }
         }
@@ -48,7 +58,17 @@ impl ChecksumHash {
         cipher_message: &[u8],
         checksum: &[u8],
     ) -> Result<(), ChecksumError> {
-        let expected_checksum = self.generate_checksum(key, cipher_message);
+        self.verify_checksum_with_domain(&[], key, cipher_message, checksum)
+    }
+
+    pub fn verify_checksum_with_domain(
+        &self,
+        domain: &[u8],
+        key: &[u8],
+        cipher_message: &[u8],
+        checksum: &[u8],
+    ) -> Result<(), ChecksumError> {
+        let expected_checksum = self.generate_checksum_with_domain(domain, key, cipher_message);
 
         (expected_checksum == checksum)
             .then_some(())

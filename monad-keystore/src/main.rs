@@ -85,6 +85,22 @@ enum Commands {
         #[arg(long)]
         key_type: Option<KeyType>,
     },
+    /// Upgrade a v1 keystore to v3 by adding a random post-quantum seed.
+    /// Writes a new file and leaves the original unchanged.
+    #[cfg(feature = "pq-seed-upgrade")]
+    UpgradePqSeed {
+        /// Path to read the v1 keystore file
+        #[arg(long)]
+        keystore_path: PathBuf,
+
+        /// Path to write the v3 keystore file; must not exist
+        #[arg(long)]
+        output_path: PathBuf,
+
+        /// Keystore password, used for both files
+        #[arg(long)]
+        password: String,
+    },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
@@ -160,7 +176,14 @@ fn run(args: Args) -> Result<(), String> {
                     .map_err(|err| format!("unable to recover keystore secret: {:?}", err))?;
 
             println!("Keystore version: {}", version);
-            println!("Keystore secret: {}", hex::encode(keystore_secret.as_ref()));
+            match keystore_secret.split_pq_seed(version) {
+                // printed separately: the combined secret is not an IKM
+                Some((legacy_secret, pq_seed)) => {
+                    println!("Keystore secret key: {}", hex::encode(legacy_secret));
+                    println!("Keystore PQ seed: {}", hex::encode(pq_seed));
+                }
+                None => println!("Keystore secret: {}", hex::encode(keystore_secret.as_ref())),
+            }
 
             if let Some(key_type) = key_type {
                 // print public key based on key type and version
@@ -235,6 +258,29 @@ fn run(args: Args) -> Result<(), String> {
             .map_err(|e| format!("keystore file generation failed: {:?}", e))?;
 
             println!("Successfully generated keystore file.");
+            Ok(())
+        }
+        #[cfg(feature = "pq-seed-upgrade")]
+        Commands::UpgradePqSeed {
+            keystore_path,
+            output_path,
+            password,
+        } => {
+            Keystore::upgrade_legacy_with_pq_seed(
+                &mut OsRng,
+                &keystore_path,
+                &output_path,
+                &password,
+            )
+            .map_err(|e| format!("keystore upgrade failed: {:?}", e))?;
+
+            println!("Wrote v3 keystore to {}", output_path.display());
+            println!("The original keystore was not modified, and the secret key is unchanged.");
+            println!("Replace every copy and backup of the original keystore with the new file.");
+            println!(
+                "Do not upgrade another copy of the original: that creates a second, \
+                 different post-quantum seed for the same identity."
+            );
             Ok(())
         }
     }
@@ -375,5 +421,74 @@ mod tests {
 
         let result = run(recover_args);
         assert!(result.is_ok());
+    }
+
+    #[rstest]
+    #[case::no_key_type(None)]
+    #[case::bls_key_type(Some(KeyType::Bls))]
+    #[case::secp_key_type(Some(KeyType::Secp))]
+    fn test_recover_on_v3_keystore(#[case] key_type: Option<KeyType>) {
+        let temp_dir = TempDir::new().unwrap();
+        let keystore_path = temp_dir.path().join("v3.json");
+
+        // v3 files cannot be created through the CLI without the upgrade feature
+        let mut secret = vec![0x11_u8; 64];
+        secret[0] = 0x01; // keep the first half a valid secp256k1 and BLS secret
+        let mut crypto = crate::keystore::CryptoModules::create_default(&mut OsRng);
+        if let crate::kdf_module::KDFParams::Scrypt(params) = &mut crypto.kdf.params {
+            params.n = 1024; // keep the test fast
+        }
+        let contents = Keystore::encode(
+            crypto,
+            &secret,
+            TEST_PASSWORD,
+            KeystoreVersion::LegacyWithPqSeed,
+        )
+        .unwrap();
+        std::fs::write(&keystore_path, contents).unwrap();
+
+        let recover_args = Args {
+            mode: Commands::Recover {
+                keystore_path,
+                password: TEST_PASSWORD.to_string(),
+                key_type,
+            },
+        };
+        assert!(run(recover_args).is_ok());
+    }
+
+    #[cfg(feature = "pq-seed-upgrade")]
+    #[test]
+    fn test_upgrade_pq_seed_command() {
+        let temp_dir = TempDir::new().unwrap();
+        let v1_path = temp_dir.path().join("v1.json");
+        let v3_path = temp_dir.path().join("v3.json");
+
+        let mut secret = vec![0x11_u8; 32];
+        secret[0] = 0x01;
+        Keystore::create_keystore_json(&secret, TEST_PASSWORD, &v1_path).unwrap();
+
+        let upgrade_args = Args {
+            mode: Commands::UpgradePqSeed {
+                keystore_path: v1_path.clone(),
+                output_path: v3_path.clone(),
+                password: TEST_PASSWORD.to_string(),
+            },
+        };
+        run(upgrade_args).unwrap();
+
+        let v1_key = Keystore::load_secp_key(&v1_path, TEST_PASSWORD).unwrap();
+        let v3_key = Keystore::load_secp_key(&v3_path, TEST_PASSWORD).unwrap();
+        assert_eq!(v1_key.pubkey(), v3_key.pubkey());
+
+        // a second run must not replace the upgraded file
+        let upgrade_again = Args {
+            mode: Commands::UpgradePqSeed {
+                keystore_path: v1_path,
+                output_path: v3_path,
+                password: TEST_PASSWORD.to_string(),
+            },
+        };
+        assert!(run(upgrade_again).is_err());
     }
 }
