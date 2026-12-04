@@ -380,7 +380,7 @@ macro_rules! define_metric_names {
             ),
             error_session_exhausted: &monad_executor::MetricDef::new(
                 concat!("monad.wireauth.", $transport, ".error.session_exhausted"),
-                "session index space exhausted",
+                "failed to allocate a unique session index within the retry limit",
             ),
             error_buffer_limit_exceeded: &monad_executor::MetricDef::new(
                 concat!("monad.wireauth.", $transport, ".error.buffer_limit_exceeded"),

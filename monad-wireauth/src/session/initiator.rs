@@ -41,9 +41,16 @@ pub struct ValidatedHandshakeResponse {
     remote_index: SessionIndex,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseAdmission {
+    Unfiltered,
+    Filtered,
+}
+
 pub struct InitiatorState<M = ()> {
     handshake_state: handshake::HandshakeState,
     common: SessionState,
+    response_admission: ResponseAdmission,
     buffered_messages: VecDeque<(Bytes, M)>,
     buffered_bytes: usize,
 }
@@ -86,6 +93,7 @@ impl<M> InitiatorState<M> {
         let mut session = InitiatorState {
             handshake_state,
             common,
+            response_admission: ResponseAdmission::Unfiltered,
             buffered_messages: VecDeque::new(),
             buffered_bytes: 0,
         };
@@ -126,12 +134,17 @@ impl<M> InitiatorState<M> {
             msg,
             &config.psk,
         )
-        .map_err(SessionError::HandshakeError)?;
+        .map_err(SessionError::HandshakeError)
+        .inspect_err(|_| self.response_admission = ResponseAdmission::Filtered)?;
 
         Ok(ValidatedHandshakeResponse {
             transport_keys,
             remote_index: msg.sender_index.into(),
         })
+    }
+
+    pub fn response_admission(&self) -> ResponseAdmission {
+        self.response_admission
     }
 
     pub fn establish<R: secp256k1::rand::Rng>(

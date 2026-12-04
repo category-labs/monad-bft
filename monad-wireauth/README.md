@@ -35,7 +35,7 @@ the filter operates using two global handshake rate limits plus transport and pe
 
 defaults: `total_transport_sessions`=40,000, `max_pending_accepted_sessions`=20,000, `max_pending_initiated_sessions`=1,000, `max_established_peers_per_ip`=8, `session_timeout`=10s (plus jitter), `handshake_cookie_unverified_rate_limit`=500/sec, `handshake_cookie_verified_rate_limit`=1,000/sec, `ip_rate_limit_window`=10s, `ip_history_capacity`=1,000,000, `connect_rate_limit`=300/sec
 
-the `total_transport_sessions` limit only counts established transport sessions. the filter drops new handshakes at this threshold, and promotion checks it again so already-pending handshakes cannot exceed it. accepted and initiated pending handshakes have separate admission budgets, so an incoming flood cannot consume the slots reserved for outgoing connections. Responses may complete existing pending sessions even when either budget is full, subject to the other filters. the per-IP cap counts distinct authenticated public keys when a handshake becomes established. Rekeys and opposite-direction sessions for the same key share one allowance; it is released only after the last established session for that key and IP is removed.
+the `total_transport_sessions` limit only counts established transport sessions. the filter drops new handshakes at this threshold, and promotion checks it again so already-pending handshakes cannot exceed it. accepted and initiated pending handshakes have separate admission budgets, so an incoming flood cannot consume the slots reserved for outgoing connections. Responses may complete existing pending sessions even when either budget is full, subject to the other filters. session indices are random, and a response must match a pending outgoing handshake by index and source address. the first matching response for a handshake skips the filter; if it fails validation, later responses for that handshake go through the filter. the per-IP cap counts distinct authenticated public keys when a handshake becomes established. Rekeys and opposite-direction sessions for the same key share one allowance; it is released only after the last established session for that key and IP is removed.
 
 Allowing an existing identity through at capacity does not admit another peer. The
 session table is keyed by public key across all sockets and retains only the current
@@ -143,7 +143,7 @@ session_decrypt         time:   [166.11 ns 168.75 ns 171.20 ns]
 | `monad.wireauth.error.encrypt_by_public_key` | encryption failures when looking up by public key |
 | `monad.wireauth.error.encrypt_by_socket` | encryption failures when looking up by socket address |
 | `monad.wireauth.error.dispatch_control` | control message processing failures |
-| `monad.wireauth.error.session_exhausted` | rejected due to hitting max session limit |
+| `monad.wireauth.error.session_exhausted` | failed to allocate a unique session index in 32 draws |
 | `monad.wireauth.error.mac1_verification_failed` | handshake mac1 authentication failed |
 | `monad.wireauth.error.timestamp_replay` | handshake timestamp older than previous attempt |
 | `monad.wireauth.error.session_not_found` | operation on non-existent session |
