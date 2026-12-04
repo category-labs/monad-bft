@@ -145,12 +145,6 @@ impl<M> InitiatorState<M> {
             duration_since_start,
             add_jitter(rng, config.session_timeout, config.session_timeout_jitter),
         );
-        self.common.reset_rekey(
-            duration_since_start,
-            add_jitter(rng, config.rekey_interval, config.rekey_jitter),
-        );
-        self.common
-            .set_max_session_duration(duration_since_start, config.max_session_duration);
         self.common
             .reset_gc_deadline(duration_since_start, config.gc_idle_timeout);
 
@@ -185,9 +179,9 @@ impl<M> InitiatorState<M> {
         }
 
         self.common.clear_session_timeout();
-        let (terminated, rekey) = self.handle_session_timeout();
+        let (terminated, retry) = self.handle_session_timeout();
         let timer = self.common.get_next_deadline();
-        Some((timer, SessionTimeoutResult { terminated, rekey }))
+        Some((timer, SessionTimeoutResult { terminated, retry }))
     }
 
     pub fn buffer_message(&mut self, message: Bytes, metadata: M) {

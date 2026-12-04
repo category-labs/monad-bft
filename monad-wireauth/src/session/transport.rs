@@ -21,10 +21,7 @@ use std::{
 use tracing::debug;
 
 use super::{
-    common::{
-        add_jitter, MessageEvent, RekeyEvent, RenewedTimer, SessionError, SessionState,
-        TerminatedEvent,
-    },
+    common::{MessageEvent, RenewedTimer, RetryEvent, SessionError, SessionState, TerminatedEvent},
     replay_filter::ReplayFilter,
 };
 use crate::{
@@ -157,27 +154,11 @@ impl TransportState {
     ) -> (
         Option<Duration>,
         Option<MessageEvent>,
-        Option<RekeyEvent>,
+        Option<RetryEvent>,
         Option<TerminatedEvent>,
     ) {
         // Termination takes precedence: on any termination we should avoid doing extra work
         // (e.g. sending keepalives) in the same tick.
-        let max_session_duration_expired = self
-            .common
-            .max_session_duration_deadline
-            .is_some_and(|deadline| deadline <= duration_since_start);
-        if max_session_duration_expired {
-            self.common.clear_max_session_duration();
-
-            debug!(
-                remote_addr = ?self.common.remote_addr,
-                "max session duration expired"
-            );
-
-            let (terminated_event, _) = self.common.handle_session_timeout();
-            return (None, None, None, Some(terminated_event));
-        }
-
         let session_timeout_expired = self
             .common
             .session_timeout_deadline
@@ -190,8 +171,8 @@ impl TransportState {
                 "session timeout expired"
             );
 
-            let (terminated_event, rekey_event) = self.common.handle_session_timeout();
-            return (None, None, rekey_event, Some(terminated_event));
+            let (terminated_event, retry) = self.common.handle_session_timeout();
+            return (None, None, retry, Some(terminated_event));
         }
 
         let gc_expired = self
@@ -218,8 +199,6 @@ impl TransportState {
         }
 
         let mut message = None;
-        let mut rekey = None;
-        let terminated = None;
 
         let keepalive_expired = self
             .common
@@ -239,32 +218,8 @@ impl TransportState {
             });
         }
 
-        let rekey_expired = self
-            .common
-            .rekey_deadline
-            .is_some_and(|deadline| deadline <= duration_since_start);
-        if rekey_expired {
-            if config.rekey_interval.is_zero() {
-                self.common.clear_rekey();
-            } else {
-                self.common.reset_rekey(
-                    duration_since_start,
-                    add_jitter(rng, config.rekey_interval, config.rekey_jitter),
-                );
-            }
-            debug!(
-                remote_addr = ?self.common.remote_addr,
-                "rekey timer expired"
-            );
-            rekey = Some(RekeyEvent {
-                remote_public_key: self.common.remote_public_key,
-                remote_addr: self.common.remote_addr,
-                retry_attempts: self.common.retry_attempts,
-            });
-        }
-
         let next_timer = self.common.get_next_deadline();
-        (next_timer, message, rekey, terminated)
+        (next_timer, message, None, None)
     }
 }
 

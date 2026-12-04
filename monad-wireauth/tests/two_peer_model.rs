@@ -30,7 +30,6 @@ mod tests {
     static INIT: Once = Once::new();
 
     const TIME_ADVANCE_MILLIS: u64 = 1;
-    const REKEY_INTERVAL_SECS: u64 = 10;
     const SESSION_TIMEOUT_SECS: u64 = 20;
 
     fn init_logging() {
@@ -43,7 +42,6 @@ mod tests {
 
     fn test_config() -> Config {
         Config {
-            rekey_interval: Duration::from_secs(REKEY_INTERVAL_SECS),
             session_timeout: Duration::from_secs(SESSION_TIMEOUT_SECS),
             ..Config::default()
         }
@@ -215,12 +213,9 @@ mod tests {
 
                     if self.connection_state == ConnectionState::Connected && self.initiated {
                         self.connected_for = self.connected_for.saturating_add(duration);
-                        let rekey_interval = Duration::from_secs(REKEY_INTERVAL_SECS);
                         let session_timeout = Duration::from_secs(SESSION_TIMEOUT_SECS);
 
-                        if self.connected_for >= rekey_interval
-                            && self.connected_for >= session_timeout
-                        {
+                        if self.connected_for >= session_timeout {
                             self.expect_success = true;
                         }
                     }
