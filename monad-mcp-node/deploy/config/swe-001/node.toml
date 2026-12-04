@@ -65,8 +65,7 @@ port = 8002
 [cadence]
 delta = 150
 slot_interval = 100
-slots_per_window = 100
-sync_boundary_slots = 80
+open_lead = 500
 
 [repeater]
 interval = 500

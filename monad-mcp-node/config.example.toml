@@ -23,8 +23,11 @@ port = 9000
 [cadence]
 delta = 200
 slot_interval = 1000
-slots_per_window = 10
-sync_boundary_slots = 8
+# a slot opens this long before its deadline; at least propose_before_deadline
+open_lead = 500
+# B, the most slots open past the completed prefix; absent: the least B with
+# open_lead + 11 * delta <= B * slot_interval, here 3
+# concurrency = 3
 
 # absent: outbound slot messages are never re-sent
 # [repeater]

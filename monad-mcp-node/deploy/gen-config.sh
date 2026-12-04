@@ -7,8 +7,10 @@ source "$(dirname "$0")/lib.sh"
 genesis=
 delta=150
 slot_interval=100
-slots_per_window=100
-sync_boundary=80
+# a slot opens this long before its deadline; at least propose_before
+open_lead=500
+# B; empty: derived by the node from open_lead, delta and slot_interval
+concurrency=
 num_lanes=5
 propose_before=150
 completed_slot_retention=50
@@ -25,7 +27,7 @@ force=no
 only_genesis=no
 render_args=no
 
-usage="usage: gen-config.sh --genesis <unix_ms> [--keep-genesis] { --only-genesis | [--force] [--source random|mempool] [--port n] [--delta ms] [--slot-interval ms] [--slots-per-window n] [--sync-boundary n] [--num-lanes n] [--propose-before ms] [--repeater-interval ms] [--repeater-retention n] [--withhold-before ms] [--rotation-slack n] }"
+usage="usage: gen-config.sh --genesis <unix_ms> [--keep-genesis] { --only-genesis | [--force] [--source random|mempool] [--port n] [--delta ms] [--slot-interval ms] [--open-lead ms] [--concurrency n] [--num-lanes n] [--propose-before ms] [--repeater-interval ms] [--repeater-retention n] [--withhold-before ms] [--rotation-slack n] }"
 
 while [ $# -gt 0 ]; do
     case $1 in --genesis | --keep-genesis | --force | --only-genesis) ;; *) render_args=yes ;; esac
@@ -38,8 +40,8 @@ while [ $# -gt 0 ]; do
         --port) port=${2:?$usage}; shift ;;
         --delta) delta=${2:?$usage}; shift ;;
         --slot-interval) slot_interval=${2:?$usage}; shift ;;
-        --slots-per-window) slots_per_window=${2:?$usage}; shift ;;
-        --sync-boundary) sync_boundary=${2:?$usage}; shift ;;
+        --open-lead) open_lead=${2:?$usage}; shift ;;
+        --concurrency) concurrency=${2:?$usage}; shift ;;
         --num-lanes) num_lanes=${2:?$usage}; shift ;;
         --propose-before) propose_before=${2:?$usage}; shift ;;
         --repeater-interval) repeater_interval=${2:?$usage}; shift ;;
@@ -122,8 +124,8 @@ for host in $(hosts); do
         echo "[cadence]"
         echo "delta = $delta"
         echo "slot_interval = $slot_interval"
-        echo "slots_per_window = $slots_per_window"
-        echo "sync_boundary_slots = $sync_boundary"
+        echo "open_lead = $open_lead"
+        [ -z "$concurrency" ] || echo "concurrency = $concurrency"
         echo
         echo "[repeater]"
         echo "interval = $repeater_interval"
