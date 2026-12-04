@@ -166,6 +166,22 @@ impl GateConfig {
         let deadline = self.deadline(slot)?;
         Some(deadline.saturating_sub_delta(self.open_lead))
     }
+
+    // The first slot whose start is at or after `now`: slot 0 up to its
+    // start. None past the slot range.
+    pub fn first_slot_starting_from(&self, now: Timestamp) -> Option<Slot> {
+        if self.start(Slot::FIRST)? >= now {
+            return Some(Slot::FIRST);
+        }
+        // now > start(0) ≥ 0, so start(s) ≥ now ⇔ D_0 + s·τ ≥ now + open_lead,
+        // and now + open_lead > D_0
+        let target = now
+            .as_nanos()
+            .checked_add(self.open_lead.as_nanos().into())?;
+        let behind = target - self.genesis_deadline.as_nanos();
+        let slots = behind.div_ceil(self.slot_interval.as_nanos().into());
+        Slot::from_u64(u64::try_from(slots).ok()?)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -189,9 +205,10 @@ struct CompletionTracker {
 }
 
 impl CompletionTracker {
-    fn new() -> Self {
+    // every slot below `cap` counts as completed
+    fn starting_at(cap: Slot) -> Self {
         Self {
-            cap: Slot::FIRST,
+            cap,
             completed: BTreeSet::new(),
         }
     }
@@ -283,15 +300,36 @@ impl fmt::Debug for GateConductor {
 impl GateConductor {
     // Nothing is open at genesis; the first alarm is at the start of slot 0.
     pub fn genesis(config: GateConfig, epoch_handle: EpochHandle) -> Self {
+        Self::resume(config, epoch_handle, Slot::FIRST)
+    }
+
+    // A gate that starts at `first_slot`: every slot below counts as
+    // completed, as after a `CapAdvance` jump to `first_slot`, and is closed
+    // without finalizing locally. Nothing is open; the first alarm is at the
+    // start of `first_slot`.
+    //
+    // A node that starts late starts at the first slot that starts at or
+    // after the present (`GateConfig::first_slot_starting_from`), and the
+    // slots before it are left to catch-up. This stands in until a chain
+    // certificate or persisted state says where a restarted validator
+    // resumes: without either, the slots below `first_slot` are never in its
+    // log, and it casts no decline vote for them.
+    pub fn resume(config: GateConfig, epoch_handle: EpochHandle, first_slot: Slot) -> Self {
         let mut conductor = Self {
             config,
             epoch_handle,
-            next_open: Slot::FIRST,
-            next_deadline: Slot::FIRST,
-            completion_tracker: CompletionTracker::new(),
+            next_open: first_slot,
+            next_deadline: first_slot,
+            completion_tracker: CompletionTracker::starting_at(first_slot),
             alarm: None,
             outputs: Default::default(),
         };
+        if first_slot > Slot::FIRST {
+            let cap = first_slot;
+            conductor
+                .outputs
+                .push_back(ConductorOutput::CloseSlots { cap });
+        }
         conductor.schedule_alarm();
         conductor
     }
@@ -635,7 +673,7 @@ mod tests {
 
     #[test]
     fn completion_tracker_advances_cap_through_contiguous_prefix() {
-        let mut tracker = CompletionTracker::new();
+        let mut tracker = CompletionTracker::starting_at(Slot::FIRST);
 
         assert_eq!(tracker.advance_on_completion(Slot(1)).unwrap(), None);
         assert_eq!(tracker.cap(), Slot(0));
@@ -652,7 +690,7 @@ mod tests {
 
     #[test]
     fn completion_tracker_rejects_invalid_completions() {
-        let mut tracker = CompletionTracker::new();
+        let mut tracker = CompletionTracker::starting_at(Slot::FIRST);
 
         tracker.advance_on_completion(Slot(0)).unwrap();
         // Below the cap.
@@ -832,5 +870,70 @@ mod tests {
         // slots 7..10 are below the cap and never declined
         assert_eq!(declined(&outputs), (14..=20).collect::<Vec<_>>());
         assert_eq!(conductor.next_open(), Slot(14));
+    }
+
+    #[test]
+    fn the_first_slot_starting_from_a_time() {
+        let config = config();
+        // start(0) = 75, start(s) = 75 + 10·s
+        assert_eq!(config.first_slot_starting_from(at(0)), Some(Slot(0)));
+        assert_eq!(config.first_slot_starting_from(at(75)), Some(Slot(0)));
+        assert_eq!(config.first_slot_starting_from(at(76)), Some(Slot(1)));
+        assert_eq!(config.first_slot_starting_from(at(85)), Some(Slot(1)));
+        assert_eq!(
+            config.first_slot_starting_from(at(86_400)),
+            Some(Slot(8633))
+        );
+        // a start that saturates at the epoch of the clock
+        let early = GateConfig::new(at(10), SLOT_INTERVAL, OPEN_LEAD, CONCURRENCY, LAG_THRESHOLD);
+        let early = early.unwrap();
+        assert_eq!(early.first_slot_starting_from(at(0)), Some(Slot(0)));
+        // start(1) = 0, start(2) = 5
+        assert_eq!(early.first_slot_starting_from(at(1)), Some(Slot(2)));
+        for nanos in [0, 1, 76, 86_400] {
+            let slot = config.first_slot_starting_from(at(nanos)).unwrap();
+            assert!(config.start(slot).unwrap() >= at(nanos));
+            if let Some(before) = slot.checked_sub(1) {
+                assert!(config.start(before).unwrap() < at(nanos));
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_start_resumes_at_the_present() {
+        // a day of slots after genesis
+        let now = 86_400;
+        let first = config().first_slot_starting_from(at(now)).unwrap();
+        let mut conductor = GateConductor::resume(config(), epoch_handle(4, 1), first);
+
+        // the slots before are closed as by a jump, and nothing is declined
+        let outputs = drain(&mut conductor);
+        assert_eq!(closed_caps(&outputs), [first]);
+        assert!(announced_caps(&outputs).is_empty());
+        assert_eq!(alarms(&outputs), [config().start(first).unwrap()]);
+        let outputs = alarm(&mut conductor, now);
+        assert!(opened(&outputs).is_empty());
+        assert!(declined(&outputs).is_empty());
+        assert_eq!(conductor.completed_cap(), first);
+
+        // the gate goes on from there
+        let start = config().start(first).unwrap().as_nanos();
+        let outputs = alarm(&mut conductor, start);
+        assert_eq!(opened(&outputs), [first.get()]);
+        let outputs = finalize(&mut conductor, first.get(), start + 1);
+        assert_eq!(closed_caps(&outputs), [Slot(first.get() + 1)]);
+
+        // a peer cap far ahead still jumps it
+        let target = first.get() + 1 + LAG_THRESHOLD.get();
+        let outputs = cap_advance(&mut conductor, target, start + 2);
+        assert_eq!(closed_caps(&outputs), [Slot(target)]);
+    }
+
+    #[test]
+    fn resuming_at_the_first_slot_is_genesis() {
+        let mut resumed = GateConductor::resume(config(), epoch_handle(4, 1), Slot::FIRST);
+        let outputs = drain(&mut resumed);
+        assert!(closed_caps(&outputs).is_empty());
+        assert_eq!(alarms(&outputs), [at(75)]);
     }
 }
