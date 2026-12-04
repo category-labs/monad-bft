@@ -16,7 +16,7 @@ open. It does not contain a design for the implementation.
 
 | What | Where | Notes |
 |---|---|---|
-| The rules, the claims and why they hold | Lean repository `larskuhtz/cadence`, `docs/FixedSchedule.md` | **Authoritative.** Read §1 to §5 first. Latest state is on branch `fixed-schedule-review-x` (pull requests #109 to #122, stacked, not merged when this was written) |
+| The rules, the claims and why they hold | Lean repository `larskuhtz/cadence`, `docs/FixedSchedule.md` | **Authoritative.** Read §1 to §5 first. Latest state is on branch `fixed-schedule-review-x`, the head of a stack of draft pull requests #109 to #122, not merged when this was written. Branch `fixed-schedule` holds only the plan |
 | The rules in exact form | same repository: `Cadence/Chorus.lean` (the `decline` action and the `declined` relation), `Cadence/FixedSchedule/` (the gate), `Cadence/Composed/`, `Cadence/Blocks.lean`, `Cadence/Batching.lean` | The model is the most precise statement of each rule |
 | What the proofs assume of the environment | same repository, `docs/Premises.md` §0 | Partial synchrony, synchronized clocks, fair scheduling, zero local-step latency, MVBA leader rotation, MVBA validity bound to the slot |
 | How the model differs from the paper | same repository, `docs/PaperAlignment.md` §0 | Lists the paper's statements the change replaces, restates or drops |
@@ -45,7 +45,9 @@ window certificates and the skipping of slots.
    it: it votes `⊥` for every proposer of `s`. Until its gate reaches `s` it
    only takes the steps an empty outcome needs: it forms the all-`⊥`
    certificates, casts the commit vote for the empty outcome and finalizes it.
-   It has no fallback step for a slot it has not opened.
+   It has no fallback step for a slot it has not opened. A slot that every
+   correct validator declines finalizes empty; a slot that only some decline
+   can still finalize non-empty, once the others' gates reach it.
 3. **Range messages.** The decline votes of consecutive slots are sent under
    one signature, and so are their empty commit votes. A range message is an
    encoding of the per-slot messages and decides nothing by itself.
@@ -102,7 +104,18 @@ Conductor's identical-deadlines property).
   (`FixedSchedule.md` §2.6 and §8, D8).
 - **Open gap:** no composed run with a stall before GST has been built, so
   declining has evidence one slot at a time, not at the level of the whole
-  system (`FixedSchedule.md` §9).
+  system (`FixedSchedule.md` §9). No witness has a validator that declines a
+  slot and later participates in it.
+- **Carried by a premise:** the binding of the MVBA's validity to the slot,
+  which the paper's protocol ensures (`Premises.md` §5.1). An implementation
+  must keep that binding; a slot-aware validity in the model is planned.
+- **Assumed of a run, and relevant to the implementation:** the decline is
+  punctual. It happens at a time `t` with `D_s ≤ t ≤ max(GST, D_s)`, so by
+  `max(GST, D_s)` every correct validator has opened the slot or declined it.
+- **What the proofs correspond to:** the paper at revision `48cac9a`, with the
+  gate in place of the main body's Conductor. The internal supplement's
+  practical Conductor (execution-aware admission, window certificates) is
+  outside the verified surface.
 - **Below the model:** range messages (modelled as the per-slot messages they
   stand for), whether a released key decrypts, local work, memory, execution.
 - **Deferred choice:** the fallback timer of a validator that participates
@@ -266,8 +279,9 @@ Opinion from the design session. The model cannot show these, because it
 assumes a reliable network and has no execution.
 
 - **A lagging correct validator now votes "no".** In the paper, a validator
-  that is far behind votes late and can still vote for a proposal it received
-  in time. Here it declines. The fast path for a proposal therefore needs
+  that opens a slot after its deadline still votes for every proposer whose
+  chunk reached it before the deadline. Here a validator that has not opened
+  the slot by its deadline declines it and votes `⊥` for every proposer. The fast path for a proposal therefore needs
   2f+1 validators that are on time; a slot with fewer goes to the fallback or
   ends empty instead of finalizing late. This argues for a generous `B`.
 - **Retention.** A validator keeps what it receives for a declined slot that
@@ -304,5 +318,8 @@ assumes a reliable network and has no execution.
 - Quantum Cadence: the proposal carries over and removes the need for the
   signature-free ACS that paper outlines. Declining is the ordinary all-`⊥`
   vote, the no-fallback rule means no fallback path-vote entry and no input to
-  Coda before opening, and range votes need no certificate formats. An
-  assessment only; see chapter 2 of the overview page.
+  Coda before opening, and range votes need no certificate formats. One
+  requirement is specific to it: a validator that is behind must be able to
+  finalize and halt in a slot it has not opened, with any outcome, through the
+  halting gadget or `FinalizedUpTo`. An assessment only; see chapter 2 of the
+  overview page.
