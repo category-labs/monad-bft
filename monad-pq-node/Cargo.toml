@@ -1,0 +1,36 @@
+[package]
+name = "monad-pq-node"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "monad-pq-node"
+path = "src/main.rs"
+
+[dependencies]
+alloy-rlp = { workspace = true }
+bytes = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+monad-mcp-cadence = { workspace = true, features = ["enable_stub"] }
+monad-mcp-common = { workspace = true }
+monad-mcp-ledger = { workspace = true }
+monad-mcp-node = { path = "../monad-mcp-node", features = ["enable_stub"] }
+monad-pq-chorus = { path = "../monad-pq-chorus" }
+monad-pq-da = { path = "../monad-pq-da" }
+
+[dev-dependencies]
+monad-mcp-rpc = { path = "../monad-mcp-rpc" }
+monad-sim = { workspace = true }
+monad-sim-swarm = { workspace = true }
+rand = { workspace = true }
+rapidhash = { workspace = true }
+tempfile = { workspace = true }
+
+[lints.clippy]
+# outputs must not depend on hash order; see monad-mcp-node/docs/determinism.md
+iter_over_hash_type = "deny"

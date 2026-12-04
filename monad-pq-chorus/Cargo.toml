@@ -1,0 +1,22 @@
+[package]
+name = "monad-pq-chorus"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alloy-rlp = { workspace = true, features = ["derive"] }
+bytes = { workspace = true }
+ml-dsa = { version = "=0.1.1", default-features = false, features = ["alloc", "zeroize"] }
+monad-mcp-cadence = { workspace = true, features = ["enable_stub"] }
+monad-mcp-common = { workspace = true }
+tiny-keccak = { workspace = true, features = ["keccak"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+monad-mcp-cadence-sim = { path = "../monad-mcp-cadence-sim" }
+monad-mcp-epoch = { workspace = true, features = ["enable_stub"] }
+monad-sim = { workspace = true }
+monad-sim-swarm = { workspace = true }
+proptest = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }

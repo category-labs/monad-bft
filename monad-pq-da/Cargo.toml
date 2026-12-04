@@ -1,0 +1,40 @@
+[package]
+name = "monad-pq-da"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.cargo-shear]
+# the self dev-dependency only sets features
+ignored = ["monad-pq-da"]
+
+[features]
+# PqDACommand is stub-typed, so the stub instantiation is the only one
+default = ["enable_stub"]
+enable_stub = ["monad-mcp-cadence/enable_stub", "monad-mcp-epoch/enable_stub"]
+enable_hollow = ["enable_stub", "monad-mcp-cadence/enable_hollow"]
+
+[dependencies]
+alloy-rlp = { workspace = true }
+bytes = { workspace = true }
+derive_more = { workspace = true, features = ["into"] }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+reed-solomon-simd = { workspace = true }
+tracing = { workspace = true }
+
+monad-crypto = { workspace = true }
+monad-mcp-cadence = { workspace = true }
+monad-mcp-common = { workspace = true }
+monad-mcp-epoch = { workspace = true }
+monad-merkle = { workspace = true }
+monad-pq-chorus = { path = "../monad-pq-chorus" }
+
+[dev-dependencies]
+# enable_hollow to match the unified monad-mcp-cadence features
+monad-mcp-da = { workspace = true, features = ["enable_hollow"] }
+# turns on enable_hollow for the tests
+monad-pq-da = { path = ".", features = ["enable_hollow"] }
+
+[lints.clippy]
+# outputs must not depend on hash order; see monad-mcp-node/docs/determinism.md
+iter_over_hash_type = "deny"
