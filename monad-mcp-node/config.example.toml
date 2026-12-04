@@ -36,6 +36,8 @@ open_lead = 500
 
 [da]
 completed_slot_retention = 50
+# the chunks of a declined slot are kept only this many slots past the cap
+# declined_slot_horizon = 256
 
 [proposal]
 num_lanes = 5

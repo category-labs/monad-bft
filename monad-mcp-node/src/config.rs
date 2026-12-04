@@ -335,12 +335,16 @@ impl Default for LeaderElectionConfig {
 #[serde(default)]
 pub struct DAConfig {
     pub completed_slot_retention: u64,
+    // the chunks of a declined slot are kept only below cap + this many
+    // slots
+    pub declined_slot_horizon: u64,
 }
 
 impl Default for DAConfig {
     fn default() -> Self {
         Self {
             completed_slot_retention: 50,
+            declined_slot_horizon: 256,
         }
     }
 }
@@ -350,6 +354,7 @@ impl DAConfig {
         da::DAConfig {
             completed_slot_retention: self.completed_slot_retention,
             delta,
+            declined_slot_horizon: self.declined_slot_horizon,
         }
     }
 }

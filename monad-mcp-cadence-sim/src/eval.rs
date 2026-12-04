@@ -346,7 +346,9 @@ impl NodeRecord {
                 let finalized = summarize(now, data);
                 self.finalized.insert(*slot, finalized);
             }
-            CadenceOutput::Local(..) | CadenceOutput::CommitOptimistic(_) => return,
+            CadenceOutput::Local(..)
+            | CadenceOutput::CommitOptimistic(_)
+            | CadenceOutput::Lifecycle(SlotLifecycle::Declined { .. }) => return,
         }
         let open = self.open.len();
         self.max_open = self.max_open.max(open);

@@ -50,6 +50,11 @@ pub struct DAConfig {
     pub completed_slot_retention: u64,
     // capital Delta from the paper
     pub delta: TimestampDelta,
+    // A declined slot is admitted, and its chunks kept, only below
+    // cap + declined_slot_horizon (measured in slots): the slots a stall
+    // declines are bounded, not one per slot interval for as long as it
+    // lasts.
+    pub declined_slot_horizon: u64,
 }
 
 // the scheme family our proposals are encoded with
@@ -90,7 +95,10 @@ pub struct DARuntime {
     config: DAConfig,
     credential: NodeCredential,
     epoch_handle: EpochHandle,
+    // the slots opened or declined, not yet dropped by the cap
     raptorcast_map: BTreeMap<Slot, SlotRaptorcast>,
+    // the cap of the last cap advance
+    cap: Slot,
 
     // the next pass over every slot's pulls
     next_tick: Timestamp,
@@ -112,6 +120,7 @@ impl DARuntime {
             credential: credential.clone(),
             epoch_handle,
             raptorcast_map: Default::default(),
+            cap: Slot::FIRST,
             next_tick: Timestamp::GENESIS,
             outbox: Default::default(),
         }
@@ -209,13 +218,16 @@ impl DARuntime {
         self.outbox.extend(outputs);
     }
 
-    // the first event of a slot. Consensus opens each slot once
-    fn open_slot(&mut self, slot: Slot, deadline: Timestamp) {
-        if self.raptorcast_map.contains_key(&slot) {
-            tracing::warn!(?slot, "ignoring a second opening of a slot");
+    // A slot is admitted when it opens or is declined, whichever comes
+    // first; a declined slot may open later. A declined slot keeps its
+    // chunks (FixedSchedule.md §2.3): consensus takes them in, records them
+    // only if the slot opens before its deadline, and they are there to
+    // recover its proposals in any case.
+    fn admit_slot(&mut self, slot: Slot, deadline: Timestamp) {
+        if slot < self.cap || self.raptorcast_map.contains_key(&slot) {
             return;
         }
-        // Consensus opens a slot only where its epoch is known.
+        // Consensus opens or declines a slot only where its epoch is known.
         let context = self
             .context_at(slot)
             .expect("no validators for an open slot");
@@ -255,7 +267,18 @@ impl DARuntime {
 
     pub fn handle_slot_lifecycle(&mut self, event: SlotLifecycle) {
         match event {
-            SlotLifecycle::Opened { slot, deadline } => self.open_slot(slot, deadline),
+            SlotLifecycle::Opened { slot, deadline } => self.admit_slot(slot, deadline),
+            SlotLifecycle::Declined { slot, deadline } => {
+                let horizon = self
+                    .cap
+                    .get()
+                    .saturating_add(self.config.declined_slot_horizon);
+                if slot.get() >= horizon {
+                    tracing::debug!(?slot, cap = ?self.cap, "declined slot past the horizon, its chunks are not kept");
+                    return;
+                }
+                self.admit_slot(slot, deadline);
+            }
             SlotLifecycle::Completed { .. } => {}
             SlotLifecycle::CapAdvance { cap } => self.close_slots(cap),
         }
@@ -293,6 +316,7 @@ impl DARuntime {
 
     // drop the slots closed by the cap, once past retention
     fn close_slots(&mut self, cap: Slot) {
+        self.cap = self.cap.max(cap);
         let kept_slot_cap = cap
             .checked_sub(self.config.completed_slot_retention)
             .unwrap_or(Slot::MIN);
@@ -379,6 +403,55 @@ mod tests {
         let (_, later) = proposal_chunks_from(&context, 0, Slot(5), 1);
         let beyond = runtime.ingest(&author(), group(&later[..1]));
         assert_eq!(beyond, Err(InvalidProposalHeader::SlotOutOfRange));
+    }
+
+    fn decline(runtime: &mut DARuntime, slot: u64) {
+        let declined = SlotLifecycle::Declined {
+            slot: Slot(slot),
+            deadline: Timestamp::GENESIS,
+        };
+        runtime.handle_slot_lifecycle(declined);
+    }
+
+    // §2.3: a chunk of a slot the validator does not participate in is kept
+    #[test]
+    fn a_declined_slot_keeps_its_chunks_within_the_horizon() {
+        let mut runtime = runtime(1);
+        let context = context();
+        let horizon = da_config().declined_slot_horizon;
+        let (_, chunks) = proposal_chunks(&context, 1);
+
+        decline(&mut runtime, SLOT.get());
+        assert_eq!(runtime.ingest(&author(), group(&chunks[..1])), Ok(()));
+        // consensus learns of the header, as for an open slot
+        let consensus =
+            |output: &DAOutput| matches!(output, DAOutput::Consensus(slot, _) if *slot == SLOT);
+        assert!(outputs(&mut runtime).iter().any(consensus));
+
+        // the slot opens later: its state, and the chunk, stay
+        open(&mut runtime, [SLOT.get()]);
+        assert_eq!(runtime.ingest(&author(), group(&chunks[1..2])), Ok(()));
+
+        // past the horizon from the cap, a declined slot is not admitted
+        let far = SLOT.get() + horizon;
+        runtime.handle_slot_lifecycle(SlotLifecycle::CapAdvance { cap: SLOT });
+        decline(&mut runtime, far);
+        let (_, beyond) = proposal_chunks_from(&context, 0, Slot(far), 1);
+        let beyond = runtime.ingest(&author(), group(&beyond[..1]));
+        assert_eq!(beyond, Err(InvalidProposalHeader::SlotOutOfRange));
+        // the horizon moves with the cap
+        runtime.handle_slot_lifecycle(SlotLifecycle::CapAdvance {
+            cap: Slot(SLOT.get() + 1),
+        });
+        decline(&mut runtime, far);
+        let (_, within) = proposal_chunks_from(&context, 0, Slot(far), 1);
+        assert_eq!(runtime.ingest(&author(), group(&within[..1])), Ok(()));
+
+        // below the cap, nothing is admitted
+        decline(&mut runtime, 0);
+        let (_, closed) = proposal_chunks_from(&context, 0, Slot(0), 1);
+        let closed = runtime.ingest(&author(), group(&closed[..1]));
+        assert_eq!(closed, Err(InvalidProposalHeader::SlotOutOfRange));
     }
 
     #[test]

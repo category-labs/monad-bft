@@ -228,10 +228,14 @@ where
                 let opened = SlotLifecycle::Opened { slot, deadline };
                 self.outputs.push_back(CadenceOutput::Lifecycle(opened));
             }
-            ConductorOutput::DeclineSlot { slot, deadline: _ } => {
-                if let Some(instance) = self.slot_manager.get_or_create(slot) {
-                    instance.handle_deadline();
-                }
+            ConductorOutput::DeclineSlot { slot, deadline } => {
+                let Some(instance) = self.slot_manager.get_or_create(slot) else {
+                    return;
+                };
+                instance.handle_deadline();
+                // the slot's chunks are kept from here on (§2.3)
+                let declined = SlotLifecycle::Declined { slot, deadline };
+                self.outputs.push_back(CadenceOutput::Lifecycle(declined));
             }
         }
     }
@@ -362,13 +366,24 @@ mod tests {
     }
 
     fn opened(runtime: &mut CadenceRuntime<Chorus, GateConductor>) -> Vec<Slot> {
-        let mut opened = Vec::new();
+        let (opened, _) = opened_and_declined(runtime);
+        opened
+    }
+
+    fn opened_and_declined(
+        runtime: &mut CadenceRuntime<Chorus, GateConductor>,
+    ) -> (Vec<Slot>, Vec<Slot>) {
+        let (mut opened, mut declined) = (Vec::new(), Vec::new());
         while let Some(output) = runtime.poll_output() {
-            if let CadenceOutput::Lifecycle(SlotLifecycle::Opened { slot, .. }) = output {
-                opened.push(slot);
+            match output {
+                CadenceOutput::Lifecycle(SlotLifecycle::Opened { slot, .. }) => opened.push(slot),
+                CadenceOutput::Lifecycle(SlotLifecycle::Declined { slot, .. }) => {
+                    declined.push(slot)
+                }
+                _ => {}
             }
         }
-        opened
+        (opened, declined)
     }
 
     #[test]
@@ -394,7 +409,10 @@ mod tests {
         // slots 0 and 1 open; slot 2 waits for slot 0, which never completes
         make_available(&mut runtime, 10, Slot(2));
         runtime.handle_due(Timestamp::from_millis(300));
-        assert_eq!(opened(&mut runtime), [Slot(0), Slot(1)]);
+        let (opened, declined) = opened_and_declined(&mut runtime);
+        assert_eq!(opened, [Slot(0), Slot(1)]);
+        // the decline is a lifecycle event, for the chunks to be kept
+        assert_eq!(declined, [Slot(2)]);
 
         // slot 2 votes negative, although its proposal is available
         let votes = batch_votes(&mut runtime);

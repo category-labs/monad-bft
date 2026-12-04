@@ -234,9 +234,20 @@ impl<M, R> Outbound<M, R, Qos> {
 }
 
 // What a conductor does to a slot, as the other components see it.
+//
+// Slots open in order, but not every slot completed here was opened: a slot
+// that finalized while declined has `Declined`, then `Completed`, and never
+// `Opened` (the gate passes over it, sending nothing; FixedSchedule.md
+// §2.5). A slot below a cap advance may have none of the three.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SlotLifecycle {
+    // the validator participates in the slot
     Opened { slot: Slot, deadline: Timestamp },
+    // The deadline of a slot that is not open passed, and the validator
+    // declined it. The slot may still open later, with `Opened`. Its chunks
+    // are worth keeping from here on, for the vote should it open and for
+    // recovering its proposals.
+    Declined { slot: Slot, deadline: Timestamp },
     Completed { slot: Slot },
     // every slot below cap (exclusive) is closed, finalized locally or not
     CapAdvance { cap: Slot },

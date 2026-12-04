@@ -47,6 +47,7 @@ pub(crate) fn da_config() -> DAConfig {
     DAConfig {
         completed_slot_retention: 1,
         delta: TimestampDelta::from_millis(100),
+        declined_slot_horizon: 8,
     }
 }
 

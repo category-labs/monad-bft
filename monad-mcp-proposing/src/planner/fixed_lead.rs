@@ -132,7 +132,8 @@ impl FixedLeadPlanner {
         match event {
             SlotLifecycle::Opened { slot, deadline } => self.handle_slot_open(now, slot, deadline),
             SlotLifecycle::CapAdvance { cap } => self.handle_cap_advance(now, cap),
-            SlotLifecycle::Completed { .. } => {}
+            // a declined slot's deadline has passed: too late to propose
+            SlotLifecycle::Declined { .. } | SlotLifecycle::Completed { .. } => {}
         }
     }
 

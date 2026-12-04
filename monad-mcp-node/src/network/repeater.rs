@@ -97,7 +97,7 @@ impl<W> Repeater<W> {
 
     pub(super) fn handle_lifecycle(&mut self, event: SlotLifecycle) {
         match event {
-            SlotLifecycle::Opened { .. } => {}
+            SlotLifecycle::Opened { .. } | SlotLifecycle::Declined { .. } => {}
             SlotLifecycle::Completed { slot } => self.handle_completed(slot),
             SlotLifecycle::CapAdvance { cap } => self.handle_cap_advance(cap),
         }
