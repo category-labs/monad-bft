@@ -47,7 +47,7 @@ use cadence::{
 use monad_mcp_cadence::stub as cadence;
 use monad_mcp_cadence_sim::{
     CadenceSwarmBuilder, MockDa, SimMessage,
-    eval::{Recorder, Report, RunSpec},
+    eval::{Recorder, Report, RunSpec, reset_costs, runtime_config},
     header_auth,
     partial_sync::{Effect, Episode, Latency, PartialSync, Scope, Tampering},
 };
@@ -353,10 +353,12 @@ fn run(job: &Job) -> (String, bool) {
     )
     .unwrap();
     let epoch_handle = epoch_handle(n);
+    reset_costs();
     let recorder = Recorder::default();
     let counter = net.counter();
 
     let mut builder = CadenceSwarmBuilder::<Chorus, Conductor>::new();
+    builder.set_runtime_config(runtime_config());
     builder.set_seed(params.seed);
     builder.track_logs(false);
     builder.set_network(net.clone().into_network());
@@ -402,7 +404,8 @@ fn run(job: &Job) -> (String, bool) {
         disturbance: disturbance.clone(),
         end,
     };
-    let report = Report::new(&spec, &recorder, Some(&counter));
+    let mut report = Report::new(&spec, &recorder, Some(&counter));
+    report.add_costs(&swarm);
     let safe = report.safe.is_ok();
 
     let judged_until = end.saturating_sub_delta(TAIL);

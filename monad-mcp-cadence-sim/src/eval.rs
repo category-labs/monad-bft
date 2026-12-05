@@ -34,17 +34,19 @@ use std::{
 };
 
 use monad_mcp_cadence::stub::{
-    CadenceOutput,
+    CadenceOutput, CadenceRuntime, CadenceWireMsg, Conductor,
+    runtime::{RangeStats, RuntimeConfig},
     slot::chorus::{Chorus, SlotFinalization},
     types::ProposalId,
 };
 use monad_mcp_common::{
-    FinalizationPath, Slot, SlotLifecycle, Timestamp, TimestampDelta, stub::NodeId,
+    FinalizationPath, Slot, SlotLifecycle, Timestamp, TimestampDelta,
+    stub::{NodeId, VerifyStats, reset_verify_stats, verify_stats},
 };
 
 use crate::{
     partial_sync::{MessageCounter, Sent},
-    swarm::OutputObserver,
+    swarm::{CadenceSwarm, OutputObserver},
 };
 
 #[derive(Clone, Debug)]
@@ -242,8 +244,55 @@ pub struct Report {
     pub all: NodeMetrics,
     pub disturbance: Option<DisturbanceMetrics>,
     pub safe: Result<(), String>,
+    /// None: not collected (see [`Report::add_costs`])
+    pub costs: Option<Costs>,
     /// scenario-specific metrics: (key, JSON value)
     pub extra: Vec<(String, String)>,
+}
+
+/// What a run cost beyond messages: signature checks as BLS would price
+/// them (the stub meters them per thread, and a run is one thread), and
+/// the slot instances and range messages of each node.
+#[derive(Clone, Debug, Default)]
+pub struct Costs {
+    pub verify: VerifyStats,
+    pub nodes: Vec<(String, RangeStats)>,
+    /// counts summed, maxima the largest of any node
+    pub all: RangeStats,
+}
+
+/// The runtime config of an evaluation run: the default, or with
+/// `EVAL_RANGES=off` the first pass's per-slot declines, for comparison.
+pub fn runtime_config() -> RuntimeConfig {
+    let ranges = std::env::var("EVAL_RANGES").map_or(true, |value| value != "off");
+    RuntimeConfig {
+        ranges,
+        ..RuntimeConfig::default()
+    }
+}
+
+/// Starts the metering of a run; call before the swarm is built.
+pub fn reset_costs() {
+    reset_verify_stats();
+}
+
+impl Costs {
+    fn json(stats: &RangeStats) -> String {
+        format!(
+            "{{\"max_instances\":{},\"max_range_store\":{},\"materialized\":{},\
+             \"finalized_without_instance\":{},\"range_votes_sent\":{},\
+             \"range_commits_sent\":{},\"range_fast_blocks_sent\":{},\
+             \"range_commit_qcs_sent\":{}}}",
+            stats.max_instances,
+            stats.max_store,
+            stats.materialized,
+            stats.finalized_without_instance,
+            stats.sent_votes,
+            stats.sent_commits,
+            stats.sent_fast_blocks,
+            stats.sent_commit_qcs,
+        )
+    }
 }
 
 fn ms(delta: i128) -> f64 {
@@ -360,9 +409,42 @@ impl Report {
                 all,
                 disturbance,
                 safe,
+                costs: None,
                 extra: Vec::new(),
             }
         })
+    }
+
+    /// Adds the verification work since [`reset_costs`] and each node's
+    /// range statistics.
+    pub fn add_costs<C>(&mut self, swarm: &CadenceSwarm<Chorus, C>)
+    where
+        C: Conductor + 'static,
+        C::Message: Clone,
+        CadenceRuntime<Chorus, C>: Send,
+        CadenceWireMsg<Chorus, C>: Send,
+    {
+        let mut costs = Costs {
+            verify: verify_stats(),
+            ..Costs::default()
+        };
+        let swarm = swarm.swarm();
+        let mut ids = swarm.node_ids();
+        ids.sort();
+        for id in ids {
+            let stats = swarm.with_node(&id, |node| node.runtime().range_stats());
+            let all = &mut costs.all;
+            all.sent_votes += stats.sent_votes;
+            all.sent_commits += stats.sent_commits;
+            all.sent_fast_blocks += stats.sent_fast_blocks;
+            all.sent_commit_qcs += stats.sent_commit_qcs;
+            all.finalized_without_instance += stats.finalized_without_instance;
+            all.materialized += stats.materialized;
+            all.max_instances = all.max_instances.max(stats.max_instances);
+            all.max_store = all.max_store.max(stats.max_store);
+            costs.nodes.push((format!("{id:?}"), stats));
+        }
+        self.costs = Some(costs);
     }
 
     /// Add a scenario-specific metric; `json` is its JSON value.
@@ -433,6 +515,30 @@ impl Report {
                 d.episode_slots,
             );
         }
+        if let Some(costs) = &self.costs {
+            let v = &costs.verify;
+            let _ = writeln!(
+                out,
+                "verify: pairings={} single={} aggregate={} max_msgs_per_aggregate={}",
+                v.pairings, v.single_verifies, v.aggregate_verifies, v.max_distinct_messages,
+            );
+            for (node, r) in costs.nodes.iter().chain([&("all".to_string(), costs.all)]) {
+                let _ = writeln!(
+                    out,
+                    "{:<8} instances_max={} store_max={} materialized={} range_finalized={} \
+                     sent votes/commits/fast_blocks/commit_qcs={}/{}/{}/{}",
+                    node.chars().take(8).collect::<String>(),
+                    r.max_instances,
+                    r.max_store,
+                    r.materialized,
+                    r.finalized_without_instance,
+                    r.sent_votes,
+                    r.sent_commits,
+                    r.sent_fast_blocks,
+                    r.sent_commit_qcs,
+                );
+            }
+        }
         for (key, value) in &self.extra {
             let _ = writeln!(out, "{key}: {value}");
         }
@@ -485,15 +591,34 @@ impl Report {
                 d.episode_slots_nonempty,
             )
         });
+        let costs = self.costs.as_ref().map_or("null".into(), |costs| {
+            let v = &costs.verify;
+            let nodes: Vec<String> = costs
+                .nodes
+                .iter()
+                .map(|(node, stats)| format!("\"{node}\":{}", Costs::json(stats)))
+                .collect();
+            format!(
+                "{{\"pairings\":{},\"single_verifies\":{},\"aggregate_verifies\":{},\
+                 \"max_messages_per_aggregate\":{},\"all\":{},\"nodes\":{{{}}}}}",
+                v.pairings,
+                v.single_verifies,
+                v.aggregate_verifies,
+                v.max_distinct_messages,
+                Costs::json(&costs.all),
+                nodes.join(","),
+            )
+        });
         format!(
             "{{\"scenario\":\"{}\",\"params\":\"{}\",\"safe\":{},\"all\":{},\"nodes\":[{}],\
-             \"disturbance\":{},\"extra\":{{{}}}}}",
+             \"disturbance\":{},\"costs\":{},\"extra\":{{{}}}}}",
             self.name,
             self.params,
             self.safe.is_ok(),
             node_json(&self.all),
             nodes.join(","),
             disturbance,
+            costs,
             self.extra
                 .iter()
                 .map(|(key, value)| format!("\"{key}\":{value}"))
