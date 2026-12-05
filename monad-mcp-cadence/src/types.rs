@@ -101,7 +101,7 @@ where
     // than the voters (an empty bucket is dropped), so a linear search.
     buckets: Vec<(V, ValidatorSet)>,
     // each voter's signature, and the range it signed if it is a range
-    // signature standing for the vote
+    // signature standing for the vote; every one verified on admission
     votes: ValidatorMap<(Signature, Option<SlotRange>)>,
 }
 
@@ -130,6 +130,17 @@ where
         self.add_or_replace_vote(voter, msg)
     }
 
+    /// As [`VotePool::add_vote`], for a vote whose signature the caller
+    /// verified already: a range signature, checked once for the range
+    /// message it came in, stands for votes in many pools.
+    pub fn add_verified_vote(&mut self, voter: ValidatorIndex, msg: VoteMsg<V>) {
+        assert!(msg.scope == self.scope);
+        if self.votes.contains_key(voter) {
+            return;
+        }
+        self.admit(voter, msg, true)
+    }
+
     /// Like [`VotePool::add_vote`], except a sender's later vote always
     /// replaces its earlier one. The sender still occupies exactly one bucket
     /// afterwards, so the partition the aggregation counts stake over is
@@ -137,9 +148,15 @@ where
     /// change between polls, which is only sound where every certificate over
     /// the scope certifies the same fact.
     pub fn add_or_replace_vote(&mut self, voter: ValidatorIndex, msg: VoteMsg<V>) {
-        use monad_mcp_common::spec::Signature as _;
-
         assert!(msg.scope == self.scope);
+        self.admit(voter, msg, false)
+    }
+
+    // A vote with a bad signature is not recorded, so it takes no voter's
+    // place: the voter's valid vote still counts when it comes. The check
+    // is made once, here; a tally aggregates what is held as it is.
+    fn admit(&mut self, voter: ValidatorIndex, msg: VoteMsg<V>, verified: bool) {
+        use monad_mcp_common::spec::Signature as _;
 
         if !msg.signature.is_well_formed() {
             return;
@@ -151,6 +168,18 @@ where
             .is_some_and(|range| !msg.vote.admits_range(&self.scope, range))
         {
             return;
+        }
+        if !verified {
+            let data = match (msg.range, msg.vote.range_domain()) {
+                (Some(range), Some(domain)) => domain.signing_bytes(range),
+                _ => msg.vote.signing_bytes(&self.scope),
+            };
+            if !msg
+                .signature
+                .verify(&data, self.validator_data.vote_key(voter))
+            {
+                return;
+            }
         }
 
         if self.votes.contains_key(voter) {
@@ -205,8 +234,6 @@ where
     }
 
     pub fn tally(&self) -> Tally<'_, V> {
-        use crate::spec::vote::VoteAggregation as _;
-
         let validator_data: &ValidatorData = &self.validator_data;
 
         let mut buckets = vec![];
@@ -216,21 +243,11 @@ where
                 let (signature, range) = &self.votes[voter];
                 (voter, signature, *range)
             });
-            // the slot only matters to range signatures
-            let (range_domain, slot) = match vote.range_target(&self.scope) {
-                Some((domain, slot)) => (Some(domain), slot),
-                None => (None, Slot::FIRST),
-            };
 
-            // a bucket whose signatures are all invalid holds no stake and is
-            // dropped here. Per-slot and range signatures of one vote
-            // aggregate into one collection.
-            let mut vote_agg = VoteAggregation::from_validator_data(validator_data);
-            let Some(sigcol) =
-                vote_agg.try_aggregate_mixed(&data, range_domain, slot, votes, Stake::ZERO)
-            else {
-                continue;
-            };
+            // every signature was verified on admission, and no bucket is
+            // empty. Per-slot and range signatures of one vote aggregate
+            // into one collection.
+            let sigcol = SignatureCollection::aggregate_mixed(votes, validator_data);
 
             let signers = sigcol
                 .signers(validator_data)
