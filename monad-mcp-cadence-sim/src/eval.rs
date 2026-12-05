@@ -180,6 +180,10 @@ pub struct RunSpec {
     pub deadline_of: Box<dyn Fn(Slot) -> Timestamp>,
     /// the nominal one-way latency: the slack of the recovery bound
     pub latency: TimestampDelta,
+    /// count declines: slots whose deadline passed before the node opened,
+    /// finalized or skipped them (meaningful for a declining conductor; the
+    /// windowed one has none)
+    pub count_declines: bool,
     /// the disturbance, if any; its end is the GST
     pub disturbance: Option<Range<Timestamp>>,
     pub end: Timestamp,
@@ -201,6 +205,8 @@ pub struct NodeMetrics {
     pub positive_slots: usize,
     pub positive_lanes: usize,
     pub fallbacks: usize,
+    // None: not counted for this protocol
+    pub declines: Option<usize>,
     pub max_open: usize,
     // None: no message counter
     pub sent: Option<Sent>,
@@ -312,6 +318,9 @@ impl Report {
                     fallbacks: finalized
                         .filter(|finalized| finalized.path == FinalizationPath::Fallback)
                         .count(),
+                    declines: spec
+                        .count_declines
+                        .then(|| declines(record, deadline_of, spec.end)),
                     max_open: record.max_open,
                     sent: counter.map(|counter| counter.sent(node)),
                     latency_median: percentile(&latencies, 50.0),
@@ -323,6 +332,9 @@ impl Report {
                 all.positive_slots += metrics.positive_slots;
                 all.positive_lanes += metrics.positive_lanes;
                 all.fallbacks += metrics.fallbacks;
+                if let Some(declines) = metrics.declines {
+                    *all.declines.get_or_insert(0) += declines;
+                }
                 all.max_open = all.max_open.max(metrics.max_open);
                 if let (Some(all), Some(sent)) = (&mut all.sent, metrics.sent) {
                     all.consensus += sent.consensus;
@@ -361,7 +373,7 @@ impl Report {
         let _ = writeln!(out, "== {} [{}]", self.name, self.params);
         let _ = writeln!(
             out,
-            "{:<8} {:>6} {:>5} {:>6} {:>6} {:>6} {:>5} {:>7} {:>8} {:>7} {:>8} {:>8} {:>8}",
+            "{:<8} {:>6} {:>5} {:>6} {:>6} {:>6} {:>5} {:>5} {:>7} {:>8} {:>7} {:>8} {:>8} {:>8}",
             "node",
             "final",
             "gaps",
@@ -369,6 +381,7 @@ impl Report {
             "posslt",
             "poslan",
             "fallb",
+            "decl",
             "maxopen",
             "msgs",
             "da_msgs",
@@ -383,7 +396,7 @@ impl Report {
         for metrics in self.nodes.iter().chain([&self.all]) {
             let _ = writeln!(
                 out,
-                "{:<8} {:>6} {:>5} {:>6} {:>6} {:>6} {:>5} {:>7} {:>8} {:>7} {:>8} {:>8} {:>8}",
+                "{:<8} {:>6} {:>5} {:>6} {:>6} {:>6} {:>5} {:>5} {:>7} {:>8} {:>7} {:>8} {:>8} {:>8}",
                 metrics.node.chars().take(8).collect::<String>(),
                 metrics.finalized,
                 metrics.gaps,
@@ -391,6 +404,9 @@ impl Report {
                 metrics.positive_slots,
                 metrics.positive_lanes,
                 metrics.fallbacks,
+                metrics
+                    .declines
+                    .map_or("-".into(), |value| value.to_string()),
                 metrics.max_open,
                 count(metrics.sent, |sent| sent.consensus),
                 count(metrics.sent, |sent| sent.da),
@@ -432,7 +448,7 @@ impl Report {
         let node_json = |m: &NodeMetrics| {
             format!(
                 "{{\"node\":\"{}\",\"finalized\":{},\"gaps\":{},\"closed_unfinalized\":{},\
-                 \"positive_slots\":{},\"positive_lanes\":{},\"fallbacks\":{},\
+                 \"positive_slots\":{},\"positive_lanes\":{},\"fallbacks\":{},\"declines\":{},\
                  \"max_open\":{},\"msgs_consensus\":{},\"msgs_da\":{},\"msgs_after_gst\":{},\
                  \"latency_median_ms\":{},\"latency_p99_ms\":{}}}",
                 m.node,
@@ -442,6 +458,7 @@ impl Report {
                 m.positive_slots,
                 m.positive_lanes,
                 m.fallbacks,
+                m.declines.map_or("null".into(), |value| value.to_string()),
                 m.max_open,
                 count(m.sent, |sent| sent.consensus),
                 count(m.sent, |sent| sent.da),
@@ -496,6 +513,22 @@ impl Report {
                 .expect("EVAL_OUT is writable");
         }
     }
+}
+
+// Slots with a deadline before `end` that the node had neither opened,
+// finalized nor skipped (cap jump) by their deadline: a gate declined them.
+// A slot opened exactly at its deadline participates.
+fn declines(record: &NodeRecord, deadline_of: &dyn Fn(Slot) -> Timestamp, end: Timestamp) -> usize {
+    let slots = (0..).map(Slot).take_while(|slot| deadline_of(*slot) < end);
+    slots
+        .filter(|slot| {
+            let opened = record.opened.get(slot).copied();
+            let finalized = record.finalized.get(slot).map(|finalized| finalized.at);
+            let skipped = record.closed_unfinalized.get(slot).copied();
+            let touched = [opened, finalized, skipped].into_iter().flatten().min();
+            touched.is_none_or(|at| deadline_of(*slot) < at)
+        })
+        .count()
 }
 
 fn disturbance_metrics(
@@ -660,6 +693,7 @@ mod tests {
             params: "p=1".into(),
             deadline_of: Box::new(deadline_of),
             latency: TimestampDelta::from_millis(20),
+            count_declines: false,
             disturbance,
             end,
         }

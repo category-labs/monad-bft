@@ -338,6 +338,7 @@ where
             scenario.net.describe(),
         ),
         deadline_of: Box::new(deadline_of),
+        count_declines: false,
         latency: TimestampDelta::from_nanos(LATENCY.as_nanos() as u64),
         disturbance,
         end: scenario.end,
