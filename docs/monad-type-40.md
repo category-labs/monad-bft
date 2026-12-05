@@ -5,8 +5,8 @@ Snapshot: 2026-11-12; RPC compatibility fixes: 2026-11-13; numeric-bound amendme
 ## Matched revisions
 
 - Consensus base on `master` is `d008766007e5e8e5560ccad9e1831ad2b8ce369c`.
-- Execution base on `main` is `616b743998f340a1aeee8dccb9d6f7416ad02c7c`. The `monad-execution` submodule pins `2e3232dc5fd9f41c9081353924348deffedb89d5`.
-- RPC and its archive readers live in [monad-services](https://github.com/category-labs/monad-services). Its workspace pins the BFT revision and obtains the same execution codecs through the submodule. See the [RPC compatibility report](https://github.com/category-labs/monad-services/blob/feat/monad-type-40/docs/rpc-type40-compatibility.md).
+- Execution base on `main` is `616b743998f340a1aeee8dccb9d6f7416ad02c7c`. The `monad-execution` submodule pins `1bd947c81d687a54e6025885be257f75788d5c70`.
+- RPC and its archive readers live in [monad-services](https://github.com/category-labs/monad-services). Its workspace pins BFT and the matching execution revision so RPC, archive readers and consensus share one transaction type. See the [RPC compatibility report](https://github.com/category-labs/monad-services/blob/feat/monad-type-40/docs/rpc-type40-compatibility.md).
 - Viem vector source: `40e3a58c1c8c9c0326558eee8991992173059ea4`.
 - Protocol source: the supplied universal transaction draft's main injection design, SHA-256 `79ce4f8c4910a71e3a2932c1083312577e2ef99774a98ddba081bf20face1cb9`.
 
@@ -38,7 +38,7 @@ Database adapters explicitly distinguish two existing stored representations: C+
 
 ## Implementation boundaries
 
-The shared [`monad-transaction`](../monad-execution/rust/crates/monad-transaction/) crate owns native Rust transaction/receipt codecs and aliases for Alloy's generic RPC representations. Existing Ethereum variants continue to use Alloy signed payloads and encoders. The native transaction and mixed envelope implement Alloy's `Transaction` trait; `TxMonad` implements `SignableTransaction<Signature>` with the existing native signing preimage. BFT uses its execution submodule. Services uses the same crate through its BFT Git dependency. The companion `monad-alloy` client adapter lives in the same execution Rust workspace and remains outside the node dependency graph.
+The shared [`monad-transaction`](../monad-execution/rust/crates/monad-transaction/) crate owns native Rust transaction/receipt codecs and aliases for Alloy's generic RPC representations. Existing Ethereum variants continue to use Alloy signed payloads and encoders. The native transaction and mixed envelope implement Alloy's `Transaction` trait; `TxMonad` implements `SignableTransaction<Signature>` with the existing native signing preimage. BFT uses its execution submodule. Services pins that same execution revision for its RPC and consensus dependencies. The companion `monad-alloy` client adapter lives in the same execution Rust workspace and remains outside the node dependency graph.
 
 Native envelopes now flow through RPC submission, sender recovery, pool ingress and forwarding, proposal generation, block validation, block persistence, state readers, archive adapters and RPC buffers. Fee sorting and fee-history rewards use uint128 values. Transaction-generator readers accept mixed native/Ethereum blocks and receipts; its raw-send helper applies native submission framing. Execution dispatch uses the existing single-call EVM, sender-paid fees and normal nonce/account rules.
 
