@@ -32,6 +32,7 @@ use monad_sim_swarm::{Net, SimClient};
 use crate::{
     da::{DaAnnouncement, MockDa, MockDaOutput},
     proposing::MockProposing,
+    repeat::{RepeatStatus, Repeater},
 };
 
 // The wire format of the simulated network: consensus messages plus the
@@ -75,6 +76,15 @@ pub(crate) struct ProposerHarness<R: Runtime> {
     pub(crate) seal_alarm: Option<(Time, CancelToken)>,
 }
 
+// The repeats of a node's messages, and the lifecycle events that end them.
+pub(crate) struct RepeatHarness<R: Runtime> {
+    pub(crate) repeater: Repeater<R::Message>,
+    // the slot lifecycle event in a local output of the runtime, if it is one
+    pub(crate) lifecycle: fn(&R::LocalOut) -> Option<SlotLifecycle>,
+    /// The one live repeat alarm, at the repeater's last `next_due`.
+    pub(crate) alarm: Option<(Time, CancelToken)>,
+}
+
 // A monad-sim process that contains a runtime and participates in a
 // simulated network. Translates between node events and monad-sim steps.
 pub struct SimNode<R: Runtime> {
@@ -84,6 +94,8 @@ pub struct SimNode<R: Runtime> {
     validators: Option<Arc<ValidatorData>>,
     on_output: Box<OutputFn<R>>,
     proposer: Option<ProposerHarness<R>>,
+    // None: nothing is repeated
+    repeats: Option<RepeatHarness<R>>,
     /// The one live timer step, at the runtime's last polled `next_due`.
     due_alarm: Option<(Time, CancelToken)>,
     me: Option<Handle<Self>>,
@@ -106,6 +118,7 @@ where
             validators: None,
             on_output: Box::new(on_output),
             proposer: None,
+            repeats: None,
             due_alarm: None,
             me: None,
             net: None,
@@ -126,6 +139,17 @@ where
 
     pub(crate) fn set_validators(&mut self, validators: Arc<ValidatorData>) {
         self.validators = Some(validators);
+    }
+
+    pub(crate) fn set_repeats(&mut self, repeats: RepeatHarness<R>) {
+        self.repeats = Some(repeats);
+    }
+
+    /// What the node repeats; None if repeats are off.
+    pub fn repeat_status(&self) -> Option<RepeatStatus> {
+        self.repeats
+            .as_ref()
+            .map(|repeats| repeats.repeater.status())
     }
 
     fn node_id(&self, index: ValidatorIndex) -> NodeId {
@@ -168,6 +192,7 @@ where
             // runtime; seal what is due and re-arm its alarm.
             while let Some(output) = self.runtime.poll_output() {
                 self.tell_proposing(&output, now);
+                self.tell_repeater(&output);
                 (self.on_output)(now, output);
             }
             self.drain_proposing(ctx);
@@ -178,6 +203,7 @@ where
             }
         }
         self.arm_due_alarm(ctx);
+        self.arm_repeat_alarm(ctx);
     }
 
     // one step at next_due; a due already passed fires now. Every runtime
@@ -286,7 +312,90 @@ where
         }
     }
 
+    fn tell_repeater(&mut self, output: &R::LocalOut) {
+        let Some(repeats) = &mut self.repeats else {
+            return;
+        };
+        if let Some(event) = (repeats.lifecycle)(output) {
+            repeats.repeater.handle_lifecycle(event);
+        }
+    }
+
+    // like the production network, the repeater keeps the recipients
+    // without this node
+    fn record_repeat(&mut self, event: &Outbound<R::Message>, ctx: &Ctx) {
+        let Some(rule) = event.qos.repeat_until else {
+            return;
+        };
+        if self.repeats.is_none() {
+            return;
+        }
+        let to: Vec<NodeId> = match &event.to {
+            Recipients::Validators(_, validators) => {
+                validators.iter().map(|to| self.node_id(to)).collect()
+            }
+            Recipients::Node(to) => vec![*to],
+            Recipients::Nodes(nodes) => nodes.clone(),
+        };
+        let to = to.into_iter().filter(|to| *to != self.id).collect();
+        let now = to_timestamp(ctx.now());
+        let repeats = self.repeats.as_mut().expect("checked above");
+        repeats
+            .repeater
+            .handle_send(now, rule, to, event.message.clone());
+    }
+
+    // one alarm at the repeater's next tick; re-armed after every process
+    fn arm_repeat_alarm(&mut self, ctx: &mut Ctx) {
+        let me = self.me.expect("node not wired");
+        let Some(repeats) = &mut self.repeats else {
+            return;
+        };
+        let now = to_timestamp(ctx.now());
+        repeats.repeater.arm(now);
+        let at = repeats
+            .repeater
+            .next_due()
+            .map(|due| time_of(due).max(ctx.now()));
+        if repeats.alarm.as_ref().map(|(at, _)| *at) == at {
+            return;
+        }
+        if let Some((_, token)) = repeats.alarm.take() {
+            token.cancel();
+        }
+        if let Some(at) = at {
+            let token = ctx.schedule(me, at, StepLabel::source("repeat"), |node, ctx| {
+                node.repeat_tick(ctx)
+            });
+            repeats.alarm = Some((at, token));
+        }
+    }
+
+    fn repeat_tick(&mut self, ctx: &mut Ctx) {
+        let Some(repeats) = &mut self.repeats else {
+            return;
+        };
+        repeats.alarm = None;
+        let due = repeats.repeater.tick(to_timestamp(ctx.now()));
+        let net = self.net.expect("node not wired");
+        for (to, message) in due {
+            let message: SimMessage<R::Message> = SimMessage::Cadence(message);
+            ctx.schedule(
+                net,
+                ctx.now(),
+                StepLabel::source("repeat-send"),
+                move |net, ctx| {
+                    for to in to {
+                        net.send(ctx, to, message.clone());
+                    }
+                },
+            );
+        }
+        self.arm_repeat_alarm(ctx);
+    }
+
     fn interpret(&mut self, event: Outbound<R::Message>, ctx: &mut Ctx) {
+        self.record_repeat(&event, ctx);
         let now = ctx.now();
         let net = self.net.expect("node not wired");
         let message = SimMessage::Cadence(event.message);
