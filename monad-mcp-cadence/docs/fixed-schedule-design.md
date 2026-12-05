@@ -616,13 +616,38 @@ covered the materialized slots, the 3 s A2 stall sent 20% more messages
     whole epoch and past it;
   * a materialization flood during a stall.
 
-### 7.8 Against the original protocol
+### 7.8 Against the windowed Conductor (NopAcs)
 
 **What was compared.** Every suite was run on both sides: `eval_scenarios`,
 `eval_stress`, `eval_attack`, `repeats` and `byzantine`.
 * *This branch:* the gate with ranges, `B = 14`, `open_lead = 300 ms`.
-* *The baseline:* `lars/mcp-sim/all` (e88ac0af2), the original Conductor
-  (windows, ACS, deadline agreement) with the same simulator features, `W = 20`.
+* *The baseline:* `lars/mcp-sim/all` (e88ac0af2), the windowed Conductor as
+  implemented today, with the same simulator features: `W = 20`,
+  `sync_boundary = 16`, `lag_threshold = 20`, and `NopAcs`. This is the
+  configuration `monad-mcp-node` runs.
+
+**The baseline is not the paper's Conductor.** Its deadline agreement is
+degenerate, in two ways:
+* `NopAcs` sends no messages and decides the validator's own proposal.
+* The proposal is always the window's natural deadline,
+  `D_0 + first_slot·τ` (`deadline_agreement.rs`, "TODO: compute next
+  deadline using at").
+
+So no deadline is ever moved, and `MedianAcs` would decide the same value.
+The baseline is the genesis schedule, opened window by window. Window `w+1`
+opens once the completion cap passes slot 16 of window `w`.
+
+**How the baseline recovers from a stall.** Its open slots decline at their
+deadlines. After GST they finalize empty or through the fallback path. The
+next window opens with deadlines that have already passed, and the cycle
+repeats. A validator that falls `lag_threshold` behind a peer's cap jumps,
+as in the gate. The difference measured here is therefore:
+* window-granular opening against per-slot opening;
+* range encoding against per-slot encoding.
+
+It is not ACS-based rescheduling against a fixed schedule. A Conductor that
+reschedules after a stall, so that it resumes with fresh deadlines instead of
+a backlog, has not been compared because it does not exist in the code.
 
 The 76 scenarios the two sides share are matched by name. The stress runs map
 to their `_b14` variants. All runs are safe on both sides.
