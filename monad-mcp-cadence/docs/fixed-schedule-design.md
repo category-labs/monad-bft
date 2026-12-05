@@ -156,3 +156,117 @@ Generic swarm code adapts to the new outputs. A scenario harness measures,
 per node: finalization time and path per slot, open slots over time (opened −
 completed), declines, fallback instances, messages sent. A partial-synchrony
 network model delays (rather than drops) messages sent before GST until GST.
+
+## 6. Changes made during implementation and evaluation
+
+The first pass followed §1 to §5 above. An independent review and the
+simulations then found the following. Each item says what changed and why;
+where the change touches a rule of `FixedSchedule.md`, it says so.
+
+### 6.1 Fixes
+
+| Change | Why | Commit |
+|---|---|---|
+| The gate can start at a given slot (`GateConductor::resume`); a node starts at the first slot whose `start(s)` is not in the past | With `genesis` as the only constructor, a node started or restarted long after genesis declined every slot since genesis in one step: one instance and one broadcast per slot (about 864k after a day at 100 ms). Older slots are left to the catch-up jump, as the windowed Conductor did. A stand-in until a chain certificate and persisted state exist | `febc99432`, `40833acc9` |
+| The `CapAdvance` jump counts the slots below the peer cap that are not completed locally, not the distance between caps | After a stall the backlog of declined slots finalizes empty in a burst (about 30 slots in 100 ms), so the peers' caps run more than `lag_threshold` ahead of a node that is still finishing one slot on the fallback path. The distance rule jumped that node past the slot (scenario F5, seed 7) | `e7bb75116` |
+| `participate` acts on everything held: a fast block, a commit certificate, an enter-fallback certificate | A positive fast block formed from peers' votes before this validator's deadline was dropped on `participate` after the phase had moved, so the validator never commit-voted | `4f278d641` |
+| A declined instance drops the MVBA's sends; the MVBA is still fed | The MVBA could answer a block request, a message outside the empty outcome (§2.2, Quiescence) | `4f278d641` |
+| `SlotLifecycle::Declined`; the DA layer admits a slot on `Opened` or `Declined`, a declined one only below `cap + declined_slot_horizon` | The DA layer created slot state only on `Opened`, so the chunks of a declined slot were rejected, against §2.3 ("kept for recovering the proposal in any case") | `fd861d2ea` |
+| The runtime's buffer of inputs for slots without an instance is bounded (`cap + 256`, 64 per slot) | It was unbounded per future slot | `92db222f4` |
+| The default `B` documents that `Λ = 11Δ` assumes one MVBA view | B affects on-time opening and recovery, not safety | `3cc5dd3ad` |
+
+### 6.2 Where the implementation departs from this design or from the rules
+
+- **Late opening without a prior decline.** If `participate(late_by > 0)`
+  reaches an instance whose deadline was never handled (a late timer), the
+  instance declines first, then participates. §2.3 forbids recording after
+  the deadline, so the vote is all-`⊥` either way.
+- **Chunk release.** A declined slot asks DA to release its chunks when it
+  participates, not at the deadline.
+- **Whole outcomes, not per-proposer steps.** §2.2 allows a declined validator
+  per-proposer `⊥` steps while another proposer's entry is positive. The
+  implementation commit-votes and finalizes only outcomes that are `⊥` in every
+  entry. This is a subset of the allowed steps and does not affect the bounds
+  of §4.3 (case B has every entry `⊥`).
+- **Chunks before the decline.** Chunks that arrive before the deadline of a
+  slot the gate is holding back (neither opened nor declined) are still
+  rejected by DA; pulls recover them after the decline. Keeping them needs DA
+  to know the schedule.
+- **Not implemented** (out of scope, §0): range messages, decryption shares,
+  blocks, persistence of the decline vote, chain certificate.
+
+### 6.3 What the evaluation showed
+
+Simulations (`monad-mcp-cadence-sim`, `tests/eval_scenarios.rs`,
+`tests/eval_stress.rs`; n = 4 or 7, τ = Δ = 100 ms, `open_lead` = 300 ms,
+`B` = 14) against the windowed Conductor (W = 20, p = 16, NopAcs):
+
+- Safety (agreement) holds in every run; at most `B` slots are open.
+- Steady state, jitter, slow validators and fallbacks in steady state:
+  identical to the windowed Conductor.
+- After a global stall every overdue slot finalizes one round after GST,
+  independent of the stall's length: 40 ms after a 3 s or a 10 s stall,
+  against 80 and 240 ms (118 against 158 and 318 ms with spread arrival;
+  260 against 300 and 460 ms with fallbacks in flight). 10 to 25 % fewer
+  messages after GST.
+- A validator that is cut off sends one all-`⊥` vote per declined slot (858
+  extra messages for 30 s at n = 4). Range messages remove this.
+- `B` must be generous: at `B` = 4 slow validators and fallbacks cost
+  non-empty slots (16 against 250 positive slots with two validators at
+  200 ms inbound). See the sweep in §6.4.
+- A liveness issue of the MVBA that predates this change: with a one-way
+  delay above the view timeout to a set of validators every quorum
+  intersects, the fallback path never terminates (both protocols). Under the
+  gate, later slots then finalize empty, and the log does not progress past
+  the stuck slot.
+
+### 6.4 Choice of `B`
+
+Sweep (`tests/eval_b_sweep.rs`, ignored by default): `B` ∈ {2 … 50}, the
+scenarios of §6.3, three seeds, and `open_lead` ∈ {100, 300, 500}.
+
+With `L` the completion latency of slot `s − B` at a validator, measured from
+its deadline, the gate opens `s` at `max(start(s), D_s − (B·τ − L))`. That
+gives four regimes for a validator, and each threshold the sweep measured
+matches them:
+
+| Condition | Effect |
+|---|---|
+| `B·τ ≥ open_lead + L` | opens on time |
+| `L + min_lead < B·τ < open_lead + L` | opens late; its proposal still ships with a shorter lead. No measured cost |
+| `L ≤ B·τ ≤ L + min_lead` | participates, but the planner withholds its own proposal |
+| `B·τ < L` | declines: votes `⊥` (handoff §9) |
+
+- **Non-empty slots.** Their number depends only on the 2f+1 validators that
+  make up a quorum staying out of the last two regimes. Each scenario reaches
+  its plateau at `B` = 2 to 6 (τ = 100 ms). Below that, results collapse when
+  the quorum needs slow validators: 2 of 86 non-empty slots at `B` = 2 with
+  two validators at 150 ms inbound, against 86 at `B` ≥ 6.
+- **No sweet spot.** No measured metric gets worse as `B` grows. Messages and
+  fallbacks are unchanged. Steady-state open slots are
+  `⌈(open_lead + L)/τ⌉` whatever `B` is. Live instances during a stall are
+  set by the backlog, since declined slots hold an instance too.
+- **What `B` bounds.** `B` bounds the participating instances: those that
+  record chunks, seal, and run the MVBA. `B·τ` is also how much lag a
+  validator tolerates before it declines and votes `⊥`.
+- **Costs of a large `B` the simulator cannot show.** Concurrent MVBA
+  instances before GST, local work, and memory per participating slot. If
+  `B` exceeds `lag_threshold`, a node lagging by between `lag_threshold` and
+  `B` slots may be jumped forward rather than decline; this case is untested.
+- **`open_lead`.** It does not move the plateau. It must exceed
+  `min_lead` + dissemination time: at `open_lead` = `min_lead` = 100 ms no
+  proposal ships.
+
+**Recommendation.** `B = ⌈(open_lead + Δ + ℓ_MVBA(k))/τ⌉`, with `k` the
+number of failed MVBA views to absorb. In production (Δ = 150 ms, τ = 100 ms,
+`open_lead` = 500 ms), assuming each failed view adds about 3Δ (not checked
+against the MVBA's timer code):
+
+| Fallback assumed | `B` |
+|---|---|
+| one good MVBA view | 22 (the current default) |
+| one failed view | 26 |
+| two failed views | 31 |
+
+A range of 22 to 30 is recommended. Below about 8, losses begin under
+fallbacks or slow validators.
