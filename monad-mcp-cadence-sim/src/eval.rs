@@ -183,7 +183,8 @@ pub struct RunSpec {
     /// the nominal one-way latency: the slack of the recovery bound
     pub latency: TimestampDelta,
     /// count declines: slots whose deadline passed before the node opened,
-    /// finalized or skipped them (meaningful for a declining conductor)
+    /// finalized or skipped them (meaningful for a declining conductor; the
+    /// windowed one has none)
     pub count_declines: bool,
     /// the disturbance, if any; its end is the GST
     pub disturbance: Option<Range<Timestamp>>,
@@ -517,7 +518,7 @@ impl Report {
 }
 
 // Slots with a deadline before `end` that the node had neither opened,
-// finalized nor skipped (cap jump) by their deadline: the gate declined them.
+// finalized nor skipped (cap jump) by their deadline: a gate declined them.
 // A slot opened exactly at its deadline participates.
 fn declines(record: &NodeRecord, deadline_of: &dyn Fn(Slot) -> Timestamp, end: Timestamp) -> usize {
     let slots = (0..).map(Slot).take_while(|slot| deadline_of(*slot) < end);
