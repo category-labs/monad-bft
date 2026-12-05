@@ -411,9 +411,12 @@ runtime handles. A range message is not slot-scoped.
 * **Signatures kept.** For each validator it keeps at most `K = 4` range votes
   and `K` range commits whose end is above the cap. A range contained in
   another range from the same validator is dropped. When the limit is
-  reached, the range with the lowest end is evicted.
+  reached, the range starting furthest from the cap is evicted (§7.7). A
+  range that would be evicted at once is rejected before its signature is
+  checked.
 * **Certificates kept.** It keeps at most `K` received certificates of each
-  kind.
+  kind, with the same eviction. A certificate over slots this validator
+  certified already is not verified.
 * **Memory.** The store is `O(n·K)` regardless of the length of a stall, and
   it is pruned on cap advance.
 * **Coverage.** The signers that cover slot `x` are the validators with a kept
@@ -459,14 +462,17 @@ materialization.
 
 **Seeding.** A materialized region slot is seeded in this order:
 1. its own decline (`handle_deadline`);
-2. every kept range vote and range commit containing `x`, as per-slot votes
+2. its own range commit, if this validator range-committed `x`. This is
+   taken from the validator's own record, not from the bounded store;
+3. every kept range vote and range commit containing `x`, as per-slot votes
    with range signatures;
-3. every kept range certificate containing `x`, as the per-slot fast block or
-   commit certificate;
-4. `participate`, if the gate opened it.
+4. the all-`⊥` fast block, from a kept certificate, one sent here, or one
+   formed from the kept range votes;
+5. every kept commit certificate containing `x`;
+6. `participate`, if the gate opened it.
 
 The instance's own commit vote is the range commit when the range commit
-already covered `x`. While an instance exists, incoming range messages
+already covered `x`, so it casts no fallback vote. While an instance exists, incoming range messages
 containing `x` are fed into it as well. Certificates that the instance forms
 may then mix per-slot and range signatures.
 
@@ -485,34 +491,45 @@ They replace the simulator's RLP-mirror forgery.
 ### 7.6 Results
 
 The simulator evaluation (`eval_scenarios`, `eval_stress`, `eval_attack`)
-was run with ranges (the default) and without them (`EVAL_RANGES=off`, the
-per-slot baseline). Each run reports its costs: verify counts and pairings,
-and per node the most live instances, the largest range store, slots
-materialized and slots finalized without an instance, and the range messages
-of each kind sent.
+was run on this branch with ranges (the default) and without them
+(`EVAL_RANGES=off`, the per-slot baseline). Each run reports its costs:
+* verify counts and pairings;
+* per node: the most live instances, the largest range store, slots
+  materialized, slots finalized without an instance, and the range messages
+  of each kind sent.
 
-All 95 runs are safe in both configurations. With n = 4:
+Pairings are comparable only between these two configurations, because both
+verify each vote signature once (§7.7).
 
-| run | config | msgs | pairings | max instances | max store | overdue max |
-|---|---|---|---|---|---|---|
-| `s2_global_10s` | per-slot | 9312 | 65512 | 101 | 0 | 40 ms |
-| | ranges | 5508 | 55232 | 14 | 8 | 40 ms |
-| `s3_cutoff_30s` | per-slot | 21312 | 89528 | 301 | 0 | 20 ms |
-| | ranges | 21312 | 89550 | 14 | 1 | 20 ms |
-| `a2_n4_stall10s_other` | per-slot | 11175 | 119200 | 101 | 0 | 9540 ms |
-| | ranges | 8295 | 95732 | 15 | 10 | 4760 ms |
+All 95 runs are safe in both configurations, and ranges never finalize fewer
+slots. Over all runs, ranges send 12% fewer messages (964k against 1091k) and
+cost 26% fewer pairings (1.88M against 2.55M).
 
-In `s2_global_10s`, 320 slots finalize without an instance, from 348 range
-votes and 4 of each other range message. In the 10 s Byzantine stalls (A1,
-A2), more slots finalize on the fast path and the overdue time halves.
+| run | config | msgs | pairings | max instances | overdue max |
+|---|---|---|---|---|---|
+| `s2_global_10s` | per-slot | 9312 | 18600 | 101 | 40 ms |
+| | ranges | 5340 | 10264 | 14 | 40 ms |
+| `a2_n4_stall10s_other` | per-slot | 11175 | 24804 | 101 | 9540 ms |
+| | ranges | 7449 | 11640 | 15 | 4760 ms |
+| `a2_n4_stall3s_other` | per-slot | 6369 | 16452 | 31 | 6760 ms |
+| | ranges | 6405 | 10452 | 15 | 6760 ms |
+| `s3_cutoff_30s` | per-slot | 21312 | 39000 | 301 | 20 ms |
+| | ranges | 21333 | 37846 | 14 | 20 ms |
+| `f2_slow1_n4_1500_b14` | per-slot | 5538 | 10966 | 16 | – |
+| | ranges | 5556 | 10182 | 14 | – |
 
-Two costs remain.
-* *Short A2 stalls (3 s)* send about 20% more messages. The attacker's
-  positive per-slot vote materializes every slot within the horizon, which
-  splits the commit ranges into one piece per slot.
-* *A slow validator (F2)* costs up to 70% more pairings, with the same
-  messages. Its declines now arrive as range votes in time to count, and each
-  vote added to a pool re-verifies the pool when it is tallied.
+These runs use n = 4. The largest range store in any run is 16 messages
+(n = 7), well within its `O(n·K)` bound.
+
+In the 10 s Byzantine stalls (A1, A2), more slots finalize on the fast path
+(177 against 33 positive slots in `a2_n4_stall10s_other`), and the overdue
+time halves.
+
+The remaining message overhead is at most 1–2%. It occurs in short A2 stalls
+and with slow validators (F2, F3), where a range vote goes out beside the
+per-slot messages of slots that are also opened. Before the commit range
+covered the materialized slots, the 3 s A2 stall sent 20% more messages
+(7629 against 6369).
 
 ### 7.7 Implementation notes and deviations
 
@@ -536,22 +553,65 @@ Two costs remain.
 * **Covered deadline.** A materialized slot that the own range vote already
   declines is seeded with `handle_covered_deadline`. That records the `⊥`
   vote without sending a per-slot one, because the range vote is that vote.
+* **The own commit is the validator's own record.** `materialize` adopts the
+  own range commit whenever `own.committed` holds the slot, even when the
+  store evicted it; the bounded store is not consulted for this. Without that,
+  attacker-split pieces could evict the own commit and its fast block. The
+  instance then stayed in the vote phase and, opened late, cast a fallback
+  vote after a commit vote. The regression test is
+  `a_range_committed_slot_casts_no_fallback_vote_after_eviction`.
+* **The commit range covers materialized slots that committed empty.** An
+  instance reports `committed_empty()` once its commit vote is cast and is the
+  empty one. The own commit range then holds the slot instead of splitting
+  there, and such an instance of a range-declined slot sends no per-slot
+  commit vote. The range never holds a slot whose instance commit-voted
+  otherwise or has not voted yet.
 * **Flush at the end of the instant.** Range sends are decided right away but
   sent from a timer at `now`. A burst of range messages, such as the backlog
   of a stall at GST, then gets one commit extension and one certificate per
   run, not one per message. A queued certificate that another queued one
   contains is not sent.
-* **Resend.** The runtime resends its outstanding ranges every
-  `range_resend` (default 5 s) while their end is above the cap. Range
-  messages carry no repeat QoS, because the repeat layer is per slot.
+* **Resend.** Every own range message is kept until each of its slots is
+  finalized here:
+  * the last extension of each vote run;
+  * each commit run and piece;
+  * each certificate formed here.
+
+  Each message is re-sent on its own, never merged across an opened slot,
+  once it was last sent `range_resend` ago (default 5 s). Range messages
+  carry no repeat QoS, because the repeat layer is per slot. The timer stops
+  when nothing is outstanding and no growth is unsent. The regression test is
+  `a_lost_final_extension_of_an_earlier_run_is_resent_until_final`.
+* **Eviction keeps what the cap waits on.** A full store evicts the range
+  starting furthest from the cap, and of those the shortest. The lowest
+  unfinalized slots are the ones the finalized prefix needs. When the cap
+  passes them, room frees up for the next range, which the sender's resend
+  brings back. A Byzantine sender crowds out only its own per-validator
+  entries. Among certificates it can crowd out only with valid ones, which
+  certify real slots, and a certificate that contains them displaces them.
+* **Signatures verified once.** A vote pool verifies each signature when it is
+  admitted. A tally then aggregates what the pool holds without verifying
+  again. A vote with a bad signature is not recorded, so it takes no voter's
+  place. A range signature that the runtime verified for its message enters
+  each pool through `add_verified_vote`. This applies with ranges on and
+  off.
+* **Closed slots as runs.** The slot manager keeps its closed slots as runs,
+  and finalization from ranges skips them. A stall that finalizes without
+  instances costs one run, not one entry per slot, while one slot holds the
+  cap.
+* **Per epoch.** The store is keyed by the validator index of the range's
+  epoch. A range never crosses an epoch boundary, but a store that holds
+  ranges of two epochs must be split per epoch. This is a TODO in
+  `range_store.rs`.
 * **`RuntimeConfig.ranges`** (default on) switches the whole mechanism off,
   for A/B evaluation. Range messages from peers are still handled.
 * **Repeated range signatures.** Feeding a range vote or range commit to an
   instance skips the lanes where the voter already voted. Each extension
   re-sends the whole range.
-* The simulator's Byzantine senders use the `*_for_test` constructors
-  (feature `test-utils`). Range messages need none, because
-  `RangeVoteMsg::new_signed` signs any range. Two new Byzantine tests (in
-  `tests/byzantine.rs`) cover a range-spam sender, with disjoint small ranges
-  then ranges over the whole epoch and past it, and a materialization flood
-  during a stall.
+* **Byzantine tests in the simulator.** The Byzantine senders use the
+  `*_for_test` constructors (feature `test-utils`). Range messages need none,
+  because `RangeVoteMsg::new_signed` signs any range. Two Byzantine tests in
+  `tests/byzantine.rs` cover:
+  * a range-spam sender, with disjoint small ranges, then ranges over the
+    whole epoch and past it;
+  * a materialization flood during a stall.
