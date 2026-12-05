@@ -6,7 +6,7 @@ Snapshot: 2026-11-12; RPC compatibility fixes: 2026-11-13; numeric-bound amendme
 
 - Consensus/RPC base: `e844f6086acac664f4bd2a8ffcc99f3b5ce4b9af`.
 - Execution upstream `main`: `27ad173ddf730deadc433987770e5c886ff1255b`, merged into `feat/monad-type-40` under `monad-execution/`.
-- The `monad-execution` submodule pins `b9444b0ec858e2412830feb35a415b01b4138359`, including the Alloy client crate, numeric-bound amendment and nullable receipt-price compatibility. The client preserves partially specified native fee caps, and native receipts require an explicit success or failure status.
+- The `monad-execution` submodule pins `094050e1d752fa1bdd443ed14287bd8ad0f93a72`, including the Alloy client crate, numeric-bound amendment and nullable receipt-price compatibility. The client preserves partially specified native fee caps, and native receipts require an explicit success or failure status.
 - Viem vector source: `40e3a58c1c8c9c0326558eee8991992173059ea4`.
 - Protocol source: the supplied universal transaction draft's main injection design, SHA-256 `79ce4f8c4910a71e3a2932c1083312577e2ef99774a98ddba081bf20face1cb9`.
 
