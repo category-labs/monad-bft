@@ -30,8 +30,10 @@ use monad_sim::{CancelToken, Ctx, Handle, StepLabel, Time};
 use monad_sim_swarm::{Net, SimClient};
 
 use crate::{
+    byzantine::{Behaviour, Outbox},
     da::{DaAnnouncement, MockDa, MockDaOutput},
     proposing::MockProposing,
+    repeat::{RepeatStatus, Repeater},
 };
 
 // The wire format of the simulated network: consensus messages plus the
@@ -75,6 +77,24 @@ pub(crate) struct ProposerHarness<R: Runtime> {
     pub(crate) seal_alarm: Option<(Time, CancelToken)>,
 }
 
+// The repeats of a node's messages, and the lifecycle events that end them.
+pub(crate) struct RepeatHarness<R: Runtime> {
+    pub(crate) repeater: Repeater<R::Message>,
+    // the slot lifecycle event in a local output of the runtime, if it is one
+    pub(crate) lifecycle: fn(&R::LocalOut) -> Option<SlotLifecycle>,
+    /// The one live repeat alarm, at the repeater's last `next_due`.
+    pub(crate) alarm: Option<(Time, CancelToken)>,
+}
+
+// The deviation of a Byzantine node, and the lifecycle events it sees.
+pub(crate) struct ByzantineHarness<R: Runtime> {
+    pub(crate) behaviour: Box<dyn Behaviour<R::Message>>,
+    // the slot lifecycle event in a local output of the runtime, if it is one
+    pub(crate) lifecycle: fn(&R::LocalOut) -> Option<SlotLifecycle>,
+    /// The one live wake alarm, at the behaviour's last `next_wake`.
+    pub(crate) alarm: Option<(Time, CancelToken)>,
+}
+
 // A monad-sim process that contains a runtime and participates in a
 // simulated network. Translates between node events and monad-sim steps.
 pub struct SimNode<R: Runtime> {
@@ -84,6 +104,10 @@ pub struct SimNode<R: Runtime> {
     validators: Option<Arc<ValidatorData>>,
     on_output: Box<OutputFn<R>>,
     proposer: Option<ProposerHarness<R>>,
+    // None: nothing is repeated
+    repeats: Option<RepeatHarness<R>>,
+    // None: an honest node
+    byzantine: Option<ByzantineHarness<R>>,
     /// The one live timer step, at the runtime's last polled `next_due`.
     due_alarm: Option<(Time, CancelToken)>,
     me: Option<Handle<Self>>,
@@ -106,6 +130,8 @@ where
             validators: None,
             on_output: Box::new(on_output),
             proposer: None,
+            repeats: None,
+            byzantine: None,
             due_alarm: None,
             me: None,
             net: None,
@@ -126,6 +152,21 @@ where
 
     pub(crate) fn set_validators(&mut self, validators: Arc<ValidatorData>) {
         self.validators = Some(validators);
+    }
+
+    pub(crate) fn set_repeats(&mut self, repeats: RepeatHarness<R>) {
+        self.repeats = Some(repeats);
+    }
+
+    /// What the node repeats; None if repeats are off.
+    pub fn repeat_status(&self) -> Option<RepeatStatus> {
+        self.repeats
+            .as_ref()
+            .map(|repeats| repeats.repeater.status())
+    }
+
+    pub(crate) fn set_byzantine(&mut self, harness: ByzantineHarness<R>) {
+        self.byzantine = Some(harness);
     }
 
     fn node_id(&self, index: ValidatorIndex) -> NodeId {
@@ -168,6 +209,8 @@ where
             // runtime; seal what is due and re-arm its alarm.
             while let Some(output) = self.runtime.poll_output() {
                 self.tell_proposing(&output, now);
+                self.tell_repeater(&output);
+                self.tell_behaviour(&output, ctx);
                 (self.on_output)(now, output);
             }
             self.drain_proposing(ctx);
@@ -178,6 +221,8 @@ where
             }
         }
         self.arm_due_alarm(ctx);
+        self.arm_repeat_alarm(ctx);
+        self.arm_wake_alarm(ctx);
     }
 
     // one step at next_due; a due already passed fires now. Every runtime
@@ -212,8 +257,12 @@ where
         let net = self.net.expect("node not wired");
 
         let mut inputs = Vec::new();
+        let mut byzantine_broadcast = Vec::new();
         while let Some(output) = harness.da.poll() {
             match output {
+                MockDaOutput::Announce(announcement) if self.byzantine.is_some() => {
+                    byzantine_broadcast.push(SimMessage::Da(announcement));
+                }
                 MockDaOutput::Announce(announcement) => {
                     let message = SimMessage::Da(announcement);
                     ctx.schedule(
@@ -227,6 +276,10 @@ where
                     inputs.push((harness.da_input)(slot, event));
                 }
             }
+        }
+        // every validator, this node included, as net.broadcast does
+        for message in byzantine_broadcast {
+            self.send_byzantine(self.validator_ids(), message, ctx);
         }
         if inputs.is_empty() {
             return false;
@@ -286,7 +339,200 @@ where
         }
     }
 
+    fn tell_repeater(&mut self, output: &R::LocalOut) {
+        let Some(repeats) = &mut self.repeats else {
+            return;
+        };
+        if let Some(event) = (repeats.lifecycle)(output) {
+            repeats.repeater.handle_lifecycle(event);
+        }
+    }
+
+    // like the production network, the repeater keeps the recipients
+    // without this node
+    fn record_repeat(&mut self, event: &Outbound<R::Message>, ctx: &Ctx) {
+        let Some(rule) = event.qos.repeat_until else {
+            return;
+        };
+        if self.repeats.is_none() {
+            return;
+        }
+        let to: Vec<NodeId> = match &event.to {
+            Recipients::Validators(_, validators) => {
+                validators.iter().map(|to| self.node_id(to)).collect()
+            }
+            Recipients::Node(to) => vec![*to],
+            Recipients::Nodes(nodes) => nodes.clone(),
+        };
+        let to = to.into_iter().filter(|to| *to != self.id).collect();
+        let now = to_timestamp(ctx.now());
+        let repeats = self.repeats.as_mut().expect("checked above");
+        repeats
+            .repeater
+            .handle_send(now, rule, to, event.message.clone());
+    }
+
+    // one alarm at the repeater's next tick; re-armed after every process
+    fn arm_repeat_alarm(&mut self, ctx: &mut Ctx) {
+        let me = self.me.expect("node not wired");
+        let Some(repeats) = &mut self.repeats else {
+            return;
+        };
+        let now = to_timestamp(ctx.now());
+        repeats.repeater.arm(now);
+        let at = repeats
+            .repeater
+            .next_due()
+            .map(|due| time_of(due).max(ctx.now()));
+        if repeats.alarm.as_ref().map(|(at, _)| *at) == at {
+            return;
+        }
+        if let Some((_, token)) = repeats.alarm.take() {
+            token.cancel();
+        }
+        if let Some(at) = at {
+            let token = ctx.schedule(me, at, StepLabel::source("repeat"), |node, ctx| {
+                node.repeat_tick(ctx)
+            });
+            repeats.alarm = Some((at, token));
+        }
+    }
+
+    fn repeat_tick(&mut self, ctx: &mut Ctx) {
+        let Some(repeats) = &mut self.repeats else {
+            return;
+        };
+        repeats.alarm = None;
+        let due = repeats.repeater.tick(to_timestamp(ctx.now()));
+        let net = self.net.expect("node not wired");
+        for (to, message) in due {
+            let message: SimMessage<R::Message> = SimMessage::Cadence(message);
+            // a Byzantine node's repeats pass through its behaviour too
+            if self.byzantine.is_some() {
+                self.send_byzantine(to, message, ctx);
+                continue;
+            }
+            ctx.schedule(
+                net,
+                ctx.now(),
+                StepLabel::source("repeat-send"),
+                move |net, ctx| {
+                    for to in to {
+                        net.send(ctx, to, message.clone());
+                    }
+                },
+            );
+        }
+        self.arm_repeat_alarm(ctx);
+    }
+
+    // the validators, in index order
+    fn validator_ids(&self) -> Vec<NodeId> {
+        let validators = self.validators.as_ref().expect("the validator table");
+        validators
+            .indices()
+            .map(|index| *validators.node_id(index))
+            .collect()
+    }
+
+    fn outbox(&self) -> Outbox<R::Message> {
+        let mut peers = self.validator_ids();
+        peers.retain(|peer| *peer != self.id);
+        Outbox::new(self.id, peers)
+    }
+
+    // A message of a Byzantine node for `to`: a copy to itself goes out as
+    // is, the others through the behaviour.
+    fn send_byzantine(&mut self, to: Vec<NodeId>, message: SimMessage<R::Message>, ctx: &mut Ctx) {
+        let mut out = self.outbox();
+        let now = to_timestamp(ctx.now());
+        let harness = self.byzantine.as_mut().expect("a Byzantine node");
+        for to in to {
+            match to == self.id {
+                true => out.send(to, message.clone()),
+                false => harness
+                    .behaviour
+                    .on_send(now, to, message.clone(), &mut out),
+            }
+        }
+        self.flush(out, ctx);
+    }
+
+    fn flush(&mut self, mut out: Outbox<R::Message>, ctx: &mut Ctx) {
+        let net = self.net.expect("node not wired");
+        for send in out.take() {
+            let at = ctx.now() + send.delay;
+            let (to, message) = (send.to, send.message);
+            ctx.schedule(
+                net,
+                at,
+                StepLabel::source("byzantine-send"),
+                move |net, ctx| net.send(ctx, to, message),
+            );
+        }
+    }
+
+    fn tell_behaviour(&mut self, output: &R::LocalOut, ctx: &mut Ctx) {
+        let Some(harness) = &self.byzantine else {
+            return;
+        };
+        let Some(event) = (harness.lifecycle)(output) else {
+            return;
+        };
+        let mut out = self.outbox();
+        let now = to_timestamp(ctx.now());
+        let harness = self.byzantine.as_mut().expect("checked above");
+        harness.behaviour.on_lifecycle(now, event, &mut out);
+        self.flush(out, ctx);
+    }
+
+    // one alarm at the behaviour's next wake; re-armed after every process
+    fn arm_wake_alarm(&mut self, ctx: &mut Ctx) {
+        let me = self.me.expect("node not wired");
+        let Some(harness) = &mut self.byzantine else {
+            return;
+        };
+        let wake = harness.behaviour.next_wake();
+        let at = wake.map(|wake| time_of(wake).max(ctx.now()));
+        if harness.alarm.as_ref().map(|(at, _)| *at) == at {
+            return;
+        }
+        if let Some((_, token)) = harness.alarm.take() {
+            token.cancel();
+        }
+        if let Some(at) = at {
+            let token = ctx.schedule(me, at, StepLabel::source("byzantine-wake"), |node, ctx| {
+                node.byzantine_wake(ctx)
+            });
+            harness.alarm = Some((at, token));
+        }
+    }
+
+    fn byzantine_wake(&mut self, ctx: &mut Ctx) {
+        let mut out = self.outbox();
+        let now = to_timestamp(ctx.now());
+        let Some(harness) = &mut self.byzantine else {
+            return;
+        };
+        harness.alarm = None;
+        harness.behaviour.on_wake(now, &mut out);
+        self.flush(out, ctx);
+        self.arm_wake_alarm(ctx);
+    }
+
     fn interpret(&mut self, event: Outbound<R::Message>, ctx: &mut Ctx) {
+        self.record_repeat(&event, ctx);
+        if self.byzantine.is_some() {
+            let to = match event.to {
+                Recipients::Validators(_, validators) => {
+                    validators.iter().map(|to| self.node_id(to)).collect()
+                }
+                Recipients::Node(to) => vec![to],
+                Recipients::Nodes(nodes) => nodes,
+            };
+            self.send_byzantine(to, SimMessage::Cadence(event.message), ctx);
+            return;
+        }
         let now = ctx.now();
         let net = self.net.expect("node not wired");
         let message = SimMessage::Cadence(event.message);

@@ -47,8 +47,9 @@ use cadence::{
 use monad_mcp_cadence::stub as cadence;
 use monad_mcp_cadence_sim::{
     CadenceSwarmBuilder, MockDa, SimMessage,
-    eval::{Effect, Episode, Latency, PartialSync, Recorder, Report, RunSpec, Scope, Tampering},
+    eval::{Recorder, Report, RunSpec},
     header_auth,
+    partial_sync::{Effect, Episode, Latency, PartialSync, Scope, Tampering},
 };
 use monad_mcp_common::{
     FinalizationPath, Slot, Timestamp, TimestampDelta,
@@ -145,7 +146,11 @@ impl Kind {
                 split,
             } => format!(
                 "{}_slow{}_n{n}_{inbound_ms}{}",
-                if n == 4 && slow.len() == 2 { "f3" } else { "f2" },
+                if n == 4 && slow.len() == 2 {
+                    "f3"
+                } else {
+                    "f2"
+                },
                 slow.len(),
                 if split { "_split" } else { "" }
             ),
@@ -182,9 +187,7 @@ impl Kind {
                 ten,
                 None,
             ),
-            Self::Stall { seconds } => {
-                stalled(base().spread_release(DELTA.as_duration()), seconds)
-            }
+            Self::Stall { seconds } => stalled(base().spread_release(DELTA.as_duration()), seconds),
             Self::Split { n, reach, late: l } => (
                 split_da(base(), n, 5, 2, reach, if l { late } else { None }),
                 ten,
@@ -399,7 +402,7 @@ fn run(job: &Job) -> (String, bool) {
         disturbance: disturbance.clone(),
         end,
     };
-    let report = Report::new(&spec, &recorder, &counter);
+    let report = Report::new(&spec, &recorder, Some(&counter));
     let safe = report.safe.is_ok();
 
     let judged_until = end.saturating_sub_delta(TAIL);
@@ -429,7 +432,9 @@ fn run(job: &Job) -> (String, bool) {
         for slot in &slots {
             let deadline = deadline_of(*slot);
             let start = deadline.saturating_sub_delta(open_lead);
-            let outcome = records.values().find_map(|record| record.finalized.get(slot));
+            let outcome = records
+                .values()
+                .find_map(|record| record.finalized.get(slot));
             let positive = outcome.is_some_and(|f| f.positive_lanes() > 0);
             if positive {
                 positive_slots += 1;
@@ -455,15 +460,15 @@ fn run(job: &Job) -> (String, bool) {
             let mut fallback = false;
             let mut unfinalized = 0;
             for record in records.values() {
-                if let Some(at) = record.opened.get(slot) {
-                    if ms(*at, start) > 0.5 {
-                        gate_late += 1;
-                        if ms(deadline, *at) <= params.min_lead_ms as f64 {
-                            gate_late_withhold += 1;
-                        }
-                        if *at > deadline {
-                            opened_after_deadline += 1;
-                        }
+                if let Some(at) = record.opened.get(slot)
+                    && ms(*at, start) > 0.5
+                {
+                    gate_late += 1;
+                    if ms(deadline, *at) <= params.min_lead_ms as f64 {
+                        gate_late_withhold += 1;
+                    }
+                    if *at > deadline {
+                        opened_after_deadline += 1;
                     }
                 }
                 match record.finalized.get(slot) {
@@ -503,7 +508,11 @@ fn run(job: &Job) -> (String, bool) {
                 let opened = record.opened.get(&slot).copied();
                 let finalized = record.finalized.get(&slot).map(|f| f.at);
                 let skipped = record.closed_unfinalized.get(&slot).copied();
-                let ended = [finalized, skipped].into_iter().flatten().min().unwrap_or(end);
+                let ended = [finalized, skipped]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .unwrap_or(end);
                 let declined = opened.is_none_or(|at| at > deadline) && ended > deadline;
                 let created = if declined { Some(deadline) } else { opened };
                 let Some(created) = created else { continue };
@@ -560,8 +569,8 @@ fn run(job: &Job) -> (String, bool) {
             slots.len(),
             report.all.declines.unwrap_or(0),
             declines_per_node.join(","),
-            report.all.sent.consensus,
-            report.all.sent.da,
+            report.all.sent.unwrap_or_default().consensus,
+            report.all.sent.unwrap_or_default().da,
             num(report.all.latency_median),
             num(report.all.latency_p99),
             q(fallback_latency),
@@ -728,7 +737,11 @@ fn b_sweep() {
     let filter = std::env::var("BSWEEP_FILTER").ok();
     let jobs: Vec<Job> = jobs()
         .into_iter()
-        .filter(|job| filter.as_ref().is_none_or(|f| job.name().contains(f.as_str())))
+        .filter(|job| {
+            filter
+                .as_ref()
+                .is_none_or(|f| job.name().contains(f.as_str()))
+        })
         .collect();
     let threads = std::env::var("BSWEEP_THREADS")
         .ok()

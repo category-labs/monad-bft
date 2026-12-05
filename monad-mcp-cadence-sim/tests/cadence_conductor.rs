@@ -39,9 +39,8 @@ use cadence::{
 use helper::{expect_finalized, expect_finalized_at};
 use monad_mcp_cadence::stub as cadence;
 use monad_mcp_cadence_sim::{
-    CadenceSwarm, CadenceSwarmBuilder, LogEvent, MockDa,
-    eval::{Effect, Episode, Latency, PartialSync, Scope},
-    header_auth,
+    CadenceSwarm, CadenceSwarmBuilder, LogEvent, MockDa, header_auth,
+    partial_sync::{Effect, Episode, Latency, PartialSync, Scope},
 };
 use monad_mcp_common::{
     Slot, Timestamp, TimestampDelta,

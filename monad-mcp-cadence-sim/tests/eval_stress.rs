@@ -52,10 +52,9 @@ use cadence::{
 use monad_mcp_cadence::stub as cadence;
 use monad_mcp_cadence_sim::{
     CadenceSwarmBuilder, MockDa, SimMessage,
-    eval::{
-        Effect, Episode, Latency, PartialSync, Recorder, Report, RunSpec, Scope, Tampering,
-    },
+    eval::{Recorder, Report, RunSpec},
     header_auth,
+    partial_sync::{Effect, Episode, Latency, PartialSync, Scope, Tampering},
 };
 use monad_mcp_common::{
     FinalizationPath, Slot, SlotScoped as _, Timestamp, TimestampDelta,
@@ -359,7 +358,7 @@ where
         disturbance,
         end: scenario.end,
     };
-    let mut report = Report::new(&spec, &recorder, &counter);
+    let mut report = Report::new(&spec, &recorder, Some(&counter));
     slot_metrics(&mut report, &recorder, n, scenario.end);
     report.emit();
     report
@@ -374,7 +373,9 @@ fn quantiles(mut values: Vec<f64>) -> String {
         return "null".into();
     }
     values.sort_by(f64::total_cmp);
-    let at = |p: f64| values[(((p / 100.0) * values.len() as f64).ceil() as usize).clamp(1, values.len()) - 1];
+    let at = |p: f64| {
+        values[(((p / 100.0) * values.len() as f64).ceil() as usize).clamp(1, values.len()) - 1]
+    };
     format!(
         "{{\"n\":{},\"med\":{:.1},\"p99\":{:.1},\"max\":{:.1}}}",
         values.len(),
@@ -423,7 +424,9 @@ fn slot_metrics(report: &mut Report, recorder: &Recorder, n: u64, end: Timestamp
                     *late_opens.entry(format!("{id:?}")).or_default() += 1;
                 }
             }
-            let outcome = records.values().find_map(|record| record.finalized.get(slot));
+            let outcome = records
+                .values()
+                .find_map(|record| record.finalized.get(slot));
             if on_time == 0 {
                 nobody_on_time += 1;
             }
@@ -453,7 +456,10 @@ fn slot_metrics(report: &mut Report, recorder: &Recorder, n: u64, end: Timestamp
                     }
                 }
             }
-            if records.values().all(|record| !record.finalized.contains_key(slot)) {
+            if records
+                .values()
+                .all(|record| !record.finalized.contains_key(slot))
+            {
                 unfinalized_all.insert(slot.0);
             }
         }
@@ -536,13 +542,24 @@ fn debug_dump(name: &str, recorder: &Recorder) {
     }
     let (first, last) = range.split_once("..").expect("first..last");
     let (first, last): (u64, u64) = (first.parse().unwrap(), last.parse().unwrap());
-    let t = |at: Option<&Timestamp>| at.map_or("-".into(), |at| format!("{}", at.as_nanos() / 1_000_000));
+    let t = |at: Option<&Timestamp>| {
+        at.map_or("-".into(), |at| format!("{}", at.as_nanos() / 1_000_000))
+    };
     recorder.with(|records| {
         for slot in (first..=last).map(Slot) {
-            println!("slot {} D={}ms", slot.0, deadline_of(slot).as_nanos() / 1_000_000);
+            println!(
+                "slot {} D={}ms",
+                slot.0,
+                deadline_of(slot).as_nanos() / 1_000_000
+            );
             for (id, record) in records {
                 let finalized = record.finalized.get(&slot).map_or("-".into(), |f| {
-                    format!("{}ms {:?} pos={}", f.at.as_nanos() / 1_000_000, f.path, f.positive_lanes())
+                    format!(
+                        "{}ms {:?} pos={}",
+                        f.at.as_nanos() / 1_000_000,
+                        f.path,
+                        f.positive_lanes()
+                    )
                 });
                 println!(
                     "  {id:?}: opened={} finalized={} skipped={}",
@@ -740,18 +757,36 @@ fn f4(name: &str, n: u64, reach: u64, stall_seconds: u64, late: Option<Timestamp
 
 #[test]
 fn f4_stall_3s_split_n4() {
-    f4("f4_stall3s_split_n4_late", 4, 2, 3, Some(TimestampDelta::from_millis(150)));
+    f4(
+        "f4_stall3s_split_n4_late",
+        4,
+        2,
+        3,
+        Some(TimestampDelta::from_millis(150)),
+    );
     f4("f4_stall3s_split_n4_drop", 4, 2, 3, None);
 }
 
 #[test]
 fn f4_stall_3s_split_n7() {
-    f4("f4_stall3s_split_n7_late", 7, 3, 3, Some(TimestampDelta::from_millis(150)));
+    f4(
+        "f4_stall3s_split_n7_late",
+        7,
+        3,
+        3,
+        Some(TimestampDelta::from_millis(150)),
+    );
 }
 
 #[test]
 fn f4_stall_10s_split_n4() {
-    f4("f4_stall10s_split_n4_late", 4, 2, 10, Some(TimestampDelta::from_millis(150)));
+    f4(
+        "f4_stall10s_split_n4_late",
+        4,
+        2,
+        10,
+        Some(TimestampDelta::from_millis(150)),
+    );
 }
 
 // ---------------------------------------------------------------------------

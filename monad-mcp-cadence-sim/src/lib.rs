@@ -13,17 +13,25 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+mod byzantine;
 mod da;
 pub mod eval;
 mod mvba;
 mod node;
+pub mod partial_sync;
 mod proposing;
+mod repeat;
 mod swarm;
 
+pub use byzantine::{
+    Behaviour, Equivocate, Outbox, PositiveForEverything, Rewrite, Silent, mock_pid,
+    signed_batch_vote,
+};
 pub use da::{
     DaAnnouncement, MockDa, MockDaOutput, header_auth, mock_header, mock_payload, mock_root,
 };
 pub use mvba::{Decision, Message, MonadMvba, MvbaSwarm, MvbaSwarmBuilder, at_millis};
 pub use node::{SimMessage, SimNode};
 pub use proposing::MockSource;
+pub use repeat::{RepeatConfig, RepeatStatus};
 pub use swarm::{CadenceSwarm, CadenceSwarmBuilder, FinalizationLog, LogEvent, OutputObserver};

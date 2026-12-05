@@ -13,29 +13,24 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! An evaluation harness for Cadence scenarios, independent of the
-//! conductor:
+//! Metrics of Cadence evaluation runs, independent of the conductor:
 //!
-//! * [`PartialSync`], a network model with asynchrony episodes: a message
-//!   sent on an affected link during an episode is held until the episode
-//!   ends (partial synchrony with GST = the episode's end), or dropped. It
-//!   counts the messages sent. A global stall is one delay episode over all
-//!   links.
 //! * [`Recorder`], which observes every [`CadenceOutput`] of every node
-//!   (wire it with [`CadenceSwarmBuilder::observe_outputs`]).
+//!   (wire it with [`CadenceSwarmBuilder::observe_outputs`]);
 //! * [`Report`], the metrics of one run: printed as a table, and appended as
-//!   one JSON line to the file named by `EVAL_OUT`, if set.
+//!   one JSON line to the file named by `EVAL_OUT`, if set. With a
+//!   [`MessageCounter`] of a [`PartialSync`] network, it includes the
+//!   messages each node sent.
 //!
 //! [`CadenceSwarmBuilder::observe_outputs`]: crate::CadenceSwarmBuilder::observe_outputs
+//! [`PartialSync`]: crate::partial_sync::PartialSync
 
 use std::{
-    any::Any,
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     io::Write as _,
     ops::Range,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use monad_mcp_cadence::stub::{
@@ -46,297 +41,11 @@ use monad_mcp_cadence::stub::{
 use monad_mcp_common::{
     FinalizationPath, Slot, SlotLifecycle, Timestamp, TimestampDelta, stub::NodeId,
 };
-use monad_sim_swarm::{Link, Network, NetworkModel, SenderModel};
-use rand::Rng;
-use rand_chacha::ChaChaRng;
 
 use crate::{
-    node::{SimMessage, time_of, to_timestamp},
+    partial_sync::{MessageCounter, Sent},
     swarm::OutputObserver,
 };
-
-// ---------------------------------------------------------------------------
-// Network
-
-/// One-way latency of a link.
-#[derive(Clone, Copy, Debug)]
-pub enum Latency {
-    Constant(Duration),
-    /// uniform in `min..=max`, sampled per message
-    Uniform { min: Duration, max: Duration },
-}
-
-impl Latency {
-    fn sample(&self, rng: &mut ChaChaRng) -> Duration {
-        match *self {
-            Self::Constant(latency) => latency,
-            Self::Uniform { min, max } => rng.gen_range(min..=max),
-        }
-    }
-
-    fn min(&self) -> Duration {
-        match *self {
-            Self::Constant(latency) => latency,
-            Self::Uniform { min, .. } => min,
-        }
-    }
-
-    fn describe(&self) -> String {
-        match self {
-            Self::Constant(latency) => format!("{}ms", latency.as_millis()),
-            Self::Uniform { min, max } => {
-                format!("U({}..{})ms", min.as_millis(), max.as_millis())
-            }
-        }
-    }
-}
-
-/// The links an episode affects.
-#[derive(Clone, Debug)]
-pub enum Scope {
-    All,
-    /// links with an endpoint in the set (both directions)
-    Nodes(BTreeSet<NodeId>),
-}
-
-impl Scope {
-    fn affects(&self, from: &NodeId, to: &NodeId) -> bool {
-        match self {
-            Self::All => true,
-            Self::Nodes(nodes) => nodes.contains(from) || nodes.contains(to),
-        }
-    }
-}
-
-/// What an episode does to the messages it affects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Effect {
-    /// held, then delivered one latency after the episode ends (plus the
-    /// network's release spread, if any)
-    Delay,
-    /// lost (the sim has no re-sends)
-    Drop,
-}
-
-/// A period of asynchrony: messages sent during `window` on a link in
-/// `scope`. The window's end is the GST of a delay episode.
-#[derive(Clone, Debug)]
-pub struct Episode {
-    pub window: Range<Timestamp>,
-    pub scope: Scope,
-    pub effect: Effect,
-}
-
-/// What a tamper rule does to one message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tampering {
-    /// lost
-    Drop,
-    /// delivered no earlier than this time (nor earlier than without it)
-    HoldUntil(Timestamp),
-}
-
-/// A per-message rule of a [`PartialSync`] network: given the link's
-/// endpoints, the send time and the message (a `&SimMessage<M>`, to be
-/// downcast), what to do with it, if anything. Applied after the episodes,
-/// never to a node's messages to itself.
-pub type TamperFn =
-    Arc<dyn Fn(&NodeId, &NodeId, Timestamp, &dyn Any) -> Option<Tampering> + Send + Sync>;
-
-/// Messages sent by one node, counted when they go on the wire (dropped ones
-/// included); a node's messages to itself are not counted.
-#[derive(Clone, Copy, Default, Debug)]
-pub struct Sent {
-    pub consensus: u64,
-    pub da: u64,
-    /// of all of them, those sent at or after the last episode's end (GST)
-    pub after_gst: u64,
-}
-
-/// The shared message counter of a [`PartialSync`] network.
-#[derive(Clone, Default)]
-pub struct MessageCounter(Arc<Mutex<BTreeMap<NodeId, Sent>>>);
-
-impl MessageCounter {
-    pub fn sent(&self, node: &NodeId) -> Sent {
-        let counts = self.0.lock().expect("not poisoned");
-        counts.get(node).copied().unwrap_or_default()
-    }
-
-    fn record<M>(&self, from: NodeId, message: &SimMessage<M>, after_gst: bool) {
-        let mut counts = self.0.lock().expect("not poisoned");
-        let sent = counts.entry(from).or_default();
-        match message {
-            SimMessage::Cadence(_) => sent.consensus += 1,
-            SimMessage::Da(_) => sent.da += 1,
-        }
-        sent.after_gst += u64::from(after_gst);
-    }
-}
-
-/// A partially synchronous network: a base latency, optionally slower
-/// inbound links of some nodes, and asynchrony [`Episode`]s.
-#[derive(Clone)]
-pub struct PartialSync {
-    latency: Latency,
-    inbound: BTreeMap<NodeId, Latency>,
-    episodes: Vec<Episode>,
-    // a held message is released at GST + latency + U(0, spread)
-    release_spread: Option<Duration>,
-    tampers: Vec<(String, TamperFn)>,
-    counter: MessageCounter,
-}
-
-impl PartialSync {
-    pub fn new(latency: Latency) -> Self {
-        Self {
-            latency,
-            inbound: BTreeMap::new(),
-            episodes: Vec::new(),
-            release_spread: None,
-            tampers: Vec::new(),
-            counter: MessageCounter::default(),
-        }
-    }
-
-    /// Messages to `node` from other nodes take `latency` instead.
-    pub fn slow_inbound(mut self, node: NodeId, latency: Latency) -> Self {
-        self.inbound.insert(node, latency);
-        self
-    }
-
-    pub fn episode(mut self, episode: Episode) -> Self {
-        self.episodes.push(episode);
-        self
-    }
-
-    /// A message held by a delay episode arrives at GST + latency + U(0,
-    /// `spread`), sampled per message, instead of all at GST + latency in
-    /// send order.
-    pub fn spread_release(mut self, spread: Duration) -> Self {
-        self.release_spread = Some(spread);
-        self
-    }
-
-    /// Add a per-message rule (see [`TamperFn`]); `label` goes into the
-    /// description.
-    pub fn tamper(
-        mut self,
-        label: impl Into<String>,
-        rule: impl Fn(&NodeId, &NodeId, Timestamp, &dyn Any) -> Option<Tampering>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        self.tampers.push((label.into(), Arc::new(rule)));
-        self
-    }
-
-    pub fn episodes(&self) -> &[Episode] {
-        &self.episodes
-    }
-
-    pub fn counter(&self) -> MessageCounter {
-        self.counter.clone()
-    }
-
-    pub fn describe(&self) -> String {
-        let mut out = format!("latency={}", self.latency.describe());
-        for (node, latency) in &self.inbound {
-            let _ = write!(out, " inbound[{node:?}]={}", latency.describe());
-        }
-        if let Some(spread) = self.release_spread {
-            let _ = write!(out, " release+U(0..{})ms", spread.as_millis());
-        }
-        for (label, _) in &self.tampers {
-            let _ = write!(out, " tamper[{label}]");
-        }
-        out
-    }
-
-    pub fn into_network<M: Send + 'static>(self) -> Network<NodeId, SimMessage<M>> {
-        Network::custom(self)
-    }
-
-    fn link_latency(&self, to: &NodeId) -> &Latency {
-        self.inbound.get(to).unwrap_or(&self.latency)
-    }
-
-    // the delay of one message sent on `link`, None if it is dropped
-    fn delay(
-        &self,
-        link: &Link<NodeId>,
-        message: &dyn Any,
-        rng: &mut ChaChaRng,
-    ) -> Option<Duration> {
-        let latency = self.link_latency(&link.to).sample(rng);
-        // a node's messages to itself never cross the network
-        if link.from == link.to {
-            return Some(latency);
-        }
-        let mut arrival = link.now + latency;
-        for episode in &self.episodes {
-            let window = time_of(episode.window.start)..time_of(episode.window.end);
-            if !window.contains(&link.now) || !episode.scope.affects(&link.from, &link.to) {
-                continue;
-            }
-            match episode.effect {
-                Effect::Drop => return None,
-                Effect::Delay => {
-                    let mut release = window.end + latency;
-                    if let Some(spread) = self.release_spread {
-                        release += rng.gen_range(Duration::ZERO..=spread);
-                    }
-                    arrival = arrival.max(release);
-                }
-            }
-        }
-        let sent = to_timestamp(link.now);
-        for (_, rule) in &self.tampers {
-            match rule(&link.from, &link.to, sent, message) {
-                None => {}
-                Some(Tampering::Drop) => return None,
-                Some(Tampering::HoldUntil(at)) => arrival = arrival.max(time_of(at)),
-            }
-        }
-        Some(arrival.abs_diff(link.now))
-    }
-
-    // the end of the last episode
-    fn gst(&self) -> Option<Timestamp> {
-        self.episodes.iter().map(|episode| episode.window.end).max()
-    }
-}
-
-impl<M: Send + 'static> NetworkModel<NodeId, SimMessage<M>> for PartialSync {
-    fn sender(&self, _from: &NodeId) -> Box<dyn SenderModel<NodeId, SimMessage<M>>> {
-        Box::new(self.clone())
-    }
-
-    fn min_delay(&self, _from: &NodeId, to: &NodeId) -> Duration {
-        self.link_latency(to).min()
-    }
-}
-
-impl<M: Send + 'static> SenderModel<NodeId, SimMessage<M>> for PartialSync {
-    fn deliveries(
-        &mut self,
-        link: &Link<NodeId>,
-        message: &SimMessage<M>,
-        rng: &mut ChaChaRng,
-    ) -> Vec<Duration> {
-        if link.from != link.to {
-            let after_gst = self.gst().is_some_and(|gst| link.now >= time_of(gst));
-            self.counter.record(link.from, message, after_gst);
-        }
-        self.delay(link, message as &dyn Any, rng)
-            .into_iter()
-            .collect()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Recording
 
 #[derive(Clone, Debug)]
 pub struct Finalized {
@@ -426,7 +135,11 @@ impl Recorder {
     /// [`CadenceSwarmBuilder::observe_outputs`](crate::CadenceSwarmBuilder::observe_outputs).
     pub fn observer(&self, node: NodeId) -> OutputObserver<Chorus> {
         let records = self.0.clone();
-        records.lock().expect("not poisoned").entry(node).or_default();
+        records
+            .lock()
+            .expect("not poisoned")
+            .entry(node)
+            .or_default();
         Box::new(move |now, output| {
             let mut records = records.lock().expect("not poisoned");
             records.entry(node).or_default().handle(now, output);
@@ -467,11 +180,11 @@ pub struct RunSpec {
     pub params: String,
     /// the deadline of a slot under the (fixed) schedule
     pub deadline_of: Box<dyn Fn(Slot) -> Timestamp>,
+    /// the nominal one-way latency: the slack of the recovery bound
+    pub latency: TimestampDelta,
     /// count declines: slots whose deadline passed before the node opened,
     /// finalized or skipped them (meaningful for a declining conductor)
     pub count_declines: bool,
-    /// the nominal one-way latency: the slack of the recovery bound
-    pub latency: TimestampDelta,
     /// the disturbance, if any; its end is the GST
     pub disturbance: Option<Range<Timestamp>>,
     pub end: Timestamp,
@@ -496,7 +209,8 @@ pub struct NodeMetrics {
     // None: not counted for this protocol
     pub declines: Option<usize>,
     pub max_open: usize,
-    pub sent: Sent,
+    // None: no message counter
+    pub sent: Option<Sent>,
     // finalize − deadline over steady slots, in ms
     pub latency_median: Option<f64>,
     pub latency_p99: Option<f64>,
@@ -554,7 +268,9 @@ fn sorted(mut values: Vec<f64>) -> Vec<f64> {
 }
 
 impl Report {
-    pub fn new(spec: &RunSpec, recorder: &Recorder, counter: &MessageCounter) -> Self {
+    /// The metrics of the run `recorder` observed; with `counter`, also the
+    /// messages each node sent.
+    pub fn new(spec: &RunSpec, recorder: &Recorder, counter: Option<&MessageCounter>) -> Self {
         let deadline_of = &spec.deadline_of;
         let judged_until = spec.end.saturating_sub_delta(TAIL);
         let steady = |slot: Slot| {
@@ -571,6 +287,7 @@ impl Report {
             let mut all_latencies = Vec::new();
             let mut all = NodeMetrics {
                 node: "all".into(),
+                sent: counter.map(|_| Sent::default()),
                 ..Default::default()
             };
             for (node, record) in records {
@@ -606,7 +323,7 @@ impl Report {
                         .count_declines
                         .then(|| declines(record, deadline_of, spec.end)),
                     max_open: record.max_open,
-                    sent: counter.sent(node),
+                    sent: counter.map(|counter| counter.sent(node)),
                     latency_median: percentile(&latencies, 50.0),
                     latency_p99: percentile(&latencies, 99.0),
                 };
@@ -620,9 +337,11 @@ impl Report {
                     *all.declines.get_or_insert(0) += declines;
                 }
                 all.max_open = all.max_open.max(metrics.max_open);
-                all.sent.consensus += metrics.sent.consensus;
-                all.sent.da += metrics.sent.da;
-                all.sent.after_gst += metrics.sent.after_gst;
+                if let (Some(all), Some(sent)) = (&mut all.sent, metrics.sent) {
+                    all.consensus += sent.consensus;
+                    all.da += sent.da;
+                    all.after_gst += sent.after_gst;
+                }
                 nodes.push(metrics);
             }
             let all_latencies = sorted(all_latencies);
@@ -672,6 +391,9 @@ impl Report {
             "lat_p99"
         );
         let opt = |value: Option<f64>| value.map_or("-".into(), |value| format!("{value:.1}"));
+        let count = |sent: Option<Sent>, of: fn(Sent) -> u64| {
+            sent.map_or("-".into(), |sent| of(sent).to_string())
+        };
         for metrics in self.nodes.iter().chain([&self.all]) {
             let _ = writeln!(
                 out,
@@ -683,11 +405,13 @@ impl Report {
                 metrics.positive_slots,
                 metrics.positive_lanes,
                 metrics.fallbacks,
-                metrics.declines.map_or("-".into(), |value| value.to_string()),
+                metrics
+                    .declines
+                    .map_or("-".into(), |value| value.to_string()),
                 metrics.max_open,
-                metrics.sent.consensus,
-                metrics.sent.da,
-                metrics.sent.after_gst,
+                count(metrics.sent, |sent| sent.consensus),
+                count(metrics.sent, |sent| sent.da),
+                count(metrics.sent, |sent| sent.after_gst),
                 opt(metrics.latency_median),
                 opt(metrics.latency_p99),
             );
@@ -719,6 +443,9 @@ impl Report {
 
     pub fn json(&self) -> String {
         let num = |value: Option<f64>| value.map_or("null".into(), |value| format!("{value:.3}"));
+        let count = |sent: Option<Sent>, of: fn(Sent) -> u64| {
+            sent.map_or("null".into(), |sent| of(sent).to_string())
+        };
         let node_json = |m: &NodeMetrics| {
             format!(
                 "{{\"node\":\"{}\",\"finalized\":{},\"gaps\":{},\"closed_unfinalized\":{},\
@@ -734,9 +461,9 @@ impl Report {
                 m.fallbacks,
                 m.declines.map_or("null".into(), |value| value.to_string()),
                 m.max_open,
-                m.sent.consensus,
-                m.sent.da,
-                m.sent.after_gst,
+                count(m.sent, |sent| sent.consensus),
+                count(m.sent, |sent| sent.da),
+                count(m.sent, |sent| sent.after_gst),
                 num(m.latency_median),
                 num(m.latency_p99),
             )
@@ -792,11 +519,7 @@ impl Report {
 // Slots with a deadline before `end` that the node had neither opened,
 // finalized nor skipped (cap jump) by their deadline: the gate declined them.
 // A slot opened exactly at its deadline participates.
-fn declines(
-    record: &NodeRecord,
-    deadline_of: &dyn Fn(Slot) -> Timestamp,
-    end: Timestamp,
-) -> usize {
+fn declines(record: &NodeRecord, deadline_of: &dyn Fn(Slot) -> Timestamp, end: Timestamp) -> usize {
     let slots = (0..).map(Slot).take_while(|slot| deadline_of(*slot) < end);
     slots
         .filter(|slot| {
@@ -864,9 +587,10 @@ fn disturbance_metrics(
         .collect();
     let good = |slot: Slot| {
         records.values().all(|record| {
-            record.finalized.get(&slot).is_some_and(|finalized| {
-                ms(signed(finalized.at, deadline_of(slot))) <= bound_ms
-            })
+            record
+                .finalized
+                .get(&slot)
+                .is_some_and(|finalized| ms(signed(finalized.at, deadline_of(slot))) <= bound_ms)
         })
     };
     let first_good_suffix = judged
@@ -905,5 +629,178 @@ fn disturbance_metrics(
         recovery_ms,
         episode_slots: in_episode.len(),
         episode_slots_nonempty,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use monad_mcp_common::Lane;
+
+    use super::*;
+    use crate::{DaAnnouncement, mock_header, mock_payload};
+
+    const TAU: TimestampDelta = TimestampDelta::from_millis(100);
+    const GENESIS: Timestamp = Timestamp::from_millis(500);
+
+    fn node(i: u64) -> NodeId {
+        NodeId::dummy(i)
+    }
+
+    fn ms(millis: u64) -> Timestamp {
+        Timestamp::from_millis(millis)
+    }
+
+    fn deadline_of(slot: Slot) -> Timestamp {
+        GENESIS.checked_add_deltas(TAU, slot.0).unwrap()
+    }
+
+    fn pid(proposer: u64, slot: Slot) -> ProposalId {
+        let (proposer, lane) = (node(proposer), Lane::new_unchecked(0));
+        let payload = mock_payload(proposer, slot, lane);
+        let header = mock_header(proposer, slot, lane, &payload);
+        DaAnnouncement { lane, header }.pid()
+    }
+
+    fn opened(slot: u64) -> CadenceOutput<Chorus> {
+        let slot = Slot(slot);
+        let deadline = deadline_of(slot);
+        CadenceOutput::Lifecycle(SlotLifecycle::Opened { slot, deadline })
+    }
+
+    fn completed(slot: u64) -> CadenceOutput<Chorus> {
+        CadenceOutput::Lifecycle(SlotLifecycle::Completed { slot: Slot(slot) })
+    }
+
+    // finalize `slot` on `node`, `late` ms after its deadline, with the
+    // pid of `proposer` (None: negative)
+    fn finalize(recorder: &Recorder, node: NodeId, slot: u64, late: u64, proposer: Option<u64>) {
+        let slot = Slot(slot);
+        let finalized = Finalized {
+            at: deadline_of(slot) + TimestampDelta::from_millis(late),
+            path: FinalizationPath::Fast,
+            pids: vec![proposer.map(|proposer| pid(proposer, slot))],
+        };
+        let mut records = recorder.0.lock().unwrap();
+        records
+            .entry(node)
+            .or_default()
+            .finalized
+            .insert(slot, finalized);
+    }
+
+    fn spec(end: Timestamp, disturbance: Option<Range<Timestamp>>) -> RunSpec {
+        RunSpec {
+            name: "test".into(),
+            params: "p=1".into(),
+            deadline_of: Box::new(deadline_of),
+            latency: TimestampDelta::from_millis(20),
+            count_declines: false,
+            disturbance,
+            end,
+        }
+    }
+
+    #[test]
+    fn records_open_slots_and_cap_skips() {
+        let recorder = Recorder::default();
+        let mut observe = recorder.observer(node(0));
+        for slot in 0..4 {
+            observe(ms(100 * slot), &opened(slot));
+        }
+        observe(ms(500), &completed(0));
+        let cap = SlotLifecycle::CapAdvance { cap: Slot(6) };
+        observe(ms(600), &CadenceOutput::Lifecycle(cap));
+        recorder.with(|records| {
+            let record = &records[&node(0)];
+            assert_eq!(record.max_open, 4);
+            assert!(record.open.is_empty());
+            assert_eq!(record.cap, Some(Slot(6)));
+            // nothing finalized locally: every slot below the cap was skipped
+            let skipped: Vec<u64> = record
+                .closed_unfinalized
+                .keys()
+                .map(|slot| slot.0)
+                .collect();
+            assert_eq!(skipped, [0, 1, 2, 3, 4, 5]);
+            let series: Vec<usize> = record.open_series.iter().map(|(_, open)| *open).collect();
+            assert_eq!(series, [1, 2, 3, 4, 3, 0]);
+        });
+    }
+
+    #[test]
+    fn agreement() {
+        let recorder = Recorder::default();
+        finalize(&recorder, node(0), 0, 10, Some(1));
+        finalize(&recorder, node(1), 0, 20, Some(1));
+        finalize(&recorder, node(1), 1, 20, None);
+        assert_eq!(recorder.check_agreement(), Ok(()));
+        finalize(&recorder, node(0), 1, 10, Some(2));
+        assert!(recorder.check_agreement().is_err());
+    }
+
+    #[test]
+    fn report_counts_finalizations_and_latency() {
+        let recorder = Recorder::default();
+        // node 0 misses slot 1; latencies 10, 20 and 30 ms
+        finalize(&recorder, node(0), 0, 10, Some(0));
+        finalize(&recorder, node(0), 2, 30, None);
+        finalize(&recorder, node(1), 0, 20, Some(0));
+        let report = Report::new(&spec(ms(5_000), None), &recorder, None);
+        assert_eq!(report.safe, Ok(()));
+        let (first, all) = (&report.nodes[0], &report.all);
+        assert_eq!(
+            (first.finalized, first.gaps, first.positive_slots),
+            (2, 1, 1)
+        );
+        assert_eq!((all.finalized, all.gaps, all.positive_lanes), (3, 1, 2));
+        assert_eq!(all.latency_median, Some(20.0));
+        assert_eq!(all.latency_p99, Some(30.0));
+        // no counter: no message counts
+        assert!(all.sent.is_none());
+        assert!(report.json().contains("\"msgs_consensus\":null"));
+        assert!(report.table().starts_with("== test [p=1]"));
+    }
+
+    #[test]
+    fn report_includes_the_message_counts() {
+        let recorder = Recorder::default();
+        // registers the node
+        let _observer = recorder.observer(node(0));
+        let counter = MessageCounter::default();
+        let report = Report::new(&spec(ms(5_000), None), &recorder, Some(&counter));
+        assert_eq!(report.all.sent.map(|sent| sent.consensus), Some(0));
+        assert!(report.json().contains("\"msgs_consensus\":0"));
+    }
+
+    #[test]
+    fn report_measures_the_recovery_after_a_disturbance() {
+        let recorder = Recorder::default();
+        // deadlines at 500 + 100 s ms, a disturbance over 1000..2000 ms.
+        // Before it, slots finalize 10 ms late; slots 5..=14 (deadline in
+        // the disturbance) at 2050 ms; then slots 15..=17 50 ms late (beyond
+        // the bound, 10 + 20 ms) and the others 10 ms late.
+        for slot in 0..5 {
+            finalize(&recorder, node(0), slot, 10, Some(0));
+        }
+        for slot in 5..15 {
+            let late = 2_050 - deadline_of(Slot(slot)).as_nanos() as u64 / 1_000_000;
+            finalize(&recorder, node(0), slot, late, Some(0));
+        }
+        for slot in 15..18 {
+            finalize(&recorder, node(0), slot, 50, Some(0));
+        }
+        for slot in 18..70 {
+            finalize(&recorder, node(0), slot, 10, Some(0));
+        }
+        let spec = spec(ms(7_000), Some(ms(1_000)..ms(2_000)));
+        let report = Report::new(&spec, &recorder, None);
+        let disturbance = report.disturbance.expect("a disturbance");
+        assert_eq!(disturbance.bound_ms, 30.0);
+        assert_eq!(disturbance.overdue_max_ms, Some(50.0));
+        assert_eq!(disturbance.overdue_missing, 0);
+        // slot 18, deadline 2300 ms, starts the suffix within the bound
+        assert_eq!(disturbance.recovery_ms, Some(300.0));
+        assert_eq!(disturbance.episode_slots, 10);
+        assert_eq!(disturbance.episode_slots_nonempty, 10);
     }
 }

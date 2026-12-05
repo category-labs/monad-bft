@@ -37,8 +37,9 @@ use cadence::{
 use monad_mcp_cadence::stub as cadence;
 use monad_mcp_cadence_sim::{
     CadenceSwarmBuilder, MockDa,
-    eval::{Effect, Episode, Latency, PartialSync, Recorder, Report, RunSpec, Scope},
+    eval::{Recorder, Report, RunSpec},
     header_auth,
+    partial_sync::{Effect, Episode, Latency, PartialSync, Scope},
 };
 use monad_mcp_common::{
     Slot, Timestamp, TimestampDelta,
@@ -236,7 +237,7 @@ where
         disturbance,
         end: scenario.end,
     };
-    let report = Report::new(&spec, &recorder, &counter);
+    let report = Report::new(&spec, &recorder, Some(&counter));
     report.emit();
     report
 }
@@ -332,7 +333,10 @@ fn s5_one_node_with_slow_inbound_links() {
     let slow = Latency::Constant(Duration::from_millis(250));
     let net =
         PartialSync::new(Latency::Constant(LATENCY)).slow_inbound(NodeId::dummy(NODES - 1), slow);
-    let report = run(Scenario::steady("s5_slow_inbound", net, 10), &default_protocol());
+    let report = run(
+        Scenario::steady("s5_slow_inbound", net, 10),
+        &default_protocol(),
+    );
     expect_safe(&report);
 }
 

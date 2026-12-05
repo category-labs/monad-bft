@@ -34,12 +34,18 @@ use monad_sim::{RunOutcome, StepLabel};
 use monad_sim_swarm::{Network, Swarm};
 
 use crate::{
+    byzantine::Behaviour,
     da::MockDa,
-    node::{ProposerHarness, SimMessage, SimNode, time_of, to_timestamp},
+    node::{
+        ByzantineHarness, ProposerHarness, RepeatHarness, SimMessage, SimNode, time_of,
+        to_timestamp,
+    },
     proposing::MockSource,
+    repeat::{RepeatConfig, Repeater},
 };
 
 type CadenceNode<S, C> = SimNode<CadenceRuntime<S, C>>;
+type BoxedBehaviour<S, C> = Box<dyn Behaviour<CadenceWireMsg<S, C>>>;
 
 /// Sees every local output of one node's runtime, before the built-in wiring
 /// handles it (see [`CadenceSwarmBuilder::observe_outputs`]).
@@ -55,6 +61,16 @@ pub struct CadenceSwarmBuilder<S: SlotConsensus, C: Conductor> {
     track_logs: bool,
     log: FinalizationLog,
     observe: Option<ObserverFactory<S>>,
+    // None: messages are sent once
+    repeats: Option<Repeats<CadenceWireMsg<S, C>>>,
+    // the Byzantine nodes, by id
+    behaviours: Vec<(NodeId, BoxedBehaviour<S, C>)>,
+}
+
+// the repeat config, with the message equality the repeater dedups by
+struct Repeats<M> {
+    config: RepeatConfig,
+    same: fn(&M, &M) -> bool,
 }
 
 impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
@@ -67,7 +83,32 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
             track_logs: true,
             log: FinalizationLog::new(),
             observe: None,
+            repeats: None,
+            behaviours: Vec::new(),
         }
+    }
+
+    /// Repeat each node's messages as their qos asks, like the production
+    /// network layer with a `[repeater]` table. Off by default, as in
+    /// production, so a lost message stays lost.
+    pub fn set_repeats(&mut self, config: RepeatConfig)
+    where
+        CadenceWireMsg<S, C>: PartialEq,
+    {
+        let same = <CadenceWireMsg<S, C> as PartialEq>::eq;
+        self.repeats = Some(Repeats { config, same });
+    }
+
+    /// Make node `id` Byzantine: its messages to peers pass through
+    /// `behaviour`. See [`crate::byzantine`].
+    pub fn set_behaviour(
+        &mut self,
+        id: NodeId,
+        behaviour: impl Behaviour<CadenceWireMsg<S, C>> + 'static,
+    ) where
+        CadenceWireMsg<S, C>: Clone,
+    {
+        self.behaviours.push((id, Box::new(behaviour)));
     }
 
     pub fn set_latency(&mut self, latency: Duration) {
@@ -95,10 +136,7 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
 
     /// Every node added after this call gets an observer from `factory`,
     /// which sees all of the node's local outputs (lifecycle, finalizations).
-    pub fn observe_outputs(
-        &mut self,
-        factory: impl FnMut(NodeId) -> OutputObserver<S> + 'static,
-    ) {
+    pub fn observe_outputs(&mut self, factory: impl FnMut(NodeId) -> OutputObserver<S> + 'static) {
         self.observe = Some(Box::new(factory));
     }
 
@@ -209,6 +247,33 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
             for (_, node) in &mut self.nodes {
                 node.set_validators(validators.clone());
             }
+        }
+        if let Some(Repeats { config, same }) = self.repeats {
+            for (_, node) in &mut self.nodes {
+                node.set_repeats(RepeatHarness {
+                    repeater: Repeater::new(config, same),
+                    lifecycle: |output| match output {
+                        CadenceOutput::Lifecycle(event) => Some(*event),
+                        _ => None,
+                    },
+                    alarm: None,
+                });
+            }
+        }
+        for (id, behaviour) in self.behaviours {
+            let (_, node) = self
+                .nodes
+                .iter_mut()
+                .find(|(node, _)| *node == id)
+                .expect("a Byzantine node is added");
+            node.set_byzantine(ByzantineHarness {
+                behaviour,
+                lifecycle: |output| match output {
+                    CadenceOutput::Lifecycle(event) => Some(*event),
+                    _ => None,
+                },
+                alarm: None,
+            });
         }
         CadenceSwarm {
             swarm: build_sim_swarm(self.seed, self.network, self.nodes),

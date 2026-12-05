@@ -15,9 +15,14 @@
 
 mod helper;
 
-use std::{num::NonZeroU64, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    num::NonZeroU64,
+    sync::{Arc, Mutex},
+};
 
 use cadence::{
+    CadenceOutput,
     conductor::{GateConductor, GateConfig},
     slot::dummy::{DummySlotConsensus, DummySlotConsensusConfig},
 };
@@ -25,7 +30,7 @@ use helper::expect_finalized_at;
 use monad_mcp_cadence::stub as cadence;
 use monad_mcp_cadence_sim::CadenceSwarmBuilder;
 use monad_mcp_common::{
-    SlotDeadline, TimestampDelta,
+    Slot, SlotDeadline, SlotLifecycle, TimestampDelta,
     stub::{NodeId, ValidatorData},
 };
 use monad_mcp_epoch::stub::{EpochHandle, election::FixedProposerSchedule};
@@ -106,5 +111,54 @@ fn all_slots_finalize_on_schedule() {
                 deadline_of_slot(3) + LATENCY,
             ],
         );
+    }
+}
+
+// the slots a node opened and finalized
+type Seen = (Vec<Slot>, Vec<Slot>);
+
+#[test]
+fn observers_see_every_local_output() {
+    const NODES: usize = 3;
+    const LATENCY: TimestampDelta = TimestampDelta::from_millis(200);
+
+    let mut builder = CadenceSwarmBuilder::new();
+    builder.set_latency(LATENCY.as_duration());
+    let seen: Arc<Mutex<BTreeMap<NodeId, Seen>>> = Arc::default();
+    let observed = seen.clone();
+    builder.observe_outputs(move |id| {
+        let seen = observed.clone();
+        Box::new(move |_, output| {
+            let mut seen = seen.lock().unwrap();
+            let (opened, finalized) = seen.entry(id).or_default();
+            match output {
+                CadenceOutput::Lifecycle(SlotLifecycle::Opened { slot, .. }) => opened.push(*slot),
+                CadenceOutput::Finalized(slot, _) => finalized.push(*slot),
+                _ => {}
+            }
+        })
+    });
+
+    let epoch_handle = epoch_handle(NODES as u64);
+    for i in 0..NODES {
+        add_dummy_node(&mut builder, NodeId::dummy(i as u64), NODES, &epoch_handle);
+    }
+    let mut swarm = builder.build();
+    swarm.run_until(
+        GENESIS_DEADLINE
+            .checked_add_deltas(SLOT_INTERVAL, 3)
+            .unwrap()
+            + LATENCY,
+    );
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), NODES);
+    for i in 0..NODES {
+        let node_id = NodeId::dummy(i as u64);
+        let (opened, finalized) = &seen[&node_id];
+        // the built-in log still records the finalizations
+        assert_eq!(finalized, &swarm.log().get_finalized_slots(node_id));
+        assert_eq!(finalized, &(0..4).map(Slot).collect::<Vec<_>>());
+        assert!(finalized.iter().all(|slot| opened.contains(slot)));
     }
 }
