@@ -35,6 +35,13 @@ where
     fn handle_slot_finalization(&mut self, at: Timestamp, slot: Slot);
 
     fn poll(&mut self) -> Option<ConductorOutput<Self>>;
+
+    /// How far past the cap a declined slot is materialized on a per-slot
+    /// message or input (design §7.4), unless the runtime's configuration
+    /// says otherwise. None: the runtime's own default.
+    fn materialize_horizon(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

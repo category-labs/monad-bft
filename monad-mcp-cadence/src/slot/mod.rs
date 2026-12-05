@@ -23,7 +23,9 @@ pub mod range;
 
 use super::{
     message::{Outbound, SlotRecipients},
-    types::{self, EpochHandle, NodeId, Slot, SlotOutOfBound, SlotScoped, TimestampDelta},
+    types::{
+        self, EpochHandle, NodeCredential, NodeId, Slot, SlotOutOfBound, SlotScoped, TimestampDelta,
+    },
 };
 
 /// A single-slot consensus algorithm
@@ -69,6 +71,34 @@ pub trait SlotConsensus: Sized {
 
     /// Poll for output actions to be taken by the conductor.
     fn poll(&mut self) -> Option<SlotOutput<Self>>;
+
+    // ---- range messages (design §7); the defaults opt out ----
+
+    /// The credential this validator signs range messages with. Some if
+    /// the instance takes range messages: the runtime then declines a slot
+    /// without creating an instance, and handles it by range messages until
+    /// a per-slot message or input materializes it. None keeps an instance
+    /// for every declined slot.
+    fn range_credential(_config: &Self::Config) -> Option<&NodeCredential> {
+        None
+    }
+
+    /// The deadline, declined by a range vote already sent: as
+    /// `handle_deadline`, without sending the per-slot vote again.
+    fn handle_covered_deadline(&mut self) {
+        self.handle_deadline();
+    }
+
+    /// A range message whose range contains the slot, from a validator of
+    /// the slot. The runtime checked its signature, and that a certificate
+    /// covers its range uniformly.
+    fn handle_range(&mut self, _sender: NodeId, _message: &range::RangeMessage) {}
+
+    /// What an instance outputs on finalizing empty by `qc`; the runtime
+    /// finalizes a slot without an instance with it.
+    fn empty_finalization(_qc: fast::FastCommitQc) -> Option<Self::FinalizationData> {
+        None
+    }
 }
 
 #[derive(Clone)]

@@ -25,6 +25,7 @@ use serde::Deserialize;
 use crate::{
     cadence::{
         conductor::{ConductorError, GateConfig},
+        runtime::RuntimeConfig,
         slot::chorus::ChorusConfig,
         types::HeaderAuth,
     },
@@ -233,6 +234,12 @@ pub struct CadenceConfig {
     // How far a peer's announced cap must lead the local one before it is
     // trusted as a jump.
     pub lag_threshold: NonZeroU64,
+    // How far past the cap a declined slot gets an instance when a per-slot
+    // message or a chunk arrives for it; below, it is a range slot.
+    // Absent: B + lag_threshold.
+    pub materialize_horizon: Option<u64>,
+    // A range vote or commit is re-sent once it grew by this many slots.
+    pub range_send_every: NonZeroU64,
 }
 
 // Λ, the time a slot takes to finalize after max(GST, D_s), in multiples of
@@ -254,6 +261,8 @@ impl Default for CadenceConfig {
             open_lead: TimestampDelta::from_millis(500),
             concurrency: None,
             lag_threshold: NonZeroU64::new(20).expect("nonzero"),
+            materialize_horizon: None,
+            range_send_every: NonZeroU64::MIN,
         }
     }
 }
@@ -287,6 +296,14 @@ impl CadenceConfig {
             self.concurrency(),
             self.lag_threshold,
         )
+    }
+
+    pub fn runtime(&self) -> RuntimeConfig {
+        RuntimeConfig {
+            materialize_horizon: self.materialize_horizon,
+            range_send_every: self.range_send_every,
+            ..RuntimeConfig::default()
+        }
     }
 
     pub fn chorus(

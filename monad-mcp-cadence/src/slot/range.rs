@@ -19,7 +19,7 @@
 //! takes them in as per-slot votes (`entry_vote`, `commit_vote`), and the
 //! multi-slot certificates certify each slot they cover with a strong quorum.
 
-use alloy_rlp::{RlpDecodable, RlpEncodable};
+use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
 use monad_mcp_common::spec::{KeyPair as _, Signature as _};
 
 use super::{
@@ -63,6 +63,66 @@ pub struct RangeCommitQc {
     sigcol: SignatureCollection,
 }
 
+/// The range messages, as they cross the wire (`CadenceMessage::Range`).
+/// They are not slot-scoped: the runtime keeps them and hands them to the
+/// instances of the slots they contain.
+#[derive(derive_more::From, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum RangeMessage {
+    Vote(RangeVoteMsg),
+    Commit(RangeCommitMsg),
+    FastBlock(RangeFastBlock),
+    CommitQc(RangeCommitQc),
+}
+
+impl RangeMessage {
+    pub fn range(&self) -> SlotRange {
+        match self {
+            Self::Vote(vote) => vote.range,
+            Self::Commit(commit) => commit.range,
+            Self::FastBlock(block) => block.range,
+            Self::CommitQc(qc) => qc.range,
+        }
+    }
+}
+
+impl Encodable for RangeMessage {
+    fn encode(&self, out: &mut dyn bytes::BufMut) {
+        alloy_rlp::encode_list::<_, dyn Encodable>(&self.fields(), out);
+    }
+
+    fn length(&self) -> usize {
+        alloy_rlp::list_length::<_, dyn Encodable>(&self.fields())
+    }
+}
+
+impl RangeMessage {
+    fn fields(&self) -> [&dyn Encodable; 2] {
+        match self {
+            Self::Vote(message) => [&1u8, message],
+            Self::Commit(message) => [&2u8, message],
+            Self::FastBlock(message) => [&3u8, message],
+            Self::CommitQc(message) => [&4u8, message],
+        }
+    }
+}
+
+impl Decodable for RangeMessage {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let mut payload = alloy_rlp::Header::decode_bytes(buf, true)?;
+        let result = match <u8 as Decodable>::decode(&mut payload)? {
+            1 => Self::Vote(RangeVoteMsg::decode(&mut payload)?),
+            2 => Self::Commit(RangeCommitMsg::decode(&mut payload)?),
+            3 => Self::FastBlock(RangeFastBlock::decode(&mut payload)?),
+            4 => Self::CommitQc(RangeCommitQc::decode(&mut payload)?),
+            _ => return Err(alloy_rlp::Error::Custom("unknown RangeMessage tag")),
+        };
+        if !payload.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength);
+        }
+        Ok(result)
+    }
+}
+
 fn sign(domain: RangeDomain, range: SlotRange, key: &KeyPair) -> Signature {
     key.sign(&domain.signing_bytes(range))
 }
@@ -95,6 +155,13 @@ fn aggregate<'a>(
         .into_iter()
         .map(|(voter, range, signature)| (voter, signature, Some(range)));
     SignatureCollection::aggregate_mixed(sigs, validator_data)
+}
+
+// every group of the collection holds the whole range: the certificate is
+// then the per-slot one of each slot of the range
+fn uniform(sigcol: &SignatureCollection, range: SlotRange) -> bool {
+    let groups = sigcol.range_groups();
+    groups.iter().all(|(group, _)| group.contains_range(&range))
 }
 
 // the collection as the per-slot certificate of `slot`: only if every range
@@ -197,6 +264,13 @@ impl RangeFastBlock {
         certifies(RangeDomain::Vote, self.range, &self.sigcol, validator_data)
     }
 
+    /// Every range in the collection holds the certificate's range, so
+    /// [`Self::fast_block_at`] succeeds at each of its slots. Honest
+    /// validators form only uniform certificates.
+    pub fn is_uniform(&self) -> bool {
+        uniform(&self.sigcol, self.range)
+    }
+
     /// The all-`⊥` fast block of `slot`, over `num_lanes` lanes, with this
     /// collection in every lane. None unless every range in the collection
     /// contains the slot.
@@ -249,6 +323,13 @@ impl RangeCommitQc {
             &self.sigcol,
             validator_data,
         )
+    }
+
+    /// Every range in the collection holds the certificate's range, so
+    /// [`Self::commit_qc_at`] succeeds at each of its slots. Honest
+    /// validators form only uniform certificates.
+    pub fn is_uniform(&self) -> bool {
+        uniform(&self.sigcol, self.range)
     }
 
     /// The empty fast commit certificate of `slot`, over `num_lanes` lanes.

@@ -30,9 +30,10 @@ use super::{
         EnterFallbackCert, FallbackTransitionOutcome, FastBlock, FastCommitQc, FastCommitVoteMsg,
         FastPath,
     },
+    range::RangeMessage,
     types::{
-        EpochHandle, FinalizationPath, Lane, Lanes, NodeId, ProposalId, RepeatUntil,
-        SignatureCollection, SignedProposalHeader, Slot, SlotOutOfBound, SlotScoped,
+        EpochHandle, FinalizationPath, Lane, Lanes, NodeCredential, NodeId, ProposalId,
+        RepeatUntil, SignatureCollection, SignedProposalHeader, Slot, SlotOutOfBound, SlotScoped,
         TimestampDelta, ValidatorIndex, ValidatorSet,
     },
 };
@@ -542,6 +543,92 @@ impl SlotConsensus for Chorus {
         }
 
         self.drain_da_commands();
+    }
+
+    // the vote is cast, as the phase records, but not sent: the own range
+    // vote, fed in after, is the vote
+    fn handle_covered_deadline(&mut self) {
+        if self.decided || self.deadline_passed || self.participating {
+            self.handle_deadline();
+            return;
+        }
+        self.deadline_passed = true;
+        let _covered = self.fast.on_deadline();
+        tracing::debug!(slot = ?self.context.slot, "slot declined by a range vote");
+        self.drain_da_commands();
+    }
+
+    fn range_credential(config: &ChorusConfig) -> Option<&NodeCredential> {
+        Some(&config.credential)
+    }
+
+    // A range message stands for per-slot votes and certificates of this
+    // slot: a range vote for the `⊥` vote at each lane, a range commit for
+    // the empty commit vote, a certificate for the all-`⊥` fast block or the
+    // empty commit certificate. The runtime verified it; the per-slot forms
+    // are built only where every signature holds the slot.
+    fn handle_range(&mut self, author: NodeId, message: &RangeMessage) {
+        use monad_mcp_common::spec::ValidatorData as _;
+
+        let Some(author) = self.context.validators().index_of(&author) else {
+            return;
+        };
+        let slot = self.context.slot;
+        if self.decided || !message.range().contains(slot) {
+            return;
+        }
+        let num_lanes = self.context.num_lanes();
+
+        match message {
+            RangeMessage::Vote(vote) => {
+                for lane in self.fast.lanes().collect::<Vec<_>>() {
+                    if !self.fast.has_vote(lane, author) {
+                        let entry = Entry::Negative;
+                        let received = ChorusLocalOut::VoteReceived {
+                            voter: author,
+                            lane,
+                            entry,
+                        };
+                        self.push(SlotOutput::Local(received));
+                    }
+                }
+                if let Some(fast_block) = self.fast.handle_range_vote(author, vote) {
+                    self.commit_fast_block(fast_block);
+                }
+            }
+            RangeMessage::Commit(commit) => {
+                if author == self.context.self_index {
+                    self.fast.adopt_range_commit();
+                }
+                // each extension of a range comes here; the first vote stays
+                if !self.fast.has_commit_vote(author)
+                    && let Some(vote) = commit.commit_vote(slot, num_lanes)
+                    && let Some(qc) = self.fast.handle_commit_vote(author, vote)
+                {
+                    self.finalize_fast(qc);
+                }
+            }
+            RangeMessage::FastBlock(block) => {
+                if let Some(fast_block) = block.fast_block_at(slot, num_lanes)
+                    && let Some(fast_block) = self.fast.handle_verified_fast_block(fast_block)
+                {
+                    self.commit_fast_block(fast_block);
+                }
+            }
+            RangeMessage::CommitQc(qc) => {
+                if let Some(qc) = qc.commit_qc_at(slot, num_lanes) {
+                    self.finalize_fast(qc);
+                }
+            }
+        }
+
+        self.drain_da_commands();
+    }
+
+    fn empty_finalization(qc: FastCommitQc) -> Option<SlotFinalization> {
+        qc.verdict
+            .is_empty()
+            .then_some(SlotFinalization::Fast { qc })
     }
 }
 

@@ -28,6 +28,7 @@ use super::{
     chorus::{ChorusDACommand, ChorusDAEvent, MissingHeaders},
     context::ChorusContext,
     fallback::Metablock,
+    range::RangeVoteMsg,
     types::{
         EquivCert, Gate, IsVote, Lane, Lanes, ProposalId, ProposalScope, RangeDomain, Signature,
         SignedProposalHeader, Slot, StrongQc, ValidatorData, ValidatorIndex, ValidatorSet, VoteMsg,
@@ -162,6 +163,54 @@ impl FastPath {
         }
 
         self.try_cast_fast_commit_vote()
+    }
+
+    /// A range vote holding the slot: `⊥` at every lane, signed by the range.
+    #[must_use]
+    pub(crate) fn handle_range_vote(
+        &mut self,
+        voter: ValidatorIndex,
+        vote: &RangeVoteMsg,
+    ) -> Option<FastBlock> {
+        let slot = self.context.slot;
+        for j in self.lanes().collect::<Vec<_>>() {
+            // each extension of a range comes here; the first vote stays
+            if self.has_vote(j, voter) {
+                continue;
+            }
+            if let Some(vote_msg) = vote.entry_vote(ProposalScope::new(slot, j)) {
+                self.handle_vote(voter, vote_msg);
+            }
+        }
+        self.try_cast_fast_commit_vote()
+    }
+
+    pub(crate) fn has_commit_vote(&self, voter: ValidatorIndex) -> bool {
+        self.commit_votes.voters().contains(voter)
+    }
+
+    /// A fast block of a range certificate the runtime verified.
+    #[must_use]
+    pub(crate) fn handle_verified_fast_block(
+        &mut self,
+        fast_block: FastBlock,
+    ) -> Option<FastBlock> {
+        for (j, qc) in fast_block.0.into_indexed_iter() {
+            self.certs[j].try_upgrade(qc);
+        }
+        self.try_cast_fast_commit_vote()
+    }
+
+    /// This validator's own commit vote was cast as a range commit, the
+    /// empty one: no second, per-slot commit vote follows.
+    pub(crate) fn adopt_range_commit(&mut self) {
+        if self.phase == Phase::Vote {
+            self.phase = Phase::FastCommitVote;
+        }
+    }
+
+    pub(crate) fn lanes(&self) -> impl Iterator<Item = Lane> + '_ {
+        self.proposals.indices()
     }
 
     // whether a vote of the voter for the lane is held

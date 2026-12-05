@@ -21,6 +21,7 @@ use crate::{
         CadenceOutput as LocalOut, CadenceRuntime, Inbound, Outbound, Runtime as _, SlotLifecycle,
         SlotManager,
         conductor::GateConductor,
+        runtime::RuntimeConfig,
         slot::chorus::{Chorus, ChorusDACommand, ChorusDAEvent, ChorusLocalOut, SlotFinalization},
     },
     epoch::EpochHandle,
@@ -55,9 +56,10 @@ impl Cadence {
         slot_manager: SlotManager<Chorus>,
         conductor: Conductor,
         epoch_handle: EpochHandle,
+        config: RuntimeConfig,
     ) -> Self {
         Self {
-            runtime: CadenceRuntime::new(slot_manager, conductor, epoch_handle),
+            runtime: CadenceRuntime::with_config(slot_manager, conductor, epoch_handle, config),
             now: Timestamp::GENESIS,
         }
     }

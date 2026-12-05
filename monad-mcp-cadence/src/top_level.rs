@@ -21,6 +21,7 @@ use super::env;
 
 pub mod conductor;
 pub mod message;
+pub mod range_store;
 pub mod runtime;
 pub mod slot;
 pub mod slot_manager;

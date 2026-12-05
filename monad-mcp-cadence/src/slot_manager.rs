@@ -120,6 +120,51 @@ where
         pending.push(input);
     }
 
+    pub fn cap(&self) -> Slot {
+        self.cap
+    }
+
+    pub fn config(&self) -> &S::Config {
+        &self.config
+    }
+
+    /// Whether the slot has an instance, closed or not.
+    pub fn has_instance(&self, slot: Slot) -> bool {
+        self.slots.contains_key(&slot)
+    }
+
+    pub fn is_closed(&self, slot: Slot) -> bool {
+        slot < self.cap || self.closed_slots.contains(&slot)
+    }
+
+    /// Instances held, closed ones included until the cap passes them.
+    pub fn instances(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Instances not closed.
+    pub fn live_instances(&self) -> usize {
+        let closed = &self.closed_slots;
+        self.slots
+            .keys()
+            .filter(|slot| !closed.contains(slot))
+            .count()
+    }
+
+    /// The slots in `[start, end)` that have an instance, in order.
+    pub fn instance_slots(&self, start: Slot, end: Slot) -> impl Iterator<Item = Slot> + '_ {
+        self.slots.range(start..end).map(|(slot, _)| *slot)
+    }
+
+    /// The open instances of the slots in `[start, end)`.
+    pub fn instances_in(&mut self, start: Slot, end: Slot) -> impl Iterator<Item = &mut S> {
+        let closed = &self.closed_slots;
+        self.slots
+            .range_mut(start.max(self.cap)..end.max(self.cap))
+            .filter(|(slot, _)| !closed.contains(slot))
+            .map(|(_, instance)| instance)
+    }
+
     pub fn poll_any(&mut self) -> Option<(Slot, SlotOutput<S>)> {
         for (slot, instance) in self.slots.iter_mut() {
             if let Some(output) = instance.poll() {
