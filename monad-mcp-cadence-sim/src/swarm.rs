@@ -34,12 +34,14 @@ use monad_sim::{RunOutcome, StepLabel};
 use monad_sim_swarm::{Network, Swarm};
 
 use crate::{
+    byzantine::Behaviour,
     da::MockDa,
-    node::{ProposerHarness, SimMessage, SimNode, time_of, to_timestamp},
+    node::{ByzantineHarness, ProposerHarness, SimMessage, SimNode, time_of, to_timestamp},
     proposing::MockSource,
 };
 
 type CadenceNode<S, C> = SimNode<CadenceRuntime<S, C>>;
+type BoxedBehaviour<S, C> = Box<dyn Behaviour<CadenceWireMsg<S, C>>>;
 
 pub struct CadenceSwarmBuilder<S: SlotConsensus, C: Conductor> {
     seed: u64,
@@ -49,6 +51,8 @@ pub struct CadenceSwarmBuilder<S: SlotConsensus, C: Conductor> {
     validators: Option<Arc<ValidatorData>>,
     track_logs: bool,
     log: FinalizationLog,
+    // the Byzantine nodes, by id
+    behaviours: Vec<(NodeId, BoxedBehaviour<S, C>)>,
 }
 
 impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
@@ -60,7 +64,20 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
             validators: None,
             track_logs: true,
             log: FinalizationLog::new(),
+            behaviours: Vec::new(),
         }
+    }
+
+    /// Make node `id` Byzantine: its messages to peers pass through
+    /// `behaviour`. See [`crate::byzantine`].
+    pub fn set_behaviour(
+        &mut self,
+        id: NodeId,
+        behaviour: impl Behaviour<CadenceWireMsg<S, C>> + 'static,
+    ) where
+        CadenceWireMsg<S, C>: Clone,
+    {
+        self.behaviours.push((id, Box::new(behaviour)));
     }
 
     pub fn set_latency(&mut self, latency: Duration) {
@@ -186,6 +203,21 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
             for (_, node) in &mut self.nodes {
                 node.set_validators(validators.clone());
             }
+        }
+        for (id, behaviour) in self.behaviours {
+            let (_, node) = self
+                .nodes
+                .iter_mut()
+                .find(|(node, _)| *node == id)
+                .expect("a Byzantine node is added");
+            node.set_byzantine(ByzantineHarness {
+                behaviour,
+                lifecycle: |output| match output {
+                    CadenceOutput::Lifecycle(event) => Some(*event),
+                    _ => None,
+                },
+                alarm: None,
+            });
         }
         CadenceSwarm {
             swarm: build_sim_swarm(self.seed, self.network, self.nodes),
