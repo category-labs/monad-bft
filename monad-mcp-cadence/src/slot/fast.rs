@@ -80,6 +80,9 @@ pub struct FastPath {
     // the deadline is all-negative, and only an all-negative fast block is
     // commit-voted.
     participating: bool,
+
+    // the commit vote cast, per slot or as a range commit, is the empty one
+    committed_empty: bool,
 }
 
 impl FastPath {
@@ -103,6 +106,7 @@ impl FastPath {
             availability: Lanes::new_default(num_lanes),
             commands: VecDeque::new(),
             participating: false,
+            committed_empty: false,
 
             context,
         }
@@ -179,7 +183,9 @@ impl FastPath {
                 continue;
             }
             if let Some(vote_msg) = vote.entry_vote(ProposalScope::new(slot, j)) {
-                self.handle_vote(voter, vote_msg);
+                // the runtime verified the range signature
+                self.votes[j].add_verified_vote(voter, vote_msg);
+                self.try_form_fast_qc(j);
             }
         }
         self.try_cast_fast_commit_vote()
@@ -187,6 +193,25 @@ impl FastPath {
 
     pub(crate) fn has_commit_vote(&self, voter: ValidatorIndex) -> bool {
         self.commit_votes.voters().contains(voter)
+    }
+
+    /// A commit vote of a range commit the runtime verified.
+    #[must_use]
+    pub(crate) fn handle_verified_commit_vote(
+        &mut self,
+        voter: ValidatorIndex,
+        vote_msg: FastCommitVoteMsg,
+    ) -> Option<FastCommitQc> {
+        self.commit_votes.add_verified_vote(voter, vote_msg);
+        let total_stake = self.context.validators().total_stake();
+        let supermajority = total_stake.supermajority_threshold();
+        let tally = self.commit_votes.tally_at_least(supermajority)?;
+        tally.strong_qc()
+    }
+
+    /// Whether this validator's commit vote is cast, and is the empty one.
+    pub(crate) fn committed_empty(&self) -> bool {
+        self.committed_empty
     }
 
     /// A fast block of a range certificate the runtime verified.
@@ -206,6 +231,7 @@ impl FastPath {
     pub(crate) fn adopt_range_commit(&mut self) {
         if self.phase == Phase::Vote {
             self.phase = Phase::FastCommitVote;
+            self.committed_empty = true;
         }
     }
 
@@ -602,6 +628,7 @@ impl FastPath {
             return None;
         }
         self.phase = Phase::FastCommitVote;
+        self.committed_empty = fast_block.is_empty();
         Some(fast_block)
     }
 

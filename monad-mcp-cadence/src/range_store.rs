@@ -177,9 +177,57 @@ impl SlotRanges {
     }
 }
 
+// Which of a full set of ranges goes: the one starting furthest from the
+// cap, of those the shortest. The ranges near the cap are the ones the
+// finalized prefix waits on, and the cap passing them makes room for the
+// next; a sender's newer runs come back with its resend. A Byzantine
+// sender crowds out only its own ranges, and of certificates only with
+// valid ones, which a range containing them displaces.
+fn eviction_key(range: SlotRange) -> (Slot, std::cmp::Reverse<Slot>) {
+    (range.start(), std::cmp::Reverse(range.end()))
+}
+
+// Whether `range` would be kept beside `kept`, at most `limit` of them:
+// not held by one of them, and, with those it holds dropped, not the one
+// to go. Checked before a signature is.
+fn keeps<M: Ranged>(kept: &[M], range: SlotRange, cap: Slot, limit: usize) -> bool {
+    if range.end() <= cap || kept.iter().any(|held| held.range().contains_range(&range)) {
+        return false;
+    }
+    let mut remaining = kept
+        .iter()
+        .map(Ranged::range)
+        .filter(|held| !range.contains_range(held));
+    if remaining.clone().count() < limit {
+        return true;
+    }
+    remaining.any(|held| eviction_key(held) > eviction_key(range))
+}
+
+// Keeps `message` in `kept` if `keeps` admits it, evicting as it says.
+fn keep<M: Ranged>(kept: &mut Vec<M>, message: M, cap: Slot, limit: usize) -> bool {
+    let range = message.range();
+    if !keeps(kept, range, cap, limit) {
+        return false;
+    }
+    kept.retain(|held| !range.contains_range(&held.range()));
+    kept.push(message);
+    if kept.len() > limit {
+        let evicted = (0..kept.len())
+            .max_by_key(|i| eviction_key(kept[*i].range()))
+            .expect("not empty");
+        kept.swap_remove(evicted);
+    }
+    true
+}
+
 /// Range messages of one kind, at most [`RANGES_PER_VALIDATOR`] per
-/// validator, each ending above the cap. A range contained in another of
-/// the same validator adds nothing: a `⊥` said twice is one vote.
+/// validator, each ending above the cap; when full, the one starting
+/// furthest from the cap goes. A range contained in another of the same
+/// validator adds nothing: a `⊥` said twice is one vote.
+///
+/// TODO: keyed by the validator index of the range's epoch; a store that
+/// spans an epoch boundary must be split per epoch, or keyed by node.
 pub struct SignedRanges<M> {
     by: BTreeMap<ValidatorIndex, Vec<M>>,
 }
@@ -203,32 +251,19 @@ impl<M: Ranged> SignedRanges<M> {
     /// Whether a message of `voter` over `range` would be kept: checked
     /// before its signature is.
     pub fn admits(&self, voter: ValidatorIndex, range: SlotRange, cap: Slot) -> bool {
-        if range.end() <= cap {
-            return false;
-        }
         let kept = self.by.get(&voter).map(Vec::as_slice).unwrap_or_default();
-        !kept.iter().any(|held| held.range().contains_range(&range))
+        keeps(kept, range, cap, RANGES_PER_VALIDATOR)
     }
 
     /// Keeps a verified message the store admits. Returns whether it is
     /// kept.
     pub fn insert(&mut self, voter: ValidatorIndex, message: M, cap: Slot) -> bool {
-        if !self.admits(voter, message.range(), cap) {
-            return false;
-        }
-        let range = message.range();
         let kept = self.by.entry(voter).or_default();
-        kept.retain(|held| !range.contains_range(&held.range()));
-        kept.push(message);
-        if kept.len() > RANGES_PER_VALIDATOR {
-            // the lowest end goes, the new one if it is that
-            let lowest = (0..kept.len())
-                .min_by_key(|i| kept[*i].range().end())
-                .expect("not empty");
-            let evicted = kept.swap_remove(lowest);
-            return evicted.range() != range;
+        let kept_it = keep(kept, message, cap, RANGES_PER_VALIDATOR);
+        if kept.is_empty() {
+            self.by.remove(&voter);
         }
-        true
+        kept_it
     }
 
     pub fn prune(&mut self, cap: Slot) {
@@ -332,7 +367,8 @@ impl<M: Ranged> SignedRanges<M> {
     }
 }
 
-/// Received certificates of one kind, at most [`CERTIFICATES_PER_KIND`].
+/// Received certificates of one kind, at most [`CERTIFICATES_PER_KIND`];
+/// when full, the one starting furthest from the cap goes.
 pub struct Certificates<M> {
     kept: Vec<M>,
 }
@@ -345,31 +381,13 @@ impl<M> Default for Certificates<M> {
 
 impl<M: Ranged> Certificates<M> {
     pub fn admits(&self, range: SlotRange, cap: Slot) -> bool {
-        range.end() > cap
-            && !self
-                .kept
-                .iter()
-                .any(|held| held.range().contains_range(&range))
+        keeps(&self.kept, range, cap, CERTIFICATES_PER_KIND)
     }
 
     /// Keeps a verified certificate the store admits. Returns whether it is
     /// kept.
     pub fn insert(&mut self, certificate: M, cap: Slot) -> bool {
-        let range = certificate.range();
-        if !self.admits(range, cap) {
-            return false;
-        }
-        self.kept
-            .retain(|held| !range.contains_range(&held.range()));
-        self.kept.push(certificate);
-        if self.kept.len() > CERTIFICATES_PER_KIND {
-            let lowest = (0..self.kept.len())
-                .min_by_key(|i| self.kept[*i].range().end())
-                .expect("not empty");
-            let evicted = self.kept.swap_remove(lowest);
-            return evicted.range() != range;
-        }
-        true
+        keep(&mut self.kept, certificate, cap, CERTIFICATES_PER_KIND)
     }
 
     pub fn prune(&mut self, cap: Slot) {
@@ -481,22 +499,30 @@ mod tests {
         assert!(votes.insert(voter, vote(1, 10, 25), Slot(0)));
         assert_eq!(votes.len(), 1);
 
-        // disjoint ranges: the lowest end goes
+        // disjoint ranges: those nearest the cap stay; one further on is
+        // not admitted, one nearer displaces the furthest
         for start in 0..6 {
             let start = 100 + 10 * start;
             votes.insert(voter, vote(1, start, start + 1), Slot(0));
         }
         assert_eq!(votes.len(), RANGES_PER_VALIDATOR);
-        let ends: Vec<_> = votes
-            .of(voter)
-            .map(|held| held.range().end().get())
-            .collect();
-        assert!(ends.iter().all(|end| *end > 120), "{ends:?}");
+        let starts = |votes: &SignedRanges<RangeVoteMsg>| -> Vec<u64> {
+            let mut starts: Vec<_> = votes
+                .of(voter)
+                .map(|held| held.range().start().get())
+                .collect();
+            starts.sort();
+            starts
+        };
+        assert_eq!(starts(&votes), [10, 100, 110, 120]);
+        assert!(!votes.admits(voter, range(200, 201), Slot(0)));
+        assert!(votes.insert(voter, vote(1, 50, 51), Slot(0)));
+        assert_eq!(starts(&votes), [10, 50, 100, 110]);
 
         // below the cap: not kept, and pruned
         assert!(!votes.admits(voter, range(0, 5), Slot(5)));
-        votes.prune(Slot(141));
-        assert_eq!(votes.len(), 1);
+        votes.prune(Slot(101));
+        assert_eq!(starts(&votes), [110]);
     }
 
     #[test]
@@ -526,9 +552,12 @@ mod tests {
         for start in 0..10 {
             certificates.insert(range(start * 10, start * 10 + 5), Slot(0));
         }
+        // the four nearest the cap stay, whatever came after
         assert_eq!(certificates.len(), CERTIFICATES_PER_KIND);
         assert!(!certificates.admits(range(91, 93), Slot(0)));
-        assert!(certificates.insert(range(60, 100), Slot(0)));
+        assert!(certificates.admits(range(6, 7), Slot(0)));
+        // one holding some of them makes room
+        assert!(certificates.insert(range(0, 100), Slot(0)));
         assert_eq!(certificates.len(), 1);
         certificates.prune(Slot(100));
         assert!(certificates.is_empty());

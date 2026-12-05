@@ -268,6 +268,8 @@ pub struct Chorus {
     participating: bool,
     // the deadline was handled, as a vote or a decline
     deadline_passed: bool,
+    // declined by the own range vote, without a per-slot vote
+    range_declined: bool,
     // Not participating: a finalization other than the empty fast commit,
     // finalized on participation. The first one wins; they agree.
     held_finalization: Option<SlotFinalization>,
@@ -311,6 +313,7 @@ impl SlotConsensus for Chorus {
             decided: false,
             participating: false,
             deadline_passed: false,
+            range_declined: false,
             held_finalization: None,
             held_enter_fallback_cert: None,
             fallback_waits: 0,
@@ -553,6 +556,7 @@ impl SlotConsensus for Chorus {
             return;
         }
         self.deadline_passed = true;
+        self.range_declined = true;
         let _covered = self.fast.on_deadline();
         tracing::debug!(slot = ?self.context.slot, "slot declined by a range vote");
         self.drain_da_commands();
@@ -560,6 +564,10 @@ impl SlotConsensus for Chorus {
 
     fn range_credential(config: &ChorusConfig) -> Option<&NodeCredential> {
         Some(&config.credential)
+    }
+
+    fn committed_empty(&self) -> bool {
+        self.fast.committed_empty()
     }
 
     // A range message stands for per-slot votes and certificates of this
@@ -603,7 +611,7 @@ impl SlotConsensus for Chorus {
                 // each extension of a range comes here; the first vote stays
                 if !self.fast.has_commit_vote(author)
                     && let Some(vote) = commit.commit_vote(slot, num_lanes)
-                    && let Some(qc) = self.fast.handle_commit_vote(author, vote)
+                    && let Some(qc) = self.fast.handle_verified_commit_vote(author, vote)
                 {
                     self.finalize_fast(qc);
                 }
@@ -669,7 +677,11 @@ impl Chorus {
         tracing::debug!(slot = ?self.context.slot, "fast block formed, commit vote cast");
         let commit_vote = fast_block.commit_vote(&self.context);
         self.push(SlotOutput::CommitOptimistic(fast_block.clone()));
-        self.broadcast(commit_vote);
+        // a slot declined by the own range vote commits empty by the own
+        // range commit, which the runtime extends over it (committed_empty)
+        if !(self.range_declined && !self.participating && fast_block.is_empty()) {
+            self.broadcast(commit_vote);
+        }
         self.broadcast(fast_block);
     }
 

@@ -89,6 +89,12 @@ pub trait SlotConsensus: Sized {
         self.handle_deadline();
     }
 
+    /// Whether this validator's commit vote for the slot is cast, and is
+    /// the empty one: the own range commit may then hold the slot.
+    fn committed_empty(&self) -> bool {
+        false
+    }
+
     /// A range message whose range contains the slot, from a validator of
     /// the slot. The runtime checked its signature, and that a certificate
     /// covers its range uniformly.

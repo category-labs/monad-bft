@@ -64,8 +64,8 @@ pub struct RuntimeConfig {
     /// An own range is re-sent once it grew by this many slots since it was
     /// last sent; 1 sends at every extension.
     pub range_send_every: NonZeroU64,
-    /// An own range that still holds a slot at or above the cap is re-sent
-    /// when nothing was sent for this long. None: never.
+    /// Each own range message that still holds a slot not finalized here
+    /// is re-sent when it was last sent this long ago. None: never.
     pub range_resend: Option<TimestampDelta>,
     /// false: every declined slot gets an instance and votes per slot, as
     /// in the first pass; for comparison.
@@ -100,22 +100,47 @@ pub struct RangeStats {
 }
 
 // This validator's own ranges: the run of slots it declined (its vote
-// range) and the latest run it commits empty without an instance.
+// range) and the latest run it commits empty.
 #[derive(Default)]
 struct OwnRanges {
     vote: Option<SlotRange>,
     vote_sent: Option<RangeVoteMsg>,
     commit: Option<SlotRange>,
     commit_sent: Option<RangeCommitMsg>,
-    // every slot range-committed, from the cap on
+    // every slot range-committed, from the cap on: binds an instance
+    // materialized later, whatever the store kept
     committed: SlotRanges,
     // commit ranges below the current one, sent at the next flush
     commit_pieces: Vec<SlotRange>,
     // certificates formed here, sent at the next flush
     formed: Vec<RangeMessage>,
-    last_sent_at: Option<Timestamp>,
+    // Every message sent, each with when it was last: re-sent until each
+    // of its slots is finalized here, each run on its own. Bounded by the
+    // runs above the cap: vote runs break only at slots opened on time,
+    // below cap + B; commit runs at instances, within the horizon.
+    outstanding: Vec<(RangeMessage, Timestamp)>,
     resend_armed: bool,
     flush_armed: bool,
+}
+
+impl OwnRanges {
+    // the latest own range grew past what was sent of it
+    fn unsent(&self) -> bool {
+        let unsent = |range: Option<SlotRange>, sent: Option<SlotRange>| {
+            range.is_some_and(|range| Some(range) != sent)
+        };
+        unsent(self.vote, self.vote_sent.as_ref().map(RangeVoteMsg::range))
+            || unsent(
+                self.commit,
+                self.commit_sent.as_ref().map(RangeCommitMsg::range),
+            )
+    }
+
+    // the own message of this kind holding `slot`, as sent
+    fn sent_holding(&self, slot: Slot, kind: fn(&RangeMessage) -> bool) -> Option<&RangeMessage> {
+        let mut sent = self.outstanding.iter().map(|(message, _)| message);
+        sent.find(|message| kind(message) && message.range().contains(slot))
+    }
 }
 
 // A canonical runtime implementation for cadence.
@@ -292,6 +317,10 @@ where
                 match self.slot_manager.slot_instance(slot) {
                     Some(instance) => instance.handle_message(sender, message),
                     None => trace!(?slot, ?sender, "message for a slot without instance"),
+                }
+                // a materialized slot's empty commit joins the own commit range
+                if self.ranges_on() && self.declined.contains(slot) {
+                    self.advance_range_slots();
                 }
             }
         }
@@ -491,18 +520,64 @@ where
     }
 
     // The instance of a declined slot, seeded with what it missed: its own
-    // decline, every kept range vote and commit containing it, then every
-    // kept certificate (§7.4). Participation, if the gate opened it, comes
-    // after.
+    // decline and its own range commit, from this validator's own record,
+    // then every kept range vote and commit containing it, and every
+    // certificate held for it (§7.4). Participation, if the gate opened it,
+    // comes after.
     fn materialize(&mut self, slot: Slot) {
         let Ok(validators) = self.epoch_handle.validators_at(slot) else {
             return;
         };
+        let Some(credential) = self.range_credential.clone() else {
+            return;
+        };
+        let is_vote = |message: &RangeMessage| matches!(message, RangeMessage::Vote(_));
+        let is_commit = |message: &RangeMessage| matches!(message, RangeMessage::Commit(_));
+        let is_block = |message: &RangeMessage| matches!(message, RangeMessage::FastBlock(_));
+        // the own range vote holding the slot is the decline; a per-slot one
+        // would say ⊥ twice
+        let covered = self.own.vote.is_some_and(|vote| vote.contains(slot))
+            || self.own.sent_holding(slot, is_vote).is_some();
+        // the own range commit binds the instance whatever the store kept:
+        // a commit voter casts no fallback vote
+        let own_commit = match self.own.committed.contains(slot) {
+            false => None,
+            true => Some(match self.own.sent_holding(slot, is_commit) {
+                Some(commit) => commit.clone(),
+                None => {
+                    let range = slot
+                        .checked_next()
+                        .and_then(|end| SlotRange::new(slot, end));
+                    let Some(range) = range else {
+                        return;
+                    };
+                    RangeCommitMsg::new_signed(range, &credential.vote_key).into()
+                }
+            }),
+        };
+        // the all-⊥ fast block, from a certificate kept or sent here, or
+        // formed from the range votes kept
+        let mut fast_blocks: Vec<RangeFastBlock> =
+            self.ranges.fast_blocks.containing(slot).cloned().collect();
+        if let Some(RangeMessage::FastBlock(block)) = self.own.sent_holding(slot, is_block) {
+            fast_blocks.push(block.clone());
+        }
+        if fast_blocks.is_empty()
+            && self.fast_known.contains(slot)
+            && let Some(segment) = self.ranges.votes.segment_at(slot, &validators)
+        {
+            let signers = segment.signers.iter().copied();
+            fast_blocks.push(RangeFastBlock::aggregate(
+                segment.range,
+                signers,
+                &validators,
+            ));
+        }
+
         let Self {
             slot_manager,
             ranges,
             stats,
-            range_credential,
             ..
         } = self;
         let Some(instance) = slot_manager.get_or_create(slot) else {
@@ -510,17 +585,12 @@ where
         };
         stats.materialized += 1;
         debug!(?slot, "declined slot materialized");
-        // the own range vote holding the slot is the decline; a per-slot one
-        // would say ⊥ twice
-        let own = range_credential.as_ref();
-        let own = own.and_then(|credential| validators.index_of(&credential.node_id));
-        let covered = own.is_some_and(|own| {
-            let mut kept = ranges.votes.of(own);
-            kept.any(|vote| vote.range().contains(slot))
-        });
         match covered {
             true => instance.handle_covered_deadline(),
             false => instance.handle_deadline(),
+        }
+        if let Some(commit) = own_commit {
+            instance.handle_range(credential.node_id, &commit);
         }
         let node = |voter| *validators.node_id(voter);
         for (voter, vote) in ranges.votes.containing(slot) {
@@ -529,12 +599,10 @@ where
         for (voter, commit) in ranges.commits.containing(slot) {
             instance.handle_range(node(voter), &RangeMessage::Commit(commit.clone()));
         }
-        // a certificate's sender does not matter; any validator will do
-        let Some(anyone) = validators.indices().next().map(node) else {
-            return;
-        };
-        for block in ranges.fast_blocks.containing(slot) {
-            instance.handle_range(anyone, &RangeMessage::FastBlock(block.clone()));
+        // a certificate's sender does not matter
+        let anyone = credential.node_id;
+        for block in fast_blocks {
+            instance.handle_range(anyone, &RangeMessage::FastBlock(block));
         }
         for qc in ranges.commit_qcs.containing(slot) {
             instance.handle_range(anyone, &RangeMessage::CommitQc(qc.clone()));
@@ -586,7 +654,9 @@ where
                 self.ranges.commits.insert(voter, commit.clone(), cap)
             }
             RangeMessage::FastBlock(block) => {
+                // what this validator certified already is not checked again
                 if validators.index_of(&sender).is_none()
+                    || self.fast_certified.contains_range(range)
                     || !self.ranges.fast_blocks.admits(range, cap)
                 {
                     return;
@@ -603,6 +673,7 @@ where
             }
             RangeMessage::CommitQc(qc) => {
                 if validators.index_of(&sender).is_none()
+                    || self.commit_certified.contains_range(range)
                     || !self.ranges.commit_qcs.admits(range, cap)
                 {
                     return;
@@ -749,8 +820,14 @@ where
             }
         }
         self.feed_instances(node, &message);
-        self.broadcast(range, &validators, message);
-        self.own.last_sent_at = Some(self.clock);
+        self.broadcast(range, &validators, message.clone());
+        // a message of the same kind it holds is superseded: the extension
+        // of a run, a certificate over more slots
+        let kind = std::mem::discriminant(&message);
+        self.own.outstanding.retain(|(sent, _)| {
+            std::mem::discriminant(sent) != kind || !range.contains_range(&sent.range())
+        });
+        self.own.outstanding.push((message, self.clock));
         self.arm_resend();
     }
 
@@ -768,60 +845,51 @@ where
         if self.own.resend_armed {
             return;
         }
+        // when the message sent longest ago is due
+        let oldest = self.own.outstanding.iter().map(|(_, at)| *at).min();
+        let from = match oldest {
+            Some(at) => at,
+            None if self.own.unsent() => self.clock,
+            None => return,
+        };
         self.own.resend_armed = true;
-        let from = self.own.last_sent_at.unwrap_or(self.clock);
-        self.timers
-            .schedule(from + interval, PendingWake::RangeResend);
+        let at = (from + interval).max(self.clock);
+        self.timers.schedule(at, PendingWake::RangeResend);
     }
 
-    // A lost range message is covered by the next extension; once the
-    // ranges stop growing, they are re-sent while they hold a slot the cap
-    // has not passed.
+    // A lost range message is covered by the next extension of its run;
+    // the last one of each run, and the certificates formed here, are
+    // re-sent while they hold a slot not finalized here, each on its own:
+    // runs are never merged across a slot opened in between. Growth not
+    // sent yet, held back by range_send_every, goes out first.
     fn resend_ranges(&mut self) {
         self.own.resend_armed = false;
         let Some(interval) = self.config.range_resend else {
             return;
         };
-        let cap = self.slot_manager.cap();
-        let outstanding = [
-            self.own.vote_sent.clone().map(RangeMessage::Vote),
-            self.own.commit_sent.clone().map(RangeMessage::Commit),
-        ]
-        .map(|message| message.filter(|message| message.range().end() > cap));
-        let unsent = self.own.vote != self.own.vote_sent.as_ref().map(|m| m.range())
-            || self.own.commit != self.own.commit_sent.as_ref().map(|m| m.range());
-        if outstanding.iter().all(Option::is_none) && !unsent {
-            return;
-        }
+        self.send_vote_range(true);
+        self.send_commit_range(true);
 
-        let quiet = self
-            .own
-            .last_sent_at
-            .and_then(|at| self.clock.duration_since(at))
-            .is_none_or(|quiet| quiet >= interval);
-        if quiet {
-            // growth not sent yet goes out signed afresh, the rest as sent
-            let sent = (self.stats.sent_votes, self.stats.sent_commits);
-            self.send_vote_range(true);
-            self.send_commit_range(true);
-            let fresh = [
-                self.stats.sent_votes != sent.0,
-                self.stats.sent_commits != sent.1,
-            ];
-            for (message, fresh) in outstanding.into_iter().zip(fresh) {
-                let Some(message) = message else {
-                    continue;
-                };
-                let range = message.range();
-                if fresh {
-                    continue;
-                }
-                let Some(validators) = self.validators_of(range) else {
-                    continue;
-                };
+        let slot_manager = &self.slot_manager;
+        self.own
+            .outstanding
+            .retain(|(message, _)| !slot_manager.open_parts(message.range()).is_empty());
+        let now = self.clock;
+        let mut due = Vec::new();
+        for (message, at) in &mut self.own.outstanding {
+            if now
+                .duration_since(*at)
+                .is_some_and(|quiet| quiet >= interval)
+            {
+                *at = now;
+                due.push(message.clone());
+            }
+        }
+        for message in due {
+            let range = message.range();
+            if let Some(validators) = self.validators_of(range) {
                 self.broadcast(range, &validators, message);
             }
-            self.own.last_sent_at = Some(self.clock);
         }
         self.arm_resend();
     }
@@ -901,9 +969,12 @@ where
             ) else {
                 continue;
             };
+            // closed slots are runs: a stall finalized is skipped at once
             for part in self.declined.intersect(range) {
-                for slot in (part.start().get()..part.end().get()).map(Slot) {
-                    self.finalize_range_slot(slot, qc);
+                for open in self.slot_manager.open_parts(part) {
+                    for slot in (open.start().get()..open.end().get()).map(Slot) {
+                        self.finalize_range_slot(slot, qc);
+                    }
                 }
             }
         }
@@ -959,25 +1030,44 @@ where
         self.finalize(slot, data);
     }
 
-    // The own commit range covers the declined slots without an instance
-    // whose all-⊥ fast block is known: the latest run grows, a run below it
-    // is sent once on its own.
+    // The own commit range covers the declined slots whose all-⊥ fast block
+    // is known and that have no instance, and those whose instance cast the
+    // empty commit vote: a materialized slot does not split it. Never a
+    // slot whose instance commit-voted otherwise or not yet. The latest run
+    // grows; a run below it is sent once on its own.
     fn extend_commit_range(&mut self, within: SlotRange) {
-        let mut pieces = Vec::new();
+        let mut candidates = SlotRanges::default();
         for known in self.fast_known.intersect(within) {
             for declined in self.declined.intersect(known) {
-                // split at the slots with an instance: they commit there
-                let mut at = declined.start();
-                let instances: Vec<Slot> = self
-                    .slot_manager
-                    .instance_slots(declined.start(), declined.end())
-                    .collect();
-                for slot in instances.into_iter().chain([declined.end()]) {
-                    if let Some(piece) = SlotRange::new(at, slot) {
-                        pieces.extend(self.own.committed.subtract_from(piece));
-                    }
-                    at = slot.checked_next().unwrap_or(slot);
+                candidates.insert(declined);
+            }
+        }
+        // the instances split the candidates, but where they committed empty
+        let mut splits = Vec::new();
+        for declined in self.declined.intersect(within) {
+            for slot in self
+                .slot_manager
+                .instance_slots(declined.start(), declined.end())
+            {
+                let instance = self.slot_manager.instance(slot);
+                match instance.is_some_and(S::committed_empty) {
+                    true => candidates.insert_slot(slot),
+                    false => splits.push(slot),
                 }
+            }
+        }
+        let mut pieces = Vec::new();
+        for candidate in candidates.iter() {
+            let mut at = candidate.start();
+            let inside = splits
+                .iter()
+                .copied()
+                .filter(|slot| candidate.contains(*slot));
+            for slot in inside.chain([candidate.end()]) {
+                if let Some(piece) = SlotRange::new(at, slot) {
+                    pieces.extend(self.own.committed.subtract_from(piece));
+                }
+                at = slot.checked_next().unwrap_or(slot);
             }
         }
         for piece in pieces {
@@ -1058,7 +1148,7 @@ mod tests {
                 BatchVoteMsg, Chorus, ChorusConfig, ChorusDAEvent, ChorusMessage, Entry,
                 ProposalDAEvent,
             },
-            test_utils::{accept_dummy_signature, dummy_signature, epoch_handle},
+            test_utils::{accept_dummy_signature, dummy_index, dummy_signature, epoch_handle},
             types::{Lane, NodeCredential, SignedProposalHeader, TimestampDelta},
         },
         *,
@@ -1295,7 +1385,11 @@ mod tests {
 
     // every 50 ms, for slots to open on time
     fn step_until(runtime: &mut CadenceRuntime<Chorus, GateConductor>, end: u64) {
-        for at in (50..=end).step_by(50) {
+        step_between(runtime, 50, end);
+    }
+
+    fn step_between(runtime: &mut CadenceRuntime<Chorus, GateConductor>, start: u64, end: u64) {
+        for at in (start..=end).step_by(50) {
             runtime.handle_due(Timestamp::from_millis(at));
         }
     }
@@ -1477,6 +1571,176 @@ mod tests {
         assert_eq!(qc.sigcol.range_groups().len(), 2);
     }
 
+    fn negative_vote(sender: u64, slot: Slot) -> CadenceWireMsg<Chorus, GateConductor> {
+        let key = NodeId::dummy(sender).keypair();
+        let vote = BatchVoteMsg::new_signed_for_test(slot, vec![Entry::Negative], &key);
+        CadenceMessage::Slot(ChorusMessage::BatchVote(vote))
+    }
+
+    /// The own range commit of a slot, evicted from the store with every
+    /// certificate holding the slot, still binds the slot's instance when a
+    /// per-slot message materializes it: once the gate opens it late, it
+    /// casts no fallback vote, as a commit voter must not.
+    #[test]
+    fn a_range_committed_slot_casts_no_fallback_vote_after_eviction() {
+        let mut runtime = stalled(6);
+        sent(&mut runtime);
+        for peer in [0, 2] {
+            deliver(&mut runtime, 750, peer, range_vote(peer, range(2, 7)));
+        }
+        let (_, ranges) = sent(&mut runtime);
+        let commits: Vec<_> = ranges
+            .iter()
+            .filter_map(|message| match message {
+                RangeMessage::Commit(commit) => Some(commit.range()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commits, [range(2, 7)]);
+
+        // Byzantine sub-range certificates and the own commit pieces push
+        // them out of the bounded store
+        runtime.ranges = RangeStore::default();
+
+        // 0 votes positive, 2 and 3 ⊥ per slot: f + 1 ⊥ decide the lane for
+        // the fallback path
+        deliver(&mut runtime, 760, 0, positive_vote(0, Slot(5)));
+        assert_eq!(runtime.range_stats().materialized, 1);
+        for peer in [2, 3] {
+            deliver(&mut runtime, 760, peer, negative_vote(peer, Slot(5)));
+        }
+        // the gate opens it late
+        let deadline = Timestamp::from_millis(600);
+        let open = ConductorOutput::OpenSlot {
+            slot: Slot(5),
+            deadline,
+        };
+        runtime.handle_conductor_output(open);
+        runtime.step();
+        for at in [800, 1_000, 2_000] {
+            runtime.handle_due(Timestamp::from_millis(at));
+        }
+        let mut fallback_votes = 0;
+        while let Some(outbound) = runtime.poll_msg() {
+            if let CadenceMessage::Slot(ChorusMessage::FallbackVote(vote)) = outbound.message {
+                assert_ne!(vote.slot(), Slot(5), "a commit voter voted fallback");
+                fallback_votes += 1;
+            }
+        }
+        assert_eq!(fallback_votes, 0);
+    }
+
+    fn commit_ranges(messages: &[RangeMessage]) -> Vec<SlotRange> {
+        let commits = messages.iter().filter_map(|message| match message {
+            RangeMessage::Commit(commit) => Some(commit.range()),
+            _ => None,
+        });
+        commits.collect()
+    }
+
+    /// A run broken by a slot opened on time keeps being re-sent on its own,
+    /// beside the next run, until its slots finalize here: its last
+    /// extension, lost, still reaches the peers, and the run finalizes.
+    #[test]
+    fn a_lost_final_extension_of_an_earlier_run_is_resent_until_final() {
+        let mut runtime = stalled(6);
+        // [2, 7) and every extension before it are lost
+        sent(&mut runtime);
+        // slot 7 opens on time: the run [2, 7) ends there
+        let open = ConductorOutput::OpenSlot {
+            slot: Slot(7),
+            deadline: Timestamp::from_millis(800),
+        };
+        runtime.advance_clock(Timestamp::from_millis(750));
+        runtime.handle_conductor_output(open);
+        runtime.step();
+        step_between(&mut runtime, 800, 1_500);
+        let (_, ranges) = sent(&mut runtime);
+        let next_run = *vote_ranges(&ranges).last().unwrap();
+        assert!(next_run.start() >= Slot(7));
+
+        // the re-send: each run on its own
+        step_between(&mut runtime, 1_550, 7_000);
+        let (_, ranges) = sent(&mut runtime);
+        let resent = vote_ranges(&ranges);
+        assert!(resent.contains(&range(2, 7)), "{resent:?}");
+        assert!(resent.iter().any(|run| run.start() == next_run.start()));
+
+        // the peers, which now hold [2, 7), vote and commit it with this
+        // validator: slots 2 to 6 finalize without an instance
+        for peer in [0, 2] {
+            deliver(&mut runtime, 7_000, peer, range_vote(peer, range(2, 7)));
+        }
+        let (_, ranges) = sent(&mut runtime);
+        assert_eq!(commit_ranges(&ranges), [range(2, 7)]);
+        for peer in [0, 2] {
+            deliver(&mut runtime, 7_000, peer, range_commit(peer, range(2, 7)));
+        }
+        let finalized = finalized(&mut runtime);
+        assert_eq!(finalized, (2..7).map(Slot).collect::<Vec<_>>());
+
+        // final here: no longer re-sent
+        step_between(&mut runtime, 7_050, 13_000);
+        let (_, ranges) = sent(&mut runtime);
+        let resent = vote_ranges(&ranges);
+        assert!(!resent.contains(&range(2, 7)), "{resent:?}");
+        assert!(!commit_ranges(&ranges).contains(&range(2, 7)));
+    }
+
+    /// The vote range ended by an on-time opening leaves nothing unsent:
+    /// the re-send timer stops once no own message holds an open slot.
+    #[test]
+    fn an_ended_vote_range_is_not_unsent() {
+        let vote = RangeVoteMsg::new_signed(range(2, 7), &NodeId::dummy(1).keypair());
+        let own = OwnRanges {
+            vote: None,
+            vote_sent: Some(vote),
+            ..Default::default()
+        };
+        assert!(!own.unsent());
+        let own = OwnRanges {
+            vote: Some(range(2, 8)),
+            vote_sent: own.vote_sent,
+            ..Default::default()
+        };
+        assert!(own.unsent());
+    }
+
+    /// A materialized slot whose instance commits empty joins the own
+    /// commit range rather than splitting it, and sends no per-slot commit
+    /// vote: the range commit is that vote.
+    #[test]
+    fn a_materialized_slot_that_commits_empty_joins_the_commit_range() {
+        let mut runtime = stalled(6);
+        sent(&mut runtime);
+        // 3 votes positive per slot; this validator, 0 and 2 ⊥ by ranges
+        deliver(&mut runtime, 750, 3, positive_vote(3, Slot(4)));
+        assert_eq!(runtime.range_stats().materialized, 1);
+        for peer in [0, 2] {
+            deliver(&mut runtime, 750, peer, range_vote(peer, range(2, 7)));
+        }
+        let mut ranges = Vec::new();
+        let mut commit_votes = Vec::new();
+        while let Some(outbound) = runtime.poll_msg() {
+            match outbound.message {
+                CadenceMessage::Range(message) => ranges.push(message),
+                CadenceMessage::Slot(ChorusMessage::FastCommitVote(vote)) => {
+                    commit_votes.push(vote)
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(commit_ranges(&ranges), [range(2, 7)]);
+        assert!(commit_votes.is_empty());
+        assert!(
+            runtime
+                .slot_manager
+                .instance(Slot(4))
+                .unwrap()
+                .committed_empty()
+        );
+    }
+
     #[test]
     fn the_store_stays_bounded_under_many_ranges() {
         let mut runtime = stalled(30);
@@ -1497,10 +1761,21 @@ mod tests {
             );
         }
         deliver(&mut runtime, 3_150, 3, range_vote(3, range(0, u64::MAX)));
-        let per_validator = crate::stub::range_store::RANGES_PER_VALIDATOR;
-        // node 0's, node 3's and the own vote range
-        assert!(runtime.range_store_len() <= 2 * per_validator + 2);
-        assert!(runtime.range_stats().max_store <= 2 * per_validator + 2);
+        use crate::stub::range_store::{CERTIFICATES_PER_KIND, RANGES_PER_VALIDATOR};
+        // node 0 keeps its K ranges of each kind nearest the cap, which with
+        // node 3's and the own vote range cover slots 2 and 3: the own commit
+        // and certificates join them, and nothing past the bound
+        let bound = 2 * RANGES_PER_VALIDATOR * 4 + 2 * CERTIFICATES_PER_KIND;
+        assert!(runtime.range_stats().max_store <= bound);
+        let mut starts: Vec<_> = runtime
+            .ranges
+            .votes
+            .of(dummy_index(NodeId::dummy(0)))
+            .map(|v| v.range().start().get())
+            .collect();
+        starts.sort();
+        assert_eq!(starts, [0, 1, 2, 3]);
+        // no quorum of commits: nothing finalizes
         assert!(finalized(&mut runtime).is_empty());
     }
 }
