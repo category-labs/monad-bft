@@ -270,3 +270,56 @@ against the MVBA's timer code):
 
 A range of 22 to 30 is recommended. Below about 8, losses begin under
 fallbacks or slow validators.
+
+### 6.5 Byzantine validators and production repeats
+
+The simulator gained message repeats with production's semantics, Byzantine
+validators, and a run of the §4.6 backlog attack (`tests/eval_attack.rs`;
+branches `lars/mcp-sim/{partial-sync-network,output-metrics,repeats,byzantine}`
+on `mcp-dev`, merged as `lars/mcp-sim/all`). The attacker is f validators
+casting a signed positive vote for every slot, including slots they never
+opened, and withholding their fast-path messages. During a 3 or 10 s stall,
+one correct ⊥ vote per slot is held until GST + 1 s. Agreement held in every
+run, on both protocols.
+
+- **Fallbacks are bounded per moment, not in total.** Under the gate a
+  declined slot never enters the fallback path. Once the prefix advances after
+  GST, the gate opens the backlog in batches of up to `B`, and each such slot
+  still holds 2f ⊥ votes and f positive ones until the held vote arrives. It
+  then goes to the fallback path: 65 fallbacks for a 10 s stall at n = 4, at
+  most 14 at once. This is the cost §4.6 states ("`K` fallback instances, at
+  most `B` at a time") with the effective GST at the release of the held vote.
+  It is not a safety issue.
+- **The windowed Conductor is no better.** It saw fewer fallbacks (12) only
+  because it drops messages for slots without an instance, so the forged votes
+  for slots beyond its window were lost. An attacker that re-sends them every
+  200 ms gets 47 to 52. Under the gate the backlog still finalizes sooner
+  (1.02 against 1.2 s after GST), with more non-empty slots.
+- **Equivocation.** Equivocating validators changed nothing on either
+  protocol.
+- **Repeats.** Production repeats changed no outcome in the cut-off and stress
+  scenarios; they cost 5 to 19 % more messages.
+
+**An issue of the gate with production's repeater.** After a 10 s stall that
+drops messages (rather than delaying them), with repeats on, the gate
+produces mostly empty slots for about twice as long as the windowed Conductor:
+8 against 49 non-empty slots, with the backlog done 9.5 s after GST against
+4.7 s (`a2_n4_stall10s_own`, seed 7). The mechanism:
+
+1. The gate's decline votes go out punctually during the stall and are lost.
+2. The repeater re-sends a message only once it is at least one interval
+   (5 s) old, so the votes for the last slots before GST wait for a second
+   tick.
+3. Until those slots finalize, the prefix is stuck, and every newer slot is
+   declined and finalizes empty.
+
+The windowed Conductor avoids this because slots beyond its window cast
+fresh votes when they open after GST. The proofs assume that a message sent
+before GST is delivered by GST + Δ; a repeater with a 5 s interval provides
+that only to within 5 s.
+
+**Range messages close this gap.** A validator extends its range vote at
+every deadline, and each extension re-sends, in one message, every ⊥ vote of
+the range, including those lost in the stall. Short of ranges, the repeater
+can re-send the votes of declined, unfinalized slots on a period of about Δ,
+or at once when a peer is heard from again.
