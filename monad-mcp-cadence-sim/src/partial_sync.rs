@@ -124,6 +124,10 @@ pub enum Tampering {
 pub type TamperFn =
     Arc<dyn Fn(&NodeId, &NodeId, Timestamp, &dyn Any) -> Option<Tampering> + Send + Sync>;
 
+/// Sees each message a [`PartialSync`] network sends; see
+/// [`PartialSync::watch`].
+pub type WatchFn = Arc<dyn Fn(&NodeId, &NodeId, Timestamp, &dyn Any) + Send + Sync>;
+
 /// Messages sent by one node, counted when they go on the wire (dropped ones
 /// included); a node's messages to itself are not counted.
 #[derive(Clone, Copy, Default, Debug)]
@@ -165,6 +169,7 @@ pub struct PartialSync {
     // a held message is released at GST + latency + U(0, spread)
     release_spread: Option<Duration>,
     tampers: Vec<(String, TamperFn)>,
+    watchers: Vec<WatchFn>,
     counter: MessageCounter,
 }
 
@@ -176,6 +181,7 @@ impl PartialSync {
             episodes: Vec::new(),
             release_spread: None,
             tampers: Vec::new(),
+            watchers: Vec::new(),
             counter: MessageCounter::default(),
         }
     }
@@ -210,6 +216,17 @@ impl PartialSync {
         + 'static,
     ) -> Self {
         self.tampers.push((label.into(), Arc::new(rule)));
+        self
+    }
+
+    /// Show `watcher` every message as it is sent (sender, recipient, send
+    /// time, the `&SimMessage<M>`), dropped ones included; a node's messages
+    /// to itself are not shown. It changes nothing.
+    pub fn watch(
+        mut self,
+        watcher: impl Fn(&NodeId, &NodeId, Timestamp, &dyn Any) + Send + Sync + 'static,
+    ) -> Self {
+        self.watchers.push(Arc::new(watcher));
         self
     }
 
@@ -309,6 +326,10 @@ impl<M: Send + 'static> SenderModel<NodeId, SimMessage<M>> for PartialSync {
         if link.from != link.to {
             let after_gst = self.gst().is_some_and(|gst| link.now >= time_of(gst));
             self.counter.record(link.from, message, after_gst);
+            let sent = to_timestamp(link.now);
+            for watcher in &self.watchers {
+                watcher(&link.from, &link.to, sent, message as &dyn Any);
+            }
         }
         self.delay(link, message as &dyn Any, rng)
             .into_iter()
@@ -511,6 +532,24 @@ mod tests {
         assert_eq!(send(&net, 0, 1, 1_000), [1_020]);
         assert_eq!(send(&net, 0, 2, 100), [120]);
         assert_eq!(send(&net, 2, 1, 100), [120]);
+    }
+
+    #[test]
+    fn watchers_see_every_send_dropped_or_not() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let net = base()
+            .episode(episode(ms(1_000)..ms(2_000), Scope::All, Effect::Drop))
+            .watch(move |from, to, sent, _| log.lock().unwrap().push((*from, *to, sent)));
+        assert!(send(&net, 0, 1, 1_500).is_empty());
+        assert_eq!(send(&net, 1, 0, 100), [120]);
+        // not its messages to itself
+        send(&net, 2, 2, 100);
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            *seen,
+            [(node(0), node(1), ms(1_500)), (node(1), node(0), ms(100))]
+        );
     }
 
     #[test]

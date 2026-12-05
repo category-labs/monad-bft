@@ -282,17 +282,32 @@ impl<CM: Clone + Send> Behaviour<ChorusWire<CM>> for Equivocate {
 /// After a stall, this vote plus a delayed honest ⊥ vote leaves a receiver
 /// with 2f ⊥ and one positive vote on the lane: the backlog attack.
 ///
-/// [`Self::resend`] has it send each of these messages again, so that they
-/// survive a stall that drops messages, as an attacker would.
+/// [`Self::target`] picks the positive lane per slot instead (see
+/// [`Target`]). [`Self::resend`] has it send each of these messages again,
+/// so that they survive a stall that drops messages, as an attacker would.
+/// The lane a [`PositiveForEverything`] node votes positive on, per slot.
+#[derive(Clone, Copy, Debug)]
+pub enum Target {
+    /// this lane, whoever proposes it
+    Lane(Lane),
+    /// the lane it proposes itself; in a slot where it proposes none, every
+    /// entry is ⊥
+    Own,
+    /// the first lane another node proposes
+    Other,
+}
+
 pub struct PositiveForEverything {
     me: NodeId,
     key: Arc<KeyPair>,
     epoch_handle: EpochHandle,
-    lane: Lane,
+    target: Target,
     deadline_of: Box<dyn Fn(Slot) -> Timestamp + Send>,
     next: Slot,
     // (interval, copies): each message is sent again `copies` times
     resend: (Duration, u32),
+    // drop the runtime's fast-path certificates and commit votes too
+    withhold_fast_path: bool,
 }
 
 impl PositiveForEverything {
@@ -306,11 +321,27 @@ impl PositiveForEverything {
             me: credential.node_id,
             key: credential.vote_key.clone(),
             epoch_handle,
-            lane,
+            target: Target::Lane(lane),
             deadline_of: Box::new(deadline_of),
             next: Slot(0),
             resend: (Duration::ZERO, 0),
+            withhold_fast_path: false,
         }
+    }
+
+    /// Also drop the fast-path messages of its runtime (fast blocks, fast
+    /// commit votes and certificates), not only its batch votes: its runtime
+    /// hears every honest vote, so it would otherwise relay the `⊥`
+    /// certificates the attack keeps the correct nodes from forming.
+    pub fn withhold_fast_path(mut self) -> Self {
+        self.withhold_fast_path = true;
+        self
+    }
+
+    /// Pick the positive lane of each slot by `target`.
+    pub fn target(mut self, target: Target) -> Self {
+        self.target = target;
+        self
     }
 
     /// Send each forged message `copies` more times, `every` apart.
@@ -337,13 +368,22 @@ impl PositiveForEverything {
             return;
         };
         let mut entries = vec![Entry::Negative; proposers.num_lanes()];
-        if let Some(proposer) = proposers.proposer(self.lane) {
-            let pid = mock_pid(proposer, slot, self.lane);
-            entries[usize::from(self.lane)] = Entry::Positive(pid);
+        let lane = match self.target {
+            Target::Lane(lane) => Some(lane),
+            Target::Own => proposers.lane_of(&self.me),
+            Target::Other => proposers
+                .iter()
+                .find(|(_, proposer)| proposer.is_some_and(|proposer| proposer != self.me))
+                .map(|(lane, _)| lane),
+        };
+        if let Some((lane, proposer)) =
+            lane.and_then(|lane| proposers.proposer(lane).map(|proposer| (lane, proposer)))
+        {
+            let pid = mock_pid(proposer, slot, lane);
+            entries[usize::from(lane)] = Entry::Positive(pid);
             if proposer == self.me {
-                let payload = mock_payload(self.me, slot, self.lane);
-                let header = mock_header(self.me, slot, self.lane, &payload);
-                let lane = self.lane;
+                let payload = mock_payload(self.me, slot, lane);
+                let header = mock_header(self.me, slot, lane, &payload);
                 self.broadcast(SimMessage::Da(DaAnnouncement { lane, header }), out);
             }
         }
@@ -359,7 +399,15 @@ impl<CM: Clone + Send> Behaviour<ChorusWire<CM>> for PositiveForEverything {
         message: SimMessage<ChorusWire<CM>>,
         out: &mut Outbox<ChorusWire<CM>>,
     ) {
-        if batch_vote(&message).is_none() {
+        let fast_path = matches!(
+            &message,
+            SimMessage::Cadence(CadenceMessage::Slot(
+                ChorusMessage::FastCommitVote(_)
+                    | ChorusMessage::FastBlock(_)
+                    | ChorusMessage::FastCommitQc(_)
+            ))
+        );
+        if batch_vote(&message).is_none() && !(self.withhold_fast_path && fast_path) {
             out.send(to, message);
         }
     }

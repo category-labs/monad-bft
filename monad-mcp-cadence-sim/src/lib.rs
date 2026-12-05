@@ -24,7 +24,7 @@ mod repeat;
 mod swarm;
 
 pub use byzantine::{
-    Behaviour, Equivocate, Outbox, PositiveForEverything, Rewrite, Silent, mock_pid,
+    Behaviour, Equivocate, Outbox, PositiveForEverything, Rewrite, Silent, Target, mock_pid,
     signed_batch_vote,
 };
 pub use da::{
