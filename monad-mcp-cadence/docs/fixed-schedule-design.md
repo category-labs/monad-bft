@@ -615,3 +615,64 @@ covered the materialized slots, the 3 s A2 stall sent 20% more messages
   * a range-spam sender, with disjoint small ranges, then ranges over the
     whole epoch and past it;
   * a materialization flood during a stall.
+
+### 7.8 Against the original protocol
+
+**What was compared.** Every suite was run on both sides: `eval_scenarios`,
+`eval_stress`, `eval_attack`, `repeats` and `byzantine`.
+* *This branch:* the gate with ranges, `B = 14`, `open_lead = 300 ms`.
+* *The baseline:* `lars/mcp-sim/all` (e88ac0af2), the original Conductor
+  (windows, ACS, deadline agreement) with the same simulator features, `W = 20`.
+
+The 76 scenarios the two sides share are matched by name. The stress runs map
+to their `_b14` variants. All runs are safe on both sides.
+
+**Totals over the shared scenarios.**
+
+| | original | gate + ranges | change |
+|---|---|---|---|
+| slots finalized | 38070 | 41901 | +10% |
+| non-empty slots | 23226 | 23868 | +3% |
+| consensus messages | 856119 | 784494 | −8% |
+| fallbacks | 1705 | 1203 | −29% |
+| most open slots per node | 24 | 14 (B) | |
+
+**Representative runs (n = 4 unless noted).**
+
+| run | msgs | fallbacks | overdue max | recovery | p99 latency |
+|---|---|---|---|---|---|
+| `s2_global_10s` | 9312 → 5340 | 0 → 0 | 240 → 40 ms | 200 → 0 ms | 40 → 40 ms |
+| `a1r_n7_stall10s_other` | 32538 → 21552 | 260 → 55 | 1200 → 360 ms | 1200 → 0 ms | 40 → 40 ms |
+| `a2_n4_stall10s_other` | 11346 → 7449 | 6 → 6 | 4960 → 4760 ms | 5000 → 0 ms | 3000 → 40 ms |
+| `a2_n7_stall3s_other` | 20862 → 21342 | 10 → 10 | 6800 → 6760 ms | 6900 → 0 ms | 4840 → 40 ms |
+| `f3_slow2_n4_500_60s` | 13296 → 40674 | 0 → 0 | | | 1000 → 520 ms |
+| `s3_cutoff_30s` | 20454 → 21333 | 0 → 0 | 20 → 20 ms | 0 → 0 ms | 40 → 40 ms |
+
+In `f3_slow2_n4_500_60s` the original protocol finalizes 60 slots and the gate
+2340. The extra messages come from the extra slots finalized.
+
+**Where the gate is better.**
+* In every stall and attack scenario it sends fewer messages and needs no
+  more fallbacks, with recovery 0 ms against 0.1–6.9 s.
+* With two slow validators (F3, 500–1500 ms) the original protocol stops
+  after 60 slots. The gate keeps finalizing (300–2340 slots), with more
+  messages because it finalizes more.
+
+**Where it is worse.**
+* `r1_s4_cutoff_drop_1s` (one validator cut off for 1 s with message loss):
+  * 440 slots finalized against 445;
+  * 20 slots closed unfinalized against 15;
+  * recovery 1400 ms against 1000 ms.
+
+  The result is the same with ranges off, so it comes from the gate's
+  catch-up jump and not from ranges.
+* About 2–3% more messages in short A2 stalls with n = 7 and in the long
+  cut-offs (S3, S4). There a range vote travels beside per-slot messages of
+  slots the others have opened.
+
+**Verification cost.** The baseline has no verify metering, so pairings are
+compared only with ranges on and off on this branch (§7.6): 26% fewer with
+ranges. The largest number of distinct messages in one aggregate verify is
+reported per run as `max_messages_per_aggregate`. Across all runs it is at most 2:
+one range plus one per-slot message, so a range certificate costs at most 3
+pairings to verify.
