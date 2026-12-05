@@ -74,6 +74,7 @@ use monad_validator::{
     weighted_round_robin::WeightedRoundRobin,
 };
 use monad_wal::wal::{WALLog, WALoggerConfig};
+use monad_wireauth::Config as WireAuthConfig;
 use opentelemetry::metrics::{Gauge, Meter, MeterProvider};
 use opentelemetry_otlp::{MetricExporter, WithExportConfig};
 use rand_chacha::{rand_core::SeedableRng, ChaCha8Rng};
@@ -849,7 +850,13 @@ where
     };
 
     let shared_key = Arc::new(identity);
-    let wireauth_config = monad_wireauth::Config::default();
+    let wireauth_config = WireAuthConfig {
+        total_transport_sessions: network_config.udp_sessions_limit,
+        max_pending_accepted_sessions: network_config.udp_pending_accepted_sessions_limit,
+        max_pending_initiated_sessions: network_config.udp_pending_initiated_sessions_limit,
+        max_established_peers_per_ip: network_config.udp_per_ip_peers_limit,
+        ..WireAuthConfig::default()
+    };
     let auth_protocol = WireAuthProtocol::new(
         &monad_raptorcast::auth::metrics::UDP_METRICS,
         wireauth_config.clone(),
