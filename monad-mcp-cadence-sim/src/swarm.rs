@@ -35,8 +35,9 @@ use monad_sim_swarm::{Network, Swarm};
 
 use crate::{
     da::MockDa,
-    node::{ProposerHarness, SimMessage, SimNode, time_of, to_timestamp},
+    node::{ProposerHarness, RepeatHarness, SimMessage, SimNode, time_of, to_timestamp},
     proposing::MockSource,
+    repeat::{RepeatConfig, Repeater},
 };
 
 type CadenceNode<S, C> = SimNode<CadenceRuntime<S, C>>;
@@ -49,6 +50,14 @@ pub struct CadenceSwarmBuilder<S: SlotConsensus, C: Conductor> {
     validators: Option<Arc<ValidatorData>>,
     track_logs: bool,
     log: FinalizationLog,
+    // None: messages are sent once
+    repeats: Option<Repeats<CadenceWireMsg<S, C>>>,
+}
+
+// the repeat config, with the message equality the repeater dedups by
+struct Repeats<M> {
+    config: RepeatConfig,
+    same: fn(&M, &M) -> bool,
 }
 
 impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
@@ -60,7 +69,19 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
             validators: None,
             track_logs: true,
             log: FinalizationLog::new(),
+            repeats: None,
         }
+    }
+
+    /// Repeat each node's messages as their qos asks, like the production
+    /// network layer with a `[repeater]` table. Off by default, as in
+    /// production, so a lost message stays lost.
+    pub fn set_repeats(&mut self, config: RepeatConfig)
+    where
+        CadenceWireMsg<S, C>: PartialEq,
+    {
+        let same = <CadenceWireMsg<S, C> as PartialEq>::eq;
+        self.repeats = Some(Repeats { config, same });
     }
 
     pub fn set_latency(&mut self, latency: Duration) {
@@ -185,6 +206,18 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
         if let Some(validators) = &self.validators {
             for (_, node) in &mut self.nodes {
                 node.set_validators(validators.clone());
+            }
+        }
+        if let Some(Repeats { config, same }) = self.repeats {
+            for (_, node) in &mut self.nodes {
+                node.set_repeats(RepeatHarness {
+                    repeater: Repeater::new(config, same),
+                    lifecycle: |output| match output {
+                        CadenceOutput::Lifecycle(event) => Some(*event),
+                        _ => None,
+                    },
+                    alarm: None,
+                });
             }
         }
         CadenceSwarm {
