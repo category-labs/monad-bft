@@ -26,4 +26,4 @@ pub use da::{
 pub use mvba::{Decision, Message, MonadMvba, MvbaSwarm, MvbaSwarmBuilder, at_millis};
 pub use node::{SimMessage, SimNode};
 pub use proposing::MockSource;
-pub use swarm::{CadenceSwarm, CadenceSwarmBuilder, FinalizationLog};
+pub use swarm::{CadenceSwarm, CadenceSwarmBuilder, FinalizationLog, OutputObserver};
