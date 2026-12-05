@@ -14,6 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 mod da;
+pub mod eval;
 mod mvba;
 mod node;
 pub mod partial_sync;
