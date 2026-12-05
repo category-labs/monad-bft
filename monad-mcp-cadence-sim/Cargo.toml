@@ -4,9 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-alloy-rlp = { workspace = true, features = ["derive"] }
 bytes = { workspace = true }
-monad-mcp-cadence = { workspace = true, features = ["enable_stub"] }
+monad-mcp-cadence = { workspace = true, features = ["enable_stub", "test-utils"] }
 monad-mcp-common = { workspace = true }
 monad-mcp-epoch = { workspace = true, features = ["enable_stub"] }
 monad-mcp-proposing = { workspace = true, features = ["enable_stub"] }

@@ -24,21 +24,20 @@
 //!
 //! Forged messages carry real signatures, made with the node's own key, so
 //! honest nodes accept them. The slot messages keep their fields private to
-//! the protocol crate; a forged batch vote is built through its wire form
-//! (RLP), as an attacker would craft the bytes.
+//! the protocol crate; forged ones are built with its `*_for_test`
+//! constructors (feature `test-utils`).
 
 use std::{sync::Arc, time::Duration};
 
-use alloy_rlp::RlpEncodable;
 use cadence::{
     CadenceMessage,
     slot::chorus::{BatchVoteMsg, ChorusMessage, Entry},
-    types::{ProposalId, VoteMsg},
+    types::ProposalId,
 };
 use monad_mcp_cadence::{spec::proposal::ProposalHeader as _, stub as cadence};
 use monad_mcp_common::{
-    Lane, ProposalScope, Slot, SlotLifecycle, Timestamp,
-    stub::{KeyPair, NodeCredential, NodeId, Signature},
+    Lane, Slot, SlotLifecycle, Timestamp,
+    stub::{KeyPair, NodeCredential, NodeId},
 };
 use monad_mcp_epoch::stub::EpochHandle;
 
@@ -157,38 +156,10 @@ impl<M: Clone> Behaviour<M> for Silent {
     }
 }
 
-/// The batch vote of `voter` for `slot` with `entries`, one per lane, each
-/// signed with `key`. Built through the wire form: the message keeps its
-/// fields private to the protocol crate.
+/// The batch vote for `slot` with `entries`, one per lane, each signed with
+/// `key`.
 pub fn signed_batch_vote(slot: Slot, entries: Vec<Entry>, key: &KeyPair) -> BatchVoteMsg {
-    #[derive(RlpEncodable)]
-    struct SignedEntry {
-        entry: Entry,
-        signature: Signature,
-    }
-    #[derive(RlpEncodable)]
-    struct BatchVote {
-        slot: Slot,
-        votes: Vec<SignedEntry>,
-    }
-
-    let votes = entries.into_iter().enumerate().map(|(lane, entry)| {
-        let lane = Lane::new_unchecked(u8::try_from(lane).expect("few lanes"));
-        let scope = ProposalScope::new(slot, lane);
-        let VoteMsg {
-            vote, signature, ..
-        } = VoteMsg::new_signed(scope, entry, key);
-        SignedEntry {
-            entry: vote,
-            signature,
-        }
-    });
-    let wire = BatchVote {
-        slot,
-        votes: votes.collect(),
-    };
-    let bytes = alloy_rlp::encode(&wire);
-    alloy_rlp::decode_exact(&bytes).expect("the layout of a batch vote")
+    BatchVoteMsg::new_signed_for_test(slot, entries, key)
 }
 
 /// The pid of the mock proposal of `proposer` at `(slot, lane)`, the one the
