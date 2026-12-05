@@ -16,6 +16,7 @@
 mod da;
 mod mvba;
 mod node;
+pub mod partial_sync;
 mod proposing;
 mod swarm;
 
