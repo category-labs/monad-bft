@@ -323,3 +323,164 @@ every deadline, and each extension re-sends, in one message, every ⊥ vote of
 the range, including those lost in the stall. Short of ranges, the repeater
 can re-send the votes of declined, unfinalized slots on a period of about Δ,
 or at once when a peer is heard from again.
+
+## 7. Range messages and range slots (second pass)
+
+The first pass sent the decline votes and the empty commit votes per slot, and
+created a slot instance for every declined slot. That is correct, but a stall of
+`K` slots costs `K` instances at every validator and `K` messages per kind and
+peer. Re-sending covers lost messages only in the per-slot form (§6.5, A2).
+This pass implements spec §2.6 and hand-off §8, together with the "range slot"
+encoding: slots that have only `⊥` traffic share one constant-size store.
+
+### 7.1 Aggregate signatures over different messages
+
+The existing `SignatureCollection` aggregates signatures over one common
+message. A range certificate aggregates signatures over different ranges, so
+the API grows a *mixed* form, limited to range encodings rather than arbitrary
+data.
+
+* **`spec::vote::SlotRange { start, end }`** is a half-open slot range, RLP
+  `[start, end]`, with `start < end`. It never crosses an epoch boundary.
+* **`RangeVoteDomain` and `RangeCommitDomain`** are new signing domains,
+  `⟨range-vote, a, b⟩` and `⟨range-commit, a, b⟩`. Their bytes are
+  `range_signing_bytes::<D>(range)`, which is `signing_bytes_of::<D>(&[a, b])`.
+* **What a member of a collection signed** is either the certificate's own
+  per-slot data or `Range(r)` under the range domain that the vote type
+  allows. The collection lists the signers of its own data, then each
+  distinct range with its signers. Signer sets are pairwise disjoint, and
+  there is one aggregate signature.
+* **`aggregate_mixed`, `verify_mixed(own_data, range_domain, slot)` and
+  `try_aggregate_mixed`** sit beside the old calls, which become the
+  no-range special case. `verify_mixed` checks the aggregate signature and
+  that every range contains `slot` (D8). It returns the signers.
+* **The vote types that a range may stand for.** `Entry::Negative` at
+  `(x, j)` may be signed by a `RangeVote` containing `x`. A
+  `FastCommitVote` that is empty at slot `x` may be signed by a
+  `RangeCommit` containing `x`. Every other vote is per slot only.
+  `IsVote::range_domain(&self)` defaults to `None`.
+* **Multi-slot certificates** (`RangeFastBlock`, `RangeCommitQc`) hold only
+  range groups. Each one certifies its `SlotRange` iff every slot in the range
+  is covered by a strong quorum of the groups' signers.
+
+**Verification cost.** The stub is not cryptographic, so it *meters* what
+BLS would cost:
+* a single signature costs 2 pairings;
+* an aggregate over `k` distinct messages costs `k + 1` pairings;
+* adding public keys and signatures is counted separately, as cheap.
+
+The counters are thread-local in `monad_mcp_common::stub`
+(`verify_stats()`, `reset_verify_stats()`), and the simulator reports them
+per run. No bounding of the distinct ranges per certificate is attempted yet
+("pay for the pairings"). Correct validators' ranges coincide up to clock
+spread, so `k` is small in practice. The metering shows whether it is.
+
+### 7.2 Messages
+
+`CadenceMessage` gains a third variant, `Range(RangeMessage)`, which the
+runtime handles. A range message is not slot-scoped.
+
+| message | signs | stands for |
+|---|---|---|
+| `RangeVote { range, sig }` | `⟨range-vote, a, b⟩` | `Negative` at every lane of each slot in the range |
+| `RangeCommit { range, sig }` | `⟨range-commit, a, b⟩` | the empty `FastCommitVote` of each slot in the range |
+| `RangeFastBlock { range, sigcol }` | range-vote groups | the all-`⊥` `FastBlock` of each slot in the range |
+| `RangeCommitQc { range, sigcol }` | range-commit groups | the empty `FastCommitQc` of each slot in the range |
+
+**The sender's ranges.**
+* *The validator's own vote range* is the run of slots it has declined,
+  `[a, b)`, from the first decline after it last opened a slot before that
+  slot's deadline, up to the latest decline. Declines are contiguous, because
+  the gate opens slots in order.
+* *The validator's own commit range* is the latest run of slots that it
+  declined, does not hold an instance for, and knows an all-`⊥` fast block
+  for.
+* *Extension.* At each extension, the validator re-signs and re-sends the
+  whole range to every peer. A `⊥` said twice is one vote, so a lost message
+  is covered by the next one (A2).
+* *Fast block and certificate.* A validator that forms a `RangeFastBlock` or
+  `RangeCommitQc` covering slots it has not yet certified broadcasts the
+  certificate, as in the per-slot path.
+* *Pacing.* `range_send_every` (default 1 slot) lets the evaluation trade
+  vote latency against messages.
+
+### 7.3 The range store (receiver state)
+
+`RangeStore` lives beside `SlotManager` in the runtime, per epoch:
+
+* **Signatures kept.** For each validator it keeps at most `K = 4` range votes
+  and `K` range commits whose end is above the cap. A range contained in
+  another range from the same validator is dropped. When the limit is
+  reached, the range with the lowest end is evicted.
+* **Certificates kept.** It keeps at most `K` received certificates of each
+  kind.
+* **Memory.** The store is `O(n·K)` regardless of the length of a stall, and
+  it is pruned on cap advance.
+* **Coverage.** The signers that cover slot `x` are the validators with a kept
+  range containing `x`. Coverage changes only at endpoints, so it is computed
+  over the sorted endpoints. The work is per range, not per slot.
+
+A slot `x` is **in the range region** if it is declined by this validator, at
+least the cap, and has no instance. For region slots:
+
+* Strong-quorum coverage by range votes, or a kept `RangeFastBlock`
+  containing `x`, makes the all-`⊥` fast block known. The validator then
+  extends its own commit range and, if it formed the certificate itself,
+  broadcasts the `RangeFastBlock`.
+* Strong-quorum coverage by range commits, or a kept `RangeCommitQc`
+  containing `x`, finalizes `x` as empty. The runtime outputs
+  `Finalized(x, S::empty_finalization(ctx))`, and the conductor records the
+  completion as for any finalized slot. A certificate formed here is
+  broadcast.
+* Slots above the latest decline are not acted on. Their range messages stay
+  in the store and take effect when the slot is declined, which is the
+  per-slot behaviour of dropping messages for slots without an instance,
+  minus the loss.
+
+### 7.4 Materialization
+
+A slot instance is created (materialized) when:
+
+1. the gate opens the slot, which is unchanged; or
+2. a per-slot message or a DA input arrives for a slot `x` with
+   `cap ≤ x < cap + materialize_horizon`, where `x` is declined or opened.
+   The horizon defaults to `B + lag_threshold`.
+
+**What is dropped.** Per-slot messages for region slots beyond the horizon are
+dropped, as messages for slots without an instance are today. This is safe and
+does not lose honest progress, for two reasons:
+* correct validators only open slots below their own `cap + B`;
+* a validator whose cap lags by `lag_threshold` jumps.
+
+**The bound.** At most `materialize_horizon` instances exist, whatever a
+Byzantine sender does. This is the bound on Byzantine-triggered
+materialization.
+
+**Seeding.** A materialized region slot is seeded in this order:
+1. its own decline (`handle_deadline`);
+2. every kept range vote and range commit containing `x`, as per-slot votes
+   with range signatures;
+3. every kept range certificate containing `x`, as the per-slot fast block or
+   commit certificate;
+4. `participate`, if the gate opened it.
+
+The instance's own commit vote is the range commit when the range commit
+already covered `x`. While an instance exists, incoming range messages
+containing `x` are fed into it as well. Certificates that the instance forms
+may then mix per-slot and range signatures.
+
+### 7.5 Test-only API for Byzantine senders
+
+Constructors that bypass the honest code paths are behind
+`#[cfg(any(test, feature = "test-utils"))]`, named `*_for_test`, and documented
+as such. They cover:
+* `BatchVoteMsg`;
+* `FallbackVoteMsg`;
+* the MVBA messages;
+* the range messages.
+
+They replace the simulator's RLP-mirror forgery.
+
+### 7.6 Results
+
+See §6 and the evaluation below once it is run.
