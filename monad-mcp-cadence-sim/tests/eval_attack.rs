@@ -23,6 +23,8 @@
 //!   batch votes to each correct receiver are held to GST + 1 s, so the
 //!   receivers hold 2f `⊥` and f positive votes: no fast certificate either
 //!   way.
+//! * A1r, A1 with the Byzantine nodes resending their forged messages
+//!   every 200 ms until 2 s after GST.
 //! * A2, A1 as in production: repeats on, and a stall that drops messages
 //!   instead of holding them; the Byzantine nodes resend their votes every
 //!   repeat interval, so they survive the stall.
@@ -181,6 +183,9 @@ struct Scenario {
     // the last `f` nodes are Byzantine, if any
     byzantine: Option<Byzantine>,
     repeats: bool,
+    // (interval, copies) of a PositiveForEverything node's resends; None:
+    // every repeat interval with repeats on, else none
+    resend: Option<(Duration, u32)>,
     net: PartialSync,
     end: Timestamp,
 }
@@ -192,6 +197,7 @@ impl Scenario {
             n,
             byzantine: None,
             repeats: false,
+            resend: None,
             net,
             end,
         }
@@ -222,6 +228,11 @@ impl Scenario {
 
     fn byzantine(mut self, byzantine: Byzantine) -> Self {
         self.byzantine = Some(byzantine);
+        self
+    }
+
+    fn resend(mut self, every: Duration, copies: u32) -> Self {
+        self.resend = Some((every, copies));
         self
     }
 
@@ -423,18 +434,20 @@ where
     }
     // a Byzantine node with repeats on resends its forged votes every
     // repeat interval, past the end of a stall
-    let resend = match (scenario.repeats, &disturbance) {
-        (true, Some(window)) => {
-            let span = window.end.as_nanos() - window.start.as_nanos();
-            let every = repeat_config.interval.as_nanos();
-            (
-                repeat_config.interval.as_duration(),
-                span.div_ceil(u128::from(every)) as u32 + 1,
-            )
-        }
-        (true, None) => (repeat_config.interval.as_duration(), 1),
-        (false, _) => (Duration::ZERO, 0),
-    };
+    let resend = scenario
+        .resend
+        .unwrap_or(match (scenario.repeats, &disturbance) {
+            (true, Some(window)) => {
+                let span = window.end.as_nanos() - window.start.as_nanos();
+                let every = repeat_config.interval.as_nanos();
+                (
+                    repeat_config.interval.as_duration(),
+                    span.div_ceil(u128::from(every)) as u32 + 1,
+                )
+            }
+            (true, None) => (repeat_config.interval.as_duration(), 1),
+            (false, _) => (Duration::ZERO, 0),
+        });
     for id in &byzantine {
         let i = index_of(id, n);
         let credential = NodeCredential::dummy(i);
@@ -708,6 +721,17 @@ fn target_name(target: Target) -> &'static str {
 /// `seconds` (delayed and released spread, or dropped with repeats on);
 /// one correct vote per receiver held to GST + 1 s for the stall's slots.
 fn backlog(prefix: &str, n: u64, target: Target, seconds: u64, production: bool) {
+    backlog_with(prefix, n, target, seconds, production, None);
+}
+
+fn backlog_with(
+    prefix: &str,
+    n: u64,
+    target: Target,
+    seconds: u64,
+    production: bool,
+    resend: Option<(Duration, u32)>,
+) {
     let window = stall_window(seconds);
     let effect = match production {
         false => Effect::Delay,
@@ -721,6 +745,10 @@ fn backlog(prefix: &str, n: u64, target: Target, seconds: u64, production: bool)
     let scenario = Scenario::disturbed(name, n, net, Scope::All, effect, seconds)
         .byzantine(Byzantine::Positive(target))
         .repeats(production);
+    let scenario = match resend {
+        Some((every, copies)) => scenario.resend(every, copies),
+        None => scenario,
+    };
     expect_safe(&run(scenario, &protocol()));
 }
 
@@ -738,6 +766,22 @@ fn a1_backlog_n7() {
     for seconds in [3, 10] {
         for target in [Target::Own, Target::Other] {
             backlog("a1", 7, target, seconds, false);
+        }
+    }
+}
+
+/// A1 with the Byzantine nodes resending each forged message every 200 ms
+/// until 2 s after GST, so it reaches slots that have no instance yet when
+/// GST comes.
+#[test]
+fn a1r_backlog_resend() {
+    for n in [4, 7] {
+        for seconds in [3, 10] {
+            let every = Duration::from_millis(200);
+            let copies = ((seconds * SECOND + 2 * SECOND) / 200) as u32;
+            for target in [Target::Own, Target::Other] {
+                backlog_with("a1r", n, target, seconds, false, Some((every, copies)));
+            }
         }
     }
 }
