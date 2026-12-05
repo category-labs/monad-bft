@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-pub use self::{credential::*, proposal::*, validator::*, vote::*};
+pub use self::{credential::*, metering::*, proposal::*, validator::*, vote::*};
 
 /// A fast, non-cryptographic 64-bit digest for the stub env: rapidhash v3,
 /// whose output is fixed by its reference algorithm, so it is the same on
@@ -34,6 +34,103 @@ fn the_noncrypto_digest_is_pinned() {
 
 #[cfg(test)]
 const PINNED_EMPTY_DIGEST: u64 = 232177599295442350;
+
+// What verifying the stub's vote signatures would cost with BLS. The stub is
+// not cryptographic, so its checks are free; these counters model the
+// pairings a real node would compute, to compare encodings by cost.
+mod metering {
+    use std::cell::Cell;
+
+    /// Verification work counted on this thread since the last reset.
+    #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+    pub struct VerifyStats {
+        /// one signature against one key: 2 pairings
+        pub single_verifies: u64,
+        /// one aggregate over `k` distinct messages: `k + 1` pairings
+        pub aggregate_verifies: u64,
+        pub pairings: u64,
+        /// the most distinct messages one aggregate covered
+        pub max_distinct_messages: u64,
+        /// public keys added up for aggregates: cheap, counted apart
+        pub aggregated_keys: u64,
+    }
+
+    thread_local! {
+        static STATS: Cell<VerifyStats> = const {
+            Cell::new(VerifyStats {
+                single_verifies: 0,
+                aggregate_verifies: 0,
+                pairings: 0,
+                max_distinct_messages: 0,
+                aggregated_keys: 0,
+            })
+        };
+    }
+
+    pub fn verify_stats() -> VerifyStats {
+        STATS.get()
+    }
+
+    pub fn reset_verify_stats() {
+        STATS.set(VerifyStats::default());
+    }
+
+    fn update(f: impl FnOnce(&mut VerifyStats)) {
+        let mut stats = STATS.get();
+        f(&mut stats);
+        STATS.set(stats);
+    }
+
+    /// One signature checked against one key: e(σ, g) = e(H(m), pk).
+    pub fn meter_single_verify() {
+        update(|stats| {
+            stats.single_verifies += 1;
+            stats.pairings += 2;
+        });
+    }
+
+    /// One aggregate checked: a pairing per distinct message plus one for
+    /// the signature, after adding up the keys of each message's signers.
+    pub fn meter_aggregate_verify(distinct_messages: usize, keys: usize) {
+        let distinct_messages = distinct_messages as u64;
+        update(|stats| {
+            stats.aggregate_verifies += 1;
+            stats.pairings += distinct_messages + 1;
+            stats.max_distinct_messages = stats.max_distinct_messages.max(distinct_messages);
+            stats.aggregated_keys += keys as u64;
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use bytes::Bytes;
+
+        use super::*;
+        use crate::spec::{KeyPair as _, Signature as _};
+
+        #[test]
+        fn verifies_are_metered_as_bls_pairings() {
+            reset_verify_stats();
+            let key = super::super::KeyPair::dummy(1);
+            let data = Bytes::from_static(b"data");
+            let sig = key.sign(&data);
+            assert!(sig.verify(&data, &key.pubkey()));
+            assert!(!sig.verify(b"other", &key.pubkey()));
+            meter_aggregate_verify(3, 7);
+            meter_aggregate_verify(1, 2);
+
+            let stats = verify_stats();
+            assert_eq!(stats.single_verifies, 2);
+            assert_eq!(stats.aggregate_verifies, 2);
+            assert_eq!(stats.pairings, 2 * 2 + 4 + 2);
+            assert_eq!(stats.max_distinct_messages, 3);
+            assert_eq!(stats.aggregated_keys, 9);
+
+            reset_verify_stats();
+            assert_eq!(verify_stats(), VerifyStats::default());
+        }
+    }
+}
 
 mod validator {
     use std::collections::HashMap;
@@ -311,6 +408,7 @@ mod vote {
         /// `verify` against `noncrypto_digest(data)`, computed by the caller,
         /// so a collection over one message hashes it once, not per signer.
         pub fn verify_digest(&self, digest: u64, pubkey: &PubKey) -> bool {
+            super::meter_single_verify();
             self.is_well_formed() && self.by == *pubkey && self.digest == digest
         }
 

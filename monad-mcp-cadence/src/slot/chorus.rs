@@ -18,6 +18,8 @@ use std::{collections::VecDeque, sync::Arc};
 
 use alloy_rlp::{Decodable, Encodable};
 
+#[cfg(any(test, feature = "test-utils"))]
+pub use super::fast::FallbackEvidenceForTest;
 use super::{
     Outbound, SlotConsensus, SlotOutput, SlotRecipients,
     context::ChorusContext,
@@ -25,8 +27,8 @@ use super::{
         FallbackCommitQc, MVBAOutput, Metablock, Mvba as _, monad_mvba, monad_mvba::MonadMvba,
     },
     fast::{
-        EnterFallbackCert, FallbackTransitionOutcome, FallbackVoteMsg, FastBlock, FastCommitQc,
-        FastCommitVoteMsg, FastPath,
+        EnterFallbackCert, FallbackTransitionOutcome, FastBlock, FastCommitQc, FastCommitVoteMsg,
+        FastPath,
     },
     types::{
         EpochHandle, FinalizationPath, Lane, Lanes, NodeId, ProposalId, RepeatUntil,
@@ -36,7 +38,7 @@ use super::{
 };
 pub use super::{
     context::ChorusConfig,
-    fast::{BatchVoteMsg, Entry},
+    fast::{BatchVoteMsg, Entry, FallbackVoteMsg},
 };
 
 /// The fallback path's agreement protocol, at the instantiation Chorus runs it

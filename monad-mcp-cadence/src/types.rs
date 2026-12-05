@@ -34,6 +34,7 @@ pub use super::env::{
     VoteAggregation,
     epoch::{EpochHandle, SlotOutOfBound, election::ProposerSet},
 };
+pub use crate::spec::vote::{RangeDomain, SlotRange};
 use crate::spec::vote::{SignatureCollection as _, SigningDomain, signing_bytes};
 
 // Whether a proposal header is well formed for the validators of its slot,
@@ -46,6 +47,44 @@ pub trait IsVote: Clone + Hash + Eq + Encodable {
 
     fn signing_bytes(&self, scope: &Self::Scope) -> Bytes {
         signing_bytes::<Self::SigningDomain>(scope, self)
+    }
+
+    // The range domain whose signature may stand for this vote, at a
+    // range containing the slot of its scope. Most votes are per slot only.
+    fn range_domain(&self) -> Option<RangeDomain> {
+        None
+    }
+
+    // The slot a range signature for a vote of this scope must contain.
+    // Consulted only for votes with a range domain.
+    fn scope_slot(_scope: &Self::Scope) -> Option<Slot> {
+        None
+    }
+
+    // the domain and slot a range signature for this vote is checked at
+    fn range_target(&self, scope: &Self::Scope) -> Option<(RangeDomain, Slot)> {
+        Some((self.range_domain()?, Self::scope_slot(scope)?))
+    }
+
+    // whether `range` may sign this vote at this scope
+    fn admits_range(&self, scope: &Self::Scope, range: SlotRange) -> bool {
+        self.range_target(scope)
+            .is_some_and(|(_, slot)| range.contains(slot))
+    }
+}
+
+// Verifies a collection of signatures on `vote` at `scope`, some of which may
+// be range signatures standing for it. Returns the signers.
+pub(crate) fn verify_votes<V: IsVote>(
+    scope: &V::Scope,
+    vote: &V,
+    sigcol: &SignatureCollection,
+    validator_data: &ValidatorData,
+) -> Option<ValidatorSet> {
+    let data = vote.signing_bytes(scope);
+    match vote.range_target(scope) {
+        Some((domain, slot)) => sigcol.verify_mixed(&data, Some(domain), slot, validator_data),
+        None => sigcol.verify(&data, validator_data),
     }
 }
 
@@ -61,7 +100,9 @@ where
     // cast; a tally orders them canonically. Usually one to three, never more
     // than the voters (an empty bucket is dropped), so a linear search.
     buckets: Vec<(V, ValidatorSet)>,
-    votes: ValidatorMap<Signature>,
+    // each voter's signature, and the range it signed if it is a range
+    // signature standing for the vote
+    votes: ValidatorMap<(Signature, Option<SlotRange>)>,
 }
 
 impl<V> VotePool<V>
@@ -103,6 +144,14 @@ where
         if !msg.signature.is_well_formed() {
             return;
         }
+        // a range signature counts only for a vote it may stand for, at a
+        // slot it contains
+        if msg
+            .range
+            .is_some_and(|range| !msg.vote.admits_range(&self.scope, range))
+        {
+            return;
+        }
 
         if self.votes.contains_key(voter) {
             let held = self
@@ -128,7 +177,7 @@ where
                 .buckets
                 .push((msg.vote, ValidatorSet::from_iter([voter]))),
         }
-        self.votes.insert(voter, msg.signature);
+        self.votes.insert(voter, (msg.signature, msg.range));
     }
 
     pub fn scope(&self) -> &<V as IsVote>::Scope {
@@ -163,12 +212,23 @@ where
         let mut buckets = vec![];
         for (vote, voters) in &self.buckets {
             let data = vote.signing_bytes(&self.scope);
-            let votes = voters.iter().map(|voter| (voter, &self.votes[voter]));
+            let votes = voters.iter().map(|voter| {
+                let (signature, range) = &self.votes[voter];
+                (voter, signature, *range)
+            });
+            // the slot only matters to range signatures
+            let (range_domain, slot) = match vote.range_target(&self.scope) {
+                Some((domain, slot)) => (Some(domain), slot),
+                None => (None, Slot::FIRST),
+            };
 
             // a bucket whose signatures are all invalid holds no stake and is
-            // dropped here
+            // dropped here. Per-slot and range signatures of one vote
+            // aggregate into one collection.
             let mut vote_agg = VoteAggregation::from_validator_data(validator_data);
-            let Some(sigcol) = vote_agg.try_aggregate(&data, votes, Stake::ZERO) else {
+            let Some(sigcol) =
+                vote_agg.try_aggregate_mixed(&data, range_domain, slot, votes, Stake::ZERO)
+            else {
                 continue;
             };
 
@@ -289,6 +349,9 @@ where
     pub scope: <V as IsVote>::Scope,
     pub vote: V,
     pub signature: Signature,
+    // Some when the signature is a range signature standing for the vote:
+    // it signs the range under the vote's range domain, not the vote
+    pub range: Option<SlotRange>,
 }
 
 impl<V> VoteMsg<V>
@@ -300,6 +363,36 @@ where
             scope,
             vote,
             signature,
+            range: None,
+        }
+    }
+
+    // The vote at `scope` that a range signature over `range` stands for.
+    // None if the vote takes no range signature or the range does not
+    // contain the scope's slot. The signature is checked where votes are
+    // aggregated, as a per-slot one is.
+    pub fn from_range(
+        scope: <V as IsVote>::Scope,
+        vote: V,
+        range: SlotRange,
+        signature: Signature,
+    ) -> Option<Self> {
+        vote.admits_range(&scope, range).then_some(Self {
+            scope,
+            vote,
+            signature,
+            range: Some(range),
+        })
+    }
+
+    // the bytes the signature covers; None for a range it cannot cover
+    pub fn signed_bytes(&self) -> Option<Bytes> {
+        match self.range {
+            None => Some(self.vote.signing_bytes(&self.scope)),
+            Some(range) => {
+                let (domain, slot) = self.vote.range_target(&self.scope)?;
+                range.contains(slot).then(|| domain.signing_bytes(range))
+            }
         }
     }
 
@@ -326,8 +419,8 @@ where
     V: IsVote,
 {
     pub fn verify(&self, validator_data: &ValidatorData) -> bool {
-        let data = self.verdict.signing_bytes(&self.scope);
-        let Some(signers) = self.sigcol.verify(&data, validator_data) else {
+        let signers = verify_votes(&self.scope, &self.verdict, &self.sigcol, validator_data);
+        let Some(signers) = signers else {
             return false;
         };
 
@@ -352,8 +445,8 @@ where
     V: IsVote,
 {
     pub fn verify(&self, validator_data: &ValidatorData) -> bool {
-        let data = self.verdict.signing_bytes(&self.scope);
-        let Some(signers) = self.sigcol.verify(&data, validator_data) else {
+        let signers = verify_votes(&self.scope, &self.verdict, &self.sigcol, validator_data);
+        let Some(signers) = signers else {
             return false;
         };
 
@@ -363,19 +456,34 @@ where
 }
 
 // The scope is `V::Scope`, which Alloy's derives cannot bound, so the vote
-// containers encode their three fields as a list by hand.
+// containers encode their three fields as a list by hand. A vote signed by a
+// range carries the range as a fourth.
+impl<V> VoteMsg<V>
+where
+    V: IsVote,
+{
+    fn fields(&self) -> ArrayVec<&dyn Encodable, 4> {
+        let mut fields: ArrayVec<&dyn Encodable, 4> = ArrayVec::new();
+        fields.push(&self.scope);
+        fields.push(&self.vote);
+        fields.push(&self.signature);
+        if let Some(range) = &self.range {
+            fields.push(range);
+        }
+        fields
+    }
+}
+
 impl<V> Encodable for VoteMsg<V>
 where
     V: IsVote,
 {
     fn encode(&self, out: &mut dyn bytes::BufMut) {
-        let fields: [&dyn Encodable; 3] = [&self.scope, &self.vote, &self.signature];
-        alloy_rlp::encode_list::<_, dyn Encodable>(&fields, out);
+        alloy_rlp::encode_list::<_, dyn Encodable>(&self.fields(), out);
     }
 
     fn length(&self) -> usize {
-        let fields: [&dyn Encodable; 3] = [&self.scope, &self.vote, &self.signature];
-        alloy_rlp::list_length::<_, dyn Encodable>(&fields)
+        alloy_rlp::list_length::<_, dyn Encodable>(&self.fields())
     }
 }
 
@@ -388,10 +496,16 @@ where
         let scope = <V::Scope as Decodable>::decode(&mut payload)?;
         let vote = <V as Decodable>::decode(&mut payload)?;
         let signature = <Signature as Decodable>::decode(&mut payload)?;
+        if payload.is_empty() {
+            return Ok(Self::new(scope, vote, signature));
+        }
+        let range = SlotRange::decode(&mut payload)?;
         if !payload.is_empty() {
             return Err(alloy_rlp::Error::UnexpectedLength);
         }
-        Ok(Self::new(scope, vote, signature))
+        Self::from_range(scope, vote, range, signature).ok_or(alloy_rlp::Error::Custom(
+            "a range that cannot sign the vote",
+        ))
     }
 }
 

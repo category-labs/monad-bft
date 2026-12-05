@@ -21,13 +21,15 @@ use alloy_rlp::{
 use arrayvec::ArrayVec;
 use monad_mcp_common::spec::{Stake as _, ValidatorData as _};
 
+#[cfg(any(test, feature = "test-utils"))]
+use super::types::KeyPair;
 use super::{
     availability::ProposalAvailability,
     chorus::{ChorusDACommand, ChorusDAEvent, MissingHeaders},
     context::ChorusContext,
     fallback::Metablock,
     types::{
-        EquivCert, Gate, IsVote, Lane, Lanes, ProposalId, ProposalScope, Signature,
+        EquivCert, Gate, IsVote, Lane, Lanes, ProposalId, ProposalScope, RangeDomain, Signature,
         SignedProposalHeader, Slot, StrongQc, ValidatorData, ValidatorIndex, ValidatorSet, VoteMsg,
         VotePool, WeakQc,
     },
@@ -630,6 +632,18 @@ impl SigningDomain for EntryDomain {
 impl IsVote for Entry {
     type Scope = ProposalScope;
     type SigningDomain = EntryDomain;
+
+    // a range vote is ⊥ on every lane of its slots
+    fn range_domain(&self) -> Option<RangeDomain> {
+        match self {
+            Entry::Positive(_) => None,
+            Entry::Negative => Some(RangeDomain::Vote),
+        }
+    }
+
+    fn scope_slot(scope: &ProposalScope) -> Option<Slot> {
+        Some(scope.slot)
+    }
 }
 
 // admits a positive vote once its proposal's header is seen
@@ -691,6 +705,36 @@ struct SignedEntry {
     signature: Signature,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+impl BatchVoteMsg {
+    /// Bypasses the honest code paths: any entries with any signatures, one
+    /// per lane in lane order. For simulation and testing only.
+    pub fn from_parts_for_test(slot: Slot, votes: Vec<(Entry, Signature)>) -> Self {
+        let votes = votes
+            .into_iter()
+            .map(|(entry, signature)| SignedEntry { entry, signature })
+            .collect();
+        let votes = Lanes::from_vec(votes).expect("a lane count in range");
+        Self { slot, votes }
+    }
+
+    /// Bypasses the honest code paths: `entries`, one per lane in lane
+    /// order, each signed with `key` whatever was recorded. For simulation
+    /// and testing only.
+    pub fn new_signed_for_test(slot: Slot, entries: Vec<Entry>, key: &KeyPair) -> Self {
+        let votes = entries
+            .into_iter()
+            .enumerate()
+            .map(|(lane, entry)| {
+                let lane = Lane::new_unchecked(u8::try_from(lane).expect("a lane count in range"));
+                let msg = VoteMsg::new_signed(ProposalScope::new(slot, lane), entry, key);
+                (msg.vote, msg.signature)
+            })
+            .collect();
+        Self::from_parts_for_test(slot, votes)
+    }
+}
+
 impl BatchVoteMsg {
     pub fn split(self) -> Vec<VoteMsg<Entry>> {
         self.votes
@@ -735,6 +779,18 @@ impl Decodable for FastBlock {
 }
 
 impl FastBlock {
+    // the caller guarantees the qcs are in place: one slot, each in its lane
+    pub(crate) fn from_qcs(qcs: Lanes<FastQc>) -> Self {
+        let block = Self(qcs);
+        debug_assert!(block.is_in_place());
+        block
+    }
+
+    #[cfg(test)]
+    pub(crate) fn qcs(&self) -> &Lanes<FastQc> {
+        &self.0
+    }
+
     // a block has at least one lane, and all its qcs name one slot
     pub(crate) fn slot(&self) -> Slot {
         self.0[Lane::new_unchecked(0)].scope.slot
@@ -780,6 +836,15 @@ impl SigningDomain for FastCommitVoteDomain {
 impl IsVote for FastCommitVote {
     type Scope = Slot;
     type SigningDomain = FastCommitVoteDomain;
+
+    // a range commit is the empty commit vote of its slots
+    fn range_domain(&self) -> Option<RangeDomain> {
+        self.is_empty().then_some(RangeDomain::Commit)
+    }
+
+    fn scope_slot(scope: &Slot) -> Option<Slot> {
+        Some(*scope)
+    }
 }
 
 pub type FastCommitQc = StrongQc<FastCommitVote>;
@@ -1050,7 +1115,7 @@ impl IsVote for EnterFallbackVote {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug, RlpEncodable)]
-pub(crate) struct FallbackVoteMsg {
+pub struct FallbackVoteMsg {
     enter_fallback_vote: VoteMsg<EnterFallbackVote>,
     evidences: Lanes<ProposalEvidence>,
 }
@@ -1088,6 +1153,57 @@ impl FallbackVoteMsg {
         let slot = self.slot();
         let mut evidences = self.evidences.as_ref().into_indexed_iter();
         evidences.all(|(j, evidence)| evidence.is_scoped_to(ProposalScope::new(slot, j)))
+    }
+}
+
+/// What a forged fallback vote claims on one lane.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Clone, Debug)]
+pub enum FallbackEvidenceForTest {
+    /// a fallback-signed `⊥`
+    Negative,
+    /// a fallback-signed positive entry for the header's proposal
+    Positive(SignedProposalHeader),
+    /// a certificate
+    Certified(CertifiedEntry),
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl FallbackVoteMsg {
+    /// Bypasses the honest code paths: the enter-fallback vote and one
+    /// claim per lane in lane order, signed with `key` whatever the sender
+    /// holds. For simulation and testing only.
+    pub fn new_signed_for_test(
+        slot: Slot,
+        evidences: Vec<FallbackEvidenceForTest>,
+        key: &KeyPair,
+    ) -> Self {
+        let evidences = evidences.into_iter().enumerate().map(|(lane, evidence)| {
+            let lane = Lane::new_unchecked(u8::try_from(lane).expect("a lane count in range"));
+            let scope = ProposalScope::new(slot, lane);
+            let signed = |entry: FallbackEntry, header| {
+                let signature = VoteMsg::new_signed(scope, entry.clone(), key).signature;
+                let signed = FallbackSignedEntry {
+                    entry,
+                    signature,
+                    header,
+                };
+                ProposalEvidence::FallbackSignedEntry(signed)
+            };
+            match evidence {
+                FallbackEvidenceForTest::Negative => signed(FallbackEntry(Entry::Negative), None),
+                FallbackEvidenceForTest::Positive(header) => {
+                    let entry = FallbackEntry(Entry::Positive(header.pid()));
+                    signed(entry, Some(header))
+                }
+                FallbackEvidenceForTest::Certified(cert) => ProposalEvidence::Certified(cert),
+            }
+        });
+        let evidences = Lanes::from_vec(evidences.collect()).expect("a lane count in range");
+        Self {
+            enter_fallback_vote: VoteMsg::new_signed(slot, EnterFallbackVote, key),
+            evidences,
+        }
     }
 }
 
@@ -1815,6 +1931,45 @@ mod rlp_tests {
         *,
     };
     use crate::env::stub::{EncodingScheme, MerkleHash, MerkleRoot, ProposalHeader};
+
+    // the forging constructors build what the honest code would send
+    #[test]
+    fn test_constructors_match_the_honest_messages() {
+        use super::super::{
+            fallback::{Metablock, monad_mvba::MvbaMessage},
+            types::NodeId,
+        };
+
+        let slot = Slot(9);
+        let key = NodeId::dummy(1).keypair();
+        let context = chorus_context(1, slot, 2);
+
+        let forged = BatchVoteMsg::new_signed_for_test(slot, vec![Entry::Negative; 2], &key);
+        let mut honest = FastPath::new(Arc::new(context));
+        assert_eq!(honest.on_deadline(), Some(forged.clone()));
+        let parts = forged.clone().split();
+        let parts = parts.into_iter().map(|vote| (vote.vote, vote.signature));
+        assert_eq!(
+            BatchVoteMsg::from_parts_for_test(slot, parts.collect()),
+            forged
+        );
+
+        let evidence = vec![FallbackEvidenceForTest::Negative; 2];
+        let vote = FallbackVoteMsg::new_signed_for_test(slot, evidence, &key);
+        assert_eq!(vote.slot(), slot);
+        assert_roundtrip(&ChorusMessage::FallbackVote(vote));
+
+        let entries = Lanes::new(2, |_| Entry::Negative);
+        type M = MvbaMessage<Metablock, EnterFallbackCert>;
+        for message in [
+            M::prepare_for_test(slot, 1, entries.clone(), &key),
+            M::commit_for_test(slot, 2, entries, &key),
+            M::timeout_for_test(slot, 3, &key),
+        ] {
+            assert_eq!(message.slot(), slot);
+            assert_roundtrip(&ChorusMessage::Fallback(message));
+        }
+    }
 
     #[test]
     fn chorus_variants_and_nested_evidence_roundtrip() {
