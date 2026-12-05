@@ -4,13 +4,13 @@ Snapshot: 2026-11-12; RPC compatibility fixes: 2026-11-13; numeric-bound amendme
 
 ## Matched revisions
 
-- Consensus/RPC base: `e844f6086acac664f4bd2a8ffcc99f3b5ce4b9af`.
-- Execution upstream `main`: `27ad173ddf730deadc433987770e5c886ff1255b`, merged into `feat/monad-type-40` under `monad-execution/`.
-- The `monad-execution` submodule pins `094050e1d752fa1bdd443ed14287bd8ad0f93a72`, including the Alloy client crate, numeric-bound amendment and nullable receipt-price compatibility. The client preserves partially specified native fee caps, and native receipts require an explicit success or failure status.
+- Consensus base on `master` is `d008766007e5e8e5560ccad9e1831ad2b8ce369c`.
+- Execution base on `main` is `616b743998f340a1aeee8dccb9d6f7416ad02c7c`. The `monad-execution` submodule pins `2e3232dc5fd9f41c9081353924348deffedb89d5`.
+- RPC and its archive readers live in [monad-services](https://github.com/category-labs/monad-services). Its workspace pins the BFT revision and obtains the same execution codecs through the submodule. See the [RPC compatibility report](https://github.com/category-labs/monad-services/blob/feat/monad-type-40/docs/rpc-type40-compatibility.md).
 - Viem vector source: `40e3a58c1c8c9c0326558eee8991992173059ea4`.
 - Protocol source: the supplied universal transaction draft's main injection design, SHA-256 `79ce4f8c4910a71e3a2932c1083312577e2ef99774a98ddba081bf20face1cb9`.
 
-The BFT gitlink records the execution implementation including the upstream merge and client-crate additions. Build this branch with its pinned execution submodule. Do not mix these BFT changes with an unmodified execution checkout or public prebuilt images.
+Build the consensus node, execution engine and RPC service from the matched revisions. The execution client preserves partially specified native fee caps, and native receipts require an explicit success or failure status.
 
 ## Scope and commitments
 
@@ -38,7 +38,7 @@ Database adapters explicitly distinguish two existing stored representations: C+
 
 ## Implementation boundaries
 
-The shared [`monad-transaction`](../monad-execution/rust/crates/monad-transaction/) crate owns native Rust transaction/receipt codecs and aliases for Alloy's generic RPC representations. Existing Ethereum variants continue to use Alloy signed payloads and encoders. The native transaction and mixed envelope implement Alloy's `Transaction` trait; `TxMonad` implements `SignableTransaction<Signature>` with the existing native signing preimage. Both node workspaces use the shared source in the execution repository through the existing path dependencies; no Alloy fork is required. The companion `monad-alloy` client adapter lives in the same execution Rust workspace and remains outside the node dependency graph.
+The shared [`monad-transaction`](../monad-execution/rust/crates/monad-transaction/) crate owns native Rust transaction/receipt codecs and aliases for Alloy's generic RPC representations. Existing Ethereum variants continue to use Alloy signed payloads and encoders. The native transaction and mixed envelope implement Alloy's `Transaction` trait; `TxMonad` implements `SignableTransaction<Signature>` with the existing native signing preimage. BFT uses its execution submodule. Services uses the same crate through its BFT Git dependency. The companion `monad-alloy` client adapter lives in the same execution Rust workspace and remains outside the node dependency graph.
 
 Native envelopes now flow through RPC submission, sender recovery, pool ingress and forwarding, proposal generation, block validation, block persistence, state readers, archive adapters and RPC buffers. Fee sorting and fee-history rewards use uint128 values. Transaction-generator readers accept mixed native/Ethereum blocks and receipts; its raw-send helper applies native submission framing. Execution dispatch uses the existing single-call EVM, sender-paid fees and normal nonce/account rules.
 
@@ -56,7 +56,7 @@ export MONAD_DEVNET_FORK_TS=18446744073709551615
 
 Apply that environment to **execution and RPC** (which hosts an execution engine), and genesis initialization. At the execution pin above, it selects `MONAD_LATEST_STABLE_REVISION`, now `MONAD_TEN`, whose relevant transaction gas rules match the BFT baseline. TEN uses page-encoded storage; the integration profile selects `MONAD_DB_STATE_MACHINE=monad`. Supporting NEXT requires separately reconciling the fork rules; do not use the default NEXT configuration for this milestone.
 
-The optional [Compose overlay](../docker/single-node/nets/compose.type40.yaml) supplies the setting. From `docker/single-node/`, the existing source-build launcher can use it with:
+The optional [Compose overlay](../docker/single-node/nets/compose.type40.yaml) sets the fork timestamp for genesis and execution. Set the same variable in the environment of the separately launched `monad-rpc` service. From `docker/single-node/`, the existing source-build launcher can use it with:
 
 ```sh
 COMPOSE_FILE=compose.yaml:compose.type40.yaml ./nets/run.sh --toolchain gcc-avx2
@@ -79,15 +79,16 @@ CC=clang-19 CXX=clang++-19 LIBCLANG_PATH=/usr/lib/llvm-19/lib \
   -p monad-exec-events --features alloy
 monad-execution/scripts/test-monad-type40.sh
 CC=clang-19 CXX=clang++-19 LIBCLANG_PATH=/usr/lib/llvm-19/lib \
-  cargo check -p monad-node -p monad-rpc -p monad-archive \
+  cargo check -p monad-node -p monad-archive \
   -p monad-eth-txpool-executor -p monad-updaters -p monad-triedb-utils --all-targets
-# With the execution/TrieDB libraries built and linked:
-cargo test -p monad-rpc --lib native_logs_tests
+# In the matched monad-services checkout, with execution/TrieDB libraries linked:
+cargo test --locked -p monad-rpc --lib
+cargo test --locked -p monad-rpc --test ethereum_wire_compat
 ```
 
 The standalone C++ script compiles the actual transaction/receipt codecs, recovery, gas functions and static validators. It uses Linux x86-64 AVX2 and initialized source submodules, plus Clang 19 in C++26 mode, Boost, GoogleTest, libsecp256k1 and TBB headers. It does not build the complete EVM or a node process.
 
-Recorded results:
+Results recorded in November 2026, before the RPC repository split:
 
 | Check | Result |
 | --- | --- |
@@ -134,13 +135,13 @@ Execution includes upstream `main` at `27ad173ddf730deadc433987770e5c886ff1255b`
 
 Execution events use upstream's `monad_address`/`monad_bytes32` types. The native presence flag is unchanged, and the schema fingerprint was refreshed from the merged headers. Historical Ethereum snapshots and native canonical reconstruction pass with the new fingerprint.
 
-The execution simulation API gained an explicit `validation` argument. BFT forwards its existing validated request flag; `validation: false` remains rejected at the RPC boundary. This adapter does not enable additional simulation modes or native transaction features.
+At this November revision, the RPC forwarded an explicit `validation` argument and rejected `validation: false`. The current service supports both validation modes and forwards the selected mode to execution.
 
 The pre-NEXT environment setting remains required. The merge introduces no change to this milestone's agreed scope. All codec, policy/pool, event, RPC log-harness and Linux compilation checks above were rerun against the merged source; Rust/C++ differential acceptance, encoding, hashes, signing digests and recovery still agree across 14,112 cases. The later TEN integration run is recorded above; wallet interoperability remains unverified.
 
 ## Ethereum RPC compatibility review (2026-11-12)
 
-The [compatibility report](rpc-type40-compatibility.md) compares this PR with master across existing Ethereum transaction types. Regression tests cover wire representations, hashes, fee calculations, simulation request conversion and raw-submission policy. Two regressions were reproduced and are corrected on this branch: wrong-chain submissions again return `-32003`, and missing/null receipt prices default to zero while preserving valid uint256 values. The receipt fix affects Rust consumers rather than the server's emitted receipt JSON. Category-box validation on 2026-11-13 passes all 221 tests: 17 shared-crate tests, 13 wire tests and 191 RPC unit tests. Formatting passes in both Rust workspaces. The execution fix was committed first as `d2fadff7c960e655ff7d3e76ea244f4dc8346aa4`; the BFT gitlink recorded that commit before the numeric-bound amendment below.
+The [compatibility report](https://github.com/category-labs/monad-services/blob/feat/monad-type-40/docs/rpc-type40-compatibility.md) compares this PR with master across existing Ethereum transaction types. Regression tests cover wire representations, hashes, fee calculations, simulation request conversion and raw-submission policy. Two regressions were reproduced and are corrected on this branch: wrong-chain submissions again return `-32003`, and missing/null receipt prices default to zero while preserving valid uint256 values. The receipt fix affects Rust consumers rather than the server's emitted receipt JSON. Category-box validation on 2026-11-13 passes all 221 tests: 17 shared-crate tests, 13 wire tests and 191 RPC unit tests. Formatting passes in both Rust workspaces. The execution fix was committed first as `d2fadff7c960e655ff7d3e76ea244f4dc8346aa4`; the BFT gitlink recorded that commit before the numeric-bound amendment below.
 
 ## CI cleanup (2026-11-13)
 
