@@ -50,10 +50,10 @@ pub enum StaticValidationError {
         proposal_gas_limit: u64,
     },
     InvalidSignature,
-    NonceExceedsMax,
     UnsupportedTransactionType,
     AuthorizationListEmpty,
     AuthorizationListLengthLimitExceeded,
+    NonceExceedsMax,
 }
 
 /// Stateless helper function to check validity of an Ethereum transaction
