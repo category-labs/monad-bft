@@ -442,9 +442,10 @@ least the cap, and has no instance. For region slots:
 A slot instance is created (materialized) when:
 
 1. the gate opens the slot, which is unchanged; or
-2. a per-slot message or a DA input arrives for a slot `x` with
-   `cap ≤ x < cap + materialize_horizon`, where `x` is declined or opened.
-   The horizon defaults to `B + lag_threshold`.
+2. a per-slot message arrives for a declined slot `x` with
+   `cap ≤ x < max(cap, finalized + 1) + materialize_horizon`. The horizon
+   defaults to `B + lag_threshold`. DA inputs do not materialize a slot (see
+   §7.7).
 
 **What is dropped.** Per-slot messages for region slots beyond the horizon are
 dropped, as messages for slots without an instance are today. This is safe and
@@ -483,4 +484,74 @@ They replace the simulator's RLP-mirror forgery.
 
 ### 7.6 Results
 
-See §6 and the evaluation below once it is run.
+The simulator evaluation (`eval_scenarios`, `eval_stress`, `eval_attack`)
+was run with ranges (the default) and without them (`EVAL_RANGES=off`, the
+per-slot baseline). Each run reports its costs: verify counts and pairings,
+and per node the most live instances, the largest range store, slots
+materialized and slots finalized without an instance, and the range messages
+of each kind sent.
+
+All 95 runs are safe in both configurations. With n = 4:
+
+| run | config | msgs | pairings | max instances | max store | overdue max |
+|---|---|---|---|---|---|---|
+| `s2_global_10s` | per-slot | 9312 | 65512 | 101 | 0 | 40 ms |
+| | ranges | 5508 | 55232 | 14 | 8 | 40 ms |
+| `s3_cutoff_30s` | per-slot | 21312 | 89528 | 301 | 0 | 20 ms |
+| | ranges | 21312 | 89550 | 14 | 1 | 20 ms |
+| `a2_n4_stall10s_other` | per-slot | 11175 | 119200 | 101 | 0 | 9540 ms |
+| | ranges | 8295 | 95732 | 15 | 10 | 4760 ms |
+
+In `s2_global_10s`, 320 slots finalize without an instance, from 348 range
+votes and 4 of each other range message. In the 10 s Byzantine stalls (A1,
+A2), more slots finalize on the fast path and the overdue time halves.
+
+Two costs remain.
+* *Short A2 stalls (3 s)* send about 20% more messages. The attacker's
+  positive per-slot vote materializes every slot within the horizon, which
+  splits the commit ranges into one piece per slot.
+* *A slow validator (F2)* costs up to 70% more pairings, with the same
+  messages. Its declines now arrive as range votes in time to count, and each
+  vote added to a pool re-verifies the pool when it is tallied.
+
+### 7.7 Implementation notes and deviations
+
+* **Uniform certificates only.** A received or formed `RangeFastBlock` or
+  `RangeCommitQc` must be uniform: every group contains the whole range. Then
+  `fast_block_at` and `commit_qc_at` give the per-slot certificate of every
+  slot in the range, so an empty region slot finalizes as
+  `SlotFinalization::Fast` with that certificate. No new `FinalizationData`
+  variant is needed. Coverage segments are formed per range and are uniform
+  by construction.
+* **The horizon** is measured from `max(cap, highest finalized slot + 1)`,
+  not from the cap. A cap held back by a few missing slots does not jump,
+  because the jump counts missing slots rather than distance. Measured from
+  the cap, the horizon then excluded slots that a peer could still certify.
+  This was found by `repeats::a_short_partition_heals_through_repeats`. The
+  bound is still `materialize_horizon` past the finalized frontier.
+* **DA inputs do not materialize.** They are buffered, as for any slot without
+  an instance, and replayed if the gate opens the slot. A declined slot's
+  instance votes `⊥` whatever it holds. Materializing on DA inputs doubled the
+  per-slot `⊥` votes of a cut-off node.
+* **Covered deadline.** A materialized slot that the own range vote already
+  declines is seeded with `handle_covered_deadline`. That records the `⊥`
+  vote without sending a per-slot one, because the range vote is that vote.
+* **Flush at the end of the instant.** Range sends are decided right away but
+  sent from a timer at `now`. A burst of range messages, such as the backlog
+  of a stall at GST, then gets one commit extension and one certificate per
+  run, not one per message. A queued certificate that another queued one
+  contains is not sent.
+* **Resend.** The runtime resends its outstanding ranges every
+  `range_resend` (default 5 s) while their end is above the cap. Range
+  messages carry no repeat QoS, because the repeat layer is per slot.
+* **`RuntimeConfig.ranges`** (default on) switches the whole mechanism off,
+  for A/B evaluation. Range messages from peers are still handled.
+* **Repeated range signatures.** Feeding a range vote or range commit to an
+  instance skips the lanes where the voter already voted. Each extension
+  re-sends the whole range.
+* The simulator's Byzantine senders use the `*_for_test` constructors
+  (feature `test-utils`). Range messages need none, because
+  `RangeVoteMsg::new_signed` signs any range. Two new Byzantine tests (in
+  `tests/byzantine.rs`) cover a range-spam sender, with disjoint small ranges
+  then ranges over the whole epoch and past it, and a materialization flood
+  during a stall.
