@@ -24,7 +24,10 @@ use alloy_primitives::{Address, TxKind, B256, U256};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use itertools::Itertools;
-use monad_chain_config::{revision::MockChainRevision, ChainConfig, MockChainConfig};
+use monad_chain_config::{
+    execution_revision::MonadExecutionRevision, revision::MockChainRevision, ChainConfig,
+    MockChainConfig,
+};
 use monad_consensus_types::{
     block::{BlockPolicy, GENESIS_TIMESTAMP},
     block_validator::BlockValidator,
@@ -85,6 +88,7 @@ fn make_test_block_policy() -> BlockPolicyType {
 
 #[derive(Clone)]
 enum TxPoolTestEvent<'a> {
+    SetChainConfig(&'a MockChainConfig),
     InsertTxs {
         txs: Vec<(&'a TxEnvelope, bool)>,
         expected_pool_size_change: usize,
@@ -146,13 +150,13 @@ fn run_custom_iter<const N: usize>(
     );
 }
 
-fn run_custom_iter_with_chain<const N: usize>(
+fn run_custom_iter_with_chain<'a, const N: usize>(
     mut pool: TxPoolType,
     mut eth_block_policy: BlockPolicyType,
     nonces_override: Option<BTreeMap<Address, AccountState>>,
-    events: [TxPoolTestEvent<'_>; N],
+    events: [TxPoolTestEvent<'a>; N],
     owned: bool,
-    chain_config: &MockChainConfig,
+    mut chain_config: &'a MockChainConfig,
 ) {
     let mut state_read = {
         let nonces = if let Some(nonces) = nonces_override {
@@ -213,6 +217,7 @@ fn run_custom_iter_with_chain<const N: usize>(
 
     for event in events {
         match event {
+            TxPoolTestEvent::SetChainConfig(config) => chain_config = config,
             TxPoolTestEvent::InsertTxs {
                 txs,
                 expected_pool_size_change,
@@ -2457,11 +2462,12 @@ fn native_submission_survives_pool_proposal_and_block_validation() {
     );
     assert!(input.is_empty());
 
-    let revision = monad_chain_config::execution_revision::MonadExecutionRevision::V_NEXT;
+    let revision = MonadExecutionRevision::V_NEXT;
     let chain_config = MockChainConfig::DEFAULT
         .with_chain_id(MONAD_DEVNET_CHAIN_ID)
         .with_execution_revision(revision);
-    let make_pool = || {
+    let pre_fork = chain_config.with_execution_revision(MonadExecutionRevision::V_FOUR);
+    let make_pool = |revision| {
         EthTxPool::new(
             EthTxPoolConfig {
                 limits: TrackedTxLimitsConfig::new(
@@ -2478,16 +2484,35 @@ fn native_submission_survives_pool_proposal_and_block_validation() {
             revision,
         )
     };
+    let empty_proposal = TxPoolTestEvent::CreateProposal {
+        base_fee: BASE_FEE_PER_GAS,
+        tx_limit: 1,
+        gas_limit: PROPOSAL_GAS_LIMIT,
+        byte_limit: PROPOSAL_SIZE_LIMIT,
+        expected_txs: vec![],
+        expected_sender_gas: None,
+        add_to_blocktree: true,
+    };
     for owned in [false, true] {
         run_custom_iter_with_chain(
-            make_pool(),
+            make_pool(MonadExecutionRevision::V_FOUR),
             make_test_block_policy(),
             None,
             [
+                empty_proposal.clone(),
+                TxPoolTestEvent::SetChainConfig(&chain_config),
+                empty_proposal.clone(),
                 TxPoolTestEvent::InsertTxs {
                     txs: vec![(&tx, true)],
                     expected_pool_size_change: 1,
                 },
+                // The last pre-fork block commits after the pool admitted the native transaction.
+                TxPoolTestEvent::SetChainConfig(&pre_fork),
+                TxPoolTestEvent::CommitPendingBlocks {
+                    num_blocks: 1,
+                    expected_committed_seq_num: 1,
+                },
+                TxPoolTestEvent::SetChainConfig(&chain_config),
                 TxPoolTestEvent::CreateProposal {
                     base_fee: BASE_FEE_PER_GAS,
                     tx_limit: 1,
@@ -2499,7 +2524,7 @@ fn native_submission_survives_pool_proposal_and_block_validation() {
                 },
             ],
             owned,
-            &chain_config,
+            &pre_fork,
         );
     }
     run_simple(
@@ -2520,7 +2545,7 @@ fn native_submission_survives_pool_proposal_and_block_validation() {
         .unwrap();
     let invalid_bid = TxEnvelope::Monad(invalid_bid.into_signed(signature));
     run_custom_iter_with_chain(
-        make_pool(),
+        make_pool(revision),
         make_test_block_policy(),
         None,
         [TxPoolTestEvent::InsertTxs {

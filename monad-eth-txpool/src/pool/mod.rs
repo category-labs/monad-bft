@@ -474,7 +474,8 @@ where
         let execution_revision = chain_config
             .get_execution_chain_revision(committed_block.header().execution_inputs.timestamp);
 
-        if self.execution_revision != execution_revision {
+        // A pre-fork block can commit after a newer proposal has enabled admission.
+        if execution_revision > self.execution_revision {
             self.execution_revision = execution_revision;
             info!(execution_revision =? self.execution_revision, "updating execution revision");
 
