@@ -15,7 +15,6 @@
 
 use std::time::Duration;
 
-use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, Bytes, TxHash, U128, U256, U64};
 use alloy_rpc_client::ReqwestClient;
 use eyre::Result;
@@ -66,12 +65,7 @@ impl EthJsonRpc for ReqwestClient {
     }
 
     async fn send_raw_transaction_params(&self, tx: TxEnvelope) -> (&'static str, Bytes) {
-        let rlp_encoded_tx = if let Some(native) = tx.as_monad() {
-            native.tx().encode_submission(native.signature())
-        } else {
-            tx.encoded_2718()
-        };
-        ("eth_sendRawTransaction", rlp_encoded_tx.into())
+        ("eth_sendRawTransaction", tx.encode_submission().into())
     }
 
     async fn get_code(&self, addr: &Address) -> Result<String> {
