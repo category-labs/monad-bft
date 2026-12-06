@@ -2457,7 +2457,10 @@ fn native_submission_survives_pool_proposal_and_block_validation() {
     );
     assert!(input.is_empty());
 
-    let chain_config = MockChainConfig::DEFAULT.with_chain_id(MONAD_DEVNET_CHAIN_ID);
+    let revision = monad_chain_config::execution_revision::MonadExecutionRevision::V_NEXT;
+    let chain_config = MockChainConfig::DEFAULT
+        .with_chain_id(MONAD_DEVNET_CHAIN_ID)
+        .with_execution_revision(revision);
     let make_pool = || {
         EthTxPool::new(
             EthTxPoolConfig {
@@ -2472,7 +2475,7 @@ fn native_submission_survives_pool_proposal_and_block_validation() {
             },
             MONAD_DEVNET_CHAIN_ID,
             MockChainRevision::DEFAULT,
-            monad_chain_config::execution_revision::MonadExecutionRevision::LATEST,
+            revision,
         )
     };
     for owned in [false, true] {

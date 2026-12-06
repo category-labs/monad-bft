@@ -287,14 +287,8 @@ impl Encodable for ReceiptWithLogIndex {
 
 impl Decodable for ReceiptWithLogIndex {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let mut record = alloy_rlp::Header::decode_bytes(buf, true)?;
-        let encoded_receipt = alloy_rlp::Header::decode_bytes(&mut record, false)?;
-        let receipt = decode_stored_envelope(encoded_receipt)?;
-        let starting_log_index = u64::decode(&mut record)?;
-        if !record.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
-        }
-
+        let (receipt, starting_log_index) =
+            decode_stored_record::<_, alloy_consensus::ReceiptEnvelope, u64>(buf)?;
         Ok(ReceiptWithLogIndex {
             receipt,
             starting_log_index,
@@ -319,32 +313,53 @@ impl Encodable for TxEnvelopeWithSender {
 
 impl Decodable for TxEnvelopeWithSender {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let mut record = alloy_rlp::Header::decode_bytes(buf, true)?;
-        let encoded_tx = alloy_rlp::Header::decode_bytes(&mut record, false)?;
-        let tx = decode_stored_envelope(encoded_tx)?;
-        let sender = Address::decode(&mut record)?;
-        if !record.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
-        }
-
+        let (tx, sender) = decode_stored_record::<_, alloy_consensus::TxEnvelope, Address>(buf)?;
         Ok(TxEnvelopeWithSender { tx, sender })
     }
 }
 
-/// TrieDB stores raw EIP-2718 bytes. Existing Rust archives store network RLP
-/// bytes inside the same string field. Keep that archive representation readable
-/// without relaxing the block/IPC decoder or consuming the record's metadata.
-fn decode_stored_envelope<T: Decodable2718>(bytes: &[u8]) -> alloy_rlp::Result<T> {
-    if matches!(bytes.first(), Some(0x80..=0xbf)) {
-        let mut item = bytes;
-        let value = T::network_decode(&mut item)?;
-        if !item.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
-        }
-        Ok(value)
-    } else {
-        T::decode_2718_exact(bytes).map_err(Into::into)
+/// Ethereum records retain the cursor semantics of the original Alloy reader.
+/// Native TrieDB records contain raw EIP-2718 bytes; archives wrap them in RLP.
+fn decode_stored_record<T, E, M>(buf: &mut &[u8]) -> alloy_rlp::Result<(T, M)>
+where
+    T: Decodable2718 + Decodable + From<E>,
+    E: Decodable,
+    M: Decodable,
+{
+    use alloy_rlp::Header;
+    let original = *buf;
+    if !Header::decode(buf)?.list {
+        return Err(alloy_rlp::Error::UnexpectedString);
     }
+    if Header::decode(buf)?.list {
+        return Err(alloy_rlp::Error::UnexpectedList);
+    }
+    let raw = buf.first() == Some(&monad_transaction::MONAD_TX_TYPE);
+    let mut peek = *buf;
+    let wrapped = !raw
+        && Header::decode(&mut peek).is_ok_and(|h| {
+            !h.list
+                && h.payload_length > 0
+                && peek.first() == Some(&monad_transaction::MONAD_TX_TYPE)
+        });
+    if !raw && !wrapped {
+        return Ok((E::decode(buf)?.into(), M::decode(buf)?));
+    }
+
+    let mut rest = original;
+    let mut record = Header::decode_bytes(&mut rest, true)?;
+    let bytes = Header::decode_bytes(&mut record, false)?;
+    let envelope = if raw {
+        T::decode_2718_exact(bytes)?
+    } else {
+        alloy_rlp::decode_exact::<T>(bytes)?
+    };
+    let metadata = M::decode(&mut record)?;
+    if !record.is_empty() {
+        return Err(alloy_rlp::Error::UnexpectedLength);
+    }
+    *buf = rest;
+    Ok((envelope, metadata))
 }
 
 #[cfg(test)]

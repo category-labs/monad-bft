@@ -679,6 +679,51 @@ mod test {
     }
 
     #[test]
+    fn native_block_body_activates_at_its_execution_timestamp() {
+        use alloy_consensus::SignableTransaction;
+        use alloy_primitives::TxKind;
+        use alloy_signer::SignerSync;
+        use alloy_signer_local::PrivateKeySigner;
+        use monad_chain_config::{MonadChainConfig, MONAD_DEVNET_CHAIN_ID};
+        use monad_eth_block_policy::validation::StaticValidationError;
+        use monad_transaction::TxMonad;
+
+        let mut config = MonadChainConfig::new(MONAD_DEVNET_CHAIN_ID, None).unwrap();
+        const FORK: u64 = 100;
+        config.execution_v_next_activation = Some(FORK);
+        let tx = TxMonad {
+            chain_id: config.chain_id(),
+            gas_limit: 21_000,
+            max_fee_per_gas: BASE_FEE,
+            to: TxKind::Call(Address::repeat_byte(1)),
+            ..Default::default()
+        };
+        let signer = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x0a)).unwrap();
+        let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+        let body = ConsensusBlockBody::new(ConsensusBlockBodyInner {
+            execution_body: EthBlockBody {
+                transactions: vec![tx.into_signed(signature).into()].into(),
+                ..Default::default()
+            },
+        });
+        let mut header = get_header(body.get_id());
+        let mut validate = |time: u64| {
+            header.timestamp_ns = u128::from(time) * 1_000_000_000;
+            header.execution_inputs.timestamp = time;
+            EthBlockValidator::<NopSignature, MockSignatures<NopSignature>>::validate_block_body(
+                &header, &body, &config,
+            )
+        };
+        assert!(matches!(
+            validate(FORK - 1),
+            Err(EthBlockValidationError::TxnError(
+                TxnError::StaticValidationError(StaticValidationError::UnsupportedTransactionType)
+            ))
+        ));
+        assert_eq!(validate(FORK).unwrap().1.len(), 1);
+    }
+
+    #[test]
     fn test_validated_tx_extraction() {
         let txn1 = make_legacy_tx(B256::repeat_byte(0xAu8), BASE_FEE, 30_000, 1, 10);
 

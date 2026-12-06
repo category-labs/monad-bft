@@ -5,7 +5,7 @@ Snapshot: 2026-11-12; RPC compatibility fixes: 2026-11-13; numeric-bound amendme
 ## Matched revisions
 
 - Consensus base on `master` is `d008766007e5e8e5560ccad9e1831ad2b8ce369c`.
-- Execution base on `main` is `616b743998f340a1aeee8dccb9d6f7416ad02c7c`. The `monad-execution` submodule pins `1bd947c81d687a54e6025885be257f75788d5c70`.
+- Execution base on `main` is `616b743998f340a1aeee8dccb9d6f7416ad02c7c`. The `monad-execution` submodule pins `049c1fd53d19861d0510a861289abd4a7af6a955`.
 - RPC and its archive readers live in [monad-services](https://github.com/category-labs/monad-services). Its workspace pins BFT and the matching execution revision so RPC, archive readers and consensus share one transaction type. See the [RPC compatibility report](https://github.com/category-labs/monad-services/blob/feat/monad-type-40/docs/rpc-type40-compatibility.md).
 - Viem vector source: `40e3a58c1c8c9c0326558eee8991992173059ea4`.
 - Protocol source: the supplied universal transaction draft's main injection design, SHA-256 `79ce4f8c4910a71e3a2932c1083312577e2ef99774a98ddba081bf20face1cb9`.
@@ -14,9 +14,9 @@ Build the consensus node, execution engine and RPC service from the matched revi
 
 ## Scope and commitments
 
-This profile accepts ordinary sender-paid, single-call or contract-creation transactions on devnet chain **20143** after Prague. It supports access lists. It rejects authorization-list feature `0x05`, sponsorship, batching, unknown features, nonempty auxiliary data and nonempty receipt extensions.
+This profile accepts ordinary sender-paid, single-call or contract-creation transactions from the configured native execution revision. It supports access lists. It rejects authorization-list feature `0x05`, sponsorship, batching, unknown features, nonempty auxiliary data and nonempty receipt extensions.
 
-Confirmed milestone decisions (2026-11-12): reject feature `0x05` even when its authorization list is empty, and retain the [pre-NEXT devnet configuration](#required-devnet-fork-setting). Native EIP-7702 execution and reconciliation of NEXT's gas rules remain outside this milestone.
+Execution enables native transactions in `MONAD_NEXT`. BFT uses `V_NEXT` at the matching block timestamp. Mainnet, testnet and Hive have no activation scheduled.
 
 ```text
 canonical = 0x40 || RLP([chainId, signedFeatures])
@@ -28,17 +28,17 @@ receipt = 0x40 || RLP([status, cumulativeGasUsed, logsBloom, logs, []])
 
 Required feature keys: `0x01` nonce, `0x02` gas, `0x03` CALL, `0x06` signature and `0x07` inclusion gas bid. Optional `0x04` is an access list. CALL contains exactly keys 1 destination, 2 value and 3 calldata. All maps have unique ascending single-byte keys. All RLP containers are bounded before nested decoding; integers are minimal unsigned encodings. Empty destination means contract creation.
 
-Native outer chain IDs are uint64 and fee caps are uint128; values and signature scalars remain uint256, and nonce/gas remain uint64. Admission requires the actual development chain ID without truncation. Received signatures are never normalized: recovery and validity reject high-s/invalid signatures. The maximum encoded uint64 nonce is invalid under EIP-2681, and gas × fee/balance accounting remains uint256 (a uint64 × uint128 product fits).
+Native outer chain IDs are uint64 and fee caps are uint128; values and signature scalars remain uint256, and nonce/gas remain uint64. Admission requires the signed chain ID to match the node’s chain ID. Received signatures are never normalized: recovery and validity reject high-s/invalid signatures. The maximum encoded uint64 nonce is invalid under EIP-2681, and gas × fee/balance accounting remains uint256 (a uint64 × uint128 product fits).
 
 Omitted and explicitly empty access lists execute equivalently but have different commitments. Presence survives Rust decoding, C++ decoding, storage and execution-event reconstruction. RPC returns the canonical transaction hash, not the submission hash. Internal ledger, gossip and trie objects use canonical bytes.
 
-Block and IPC items add RLP framing around that identity: typed envelopes are byte strings containing the raw canonical bytes, while legacy Ethereum envelopes remain lists. Transaction and receipt readers bound the item before decoding and require exact consumption. The wrapper does not enter the transaction hash or signing digest.
+Block and IPC items add RLP framing around that identity: typed envelopes are byte strings containing the raw canonical bytes, while legacy Ethereum envelopes remain lists. Native transaction and receipt readers bound the item before decoding and require exact consumption. Ethereum items retain Alloy’s network decoding behavior. The wrapper does not enter the transaction hash or signing digest.
 
 Database adapters explicitly distinguish two existing stored representations: C++ TrieDB stores raw EIP-2718 bytes inside the record's byte-string field, whereas Rust archives store network RLP bytes there. `TxEnvelopeWithSender` and `ReceiptWithLogIndex` bound both the outer record and that field, decode the appropriate representation exactly, then consume only the required metadata. Archive writers retain their existing representation; no storage migration is introduced. This compatibility is confined to stored records.
 
 ## Implementation boundaries
 
-The shared [`monad-transaction`](../monad-execution/rust/crates/monad-transaction/) crate owns native Rust transaction/receipt codecs and aliases for Alloy's generic RPC representations. Existing Ethereum variants continue to use Alloy signed payloads and encoders. The native transaction and mixed envelope implement Alloy's `Transaction` trait; `TxMonad` implements `SignableTransaction<Signature>` with the existing native signing preimage. BFT uses its execution submodule. Services pins that same execution revision for its RPC and consensus dependencies. The companion `monad-alloy` client adapter lives in the same execution Rust workspace and remains outside the node dependency graph.
+The shared [`monad-transaction`](../monad-execution/rust/crates/monad-transaction/) crate owns native Rust transaction/receipt codecs and aliases for Alloy's generic RPC representations. Existing Ethereum variants continue to use Alloy signed payloads and encoders. The native transaction and mixed envelope implement Alloy's `Transaction` trait; `TxMonad` implements `SignableTransaction<Signature>` with the existing native signing preimage. BFT uses its execution submodule. The update from the base gitlink `833104bca` to the execution base `616b74399` includes 32 upstream commits. Services pins that same execution revision for its RPC and consensus dependencies. The companion `monad-alloy` client adapter lives in the same execution Rust workspace and remains outside the node dependency graph.
 
 Native envelopes now flow through RPC submission, sender recovery, pool ingress and forwarding, proposal generation, block validation, block persistence, state readers, archive adapters and RPC buffers. Fee sorting and fee-history rewards use uint128 values. Transaction-generator readers accept mixed native/Ethereum blocks and receipts; its raw-send helper applies native submission framing. Execution dispatch uses the existing single-call EVM, sender-paid fees and normal nonce/account rules.
 
@@ -46,23 +46,11 @@ Native envelopes now flow through RPC submission, sender recovery, pool ingress 
 
 The draft's separate execution/consensus input objects and new header input roots are deferred: this profile produces no such inputs. Native transaction support adds no voting/finality algorithm or EVM opcode changes.
 
-## Required devnet fork setting
+## Devnet fork configuration
 
-Execution's default devnet is `MONAD_NEXT`, while the matched BFT source models Prague-era transaction gas. NEXT additionally charges access-list bytes under EIP-7981. For this baseline set:
+The built-in devnet enables native transactions from genesis. To schedule a fork at Unix second `T`, set `execution_v_next_activation = T` in the BFT devnet chain override and export `MONAD_DEVNET_FORK_TS=T` for genesis, execution and the RPC process. Older BFT override files that omit the new field keep native transactions disabled. The paired [integration profile](https://github.com/category-labs/monad-integration/pull/478) writes both settings from one timestamp. The [Compose overlay](../docker/single-node/nets/compose.type40.yaml) uses the built-in genesis schedule.
 
-```sh
-export MONAD_DEVNET_FORK_TS=18446744073709551615
-```
-
-Apply that environment to **execution and RPC** (which hosts an execution engine), and genesis initialization. At the execution pin above, it selects `MONAD_LATEST_STABLE_REVISION`, now `MONAD_TEN`, whose relevant transaction gas rules match the BFT baseline. TEN uses page-encoded storage; the integration profile selects `MONAD_DB_STATE_MACHINE=monad`. Supporting NEXT requires separately reconciling the fork rules; do not use the default NEXT configuration for this milestone.
-
-The optional [Compose overlay](../docker/single-node/nets/compose.type40.yaml) sets the fork timestamp for genesis and execution. Set the same variable in the environment of the separately launched `monad-rpc` service. From `docker/single-node/`, the existing source-build launcher can use it with:
-
-```sh
-COMPOSE_FILE=compose.yaml:compose.type40.yaml ./nets/run.sh --toolchain gcc-avx2
-```
-
-The launcher requires the project's Docker/toolchain setup and builds the local checkouts. Use a fresh data directory. This launch command has not been verified as a running network in this workspace.
+BFT selects the block revision from the proposed timestamp. The pool revalidates on proposals and committed blocks. A BFT activation earlier than execution can admit blocks that execution rejects. An existing devnet must select a schedule consistent with its native transaction history. The integration runner uses fresh storage with the Monad database state machine.
 
 The execution event header gains a uint8 presence flag in existing padding and has a new schema fingerprint. Build producers and readers together; use a fresh event ring. Production schema validation remains strict. The Rust `test-utils` feature reframes only historical Ethereum test snapshots, allowing their existing payloads to remain in regression coverage without accepting old live rings.
 

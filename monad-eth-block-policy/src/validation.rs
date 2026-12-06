@@ -68,9 +68,7 @@ pub fn static_validate_transaction(
     }
 
     if tx.is_monad() {
-        if chain_id != monad_transaction::MONAD_DEVNET_CHAIN_ID
-            || !execution_chain_params.prague_enabled
-        {
+        if !execution_chain_params.monad_tx_enabled {
             return Err(StaticValidationError::UnsupportedTransactionType);
         }
         if tx.nonce() == u64::MAX {
@@ -369,20 +367,17 @@ mod test {
             &tx.into_signed(signature).into(),
             chain,
             &chain_params_with_gas_limit(TFM_MAX_GAS_LIMIT),
-            MonadExecutionRevision::LATEST.execution_chain_params(),
+            MonadExecutionRevision::V_NEXT.execution_chain_params(),
         )
     }
 
     #[test]
-    fn native_activation_is_limited_to_devnet() {
+    fn active_native_transactions_require_the_signed_chain_id() {
         assert_eq!(validate_native(native_tx(), 20143), Ok(()));
         for chain in [143, 10143, 1, 31337] {
             let mut tx = native_tx();
             tx.chain_id = chain;
-            assert_eq!(
-                validate_native(tx, chain),
-                Err(StaticValidationError::UnsupportedTransactionType)
-            );
+            assert_eq!(validate_native(tx, chain), Ok(()));
         }
         let mut tx = native_tx();
         tx.chain_id = u64::MAX;

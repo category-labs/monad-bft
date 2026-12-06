@@ -140,9 +140,67 @@ fn receipt_database_and_archive_formats_preserve_extensions_and_log_index() {
     }
 }
 
+// The original record format reads both headers, then the Alloy envelope and metadata.
+fn ethereum_record<E: Decodable, M: Decodable>(buf: &mut &[u8]) -> alloy_rlp::Result<(E, M)> {
+    if !Header::decode(buf)?.list {
+        return Err(alloy_rlp::Error::UnexpectedString);
+    }
+    if Header::decode(buf)?.list {
+        return Err(alloy_rlp::Error::UnexpectedList);
+    }
+    Ok((E::decode(buf)?, M::decode(buf)?))
+}
+
 #[test]
-fn transaction_database_decoder_bounds_both_record_and_envelope() {
-    for tx in transactions() {
+fn ethereum_record_decoders_preserve_the_base_cursor() {
+    fn compare<E: Decodable + Encodable, M: Decodable + Encodable, R: Decodable>(
+        payload: &[u8],
+        metadata: M,
+        fields: impl Fn(R) -> (Vec<u8>, Vec<u8>),
+    ) {
+        let metadata = alloy_rlp::encode(metadata);
+        let canonical = record(payload, &metadata);
+        let field = alloy_rlp::encode(payload);
+        let contents = [field, metadata].concat();
+        for entry in [canonical.clone(), frame(true, 1, &contents)] {
+            let stream = [entry, canonical.clone()].concat();
+            let (mut expected, mut actual) = (stream.as_slice(), stream.as_slice());
+            let expected_value = ethereum_record::<E, M>(&mut expected)
+                .ok()
+                .map(|(e, m)| (alloy_rlp::encode(e), alloy_rlp::encode(m)));
+            assert_eq!(R::decode(&mut actual).ok().map(&fields), expected_value);
+            assert_eq!(actual, expected);
+        }
+    }
+    for tx in transactions().into_iter().filter(|v| !v.is_monad()) {
+        for bytes in [tx.encoded_2718(), alloy_rlp::encode(&tx)] {
+            compare::<alloy_consensus::TxEnvelope, _, TxEnvelopeWithSender>(
+                &bytes,
+                Address::repeat_byte(1),
+                |r| (alloy_rlp::encode(r.tx), alloy_rlp::encode(r.sender)),
+            );
+        }
+    }
+    for ty in [TxType::Legacy, TxType::Eip1559] {
+        let r = ReceiptEnvelope::try_from_typed(ty, Receipt::default().with_bloom()).unwrap();
+        for bytes in [r.encoded_2718(), alloy_rlp::encode(&r)] {
+            compare::<alloy_consensus::ReceiptEnvelope, _, ReceiptWithLogIndex>(
+                &bytes,
+                257u64,
+                |r| {
+                    (
+                        alloy_rlp::encode(r.receipt),
+                        alloy_rlp::encode(r.starting_log_index),
+                    )
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn native_transaction_database_decoder_bounds_record_and_envelope() {
+    for tx in transactions().into_iter().filter(TxEnvelope::is_monad) {
         assert_record_bounds::<TxEnvelopeWithSender>(
             &tx.encoded_2718(),
             &alloy_rlp::encode(tx),
@@ -152,19 +210,18 @@ fn transaction_database_decoder_bounds_both_record_and_envelope() {
 }
 
 #[test]
-fn receipt_database_decoder_bounds_both_record_and_envelope() {
-    for ty in [TxType::Legacy, TxType::Eip1559, TxType::Monad] {
-        let receipt = ReceiptEnvelope::try_from_typed(ty, Receipt::default().with_bloom()).unwrap();
-        assert_record_bounds::<ReceiptWithLogIndex>(
-            &receipt.encoded_2718(),
-            &alloy_rlp::encode(receipt),
-            &alloy_rlp::encode(257u64),
-        );
-    }
+fn native_receipt_database_decoder_bounds_record_and_envelope() {
+    let receipt =
+        ReceiptEnvelope::try_from_typed(TxType::Monad, Receipt::default().with_bloom()).unwrap();
+    assert_record_bounds::<ReceiptWithLogIndex>(
+        &receipt.encoded_2718(),
+        &alloy_rlp::encode(receipt),
+        &alloy_rlp::encode(257u64),
+    );
 }
 
 #[test]
-fn block_body_requires_wrapped_typed_transactions_and_preserves_mixed_blocks() {
+fn block_body_bounds_native_transactions_and_preserves_mixed_blocks() {
     let txs = transactions();
     let body = EthBlockBody {
         transactions: txs.clone().into(),
@@ -175,7 +232,7 @@ fn block_body_requires_wrapped_typed_transactions_and_preserves_mixed_blocks() {
     assert_eq!(decoded, body);
     assert_eq!(alloy_rlp::encode(decoded), bytes);
 
-    for tx in txs.into_iter().filter(|tx| !tx.is_legacy()) {
+    for tx in txs.into_iter().filter(TxEnvelope::is_monad) {
         let raw = tx.encoded_2718();
         let mut malformed = vec![raw.clone()];
         for length in 0..=raw.len() + 1 {
