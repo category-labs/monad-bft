@@ -75,6 +75,7 @@ pub struct MonadChainConfig {
 pub enum ChainConfigError {
     WrongOverrideChainId(u64),
     UnsupportedChainId(u64),
+    VNextBeforeVFour { v_next: u64, v_four: u64 },
 }
 
 impl std::fmt::Display for ChainConfigError {
@@ -108,6 +109,12 @@ impl MonadChainConfig {
                 return Err(ChainConfigError::WrongOverrideChainId(
                     override_config.chain_id,
                 ));
+            }
+            if let Some(v_next) = override_config.execution_v_next_activation {
+                let v_four = override_config.execution_v_four_activation;
+                if v_next < v_four {
+                    return Err(ChainConfigError::VNextBeforeVFour { v_next, v_four });
+                }
             }
 
             info!("Using override devnet chain config");
@@ -365,6 +372,27 @@ mod tests {
                 .execution_v_next_activation,
             None
         );
+    }
+
+    #[test]
+    fn devnet_override_requires_v_four_before_or_at_v_next() {
+        let mut config = MONAD_DEVNET_CHAIN_CONFIG;
+        config.execution_v_four_activation = 42;
+        config.execution_v_next_activation = Some(41);
+        assert!(matches!(
+            MonadChainConfig::new(MONAD_DEVNET_CHAIN_ID, Some(config)),
+            Err(ChainConfigError::VNextBeforeVFour {
+                v_next: 41,
+                v_four: 42
+            })
+        ));
+        for activation in [None, Some(42), Some(43)] {
+            config.execution_v_next_activation = activation;
+            assert_eq!(
+                MonadChainConfig::new(MONAD_DEVNET_CHAIN_ID, Some(config)).unwrap(),
+                config
+            );
+        }
     }
 
     #[test]
