@@ -62,7 +62,7 @@ use monad_mcp_cadence::stub as cadence;
 use monad_mcp_cadence_sim::{
     CadenceSwarmBuilder, Equivocate, MockDa, PositiveForEverything, RepeatConfig, SimMessage,
     Target,
-    eval::{Recorder, Report, RunSpec},
+    eval::{Recorder, Report, RunSpec, reset_costs},
     header_auth,
     partial_sync::{Effect, Episode, Latency, PartialSync, Scope, Tampering},
 };
@@ -379,6 +379,7 @@ where
 {
     let n = scenario.n;
     let epoch_handle = epoch_handle(n);
+    reset_costs();
     let recorder = Recorder::default();
     let (net, fallback_sends) = watch_fallbacks(scenario.net.clone());
     let counter = net.counter();
@@ -491,6 +492,7 @@ where
         end: scenario.end,
     };
     let mut report = Report::new(&spec, &recorder, Some(&counter));
+    report.add_costs();
     let fallback_sends = fallback_sends.lock().unwrap().clone();
     debug_dump(&report.name, &recorder, &fallback_sends);
     attack_metrics(

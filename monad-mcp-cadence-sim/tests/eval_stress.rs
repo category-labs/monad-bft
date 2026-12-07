@@ -51,7 +51,7 @@ use cadence::{
 use monad_mcp_cadence::stub as cadence;
 use monad_mcp_cadence_sim::{
     CadenceSwarmBuilder, MockDa, SimMessage,
-    eval::{Recorder, Report, RunSpec},
+    eval::{Recorder, Report, RunSpec, reset_costs},
     header_auth,
     partial_sync::{Effect, Episode, Latency, PartialSync, Scope, Tampering},
 };
@@ -284,6 +284,7 @@ where
 {
     let n = scenario.n;
     let epoch_handle = epoch_handle(n);
+    reset_costs();
     let recorder = Recorder::default();
     let counter = scenario.net.counter();
     let disturbance = scenario.disturbance();
@@ -344,6 +345,7 @@ where
         end: scenario.end,
     };
     let mut report = Report::new(&spec, &recorder, Some(&counter));
+    report.add_costs();
     slot_metrics(&mut report, &recorder, n, scenario.end);
     report.emit();
     report

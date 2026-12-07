@@ -261,6 +261,7 @@ mod vote {
     use monad_mcp_common::{
         MAX_VALIDATORS, ValidatorIndex, ValidatorSet,
         spec::{Signature as _, ValidatorData as _},
+        stub::{meter_aggregate_verify, noncrypto_digest},
     };
 
     use super::{Signature, Stake, ValidatorData};
@@ -291,6 +292,26 @@ mod vote {
                 len = index / 8 + 1;
             }
             &buf[..len]
+        }
+
+        // the aggregate check, unmetered
+        fn check(&self, digest: u64, validator_data: &ValidatorData) -> Option<ValidatorSet> {
+            if self.digest != digest {
+                return None; // Invalid signature
+            }
+            let signers = self.signers(validator_data)?;
+            // the signers named must be the ones whose signatures were
+            // aggregated, under their own keys
+            let mut shares = 0u64;
+            for index in signers.iter() {
+                shares = shares.wrapping_add(validator_data.vote_key(index).share(digest));
+            }
+            (shares == self.shares).then_some(signers)
+        }
+
+        // one message signed by every signer
+        fn meter(&self) {
+            meter_aggregate_verify(1, self.signers.len());
         }
     }
 
@@ -391,18 +412,8 @@ mod vote {
         }
 
         fn verify(&self, data: &[u8], validator_data: &ValidatorData) -> Option<ValidatorSet> {
-            let digest = monad_mcp_common::stub::noncrypto_digest(data);
-            if self.digest != digest {
-                return None; // Invalid signature
-            }
-            let signers = self.signers(validator_data)?;
-            // the signers named must be the ones whose signatures were
-            // aggregated, under their own keys
-            let mut shares = 0u64;
-            for index in signers.iter() {
-                shares = shares.wrapping_add(validator_data.vote_key(index).share(digest));
-            }
-            (shares == self.shares).then_some(signers)
+            self.meter();
+            self.check(noncrypto_digest(data), validator_data)
         }
     }
 
@@ -425,7 +436,7 @@ mod vote {
         ) -> Option<SignatureCollection> {
             // caller guarantee: every vote comes from a distinct known
             // validator and carries a well-formed signature.
-            let digest = monad_mcp_common::stub::noncrypto_digest(data);
+            let digest = noncrypto_digest(data);
             let mut voters = ValidatorSet::new();
             let mut valid = Vec::new();
             for (index, sig) in votes {
@@ -450,7 +461,7 @@ mod vote {
             let sigcol = SignatureCollection::aggregate(valid, self.validator_data);
 
             debug_assert!(sigcol.signers(self.validator_data) == Some(signers));
-            debug_assert!(sigcol.verify(data, self.validator_data) == Some(signers));
+            debug_assert!(sigcol.check(digest, self.validator_data) == Some(signers));
 
             Some(sigcol)
         }
@@ -557,6 +568,38 @@ mod vote {
             invalid.make_invalid();
             let with_invalid = collection_of(&[(1, &sigs[1]), (3, &invalid)]);
             assert_eq!(with_invalid.verify(&data, &validator_data), None);
+        }
+
+        #[test]
+        fn verifies_are_metered() {
+            use monad_mcp_common::stub::{reset_verify_stats, verify_stats};
+
+            let validator_data = ValidatorData::dummy(10);
+            let index = ValidatorIndex::new_unchecked;
+            let data = Bytes::from_static(b"vote data");
+            let sigs: Vec<Signature> = (0..7)
+                .map(|i| super::super::KeyPair::dummy(i).sign(&data))
+                .collect();
+
+            // aggregation checks each vote alone: 2 pairings each
+            reset_verify_stats();
+            let votes = sigs.iter().enumerate().map(|(i, sig)| (index(i), sig));
+            let mut vote_agg = VoteAggregation::from_validator_data(&validator_data);
+            let sigcol = vote_agg
+                .try_aggregate(&data, votes, Stake::from(6))
+                .unwrap();
+            let stats = verify_stats();
+            assert_eq!((stats.single_verifies, stats.pairings), (7, 14));
+            assert_eq!(stats.aggregate_verifies, 0);
+
+            // a collection over one message: its pairing and the signature's
+            reset_verify_stats();
+            assert!(sigcol.verify(&data, &validator_data).is_some());
+            let stats = verify_stats();
+            assert_eq!((stats.aggregate_verifies, stats.pairings), (1, 2));
+            assert_eq!(stats.max_distinct_messages, 1);
+            assert_eq!(stats.aggregated_keys, 7);
+            assert_eq!(stats.single_verifies, 0);
         }
     }
 }

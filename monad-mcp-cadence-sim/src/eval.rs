@@ -39,7 +39,8 @@ use monad_mcp_cadence::stub::{
     types::ProposalId,
 };
 use monad_mcp_common::{
-    FinalizationPath, Slot, SlotLifecycle, Timestamp, TimestampDelta, stub::NodeId,
+    FinalizationPath, Slot, SlotLifecycle, Timestamp, TimestampDelta,
+    stub::{NodeId, VerifyStats, reset_verify_stats, verify_stats},
 };
 
 use crate::{
@@ -240,8 +241,22 @@ pub struct Report {
     pub all: NodeMetrics,
     pub disturbance: Option<DisturbanceMetrics>,
     pub safe: Result<(), String>,
+    /// None: not collected (see [`Report::add_costs`])
+    pub costs: Option<Costs>,
     /// scenario-specific metrics: (key, JSON value)
     pub extra: Vec<(String, String)>,
+}
+
+/// What a run cost beyond messages: signature checks as BLS would price
+/// them (the stub meters them per thread, and a run is one thread).
+#[derive(Clone, Debug, Default)]
+pub struct Costs {
+    pub verify: VerifyStats,
+}
+
+/// Starts the metering of a run; call before the swarm is built.
+pub fn reset_costs() {
+    reset_verify_stats();
 }
 
 fn ms(delta: i128) -> f64 {
@@ -358,9 +373,17 @@ impl Report {
                 all,
                 disturbance,
                 safe,
+                costs: None,
                 extra: Vec::new(),
             }
         })
+    }
+
+    /// Adds the verification work since [`reset_costs`].
+    pub fn add_costs(&mut self) {
+        self.costs = Some(Costs {
+            verify: verify_stats(),
+        });
     }
 
     /// Add a scenario-specific metric; `json` is its JSON value.
@@ -431,6 +454,14 @@ impl Report {
                 d.episode_slots,
             );
         }
+        if let Some(costs) = &self.costs {
+            let v = &costs.verify;
+            let _ = writeln!(
+                out,
+                "verify: pairings={} single={} aggregate={} max_msgs_per_aggregate={}",
+                v.pairings, v.single_verifies, v.aggregate_verifies, v.max_distinct_messages,
+            );
+        }
         for (key, value) in &self.extra {
             let _ = writeln!(out, "{key}: {value}");
         }
@@ -483,15 +514,24 @@ impl Report {
                 d.episode_slots_nonempty,
             )
         });
+        let costs = self.costs.as_ref().map_or("null".into(), |costs| {
+            let v = &costs.verify;
+            format!(
+                "{{\"pairings\":{},\"single_verifies\":{},\"aggregate_verifies\":{},\
+                 \"max_messages_per_aggregate\":{}}}",
+                v.pairings, v.single_verifies, v.aggregate_verifies, v.max_distinct_messages,
+            )
+        });
         format!(
             "{{\"scenario\":\"{}\",\"params\":\"{}\",\"safe\":{},\"all\":{},\"nodes\":[{}],\
-             \"disturbance\":{},\"extra\":{{{}}}}}",
+             \"disturbance\":{},\"costs\":{},\"extra\":{{{}}}}}",
             self.name,
             self.params,
             self.safe.is_ok(),
             node_json(&self.all),
             nodes.join(","),
             disturbance,
+            costs,
             self.extra
                 .iter()
                 .map(|(key, value)| format!("\"{key}\":{value}"))
