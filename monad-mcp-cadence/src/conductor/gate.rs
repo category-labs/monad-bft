@@ -513,6 +513,18 @@ impl Conductor for GateConductor {
     type Alarm = ();
     type Message = ConductorMessage;
 
+    // B + lag_threshold: correct validators open only below their cap + B,
+    // and a validator whose cap lags by lag_threshold jumps
+    fn materialize_horizon(&self) -> Option<u64> {
+        let config = &self.config;
+        Some(
+            config
+                .concurrency
+                .get()
+                .saturating_add(config.lag_threshold.get()),
+        )
+    }
+
     fn handle_message(&mut self, at: Timestamp, sender: NodeId, message: Self::Message) {
         let ConductorMessage::CapAdvance(CapAdvance { cap }) = message;
         if let Err(error) = self.handle_cap_advance_msg(at, sender, cap) {

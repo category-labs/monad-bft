@@ -52,7 +52,7 @@ use cadence::{
 use monad_mcp_cadence::stub as cadence;
 use monad_mcp_cadence_sim::{
     CadenceSwarmBuilder, MockDa, SimMessage,
-    eval::{Recorder, Report, RunSpec, reset_costs},
+    eval::{Recorder, Report, RunSpec, reset_costs, runtime_config},
     header_auth,
     partial_sync::{Effect, Episode, Latency, PartialSync, Scope, Tampering},
 };
@@ -305,6 +305,7 @@ where
     let disturbance = scenario.disturbance();
 
     let mut builder = CadenceSwarmBuilder::<Chorus, C>::new();
+    builder.set_runtime_config(runtime_config());
     builder.set_seed(SEED);
     builder.track_logs(false);
     builder.set_network(scenario.net.clone().into_network());
@@ -360,7 +361,7 @@ where
         end: scenario.end,
     };
     let mut report = Report::new(&spec, &recorder, Some(&counter));
-    report.add_costs();
+    report.add_costs(&swarm);
     slot_metrics(&mut report, &recorder, n, scenario.end);
     report.emit();
     report

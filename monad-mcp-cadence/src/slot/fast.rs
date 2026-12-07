@@ -28,6 +28,7 @@ use super::{
     chorus::{ChorusDACommand, ChorusDAEvent, MissingHeaders},
     context::ChorusContext,
     fallback::Metablock,
+    range::RangeVoteMsg,
     types::{
         EquivCert, Gate, IsVote, Lane, Lanes, ProposalId, ProposalScope, RangeDomain, Signature,
         SignedProposalHeader, Slot, StrongQc, ValidatorData, ValidatorIndex, ValidatorSet, VoteMsg,
@@ -79,6 +80,9 @@ pub struct FastPath {
     // the deadline is all-negative, and only an all-negative fast block is
     // commit-voted.
     participating: bool,
+
+    // the commit vote cast, per slot or as a range commit, is the empty one
+    committed_empty: bool,
 }
 
 impl FastPath {
@@ -102,6 +106,7 @@ impl FastPath {
             availability: Lanes::new_default(num_lanes),
             commands: VecDeque::new(),
             participating: false,
+            committed_empty: false,
 
             context,
         }
@@ -162,6 +167,76 @@ impl FastPath {
         }
 
         self.try_cast_fast_commit_vote()
+    }
+
+    /// A range vote holding the slot: `⊥` at every lane, signed by the range.
+    #[must_use]
+    pub(crate) fn handle_range_vote(
+        &mut self,
+        voter: ValidatorIndex,
+        vote: &RangeVoteMsg,
+    ) -> Option<FastBlock> {
+        let slot = self.context.slot;
+        for j in self.lanes().collect::<Vec<_>>() {
+            // each extension of a range comes here; the first vote stays
+            if self.has_vote(j, voter) {
+                continue;
+            }
+            if let Some(vote_msg) = vote.entry_vote(ProposalScope::new(slot, j)) {
+                // the runtime verified the range signature
+                self.votes[j].add_verified_vote(voter, vote_msg);
+                self.try_form_fast_qc(j);
+            }
+        }
+        self.try_cast_fast_commit_vote()
+    }
+
+    pub(crate) fn has_commit_vote(&self, voter: ValidatorIndex) -> bool {
+        self.commit_votes.voters().contains(voter)
+    }
+
+    /// A commit vote of a range commit the runtime verified.
+    #[must_use]
+    pub(crate) fn handle_verified_commit_vote(
+        &mut self,
+        voter: ValidatorIndex,
+        vote_msg: FastCommitVoteMsg,
+    ) -> Option<FastCommitQc> {
+        self.commit_votes.add_verified_vote(voter, vote_msg);
+        let total_stake = self.context.validators().total_stake();
+        let supermajority = total_stake.supermajority_threshold();
+        let tally = self.commit_votes.tally_at_least(supermajority)?;
+        tally.strong_qc()
+    }
+
+    /// Whether this validator's commit vote is cast, and is the empty one.
+    pub(crate) fn committed_empty(&self) -> bool {
+        self.committed_empty
+    }
+
+    /// A fast block of a range certificate the runtime verified.
+    #[must_use]
+    pub(crate) fn handle_verified_fast_block(
+        &mut self,
+        fast_block: FastBlock,
+    ) -> Option<FastBlock> {
+        for (j, qc) in fast_block.0.into_indexed_iter() {
+            self.certs[j].try_upgrade(qc);
+        }
+        self.try_cast_fast_commit_vote()
+    }
+
+    /// This validator's own commit vote was cast as a range commit, the
+    /// empty one: no second, per-slot commit vote follows.
+    pub(crate) fn adopt_range_commit(&mut self) {
+        if self.phase == Phase::Vote {
+            self.phase = Phase::FastCommitVote;
+            self.committed_empty = true;
+        }
+    }
+
+    pub(crate) fn lanes(&self) -> impl Iterator<Item = Lane> + '_ {
+        self.proposals.indices()
     }
 
     // whether a vote of the voter for the lane is held
@@ -553,6 +628,7 @@ impl FastPath {
             return None;
         }
         self.phase = Phase::FastCommitVote;
+        self.committed_empty = fast_block.is_empty();
         Some(fast_block)
     }
 

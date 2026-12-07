@@ -93,7 +93,13 @@ impl<W> Node<NodeRouter, W> {
             .first_slot_starting_from(now)
             .ok_or("the present is past the slot range")?;
         let conductor = GateConductor::resume(conductor_config, epoch_handle.clone(), first_slot);
-        let cadence = Cadence::new(slot_manager, conductor, epoch_handle.clone());
+        let runtime_config = config.cadence.runtime();
+        let cadence = Cadence::new(
+            slot_manager,
+            conductor,
+            epoch_handle.clone(),
+            runtime_config,
+        );
 
         let da_config = config.da.runtime(config.cadence.delta);
         let da = DARuntime::new(da_config, &credential, epoch_handle.clone());

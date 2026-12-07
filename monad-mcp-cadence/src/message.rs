@@ -18,14 +18,18 @@
 use alloy_rlp::{Decodable, Encodable};
 pub use monad_mcp_common::{Outbound, Recipients, SlotRecipients};
 
+pub use super::slot::range::RangeMessage;
 use super::{conductor::Conductor, slot::SlotConsensus, types::NodeId};
 
 pub type Inbound<M> = monad_mcp_common::Inbound<M, NodeId>;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum CadenceMessage<SM, CM> {
     Slot(SM),
     Conductor(CM),
+    // not slot-scoped: the runtime keeps it and feeds the instances of the
+    // slots its range contains (design §7.2)
+    Range(RangeMessage),
 }
 
 // the wire message of a cadence over the given slot consensus and conductor
@@ -47,6 +51,10 @@ where
                 let fields: [&dyn Encodable; 2] = [&2u8, message];
                 alloy_rlp::encode_list::<_, dyn Encodable>(&fields, out);
             }
+            Self::Range(message) => {
+                let fields: [&dyn Encodable; 2] = [&3u8, message];
+                alloy_rlp::encode_list::<_, dyn Encodable>(&fields, out);
+            }
         }
     }
 
@@ -58,6 +66,10 @@ where
             }
             Self::Conductor(message) => {
                 let fields: [&dyn Encodable; 2] = [&2u8, message];
+                alloy_rlp::list_length::<_, dyn Encodable>(&fields)
+            }
+            Self::Range(message) => {
+                let fields: [&dyn Encodable; 2] = [&3u8, message];
                 alloy_rlp::list_length::<_, dyn Encodable>(&fields)
             }
         }
@@ -74,6 +86,7 @@ where
         let result = match <u8 as Decodable>::decode(&mut payload)? {
             1 => Self::Slot(<SM as Decodable>::decode(&mut payload)?),
             2 => Self::Conductor(<CM as Decodable>::decode(&mut payload)?),
+            3 => Self::Range(<RangeMessage as Decodable>::decode(&mut payload)?),
             _ => return Err(alloy_rlp::Error::Custom("unknown CadenceMessage tag")),
         };
         if !payload.is_empty() {
@@ -179,7 +192,9 @@ mod rlp_tests {
         let wire = Wire::Slot(message.clone());
         let bytes = bytes::Bytes::from(alloy_rlp::encode(&wire));
         assert_eq!(bytes.len(), wire.length());
-        let Wire::Slot(decoded_message) = alloy_rlp::decode_exact::<Wire>(&bytes).unwrap();
+        let Wire::Slot(decoded_message) = alloy_rlp::decode_exact::<Wire>(&bytes).unwrap() else {
+            panic!("expected a slot message");
+        };
         assert_eq!(decoded_message.slot(), slot);
         assert_eq!(decoded_message, message);
 
@@ -193,6 +208,31 @@ mod rlp_tests {
         assert!(
             alloy_rlp::decode_exact::<Wire>(&bytes::Bytes::from_static(&[0xc2, 2, 0xc0])).is_err()
         );
+    }
+
+    #[test]
+    fn range_messages_cross_the_wire_under_their_own_tag() {
+        use super::super::{
+            conductor::GateConductor,
+            slot::{
+                chorus::Chorus,
+                range::{RangeCommitMsg, RangeVoteMsg},
+            },
+            test_utils::assert_roundtrip,
+            types::SlotRange,
+        };
+        type Wire = CadenceWireMsg<Chorus, GateConductor>;
+
+        let key = NodeId::dummy(1).keypair();
+        let range = SlotRange::new(Slot(3), Slot(9)).unwrap();
+        for message in [
+            RangeMessage::Vote(RangeVoteMsg::new_signed(range, &key)),
+            RangeMessage::Commit(RangeCommitMsg::new_signed(range, &key)),
+        ] {
+            assert_roundtrip(&message);
+            let wire = Wire::Range(message);
+            assert!(matches!(assert_roundtrip(&wire), Wire::Range(_)));
+        }
     }
 
     #[test]

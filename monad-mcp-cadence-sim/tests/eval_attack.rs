@@ -62,7 +62,7 @@ use monad_mcp_cadence::stub as cadence;
 use monad_mcp_cadence_sim::{
     CadenceSwarmBuilder, Equivocate, MockDa, PositiveForEverything, RepeatConfig, SimMessage,
     Target,
-    eval::{Recorder, Report, RunSpec, reset_costs},
+    eval::{Recorder, Report, RunSpec, reset_costs, runtime_config},
     header_auth,
     partial_sync::{Effect, Episode, Latency, PartialSync, Scope, Tampering},
 };
@@ -392,6 +392,7 @@ where
     let repeat_config = RepeatConfig::default();
 
     let mut builder = CadenceSwarmBuilder::<Chorus, C>::new();
+    builder.set_runtime_config(runtime_config());
     builder.set_seed(SEED);
     builder.track_logs(false);
     builder.set_network(net.into_network());
@@ -496,7 +497,7 @@ where
         end: scenario.end,
     };
     let mut report = Report::new(&spec, &recorder, Some(&counter));
-    report.add_costs();
+    report.add_costs(&swarm);
     let fallback_sends = fallback_sends.lock().unwrap().clone();
     debug_dump(&report.name, &recorder, &fallback_sends);
     attack_metrics(

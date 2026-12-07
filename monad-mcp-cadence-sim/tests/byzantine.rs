@@ -20,29 +20,36 @@ use std::{
     collections::BTreeMap,
     num::NonZeroU64,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use cadence::{
     CadenceMessage, CadenceWireMsg,
     conductor::{GateConductor, GateConfig},
-    slot::chorus::{BatchVoteMsg, Chorus, ChorusConfig, ChorusMessage, Entry, SlotFinalization},
-    types::{IsVote, ProposalId},
+    message::RangeMessage,
+    runtime::RangeStats,
+    slot::{
+        chorus::{BatchVoteMsg, Chorus, ChorusConfig, ChorusMessage, Entry, SlotFinalization},
+        range::{RangeCommitMsg, RangeVoteMsg},
+    },
+    types::{IsVote, ProposalId, SlotRange},
 };
 use monad_mcp_cadence::stub as cadence;
 use monad_mcp_cadence_sim::{
-    CadenceSwarm, CadenceSwarmBuilder, Equivocate, MockDa, PositiveForEverything, Silent,
-    SimMessage, header_auth, mock_pid,
+    Behaviour, CadenceSwarm, CadenceSwarmBuilder, Equivocate, MockDa, Outbox,
+    PositiveForEverything, Silent, SimMessage, header_auth, mock_pid,
 };
 use monad_mcp_common::{
     FinalizationPath, Lane, Lanes, Slot, SlotDeadline, Timestamp, TimestampDelta,
     spec::{KeyPair as _, Signature as _},
-    stub::{NodeCredential, NodeId, PubKey, ValidatorData},
+    stub::{KeyPair, NodeCredential, NodeId, PubKey, ValidatorData},
 };
 use monad_mcp_epoch::stub::{
     EpochHandle,
     election::{ProposerScheduleConfig, RotatingProposerSchedule, RoundRobinLeaderSchedule},
 };
 use monad_mcp_proposing::stub::{FixedLeadConfig, FixedLeadPlanner};
+use monad_sim::Time;
 use monad_sim_swarm::{Link, Network};
 
 const LAG_THRESHOLD: NonZeroU64 = NonZeroU64::new(10).unwrap();
@@ -104,6 +111,7 @@ enum Kind {
     Silent,
     Equivocate,
     PositiveForEverything,
+    RangeSpam,
 }
 
 struct Run {
@@ -173,6 +181,16 @@ fn build(nodes: u64, kind: Kind, network: Network<NodeId, Wire>) -> Run {
                 );
                 builder.set_behaviour(id, behaviour);
             }
+            Kind::RangeSpam => {
+                let key = credential.vote_key.clone();
+                builder.set_behaviour(
+                    id,
+                    RangeSpam {
+                        key,
+                        next: Timestamp::GENESIS,
+                    },
+                );
+            }
         }
     }
 
@@ -197,6 +215,11 @@ impl Run {
             assert_eq!(&first.1, &entry.1, "{node:?} disagrees at {slot:?}");
         }
         agreed
+    }
+
+    fn range_stats(&self, node: NodeId) -> RangeStats {
+        let swarm = self.swarm.swarm();
+        swarm.with_node(&node, |node| node.runtime().range_stats())
     }
 
     fn finalized_by(&self, node: NodeId) -> Vec<Slot> {
@@ -403,4 +426,101 @@ fn positive_for_everything_votes_for_slots_it_never_opened() {
     for slot in &own_lane {
         assert!(announced.contains(slot), "no header for {slot:?}");
     }
+}
+
+// slots of the epoch, the largest range a receiver accepts
+const EPOCH: u64 = 1_000;
+// when a RangeSpam node adds the huge ranges
+const HUGE_FROM: Timestamp = Timestamp::from_millis(2_000);
+
+/// Every slot interval, signs and broadcasts a range vote and a range commit
+/// for each of the next 100 slots, more disjoint ranges than a receiver
+/// keeps; from `HUGE_FROM` on also over the whole epoch and past it. Its
+/// runtime's own messages go out unchanged.
+struct RangeSpam {
+    key: Arc<KeyPair>,
+    next: Timestamp,
+}
+
+impl Behaviour<CadenceWireMsg<Chorus, Conductor>> for RangeSpam {
+    fn next_wake(&self) -> Option<Timestamp> {
+        Some(self.next)
+    }
+
+    fn on_wake(&mut self, now: Timestamp, out: &mut Outbox<CadenceWireMsg<Chorus, Conductor>>) {
+        let range = |start, end| SlotRange::new(Slot(start), Slot(end)).unwrap();
+        let first = now.as_nanos() / SLOT_INTERVAL.as_duration().as_nanos();
+        let first = u64::try_from(first).unwrap();
+        // the small ones first: once a huge one is kept, they are contained
+        let mut ranges: Vec<_> = (first..first + 100)
+            .map(|slot| range(slot, slot + 1))
+            .collect();
+        if now >= HUGE_FROM {
+            ranges.extend([range(0, EPOCH), range(0, u64::MAX)]);
+        }
+        for range in ranges {
+            let vote = RangeVoteMsg::new_signed(range, &self.key);
+            let commit = RangeCommitMsg::new_signed(range, &self.key);
+            for message in [RangeMessage::Vote(vote), RangeMessage::Commit(commit)] {
+                out.broadcast(SimMessage::Cadence(CadenceMessage::Range(message)));
+            }
+        }
+        self.next = now.checked_add_delta(SLOT_INTERVAL).unwrap();
+    }
+}
+
+// what a receiver keeps at most: K ranges per validator and kind, K
+// certificates per kind
+fn store_bound(nodes: u64) -> usize {
+    2 * 4 * nodes as usize + 2 * 4
+}
+
+/// Hundreds of small ranges and ranges over the whole epoch from the
+/// Byzantine nodes leave the store of each honest node within its bound,
+/// and the honest nodes agree and keep finalizing.
+#[test]
+fn range_spam_keeps_the_store_bounded() {
+    for nodes in [4, 7] {
+        safety_and_progress(nodes, Kind::RangeSpam, 30);
+        let mut run = build(nodes, Kind::RangeSpam, reliable());
+        run.swarm.run_until(END);
+        run.agreed();
+        for node in run.honest.clone() {
+            let stats = run.range_stats(node);
+            // each Byzantine node fills its K ranges of each kind
+            let f = (nodes as usize - 1) / 3;
+            assert!(stats.max_store >= 2 * 4 * f, "{node:?}: {stats:?}");
+            assert!(stats.max_store <= store_bound(nodes), "{node:?}: {stats:?}");
+        }
+    }
+}
+
+/// A stall where the honest nodes hear only the Byzantine node, which
+/// sends a positive batch vote at the deadline of every slot: the honest
+/// nodes decline the slots past their window, and each of those votes
+/// would materialize one. Only those within the horizon are, so the live
+/// instances stay within B + horizon; after the stall the honest nodes
+/// agree and finalize again.
+#[test]
+fn a_materialization_flood_stays_within_the_horizon() {
+    let nodes = 4;
+    let stall = Time(0) + Duration::from_secs(1)..Time(0) + Duration::from_secs(4);
+    let end = Timestamp::from_millis(7_000);
+    let honest = (0..nodes - 1).map(|i| [NodeId::dummy(i)]);
+    let network = reliable().partition(stall, honest);
+    let mut run = build(nodes, Kind::PositiveForEverything, network);
+    run.swarm.run_until(end);
+
+    let horizon = (CONCURRENCY.get() + LAG_THRESHOLD.get()) as usize;
+    let agreed = run.agreed();
+    for node in run.honest.clone() {
+        let stats = run.range_stats(node);
+        assert!(stats.materialized > 0, "{node:?}: {stats:?}");
+        let bound = CONCURRENCY.get() as usize + horizon;
+        assert!(stats.max_instances <= bound, "{node:?}: {stats:?}");
+        let last = run.finalized_by(node).into_iter().max();
+        // slots past the stall, 40 to 70, finalize
+        assert!(last.is_some_and(|slot| slot.0 >= 60), "{node:?}: {last:?}");
+    }
+    assert!(agreed.keys().filter(|slot| slot.0 >= 40).count() >= 20);
 }

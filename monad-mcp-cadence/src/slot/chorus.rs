@@ -30,9 +30,10 @@ use super::{
         EnterFallbackCert, FallbackTransitionOutcome, FastBlock, FastCommitQc, FastCommitVoteMsg,
         FastPath,
     },
+    range::RangeMessage,
     types::{
-        EpochHandle, FinalizationPath, Lane, Lanes, NodeId, ProposalId, RepeatUntil,
-        SignatureCollection, SignedProposalHeader, Slot, SlotOutOfBound, SlotScoped,
+        EpochHandle, FinalizationPath, Lane, Lanes, NodeCredential, NodeId, ProposalId,
+        RepeatUntil, SignatureCollection, SignedProposalHeader, Slot, SlotOutOfBound, SlotScoped,
         TimestampDelta, ValidatorIndex, ValidatorSet,
     },
 };
@@ -267,6 +268,8 @@ pub struct Chorus {
     participating: bool,
     // the deadline was handled, as a vote or a decline
     deadline_passed: bool,
+    // declined by the own range vote, without a per-slot vote
+    range_declined: bool,
     // Not participating: a finalization other than the empty fast commit,
     // finalized on participation. The first one wins; they agree.
     held_finalization: Option<SlotFinalization>,
@@ -310,6 +313,7 @@ impl SlotConsensus for Chorus {
             decided: false,
             participating: false,
             deadline_passed: false,
+            range_declined: false,
             held_finalization: None,
             held_enter_fallback_cert: None,
             fallback_waits: 0,
@@ -543,6 +547,97 @@ impl SlotConsensus for Chorus {
 
         self.drain_da_commands();
     }
+
+    // the vote is cast, as the phase records, but not sent: the own range
+    // vote, fed in after, is the vote
+    fn handle_covered_deadline(&mut self) {
+        if self.decided || self.deadline_passed || self.participating {
+            self.handle_deadline();
+            return;
+        }
+        self.deadline_passed = true;
+        self.range_declined = true;
+        let _covered = self.fast.on_deadline();
+        tracing::debug!(slot = ?self.context.slot, "slot declined by a range vote");
+        self.drain_da_commands();
+    }
+
+    fn range_credential(config: &ChorusConfig) -> Option<&NodeCredential> {
+        Some(&config.credential)
+    }
+
+    fn committed_empty(&self) -> bool {
+        self.fast.committed_empty()
+    }
+
+    // A range message stands for per-slot votes and certificates of this
+    // slot: a range vote for the `⊥` vote at each lane, a range commit for
+    // the empty commit vote, a certificate for the all-`⊥` fast block or the
+    // empty commit certificate. The runtime verified it; the per-slot forms
+    // are built only where every signature holds the slot.
+    fn handle_range(&mut self, author: NodeId, message: &RangeMessage) {
+        use monad_mcp_common::spec::ValidatorData as _;
+
+        let Some(author) = self.context.validators().index_of(&author) else {
+            return;
+        };
+        let slot = self.context.slot;
+        if self.decided || !message.range().contains(slot) {
+            return;
+        }
+        let num_lanes = self.context.num_lanes();
+
+        match message {
+            RangeMessage::Vote(vote) => {
+                for lane in self.fast.lanes().collect::<Vec<_>>() {
+                    if !self.fast.has_vote(lane, author) {
+                        let entry = Entry::Negative;
+                        let received = ChorusLocalOut::VoteReceived {
+                            voter: author,
+                            lane,
+                            entry,
+                        };
+                        self.push(SlotOutput::Local(received));
+                    }
+                }
+                if let Some(fast_block) = self.fast.handle_range_vote(author, vote) {
+                    self.commit_fast_block(fast_block);
+                }
+            }
+            RangeMessage::Commit(commit) => {
+                if author == self.context.self_index {
+                    self.fast.adopt_range_commit();
+                }
+                // each extension of a range comes here; the first vote stays
+                if !self.fast.has_commit_vote(author)
+                    && let Some(vote) = commit.commit_vote(slot, num_lanes)
+                    && let Some(qc) = self.fast.handle_verified_commit_vote(author, vote)
+                {
+                    self.finalize_fast(qc);
+                }
+            }
+            RangeMessage::FastBlock(block) => {
+                if let Some(fast_block) = block.fast_block_at(slot, num_lanes)
+                    && let Some(fast_block) = self.fast.handle_verified_fast_block(fast_block)
+                {
+                    self.commit_fast_block(fast_block);
+                }
+            }
+            RangeMessage::CommitQc(qc) => {
+                if let Some(qc) = qc.commit_qc_at(slot, num_lanes) {
+                    self.finalize_fast(qc);
+                }
+            }
+        }
+
+        self.drain_da_commands();
+    }
+
+    fn empty_finalization(qc: FastCommitQc) -> Option<SlotFinalization> {
+        qc.verdict
+            .is_empty()
+            .then_some(SlotFinalization::Fast { qc })
+    }
 }
 
 impl Chorus {
@@ -582,7 +677,11 @@ impl Chorus {
         tracing::debug!(slot = ?self.context.slot, "fast block formed, commit vote cast");
         let commit_vote = fast_block.commit_vote(&self.context);
         self.push(SlotOutput::CommitOptimistic(fast_block.clone()));
-        self.broadcast(commit_vote);
+        // a slot declined by the own range vote commits empty by the own
+        // range commit, which the runtime extends over it (committed_empty)
+        if !(self.range_declined && !self.participating && fast_block.is_empty()) {
+            self.broadcast(commit_vote);
+        }
         self.broadcast(fast_block);
     }
 

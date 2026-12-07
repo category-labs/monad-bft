@@ -150,6 +150,10 @@ where
         }
     }
 
+    pub fn runtime(&self) -> &R {
+        &self.runtime
+    }
+
     pub(crate) fn set_validators(&mut self, validators: Arc<ValidatorData>) {
         self.validators = Some(validators);
     }

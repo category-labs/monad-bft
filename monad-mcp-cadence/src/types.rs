@@ -130,6 +130,17 @@ where
         self.add_or_replace_vote(voter, msg)
     }
 
+    /// As [`VotePool::add_vote`], for a vote whose signature the caller
+    /// verified already: a range signature, checked once for the range
+    /// message it came in, stands for votes in many pools.
+    pub fn add_verified_vote(&mut self, voter: ValidatorIndex, msg: VoteMsg<V>) {
+        assert!(msg.scope == self.scope);
+        if self.votes.contains_key(voter) {
+            return;
+        }
+        self.admit(voter, msg, true)
+    }
+
     /// Like [`VotePool::add_vote`], except a sender's later vote always
     /// replaces its earlier one. The sender still occupies exactly one bucket
     /// afterwards, so the partition the aggregation counts stake over is
@@ -138,13 +149,13 @@ where
     /// the scope certifies the same fact.
     pub fn add_or_replace_vote(&mut self, voter: ValidatorIndex, msg: VoteMsg<V>) {
         assert!(msg.scope == self.scope);
-        self.admit(voter, msg)
+        self.admit(voter, msg, false)
     }
 
     // A vote with a bad signature is not recorded, so it takes no voter's
     // place: the voter's valid vote still counts when it comes. The check
     // is made once, here; a tally aggregates what is held as it is.
-    fn admit(&mut self, voter: ValidatorIndex, msg: VoteMsg<V>) {
+    fn admit(&mut self, voter: ValidatorIndex, msg: VoteMsg<V>, verified: bool) {
         use monad_mcp_common::spec::Signature as _;
 
         if !msg.signature.is_well_formed() {
@@ -158,15 +169,17 @@ where
         {
             return;
         }
-        let data = match (msg.range, msg.vote.range_domain()) {
-            (Some(range), Some(domain)) => domain.signing_bytes(range),
-            _ => msg.vote.signing_bytes(&self.scope),
-        };
-        if !msg
-            .signature
-            .verify(&data, self.validator_data.vote_key(voter))
-        {
-            return;
+        if !verified {
+            let data = match (msg.range, msg.vote.range_domain()) {
+                (Some(range), Some(domain)) => domain.signing_bytes(range),
+                _ => msg.vote.signing_bytes(&self.scope),
+            };
+            if !msg
+                .signature
+                .verify(&data, self.validator_data.vote_key(voter))
+            {
+                return;
+            }
         }
 
         if self.votes.contains_key(voter) {

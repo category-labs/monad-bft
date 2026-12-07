@@ -13,11 +13,12 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::{
+    range_store::SlotRanges,
     slot::{SlotConsensus, SlotOutput},
-    types::{EpochHandle, Slot},
+    types::{EpochHandle, Slot, SlotRange},
 };
 
 // Local inputs are kept for a slot without an instance only below
@@ -35,7 +36,8 @@ where
 {
     slots: BTreeMap<Slot, S>,
 
-    closed_slots: BTreeSet<Slot>,
+    // as runs: a stall's slots finalized without an instance are one
+    closed_slots: SlotRanges,
     cap: Slot,
 
     // local inputs for slots without an instance yet, replayed into the
@@ -53,7 +55,7 @@ where
     pub fn new(config: S::Config, epoch_handle: EpochHandle) -> Self {
         Self {
             slots: BTreeMap::new(),
-            closed_slots: BTreeSet::new(),
+            closed_slots: SlotRanges::default(),
             cap: Slot::MIN,
             pending_inputs: BTreeMap::new(),
             config,
@@ -67,7 +69,7 @@ where
         if slot < self.cap {
             tracing::warn!("Refuse to create a slot below the cap: {:?}", slot);
             return None;
-        } else if self.closed_slots.contains(&slot) {
+        } else if self.closed_slots.contains(slot) {
             tracing::warn!("Refuse to create an already-closed slot: {:?}", slot);
             return None;
         }
@@ -89,7 +91,7 @@ where
 
     /// The instance for a created, not-yet-closed slot, if any.
     pub fn slot_instance(&mut self, slot: Slot) -> Option<&mut S> {
-        if slot < self.cap || self.closed_slots.contains(&slot) {
+        if self.is_closed(slot) {
             return None;
         }
 
@@ -100,7 +102,7 @@ where
     /// instance to come. Dropped for a closed slot, and, for a slot without
     /// an instance, past the bounds of the buffer.
     pub fn handle_input(&mut self, slot: Slot, input: S::LocalIn) {
-        if slot < self.cap || self.closed_slots.contains(&slot) {
+        if self.is_closed(slot) {
             return;
         }
 
@@ -118,6 +120,64 @@ where
             return;
         }
         pending.push(input);
+    }
+
+    pub fn cap(&self) -> Slot {
+        self.cap
+    }
+
+    pub fn config(&self) -> &S::Config {
+        &self.config
+    }
+
+    /// Whether the slot has an instance, closed or not.
+    pub fn has_instance(&self, slot: Slot) -> bool {
+        self.slots.contains_key(&slot)
+    }
+
+    pub fn is_closed(&self, slot: Slot) -> bool {
+        slot < self.cap || self.closed_slots.contains(slot)
+    }
+
+    /// The parts of `range` not closed, from the cap on.
+    pub fn open_parts(&self, range: SlotRange) -> Vec<SlotRange> {
+        let Some(range) = SlotRange::new(range.start().max(self.cap), range.end()) else {
+            return Vec::new();
+        };
+        self.closed_slots.subtract_from(range)
+    }
+
+    /// The instance of a slot, closed or not.
+    pub fn instance(&self, slot: Slot) -> Option<&S> {
+        self.slots.get(&slot)
+    }
+
+    /// Instances held, closed ones included until the cap passes them.
+    pub fn instances(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Instances not closed.
+    pub fn live_instances(&self) -> usize {
+        let closed = &self.closed_slots;
+        self.slots
+            .keys()
+            .filter(|slot| !closed.contains(**slot))
+            .count()
+    }
+
+    /// The slots in `[start, end)` that have an instance, in order.
+    pub fn instance_slots(&self, start: Slot, end: Slot) -> impl Iterator<Item = Slot> + '_ {
+        self.slots.range(start..end).map(|(slot, _)| *slot)
+    }
+
+    /// The open instances of the slots in `[start, end)`.
+    pub fn instances_in(&mut self, start: Slot, end: Slot) -> impl Iterator<Item = &mut S> {
+        let closed = &self.closed_slots;
+        self.slots
+            .range_mut(start.max(self.cap)..end.max(self.cap))
+            .filter(|(slot, _)| !closed.contains(**slot))
+            .map(|(_, instance)| instance)
     }
 
     pub fn poll_any(&mut self) -> Option<(Slot, SlotOutput<S>)> {
@@ -139,7 +199,7 @@ where
         // maybe signal slot close events
         drop(expired_slots);
 
-        self.closed_slots = self.closed_slots.split_off(&cap);
+        self.closed_slots.prune(cap);
         self.pending_inputs = self.pending_inputs.split_off(&cap);
     }
 
@@ -148,7 +208,7 @@ where
             return;
         }
 
-        self.closed_slots.insert(slot);
+        self.closed_slots.insert_slot(slot);
     }
 }
 

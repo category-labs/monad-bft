@@ -21,7 +21,7 @@ use std::{
 
 use cadence::{
     CadenceOutput, CadenceRuntime, CadenceWireMsg, Conductor, Runtime, SlotConsensus, SlotManager,
-    slot::chorus::ChorusDAEvent,
+    runtime::RuntimeConfig, slot::chorus::ChorusDAEvent,
 };
 use monad_mcp_cadence::stub as cadence;
 use monad_mcp_common::{
@@ -65,6 +65,8 @@ pub struct CadenceSwarmBuilder<S: SlotConsensus, C: Conductor> {
     repeats: Option<Repeats<CadenceWireMsg<S, C>>>,
     // the Byzantine nodes, by id
     behaviours: Vec<(NodeId, BoxedBehaviour<S, C>)>,
+    // of the nodes added after it is set
+    runtime_config: RuntimeConfig,
 }
 
 // the repeat config, with the message equality the repeater dedups by
@@ -85,7 +87,13 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
             observe: None,
             repeats: None,
             behaviours: Vec::new(),
+            runtime_config: RuntimeConfig::default(),
         }
+    }
+
+    /// The runtime config of every node added from here on.
+    pub fn set_runtime_config(&mut self, config: RuntimeConfig) {
+        self.runtime_config = config;
     }
 
     /// Repeat each node's messages as their qos asks, like the production
@@ -159,7 +167,8 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
     {
         self.read_validators(&epoch_handle);
         let slot_manager = SlotManager::new(slot_config, epoch_handle.clone());
-        let runtime = CadenceRuntime::new(slot_manager, conductor, epoch_handle);
+        let runtime =
+            CadenceRuntime::with_config(slot_manager, conductor, epoch_handle, self.runtime_config);
 
         let mut record = self.track_logs.then(|| self.log.allocate(id));
         let mut observe = self.observer(id);
@@ -205,7 +214,8 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
 
         self.read_validators(&epoch_handle);
         let slot_manager = SlotManager::new(slot_config, epoch_handle.clone());
-        let runtime = CadenceRuntime::new(slot_manager, conductor, epoch_handle);
+        let runtime =
+            CadenceRuntime::with_config(slot_manager, conductor, epoch_handle, self.runtime_config);
 
         let mut record = self.track_logs.then(|| self.log.allocate(id));
         let mut observe = self.observer(id);

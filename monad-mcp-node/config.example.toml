@@ -28,6 +28,11 @@ open_lead = 500
 # B, the most slots open past the completed prefix; absent: the least B with
 # open_lead + 11 * delta <= B * slot_interval, here 3
 # concurrency = 3
+# a declined slot gets an instance on a per-slot message or chunk only this
+# many slots past the cap; absent: B + lag_threshold
+# materialize_horizon = 23
+# a range vote or commit is re-sent once it grew by this many slots
+# range_send_every = 1
 
 # absent: outbound slot messages are never re-sent
 # [repeater]
