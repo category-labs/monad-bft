@@ -13,6 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+mod byzantine;
 mod da;
 pub mod eval;
 mod mvba;
@@ -22,6 +23,10 @@ mod proposing;
 mod repeat;
 mod swarm;
 
+pub use byzantine::{
+    Behaviour, Equivocate, Outbox, PositiveForEverything, Rewrite, Silent, Target, mock_pid,
+    signed_batch_vote,
+};
 pub use da::{
     DaAnnouncement, MockDa, MockDaOutput, header_auth, mock_header, mock_payload, mock_root,
 };

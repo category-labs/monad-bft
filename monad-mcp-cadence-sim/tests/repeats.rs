@@ -32,7 +32,7 @@ use cadence::{
     },
 };
 use monad_mcp_cadence::stub as cadence;
-use monad_mcp_cadence_sim::{CadenceSwarm, CadenceSwarmBuilder, RepeatConfig, SimMessage};
+use monad_mcp_cadence_sim::{CadenceSwarm, CadenceSwarmBuilder, RepeatConfig, Silent, SimMessage};
 use monad_mcp_common::{
     Slot, SlotScoped, Timestamp, TimestampDelta,
     stub::{NodeCredential, NodeId, ValidatorData},
@@ -104,8 +104,17 @@ type DummyMsg = SimMessage<cadence::CadenceWireMsg<DummySlotConsensus, Conductor
 
 // every node needs every vote, so a lost vote stalls its recipient
 fn dummy_swarm(network: Network<NodeId, DummyMsg>, repeat: Option<RepeatConfig>) -> DummySwarm {
+    dummy_swarm_with(network, repeat, |_| ())
+}
+
+fn dummy_swarm_with(
+    network: Network<NodeId, DummyMsg>,
+    repeat: Option<RepeatConfig>,
+    configure: impl FnOnce(&mut CadenceSwarmBuilder<DummySlotConsensus, Conductor>),
+) -> DummySwarm {
     let mut builder = CadenceSwarmBuilder::<DummySlotConsensus, _>::new();
     builder.set_network(network);
+    configure(&mut builder);
     if let Some(config) = repeat {
         builder.set_repeats(config);
     }
@@ -188,6 +197,24 @@ fn without_repeats_a_lost_vote_stays_lost() {
         .swarm()
         .with_node(&NodeId::dummy(0), |node| node.repeat_status());
     assert_eq!(status, None);
+}
+
+#[test]
+fn a_byzantine_nodes_repeats_pass_through_its_behaviour() {
+    // node 0 falls silent right after its slot-0 vote: its repeat of the
+    // vote 1 lost is silenced too, so 1 never hears it
+    let silent_after = slot_deadline(0) + TimestampDelta::from_millis(1);
+    let mut swarm = dummy_swarm_with(
+        lose_first_slot0_votes_between_0_and_1(),
+        Some(repeats(2)),
+        |builder| builder.set_behaviour(NodeId::dummy(0), Silent::after(silent_after)),
+    );
+    swarm.run_until(Timestamp::from_millis(1_000));
+
+    assert_eq!(finalized_at(&swarm, 1, 0), None);
+    // node 0 itself still hears 1's repeat
+    let repeated = slot_deadline(0) + INTERVAL + TimestampDelta::from_millis(LATENCY);
+    assert_eq!(finalized_at(&swarm, 0, 0), Some(repeated));
 }
 
 #[test]
