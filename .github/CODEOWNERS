@@ -4,7 +4,6 @@
 /Cargo.lock @andr-dev @eclark0426 @omegablitz @ariqchowdhury @michael-yxchen
 
 /monad-archive/ @andr-dev @philipglazman @omegablitz @ariqchowdhury @michael-yxchen
-/monad-rpc/ @andr-dev @philipglazman @omegablitz @ariqchowdhury @michael-yxchen
 
 /debian/ @mhumesf @dhogaivannan @rtsaimonad @Yb2411 @omegablitz @ariqchowdhury @michael-yxchen @bhuan
 /docker/builder/ @mhumesf @dhogaivannan @rtsaimonad @Yb2411 @omegablitz @ariqchowdhury @michael-yxchen @bhuan

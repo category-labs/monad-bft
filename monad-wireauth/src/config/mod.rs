@@ -53,20 +53,24 @@ pub struct Config {
     pub connect_rate_reset_interval: Duration,
     /// cookie validity period (responder rotates cookie key)
     pub cookie_refresh_duration: Duration,
-    /// below this threshold, accept all handshakes without cookie challenge
-    pub low_watermark_sessions: usize,
-    /// at this threshold, drop all incoming handshake requests
-    pub high_watermark_sessions: usize,
-    /// limit concurrent sessions from single ip (anti-amplification)
-    pub max_sessions_per_ip: usize,
-    /// time window for counting handshake requests per ip
+    /// nonzero lru capacity for cookies received from peers, keyed by public key.
+    /// size alongside handshake/session limits to retain cookies until retries.
+    pub cookie_cache_capacity: usize,
+    /// time window for counting cookie-valid handshake requests per ip
     pub ip_rate_limit_window: Duration,
-    /// lru cache size for tracking handshake request timestamps per ip
+    /// lru cache size for tracking recent cookie-valid handshake requests per ip
     pub ip_history_capacity: usize,
+    /// maximum established transport sessions; also drop handshakes at this threshold
+    pub total_transport_sessions: usize,
+    /// max concurrent accepted handshakes waiting for the first authenticated packet
+    pub max_pending_accepted_sessions: usize,
+    /// max concurrent initiated handshakes admitted by connect()
+    /// timer-driven retries and rekeys currently bypass this threshold
+    pub max_pending_initiated_sessions: usize,
+    /// limit distinct established peer public keys from a single ip
+    pub max_established_peers_per_ip: usize,
     /// optional pre-shared key mixed into handshake for additional auth
     pub psk: Zeroizing<[u8; 32]>,
-    /// max concurrent initiated sessions (handshakes in progress)
-    pub max_initiated_sessions: usize,
     /// max bytes of buffered messages per initiated session
     pub max_buffered_bytes_per_session: usize,
     /// idle time (without useful data) before session is garbage collected
@@ -86,20 +90,30 @@ impl Default for Config {
             rekey_interval: Duration::from_secs(6 * 60 * 60),
             rekey_jitter: Duration::from_secs(60),
             max_session_duration: Duration::from_secs(6 * 60 * 60 + 5 * 60),
-            handshake_cookie_unverified_rate_limit: 300,
-            handshake_cookie_verified_rate_limit: 300,
+            handshake_cookie_unverified_rate_limit: 500,
+            handshake_cookie_verified_rate_limit: 1000,
             handshake_rate_reset_interval: Duration::from_secs(1),
             connect_rate_limit: 300,
             connect_rate_reset_interval: Duration::from_secs(1),
             cookie_refresh_duration: Duration::from_secs(120),
-            low_watermark_sessions: 5_000,
-            high_watermark_sessions: 40_000,
-            max_sessions_per_ip: 4,
+            // Retain fresh cookies through the normal retry window. Eviction needs
+            // this many other distinct peer keys touched by lookups or inserts.
+            // Over 11s (timeout + jitter), new admissions have up to 12 rate-limit
+            // batches of 500 unverified + 1,000 verified handshakes + 300 connects:
+            // 21,600 opportunities. Existing sessions can also touch cached keys.
+            // Retries/rekeys reuse peer keys but bypass the initiated-session cap,
+            // so these limits do not guarantee a retention time for every state.
+            // Duplicate cookie replies cannot refresh recency. Revisit sizing when
+            // changing admission limits; see the API cookie-flood tests.
+            cookie_cache_capacity: 256_000,
             ip_rate_limit_window: Duration::from_secs(10),
             ip_history_capacity: 1_000_000,
-            psk: Zeroizing::new([0u8; 32]),
+            total_transport_sessions: 40_000,
+            max_pending_accepted_sessions: 20_000,
             // TODO(dshulyak): decrease this limit to account for the risk of filling all allowed buffers.
-            max_initiated_sessions: 1000,
+            max_pending_initiated_sessions: 1_000,
+            max_established_peers_per_ip: 8,
+            psk: Zeroizing::new([0u8; 32]),
             max_buffered_bytes_per_session: 2 * 1024 * 1024,
             gc_idle_timeout: Duration::from_secs(120),
             max_expired_timers_per_tick: 10_000,

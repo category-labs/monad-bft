@@ -16,12 +16,15 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     net::{IpAddr, SocketAddr},
+    num::NonZeroUsize,
     time::Duration,
 };
 
+use lru::LruCache;
 use monad_executor::ExecutorMetrics;
 
 use crate::{
+    error::{Error, Result},
     metrics::{init_state_executor_metrics, MetricNames},
     protocol::tai64::Tai64N,
     session::{InitiatorState, ResponderState, SessionIndex, TransportState},
@@ -116,6 +119,7 @@ pub struct State<M = ()> {
     initiating_sessions: HashMap<SessionIndex, InitiatorState<M>>,
     responding_sessions: HashMap<SessionIndex, ResponderState>,
     transport_sessions: HashMap<SessionIndex, TransportState>,
+    cookies_by_public_key: LruCache<monad_secp::PubKey, [u8; 16]>,
     last_established_session_by_public_key: HashMap<monad_secp::PubKey, EstablishedSessions>,
     last_established_session_by_socket: HashMap<SocketAddr, EstablishedSessions>,
     allocated_indices: HashSet<SessionIndex>,
@@ -123,17 +127,38 @@ pub struct State<M = ()> {
     initiated_session_by_peer: HashMap<monad_secp::PubKey, SessionIndex>,
     accepted_sessions_by_peer: BTreeSet<(monad_secp::PubKey, SessionIndex)>,
     ip_session_counts: HashMap<IpAddr, usize>,
+    // Count transports per (IP, public key); only the last removal frees a peer allowance.
+    established_peers_by_ip: HashMap<IpAddr, HashMap<monad_secp::PubKey, usize>>,
     total_sessions: usize,
+    max_transport_sessions: usize,
+    max_established_peers_per_ip: usize,
     metrics: ExecutorMetrics,
     metric_names: &'static MetricNames,
 }
 
 impl<M> State<M> {
-    pub fn new_with_metadata(metric_names: &'static MetricNames) -> Self {
+    #[cfg(test)]
+    pub fn new_with_metadata(
+        metric_names: &'static MetricNames,
+        cookie_cache_capacity: usize,
+    ) -> Self {
+        Self::with_limits(metric_names, cookie_cache_capacity, usize::MAX, usize::MAX)
+    }
+
+    pub(crate) fn with_limits(
+        metric_names: &'static MetricNames,
+        cookie_cache_capacity: usize,
+        max_transport_sessions: usize,
+        max_established_peers_per_ip: usize,
+    ) -> Self {
         Self {
             initiating_sessions: HashMap::new(),
             responding_sessions: HashMap::new(),
             transport_sessions: HashMap::new(),
+            cookies_by_public_key: LruCache::new(
+                NonZeroUsize::new(cookie_cache_capacity)
+                    .expect("cookie_cache_capacity must be nonzero"),
+            ),
             last_established_session_by_public_key: HashMap::new(),
             last_established_session_by_socket: HashMap::new(),
             allocated_indices: HashSet::new(),
@@ -141,7 +166,10 @@ impl<M> State<M> {
             initiated_session_by_peer: HashMap::new(),
             accepted_sessions_by_peer: BTreeSet::new(),
             ip_session_counts: HashMap::new(),
+            established_peers_by_ip: HashMap::new(),
             total_sessions: 0,
+            max_transport_sessions,
+            max_established_peers_per_ip,
             metrics: init_state_executor_metrics(metric_names),
             metric_names,
         }
@@ -274,11 +302,30 @@ impl<M> State<M> {
         }
     }
 
-    pub fn insert_transport(&mut self, session_id: SessionIndex, transport: TransportState) {
+    pub fn insert_transport(
+        &mut self,
+        session_id: SessionIndex,
+        transport: TransportState,
+    ) -> Result<()> {
         let remote_public_key = &transport.remote_public_key;
         let remote_addr = transport.remote_addr;
         let created = transport.created;
         let is_initiator = transport.is_initiator;
+
+        // Check both limits before changing session indexes or evicting older transports.
+        // TODO(dshulyak): Allow replacement rekeys at the transport limit when evicting
+        // an old session would keep the transport count unchanged.
+        if self.transport_sessions.len() >= self.max_transport_sessions {
+            return Err(Error::TooManyTransportSessions {
+                limit: self.max_transport_sessions,
+            });
+        }
+        if !self.can_establish_peer(&remote_addr.ip(), remote_public_key) {
+            return Err(Error::TooManyEstablishedPeersForIp {
+                ip: remote_addr.ip(),
+                limit: self.max_established_peers_per_ip,
+            });
+        }
 
         if is_initiator {
             self.metrics
@@ -348,10 +395,17 @@ impl<M> State<M> {
             }
         }
 
+        *self
+            .established_peers_by_ip
+            .entry(remote_addr.ip())
+            .or_default()
+            .entry(*remote_public_key)
+            .or_insert(0) += 1;
         self.transport_sessions.insert(session_id, transport);
         self.metrics
             .gauge(self.metric_names.state_transport_sessions)
             .set(self.transport_sessions.len() as u64);
+        Ok(())
     }
 
     pub(crate) fn terminate_session(
@@ -400,6 +454,23 @@ impl<M> State<M> {
             .set(self.allocated_indices.len() as u64);
 
         if let Some(transport) = transport {
+            let peers = self
+                .established_peers_by_ip
+                .get_mut(&remote_addr.ip())
+                .expect("transport IP must be tracked");
+            let count = peers
+                .get_mut(remote_public_key)
+                .expect("transport peer must be tracked");
+            *count = (*count)
+                .checked_sub(1)
+                .expect("established peer count underflow");
+            if *count == 0 {
+                peers.remove(remote_public_key);
+            }
+            if peers.is_empty() {
+                self.established_peers_by_ip.remove(&remote_addr.ip());
+            }
+
             if let Some(sessions) = self
                 .last_established_session_by_socket
                 .get_mut(&remote_addr)
@@ -573,32 +644,16 @@ impl<M> State<M> {
             .set(self.total_sessions as u64);
     }
 
-    pub fn lookup_cookie_from_initiated_sessions(
-        &self,
-        remote_key: &monad_secp::PubKey,
-    ) -> Option<[u8; 16]> {
-        self.initiated_session_by_peer
-            .get(remote_key)
-            .and_then(|&session_id| {
-                self.initiating_sessions
-                    .get(&session_id)
-                    .and_then(|s| s.stored_cookie())
-            })
+    pub fn lookup_cookie(&mut self, remote_key: &monad_secp::PubKey) -> Option<[u8; 16]> {
+        self.cookies_by_public_key.get(remote_key).copied()
     }
 
-    pub fn lookup_cookie_from_accepted_sessions(
-        &self,
-        remote_key: monad_secp::PubKey,
-    ) -> Option<[u8; 16]> {
-        self.accepted_sessions_by_peer
-            .range((remote_key, SessionIndex::new(0))..=(remote_key, SessionIndex::new(u32::MAX)))
-            .find_map(|(_, session_id)| {
-                self.responding_sessions
-                    .get(session_id)
-                    .and_then(|s| s.stored_cookie())
-            })
+    pub fn store_cookie(&mut self, remote_key: monad_secp::PubKey, cookie: [u8; 16]) {
+        self.cookies_by_public_key.put(remote_key, cookie);
     }
 
+    // TODO(dshulyak): Avoid scanning pending responders on every initiation by caching
+    // the maximum timestamp per peer key or bounding pending responders per key.
     pub fn get_max_timestamp(&self, remote_key: &monad_secp::PubKey) -> Option<Tai64N> {
         let accepted_max = self
             .accepted_sessions_by_peer
@@ -675,28 +730,52 @@ impl<M> State<M> {
         terminated_addrs
     }
 
+    #[cfg(test)]
     pub fn total_sessions(&self) -> usize {
         self.total_sessions
     }
 
-    pub fn ip_session_count(&self, ip: &IpAddr) -> usize {
-        self.ip_session_counts.get(ip).copied().unwrap_or(0)
+    pub(crate) fn pending_accepted_sessions_count(&self) -> usize {
+        self.responding_sessions.len()
     }
 
-    pub fn initiated_sessions_count(&self) -> usize {
+    pub(crate) fn pending_initiated_sessions_count(&self) -> usize {
         self.initiating_sessions.len()
+    }
+
+    pub(crate) fn transport_sessions_count(&self) -> usize {
+        self.transport_sessions.len()
+    }
+
+    fn can_establish_peer(&self, ip: &IpAddr, public_key: &monad_secp::PubKey) -> bool {
+        // Existing peers may rekey at capacity because:
+        // 1. Each public key has two roles: initiator and responder.
+        // 2. Each role retains only current and previous sessions.
+        // 3. On a third session, RoleSessions::push returns the oldest for
+        //    insert_transport to terminate, bounding each key to four sessions.
+        match self.established_peers_by_ip.get(ip) {
+            Some(peers) => {
+                peers.contains_key(public_key) || peers.len() < self.max_established_peers_per_ip
+            }
+            None => self.max_established_peers_per_ip > 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn ip_session_count(&self, ip: &IpAddr) -> usize {
+        self.ip_session_counts.get(ip).copied().unwrap_or(0)
     }
 }
 
 #[cfg(test)]
 impl State {
-    pub fn new(metric_names: &'static MetricNames) -> Self {
-        Self::new_with_metadata(metric_names)
+    pub fn new(metric_names: &'static MetricNames, cookie_cache_capacity: usize) -> Self {
+        Self::new_with_metadata(metric_names, cookie_cache_capacity)
     }
 }
 
 #[cfg(test)]
-pub(crate) fn insert_test_initiator_session(
+pub(crate) fn insert_test_responder_session(
     state: &mut State,
     remote_addr: SocketAddr,
 ) -> SessionIndex {
@@ -704,24 +783,75 @@ pub(crate) fn insert_test_initiator_session(
 
     use crate::config::Config;
     let mut rng = rng();
-    let keypair = monad_secp::KeyPair::generate(&mut rng);
-    let remote_public_key = keypair.pubkey();
+    let remote_keypair = monad_secp::KeyPair::generate(&mut rng);
+    let remote_public_key = remote_keypair.pubkey();
     let local_keypair = monad_secp::KeyPair::generate(&mut rng);
     let config = Config::default();
-    let local_index = SessionIndex::new(1);
-    let (initiator, _) = InitiatorState::new(
+    let reservation = state.reserve_session_index().unwrap();
+    let local_index = reservation.index();
+    let (_, (_, mut initiation)) = InitiatorState::<()>::new(
         &mut rng,
         std::time::SystemTime::now(),
         Duration::ZERO,
         &config,
-        local_index,
-        &local_keypair,
-        remote_public_key,
+        SessionIndex::new(1),
+        &remote_keypair,
+        local_keypair.pubkey(),
         remote_addr,
         None,
         0,
     );
-    state.insert_initiator(local_index, initiator, remote_public_key);
+    let validated = ResponderState::validate_init(&local_keypair, &mut initiation).unwrap();
+    let (responder, _, _) = ResponderState::new(
+        &mut rng,
+        Duration::ZERO,
+        &config,
+        local_index,
+        None,
+        validated,
+        remote_addr,
+    );
+    reservation.commit();
+    state.insert_responder(local_index, responder, remote_public_key);
+    local_index
+}
+
+#[cfg(test)]
+pub(crate) fn insert_test_transport_session(
+    state: &mut State,
+    remote_addr: SocketAddr,
+) -> SessionIndex {
+    use secp256k1::rand::rng;
+
+    use crate::{
+        protocol::common::{CipherKey, HashOutput},
+        session::{SessionState, TransportState},
+    };
+
+    let mut rng = rng();
+    let keypair = monad_secp::KeyPair::generate(&mut rng);
+    let remote_public_key = keypair.pubkey();
+    let reservation = state.reserve_session_index().unwrap();
+    let local_index = reservation.index();
+    let hash1 = HashOutput([0u8; 32]);
+    let hash2 = HashOutput([1u8; 32]);
+    let common = SessionState::new(
+        remote_addr,
+        remote_public_key,
+        local_index,
+        Duration::ZERO,
+        0,
+        None,
+        true,
+    );
+    let transport = TransportState::new(
+        local_index,
+        CipherKey::from(&hash1),
+        CipherKey::from(&hash2),
+        common,
+    );
+    reservation.commit();
+    state.insert_transport(local_index, transport).unwrap();
     local_index
 }
 
@@ -843,7 +973,7 @@ mod tests {
 
     #[test]
     fn test_allocate_session_index() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
 
         let reservation0 = state.reserve_session_index().unwrap();
         let idx0 = reservation0.index();
@@ -867,7 +997,7 @@ mod tests {
 
     #[test]
     fn test_allocate_session_index_skips_allocated() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
 
         let reservation0 = state.reserve_session_index().unwrap();
         let idx0 = reservation0.index();
@@ -885,7 +1015,7 @@ mod tests {
 
     #[test]
     fn test_get_transport_mut() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -893,7 +1023,7 @@ mod tests {
         let session_id = SessionIndex::new(100);
 
         let transport = create_test_transport(session_id, &public_key, remote_addr, true);
-        state.insert_transport(session_id, transport);
+        state.insert_transport(session_id, transport).unwrap();
 
         assert!(state.get_transport_mut(&session_id).is_some());
         assert!(state.get_transport_mut(&SessionIndex::new(999)).is_none());
@@ -901,7 +1031,7 @@ mod tests {
 
     #[test]
     fn test_get_transport() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -909,7 +1039,7 @@ mod tests {
         let session_id = SessionIndex::new(100);
 
         let transport = create_test_transport(session_id, &public_key, remote_addr, true);
-        state.insert_transport(session_id, transport);
+        state.insert_transport(session_id, transport).unwrap();
 
         assert!(state.get_transport(&session_id).is_some());
         assert!(state.get_transport(&SessionIndex::new(999)).is_none());
@@ -917,7 +1047,7 @@ mod tests {
 
     #[test]
     fn test_get_transport_by_public_key_empty() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -926,7 +1056,7 @@ mod tests {
 
     #[test]
     fn test_get_transport_by_public_key_single_initiator() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -934,14 +1064,14 @@ mod tests {
         let session_id = SessionIndex::new(1);
 
         let transport = create_test_transport(session_id, &public_key, remote_addr, true);
-        state.insert_transport(session_id, transport);
+        state.insert_transport(session_id, transport).unwrap();
 
         assert!(state.get_transport_by_public_key(&public_key).is_some());
     }
 
     #[test]
     fn test_get_transport_by_public_key_single_responder() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -949,14 +1079,14 @@ mod tests {
         let session_id = SessionIndex::new(2);
 
         let transport = create_test_transport(session_id, &public_key, remote_addr, false);
-        state.insert_transport(session_id, transport);
+        state.insert_transport(session_id, transport).unwrap();
 
         assert!(state.get_transport_by_public_key(&public_key).is_some());
     }
 
     #[test]
     fn test_get_transport_by_public_key_both_newer_initiator() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -967,12 +1097,16 @@ mod tests {
         let mut transport_resp =
             create_test_transport(session_id_resp, &public_key, remote_addr, false);
         transport_resp.created = Duration::from_secs(100);
-        state.insert_transport(session_id_resp, transport_resp);
+        state
+            .insert_transport(session_id_resp, transport_resp)
+            .unwrap();
 
         let mut transport_init =
             create_test_transport(session_id_init, &public_key, remote_addr, true);
         transport_init.created = Duration::from_secs(200);
-        state.insert_transport(session_id_init, transport_init);
+        state
+            .insert_transport(session_id_init, transport_init)
+            .unwrap();
 
         let retrieved = state.get_transport_by_public_key(&public_key).unwrap();
         assert_eq!(retrieved.local_index, session_id_init);
@@ -980,7 +1114,7 @@ mod tests {
 
     #[test]
     fn test_get_transport_by_public_key_both_newer_responder() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -991,12 +1125,16 @@ mod tests {
         let mut transport_init =
             create_test_transport(session_id_init, &public_key, remote_addr, true);
         transport_init.created = Duration::from_secs(100);
-        state.insert_transport(session_id_init, transport_init);
+        state
+            .insert_transport(session_id_init, transport_init)
+            .unwrap();
 
         let mut transport_resp =
             create_test_transport(session_id_resp, &public_key, remote_addr, false);
         transport_resp.created = Duration::from_secs(200);
-        state.insert_transport(session_id_resp, transport_resp);
+        state
+            .insert_transport(session_id_resp, transport_resp)
+            .unwrap();
 
         let retrieved = state.get_transport_by_public_key(&public_key).unwrap();
         assert_eq!(retrieved.local_index, session_id_resp);
@@ -1004,14 +1142,14 @@ mod tests {
 
     #[test]
     fn test_get_transport_by_socket_empty() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 51820);
         assert!(state.get_transport_by_socket(&addr).is_none());
     }
 
     #[test]
     fn test_get_transport_by_socket_single() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1019,14 +1157,14 @@ mod tests {
         let session_id = SessionIndex::new(5);
 
         let transport = create_test_transport(session_id, &public_key, addr, true);
-        state.insert_transport(session_id, transport);
+        state.insert_transport(session_id, transport).unwrap();
 
         assert!(state.get_transport_by_socket(&addr).is_some());
     }
 
     #[test]
     fn test_get_transport_by_socket_both_newer_initiator() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1036,11 +1174,15 @@ mod tests {
 
         let mut transport_resp = create_test_transport(session_id_resp, &public_key, addr, false);
         transport_resp.created = Duration::from_secs(100);
-        state.insert_transport(session_id_resp, transport_resp);
+        state
+            .insert_transport(session_id_resp, transport_resp)
+            .unwrap();
 
         let mut transport_init = create_test_transport(session_id_init, &public_key, addr, true);
         transport_init.created = Duration::from_secs(300);
-        state.insert_transport(session_id_init, transport_init);
+        state
+            .insert_transport(session_id_init, transport_init)
+            .unwrap();
 
         let retrieved = state.get_transport_by_socket(&addr).unwrap();
         assert_eq!(retrieved.local_index, session_id_init);
@@ -1048,7 +1190,7 @@ mod tests {
 
     #[test]
     fn test_insert_and_get_initiator() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1071,7 +1213,7 @@ mod tests {
 
     #[test]
     fn test_insert_and_get_responder() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1095,7 +1237,7 @@ mod tests {
 
     #[test]
     fn test_get_initiator_mut() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1109,7 +1251,7 @@ mod tests {
 
     #[test]
     fn test_get_responder_mut() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1123,7 +1265,7 @@ mod tests {
 
     #[test]
     fn test_remove_initiator() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1138,7 +1280,7 @@ mod tests {
 
     #[test]
     fn test_remove_responder() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1153,7 +1295,7 @@ mod tests {
 
     #[test]
     fn test_insert_transport_initiator() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1162,7 +1304,7 @@ mod tests {
 
         let transport = create_test_transport(session_id, &public_key, remote_addr, true);
 
-        state.insert_transport(session_id, transport);
+        state.insert_transport(session_id, transport).unwrap();
 
         assert!(state.get_transport(&session_id).is_some());
         let key_bytes = public_key;
@@ -1176,7 +1318,7 @@ mod tests {
 
     #[test]
     fn test_insert_transport_keeps_previous_initiator() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1185,13 +1327,17 @@ mod tests {
 
         let first_session_id = SessionIndex::new(100);
         let transport1 = create_test_transport(first_session_id, &public_key, remote_addr, true);
-        state.insert_transport(first_session_id, transport1);
+        state
+            .insert_transport(first_session_id, transport1)
+            .unwrap();
 
         assert_eq!(state.total_sessions(), 0);
 
         let second_session_id = SessionIndex::new(101);
         let transport2 = create_test_transport(second_session_id, &public_key, remote_addr, true);
-        state.insert_transport(second_session_id, transport2);
+        state
+            .insert_transport(second_session_id, transport2)
+            .unwrap();
 
         assert!(state.get_transport(&first_session_id).is_some());
         assert!(state.get_transport(&second_session_id).is_some());
@@ -1200,7 +1346,9 @@ mod tests {
 
         let third_session_id = SessionIndex::new(102);
         let transport3 = create_test_transport(third_session_id, &public_key, remote_addr, true);
-        state.insert_transport(third_session_id, transport3);
+        state
+            .insert_transport(third_session_id, transport3)
+            .unwrap();
 
         assert!(state.get_transport(&first_session_id).is_none());
         assert!(state.get_transport(&second_session_id).is_some());
@@ -1209,7 +1357,7 @@ mod tests {
 
     #[test]
     fn test_insert_transport_responder() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1218,14 +1366,14 @@ mod tests {
 
         let transport = create_test_transport(session_id, &public_key, remote_addr, false);
 
-        state.insert_transport(session_id, transport);
+        state.insert_transport(session_id, transport).unwrap();
 
         assert!(state.get_transport(&session_id).is_some());
     }
 
     #[test]
     fn test_insert_transport_both_initiator_and_responder() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1233,12 +1381,16 @@ mod tests {
 
         let init_session_id = SessionIndex::new(100);
         let transport_init = create_test_transport(init_session_id, &public_key, remote_addr, true);
-        state.insert_transport(init_session_id, transport_init);
+        state
+            .insert_transport(init_session_id, transport_init)
+            .unwrap();
 
         let resp_session_id = SessionIndex::new(200);
         let transport_resp =
             create_test_transport(resp_session_id, &public_key, remote_addr, false);
-        state.insert_transport(resp_session_id, transport_resp);
+        state
+            .insert_transport(resp_session_id, transport_resp)
+            .unwrap();
 
         assert!(state.get_transport(&init_session_id).is_some());
         assert!(state.get_transport(&resp_session_id).is_some());
@@ -1254,7 +1406,7 @@ mod tests {
 
     #[test]
     fn test_handle_terminate_removes_transport() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1263,7 +1415,7 @@ mod tests {
         let session_id = SessionIndex::new(100);
 
         let transport = create_test_transport(session_id, &public_key, remote_addr, true);
-        state.insert_transport(session_id, transport);
+        state.insert_transport(session_id, transport).unwrap();
 
         let reservation = state.reserve_session_index().unwrap();
         reservation.commit();
@@ -1276,7 +1428,7 @@ mod tests {
 
     #[test]
     fn test_handle_terminate_cleans_up_by_public_key() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1285,7 +1437,7 @@ mod tests {
         let session_id = SessionIndex::new(100);
 
         let transport = create_test_transport(session_id, &public_key, remote_addr, true);
-        state.insert_transport(session_id, transport);
+        state.insert_transport(session_id, transport).unwrap();
 
         state.terminate_session(session_id, &key_bytes, remote_addr);
 
@@ -1296,7 +1448,7 @@ mod tests {
 
     #[test]
     fn test_handle_terminate_preserves_other_slot() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1305,12 +1457,16 @@ mod tests {
 
         let init_session_id = SessionIndex::new(100);
         let transport_init = create_test_transport(init_session_id, &public_key, remote_addr, true);
-        state.insert_transport(init_session_id, transport_init);
+        state
+            .insert_transport(init_session_id, transport_init)
+            .unwrap();
 
         let resp_session_id = SessionIndex::new(200);
         let transport_resp =
             create_test_transport(resp_session_id, &public_key, remote_addr, false);
-        state.insert_transport(resp_session_id, transport_resp);
+        state
+            .insert_transport(resp_session_id, transport_resp)
+            .unwrap();
 
         state.terminate_session(init_session_id, &key_bytes, remote_addr);
 
@@ -1327,7 +1483,7 @@ mod tests {
 
     #[test]
     fn test_handle_terminate_cleans_up_by_socket() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1336,7 +1492,7 @@ mod tests {
         let session_id = SessionIndex::new(100);
 
         let transport = create_test_transport(session_id, &public_key, remote_addr, true);
-        state.insert_transport(session_id, transport);
+        state.insert_transport(session_id, transport).unwrap();
 
         state.terminate_session(session_id, &key_bytes, remote_addr);
 
@@ -1347,7 +1503,7 @@ mod tests {
 
     #[test]
     fn test_handle_terminate_removes_initiator() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1371,7 +1527,7 @@ mod tests {
 
     #[test]
     fn test_handle_terminate_removes_responder() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1398,7 +1554,7 @@ mod tests {
 
     #[test]
     fn test_handle_terminate_removes_initiated_session_by_peer() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1415,32 +1571,32 @@ mod tests {
     }
 
     #[test]
-    fn test_lookup_cookie_from_initiated_sessions_none() {
-        let state = State::new(DEFAULT_METRICS);
+    fn test_lookup_cookie_cache_none() {
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
         let key_bytes = public_key;
-        assert!(state
-            .lookup_cookie_from_initiated_sessions(&key_bytes)
-            .is_none());
+        assert!(state.lookup_cookie(&key_bytes).is_none());
     }
 
     #[test]
-    fn test_lookup_cookie_from_accepted_sessions_none() {
-        let state = State::new(DEFAULT_METRICS);
+    fn test_store_and_lookup_cookie_cache() {
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
         let key_bytes = public_key;
-        assert!(state
-            .lookup_cookie_from_accepted_sessions(key_bytes)
-            .is_none());
+        let cookie = [7u8; 16];
+
+        state.store_cookie(key_bytes, cookie);
+
+        assert_eq!(state.lookup_cookie(&key_bytes), Some(cookie));
     }
 
     #[test]
     fn test_get_max_timestamp_empty() {
-        let state = State::new(DEFAULT_METRICS);
+        let state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
         let mut rng = rng();
         let keypair = monad_secp::KeyPair::generate(&mut rng);
         let public_key = keypair.pubkey();
@@ -1450,7 +1606,7 @@ mod tests {
 
     #[test]
     fn test_reserve_success_and_commit() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
 
         let index = {
             let reservation = state.reserve_session_index().unwrap();
@@ -1475,7 +1631,7 @@ mod tests {
 
     #[test]
     fn test_reserve_drop_without_commit() {
-        let mut state = State::new(DEFAULT_METRICS);
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
 
         {
             let _reservation = state.reserve_session_index().unwrap();

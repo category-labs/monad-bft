@@ -52,16 +52,11 @@ mkdir -p logs
 output_dir="logs"
 monad_bft_root="../.."
 devnet_dir="$monad_bft_root/docker/devnet"
-rpc_dir="$monad_bft_root/docker/rpc"
 net_dir="$monad_bft_root/docker/single-node/nets"
 
 # --- Directory Sanity Checks ---
 if [ ! -d "$devnet_dir" ]; then
     echo "devnet dir $devnet_dir is not a directory"
-    exit 1
-fi
-if [ ! -d "$rpc_dir" ]; then
-    echo "rpc dir $rpc_dir is not a directory"
     exit 1
 fi
 
@@ -70,7 +65,6 @@ export MONAD_BFT_ROOT=$(realpath "$monad_bft_root")
 export HOST_GID=$(id -g)
 export HOST_UID=$(id -u)
 export DEVNET_DIR=$(realpath "$devnet_dir")
-export RPC_DIR=$(realpath "$rpc_dir")
 export MONAD_EXECUTION_ROOT="${MONAD_BFT_ROOT}/monad-execution"
 
 # Get git describe tag for versioning
@@ -116,7 +110,7 @@ if [ -z "$CACHED_VOL_ROOT" ]; then
     if [ "$USE_PREBUILT" = true ]; then
         # Skip building, use pre-built images
         echo "Using pre-built images..."
-        docker compose -f compose.yaml -f compose.prebuilt.yaml up build_triedb build_genesis monad_execution monad_node monad_rpc
+        docker compose -f compose.yaml -f compose.prebuilt.yaml up build_triedb build_genesis monad_execution monad_node
     else
         # Build monad execution (needs buildkit so unable to build in docker compose)
         set +e
@@ -136,7 +130,7 @@ if [ -z "$CACHED_VOL_ROOT" ]; then
             --build-arg TOOLCHAIN="$TOOLCHAIN"
 
         # Run one-off build services and start node services, forcing a build of all images
-        docker compose up build_triedb build_genesis monad_execution monad_node monad_rpc --build
+        docker compose up build_triedb build_genesis monad_execution monad_node --build
     fi
 
 else
@@ -152,7 +146,7 @@ else
     echo "Using existing node volumes at: $vol_root"
     cd "$vol_root"
     # Start only the long-running services, using pre-built images
-    docker compose up monad_execution monad_node monad_rpc
+    docker compose up monad_execution monad_node
 fi
 
 exit 0
