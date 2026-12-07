@@ -68,6 +68,55 @@ impl<V: Votable, C: ValidateCert> MvbaMessage<V, C> {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+impl<V: Votable, C: ValidateCert> MvbaMessage<V, C> {
+    /// Bypasses the honest code paths: a prepare vote for `entries` in
+    /// `view`, whatever the sender saw. For simulation and testing only.
+    pub fn prepare_for_test(slot: Slot, view: u64, entries: V::Entries, key: &KeyPair) -> Self {
+        let scope = MvbaScope::new(slot, FallbackView(view));
+        Self::Prepare(VoteMsg::new_signed(scope, PrepareVote(entries), key))
+    }
+
+    /// Bypasses the honest code paths: a commit vote for `entries` in
+    /// `view`, whatever the sender saw. For simulation and testing only.
+    pub fn commit_for_test(slot: Slot, view: u64, entries: V::Entries, key: &KeyPair) -> Self {
+        let scope = MvbaScope::new(slot, FallbackView(view));
+        Self::Commit(VoteMsg::new_signed(scope, FallbackCommitVote(entries), key))
+    }
+
+    /// Bypasses the honest code paths: a timeout of `view` that claims no
+    /// lock, whatever the sender holds. For simulation and testing only.
+    pub fn timeout_for_test(slot: Slot, view: u64, key: &KeyPair) -> Self {
+        let scope = MvbaScope::new(slot, FallbackView(view));
+        let vote = TimeoutVote {
+            high_prep_view: FallbackView::GENESIS,
+        };
+        Self::Timeout(TimeoutMsg {
+            vote: VoteMsg::new_signed(scope, vote, key),
+            high_prep_qc: None,
+        })
+    }
+
+    /// Bypasses the honest code paths: a pre-prepare of `value` in the first
+    /// view, justified by `fallback_cert`, signed with `key` whether or not
+    /// it leads the view. For simulation and testing only.
+    pub fn pre_prepare_for_test(
+        slot: Slot,
+        value: V,
+        fallback_cert: Option<C>,
+        key: &KeyPair,
+    ) -> Self {
+        let justification = Justification::FallbackCert(fallback_cert);
+        Self::PrePrepare(PrePrepareMsg::new_signed(
+            slot,
+            FallbackView::FIRST,
+            value,
+            justification,
+            key,
+        ))
+    }
+}
+
 /// `⟨Prepare, slot, v, entries(x)⟩`
 #[derive(Clone, PartialEq, Eq, Hash, Debug, RlpEncodableWrapper, RlpDecodableWrapper)]
 pub(crate) struct PrepareVote<E>(pub E);

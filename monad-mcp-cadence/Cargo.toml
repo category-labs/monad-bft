@@ -12,6 +12,8 @@ bench = false
 enable_stub = ["monad-mcp-epoch/enable_stub"]
 # adds the hollow scheme to the stub, for the nodes of one process.
 enable_hollow = ["enable_stub"]
+# constructors that bypass the honest code paths, for Byzantine simulation
+test-utils = []
 
 [dependencies]
 alloy-rlp = { workspace = true, features = ["derive"] }
