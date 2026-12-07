@@ -19,6 +19,7 @@ pub mod context;
 pub mod dummy;
 pub mod fallback;
 mod fast;
+pub mod range;
 
 use super::{
     message::{Outbound, SlotRecipients},

@@ -29,7 +29,7 @@ use super::{
     context::ChorusContext,
     fallback::Metablock,
     types::{
-        EquivCert, Gate, IsVote, Lane, Lanes, ProposalId, ProposalScope, Signature,
+        EquivCert, Gate, IsVote, Lane, Lanes, ProposalId, ProposalScope, RangeDomain, Signature,
         SignedProposalHeader, Slot, StrongQc, ValidatorData, ValidatorIndex, ValidatorSet, VoteMsg,
         VotePool, WeakQc,
     },
@@ -632,6 +632,18 @@ impl SigningDomain for EntryDomain {
 impl IsVote for Entry {
     type Scope = ProposalScope;
     type SigningDomain = EntryDomain;
+
+    // a range vote is ⊥ on every lane of its slots
+    fn range_domain(&self) -> Option<RangeDomain> {
+        match self {
+            Entry::Positive(_) => None,
+            Entry::Negative => Some(RangeDomain::Vote),
+        }
+    }
+
+    fn scope_slot(scope: &ProposalScope) -> Option<Slot> {
+        Some(scope.slot)
+    }
 }
 
 // admits a positive vote once its proposal's header is seen
@@ -767,6 +779,18 @@ impl Decodable for FastBlock {
 }
 
 impl FastBlock {
+    // the caller guarantees the qcs are in place: one slot, each in its lane
+    pub(crate) fn from_qcs(qcs: Lanes<FastQc>) -> Self {
+        let block = Self(qcs);
+        debug_assert!(block.is_in_place());
+        block
+    }
+
+    #[cfg(test)]
+    pub(crate) fn qcs(&self) -> &Lanes<FastQc> {
+        &self.0
+    }
+
     // a block has at least one lane, and all its qcs name one slot
     pub(crate) fn slot(&self) -> Slot {
         self.0[Lane::new_unchecked(0)].scope.slot
@@ -812,6 +836,15 @@ impl SigningDomain for FastCommitVoteDomain {
 impl IsVote for FastCommitVote {
     type Scope = Slot;
     type SigningDomain = FastCommitVoteDomain;
+
+    // a range commit is the empty commit vote of its slots
+    fn range_domain(&self) -> Option<RangeDomain> {
+        self.is_empty().then_some(RangeDomain::Commit)
+    }
+
+    fn scope_slot(scope: &Slot) -> Option<Slot> {
+        Some(*scope)
+    }
 }
 
 pub type FastCommitQc = StrongQc<FastCommitVote>;
