@@ -5,7 +5,7 @@ Snapshot: 2026-11-12; RPC compatibility fixes: 2026-11-13; numeric-bound amendme
 ## Matched revisions
 
 - Consensus base on `master` is `d008766007e5e8e5560ccad9e1831ad2b8ce369c`.
-- Execution base on `main` is `616b743998f340a1aeee8dccb9d6f7416ad02c7c`. The `monad-execution` submodule pins `59b63ec087ddf7d6535c1f02f3e17cd3eaa14667`.
+- Execution base on `main` is `616b743998f340a1aeee8dccb9d6f7416ad02c7c`. The `monad-execution` submodule pins `d75c95612a9a171a5c4d72c143f8a81cbc4636c4`.
 - RPC and its archive readers live in [monad-services](https://github.com/category-labs/monad-services). Its workspace pins BFT and the matching execution revision so RPC, archive readers and consensus share one transaction type. See the [RPC compatibility report](https://github.com/category-labs/monad-services/blob/feat/monad-type-40/docs/rpc-type40-compatibility.md).
 - Viem vector source: `04a83e04a783932e7aae1bd260d0de7ffa259671`.
 - Protocol source: the supplied universal transaction draft's main injection design, SHA-256 `48d720dc86f3fc1f6b0fccee761df24228ab0e354ce149167d9b1e7402f24813`.
@@ -26,7 +26,7 @@ submission = 0x40 || RLP([chainId, signedFeatures, []])
 receipt = 0x40 || RLP([status, cumulativeGasUsed, logsBloom, logs, []])
 ```
 
-Required feature keys: `0x01` nonce, `0x02` gas, `0x03` CALL, `0x06` signature and `0x07` inclusion gas bid. Optional `0x04` is an access list. CALL contains exactly keys 1 destination, 2 value and 3 calldata. All maps have unique ascending single-byte keys. All RLP containers are bounded before nested decoding; integers are minimal unsigned encodings. Empty destination means contract creation.
+Required feature keys: `0x01` nonce, `0x02` gas, `0x03` CALL, `0x06` signature and `0x07` inclusion gas bid. Optional `0x04` is an access list. A baseline CALL requires all three fields, ordered as `0x08` destination, `0x09` value and `0x0a` calldata. All maps have unique ascending single-byte keys. All RLP containers are bounded before nested decoding; integers are minimal unsigned encodings. Empty destination means contract creation.
 
 Native outer chain IDs are uint64 and fee caps are uint128; values and signature scalars remain uint256, and nonce/gas remain uint64. Admission requires the signed chain ID to match the node’s chain ID. Received signatures are never normalized: recovery and validity reject high-s/invalid signatures. The maximum encoded uint64 nonce is invalid under EIP-2681, and gas × fee/balance accounting remains uint256 (a uint64 × uint128 product fits).
 
