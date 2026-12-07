@@ -323,3 +323,11 @@ assumes a reliable network and has no execution.
   finalize and halt in a slot it has not opened, with any outcome, through the
   halting gadget or `FinalizedUpTo`. An assessment only; see chapter 2 of the
   overview page.
+
+## 12. Implementation status
+
+A first implementation is on branch `worktree-fixed-schedule-impl`, on top of
+this document. `fixed-schedule-design.md` in this directory describes how the
+rules map onto the code (§1 to §5), and its §6 lists the fixes made after
+review and simulation, where the implementation departs from the rules, and
+what the evaluation against the windowed Conductor showed.
