@@ -19,15 +19,15 @@ use std::{
     time::Duration,
 };
 
-use alloy_consensus::{
-    transaction::{Recovered, SignerRecoverable},
-    SignableTransaction, Transaction, TxEnvelope, TxLegacy,
-};
+use alloy_consensus::{transaction::Recovered, SignableTransaction, Transaction, TxLegacy};
 use alloy_primitives::{Address, TxKind, B256, U256};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use itertools::Itertools;
-use monad_chain_config::{revision::MockChainRevision, ChainConfig, MockChainConfig};
+use monad_chain_config::{
+    execution_revision::MonadExecutionRevision, revision::MockChainRevision, ChainConfig,
+    MockChainConfig,
+};
 use monad_consensus_types::{
     block::{BlockPolicy, GENESIS_TIMESTAMP},
     block_validator::BlockValidator,
@@ -52,6 +52,7 @@ use monad_execution_state_read::{
     AccountState, InMemoryBlockState, InMemoryState, InMemoryStateInner,
 };
 use monad_testutil::signing::MockSignatures;
+use monad_transaction::TxEnvelope;
 use monad_types::{Balance, Epoch, NodeId, Round, SeqNum, GENESIS_ROUND, GENESIS_SEQ_NUM};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use tracing_test::traced_test;
@@ -87,6 +88,7 @@ fn make_test_block_policy() -> BlockPolicyType {
 
 #[derive(Clone)]
 enum TxPoolTestEvent<'a> {
+    SetChainConfig(&'a MockChainConfig),
     InsertTxs {
         txs: Vec<(&'a TxEnvelope, bool)>,
         expected_pool_size_change: usize,
@@ -132,11 +134,29 @@ enum TxPoolTestEvent<'a> {
 }
 
 fn run_custom_iter<const N: usize>(
-    mut pool: TxPoolType,
-    mut eth_block_policy: BlockPolicyType,
+    pool: TxPoolType,
+    eth_block_policy: BlockPolicyType,
     nonces_override: Option<BTreeMap<Address, AccountState>>,
     events: [TxPoolTestEvent<'_>; N],
     owned: bool,
+) {
+    run_custom_iter_with_chain(
+        pool,
+        eth_block_policy,
+        nonces_override,
+        events,
+        owned,
+        &MockChainConfig::DEFAULT,
+    );
+}
+
+fn run_custom_iter_with_chain<'a, const N: usize>(
+    mut pool: TxPoolType,
+    mut eth_block_policy: BlockPolicyType,
+    nonces_override: Option<BTreeMap<Address, AccountState>>,
+    events: [TxPoolTestEvent<'a>; N],
+    owned: bool,
+    mut chain_config: &'a MockChainConfig,
 ) {
     let mut state_read = {
         let nonces = if let Some(nonces) = nonces_override {
@@ -181,12 +201,12 @@ fn run_custom_iter<const N: usize>(
 
     pool.update_committed_block(
         &mut event_tracker,
-        &MockChainConfig::DEFAULT,
+        chain_config,
         generate_block_with_txs(
             Round(0),
             SeqNum(0),
             BASE_FEE_PER_GAS,
-            &MockChainConfig::DEFAULT,
+            chain_config,
             Vec::default(),
         ),
     );
@@ -197,6 +217,7 @@ fn run_custom_iter<const N: usize>(
 
     for event in events {
         match event {
+            TxPoolTestEvent::SetChainConfig(config) => chain_config = config,
             TxPoolTestEvent::InsertTxs {
                 txs,
                 expected_pool_size_change,
@@ -212,7 +233,7 @@ fn run_custom_iter<const N: usize>(
                         &mut event_tracker,
                         &eth_block_policy,
                         &mut state_read,
-                        &MockChainConfig::DEFAULT,
+                        chain_config,
                         vec![(
                             tx.clone(),
                             if owned {
@@ -267,7 +288,7 @@ fn run_custom_iter<const N: usize>(
                     &mut event_tracker,
                     &eth_block_policy,
                     &mut state_read,
-                    &MockChainConfig::DEFAULT,
+                    chain_config,
                     txs.into_iter()
                         .map(ToOwned::to_owned)
                         .map(recover_tx)
@@ -311,7 +332,7 @@ fn run_custom_iter<const N: usize>(
                     &mut event_tracker,
                     &eth_block_policy,
                     &mut state_read,
-                    &MockChainConfig::DEFAULT,
+                    chain_config,
                     txs.into_iter()
                         .map(|(tx, kind)| (recover_tx(tx.to_owned()), kind))
                         .collect(),
@@ -347,7 +368,7 @@ fn run_custom_iter<const N: usize>(
                         pending_blocks.iter().cloned().collect_vec(),
                         &eth_block_policy,
                         &mut state_read,
-                        &MockChainConfig::DEFAULT,
+                        chain_config,
                     )
                     .expect("create proposal succeeds");
                 let decoded_txns = proposal.proposed_execution_inputs.body.transactions;
@@ -376,7 +397,7 @@ fn run_custom_iter<const N: usize>(
                     Round(current_round),
                     SeqNum(current_seq_num),
                     BASE_FEE_PER_GAS,
-                    &MockChainConfig::DEFAULT,
+                    chain_config,
                     decoded_txns
                         .into_iter()
                         .map(|tx| {
@@ -404,7 +425,7 @@ fn run_custom_iter<const N: usize>(
                     block.header().clone(),
                     block.body().clone(),
                     Some(&block.get_author().pubkey()),
-                    &MockChainConfig::DEFAULT,
+                    chain_config,
                     &mut Metrics::default(),
                 )
                 .unwrap();
@@ -433,11 +454,7 @@ fn run_custom_iter<const N: usize>(
                         &block,
                     );
 
-                    pool.update_committed_block(
-                        &mut event_tracker,
-                        &MockChainConfig::DEFAULT,
-                        block,
-                    );
+                    pool.update_committed_block(&mut event_tracker, chain_config, block);
                 }
 
                 assert_eq!(
@@ -2407,5 +2424,135 @@ fn test_forwarded_sender_gas_contributions_remove_replaced_forwarded_tx_after_sa
             },
         ],
         false,
+    );
+}
+
+#[test]
+fn native_submission_survives_pool_proposal_and_block_validation() {
+    use alloy_eips::eip2718::{Decodable2718, Encodable2718};
+    use alloy_rlp::Decodable;
+    use monad_transaction::{TxMonad, MONAD_DEVNET_CHAIN_ID};
+
+    let signer = PrivateKeySigner::from_bytes(&S1).unwrap();
+    let native = TxMonad {
+        chain_id: MONAD_DEVNET_CHAIN_ID,
+        gas_limit: GAS_LIMIT,
+        max_fee_per_gas: u128::MAX,
+        max_priority_fee_per_gas: 1,
+        to: TxKind::Call(Address::repeat_byte(2)),
+        access_list: Some(Default::default()),
+        ..Default::default()
+    };
+    let signature = signer.sign_hash_sync(&native.signature_hash()).unwrap();
+    let submission = native.encode_submission(&signature);
+    let tx = TxEnvelope::decode_submission(&submission).unwrap();
+    let canonical = tx.encoded_2718();
+    assert_ne!(*tx.hash(), alloy_primitives::keccak256(&submission));
+    assert_eq!(*tx.hash(), alloy_primitives::keccak256(&canonical));
+    assert_eq!(TxEnvelope::decode_2718_exact(&canonical).unwrap(), tx);
+    let body = monad_eth_types::EthBlockBody {
+        transactions: vec![tx.clone()].into(),
+        ..Default::default()
+    };
+    let encoded = alloy_rlp::encode(&body);
+    let mut input = encoded.as_slice();
+    assert_eq!(
+        monad_eth_types::EthBlockBody::decode(&mut input).unwrap(),
+        body
+    );
+    assert!(input.is_empty());
+
+    let revision = MonadExecutionRevision::V_NEXT;
+    let chain_config = MockChainConfig::DEFAULT
+        .with_chain_id(MONAD_DEVNET_CHAIN_ID)
+        .with_execution_revision(revision);
+    let pre_fork = chain_config.with_execution_revision(MonadExecutionRevision::V_FOUR);
+    let make_pool = |revision| {
+        EthTxPool::new(
+            EthTxPoolConfig {
+                limits: TrackedTxLimitsConfig::new(
+                    None,
+                    None,
+                    None,
+                    None,
+                    Duration::from_secs(60),
+                    Duration::from_secs(60),
+                ),
+            },
+            MONAD_DEVNET_CHAIN_ID,
+            MockChainRevision::DEFAULT,
+            revision,
+        )
+    };
+    let empty_proposal = TxPoolTestEvent::CreateProposal {
+        base_fee: BASE_FEE_PER_GAS,
+        tx_limit: 1,
+        gas_limit: PROPOSAL_GAS_LIMIT,
+        byte_limit: PROPOSAL_SIZE_LIMIT,
+        expected_txs: vec![],
+        expected_sender_gas: None,
+        add_to_blocktree: true,
+    };
+    for owned in [false, true] {
+        run_custom_iter_with_chain(
+            make_pool(MonadExecutionRevision::V_FOUR),
+            make_test_block_policy(),
+            None,
+            [
+                empty_proposal.clone(),
+                TxPoolTestEvent::SetChainConfig(&chain_config),
+                empty_proposal.clone(),
+                TxPoolTestEvent::InsertTxs {
+                    txs: vec![(&tx, true)],
+                    expected_pool_size_change: 1,
+                },
+                // The last pre-fork block commits after the pool admitted the native transaction.
+                TxPoolTestEvent::SetChainConfig(&pre_fork),
+                TxPoolTestEvent::CommitPendingBlocks {
+                    num_blocks: 1,
+                    expected_committed_seq_num: 1,
+                },
+                TxPoolTestEvent::SetChainConfig(&chain_config),
+                TxPoolTestEvent::CreateProposal {
+                    base_fee: BASE_FEE_PER_GAS,
+                    tx_limit: 1,
+                    gas_limit: PROPOSAL_GAS_LIMIT,
+                    byte_limit: PROPOSAL_SIZE_LIMIT,
+                    expected_txs: vec![&tx],
+                    expected_sender_gas: None,
+                    add_to_blocktree: true,
+                },
+            ],
+            owned,
+            &pre_fork,
+        );
+    }
+    run_simple(
+        &[S1],
+        [TxPoolTestEvent::InsertTxs {
+            txs: vec![(&tx, false)],
+            expected_pool_size_change: 0,
+        }],
+    );
+
+    let invalid_bid = TxMonad {
+        max_fee_per_gas: u128::MAX - 1,
+        max_priority_fee_per_gas: u128::MAX,
+        ..native
+    };
+    let signature = signer
+        .sign_hash_sync(&invalid_bid.signature_hash())
+        .unwrap();
+    let invalid_bid = TxEnvelope::Monad(invalid_bid.into_signed(signature));
+    run_custom_iter_with_chain(
+        make_pool(revision),
+        make_test_block_policy(),
+        None,
+        [TxPoolTestEvent::InsertTxs {
+            txs: vec![(&invalid_bid, false)],
+            expected_pool_size_change: 0,
+        }],
+        true,
+        &chain_config,
     );
 }
