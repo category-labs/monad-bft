@@ -61,6 +61,7 @@ where
     // cast; a tally orders them canonically. Usually one to three, never more
     // than the voters (an empty bucket is dropped), so a linear search.
     buckets: Vec<(V, ValidatorSet)>,
+    // each voter's signature, verified on admission
     votes: ValidatorMap<Signature>,
 }
 
@@ -96,11 +97,24 @@ where
     /// change between polls, which is only sound where every certificate over
     /// the scope certifies the same fact.
     pub fn add_or_replace_vote(&mut self, voter: ValidatorIndex, msg: VoteMsg<V>) {
+        assert!(msg.scope == self.scope);
+        self.admit(voter, msg)
+    }
+
+    // A vote with a bad signature is not recorded, so it takes no voter's
+    // place: the voter's valid vote still counts when it comes. The check
+    // is made once, here; a tally aggregates what is held as it is.
+    fn admit(&mut self, voter: ValidatorIndex, msg: VoteMsg<V>) {
         use monad_mcp_common::spec::Signature as _;
 
-        assert!(msg.scope == self.scope);
-
         if !msg.signature.is_well_formed() {
+            return;
+        }
+        let data = msg.vote.signing_bytes(&self.scope);
+        if !msg
+            .signature
+            .verify(&data, self.validator_data.vote_key(voter))
+        {
             return;
         }
 
@@ -156,8 +170,6 @@ where
     }
 
     pub fn tally(&self) -> Tally<'_, V> {
-        use crate::spec::vote::VoteAggregation as _;
-
         let validator_data: &ValidatorData = &self.validator_data;
 
         let mut buckets = vec![];
@@ -165,12 +177,9 @@ where
             let data = vote.signing_bytes(&self.scope);
             let votes = voters.iter().map(|voter| (voter, &self.votes[voter]));
 
-            // a bucket whose signatures are all invalid holds no stake and is
-            // dropped here
-            let mut vote_agg = VoteAggregation::from_validator_data(validator_data);
-            let Some(sigcol) = vote_agg.try_aggregate(&data, votes, Stake::ZERO) else {
-                continue;
-            };
+            // every signature was verified on admission, and no bucket is
+            // empty
+            let sigcol = SignatureCollection::aggregate(votes, validator_data);
 
             let signers = sigcol
                 .signers(validator_data)
