@@ -331,3 +331,15 @@ this document. `fixed-schedule-design.md` in this directory describes how the
 rules map onto the code (§1 to §5), and its §6 lists the fixes made after
 review and simulation, where the implementation departs from the rules, and
 what the evaluation against the windowed Conductor showed.
+
+A second pass implements the range messages of §8, end to end. It covers:
+* range votes and range commits;
+* their certificates, including per-slot certificates that mix range and
+  per-slot signatures;
+* the mixed form of the aggregate-signature API, with pairing costs metered;
+* "range slots": declined slots hold no instance until a per-slot message or
+  the gate needs one, within a bound;
+* test-only constructors for Byzantine senders.
+
+Its design, the review fixes and the comparison against the original
+protocol are in §7 of `fixed-schedule-design.md`.
