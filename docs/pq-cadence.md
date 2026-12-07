@@ -902,6 +902,13 @@ Measured on the final build (local `e2e.sh`, release, loopback, Δ = 50 ms, slot
 | n=8, stub, validators 3 and 6 SIGSTOPped for 20 s | 229.4 ms | p99 ≈ 216 ms |
 | n=4, stub, validator 3 SIGKILLed and restarted at once (boot guard, D10) | 228.1 ms | direct udp to the guarded node: 166–216 ms (it forwards); no evidence against node 3 on its peers; earlier guard builds that still pooled showed rpc tails up to 865 ms |
 
+mcp_test (8 hosts over the WAN, stub signatures, deploy defaults: Δ = 150 ms, slot 100 ms; 2026-12-07, commit 7ff00607):
+
+| Run | Finalization after deadline (source ewr-002) | Txs via the pq rpc (`report.sh --tx 200`, submit → finalized) |
+|---|---|---|
+| new genesis, steady state | 954 slots, 100 % fast, p50 24 / p99 67 ms | 200/200 committed, p50 234 / p99 332 / max 383 ms |
+| after `live-upgrade --hosts ams-001,vin-002` (restart guard waited out per host) | 2289 slots, 100 % fast except 1 Coda view-1 slot (448 ms), p99 227 ms; no evidence on any host | 200/200 committed, p50 264 / p99 315 / max 316 ms |
+
 Fixed on the way: `e2e_load.py` once picked a paused validator whose lane was assigned but empty (udp tail 1.1–1.3 s; it now needs a pid); the rpc without a latency matrix resent to a dead leader (14 lost, 2.5 s tail; the local scripts now write a uniform matrix).
 
 Agreement held in every run. Live runs took the fast path in 94–100 % of slots and the gadget in the rest, with no Coda slot; Coda is covered by the sim tests (14.1, 14.3) and by the `equivocation` scenario, which asserts `PqPath::Coda` (14.4).
