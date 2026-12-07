@@ -126,6 +126,7 @@ pub struct State<M = ()> {
     next_session_index: SessionIndex,
     initiated_session_by_peer: HashMap<monad_secp::PubKey, SessionIndex>,
     accepted_sessions_by_peer: BTreeSet<(monad_secp::PubKey, SessionIndex)>,
+    accepted_max_timestamp_by_peer: HashMap<monad_secp::PubKey, Tai64N>,
     ip_session_counts: HashMap<IpAddr, usize>,
     // Count transports per (IP, public key); only the last removal frees a peer allowance.
     established_peers_by_ip: HashMap<IpAddr, HashMap<monad_secp::PubKey, usize>>,
@@ -165,6 +166,7 @@ impl<M> State<M> {
             next_session_index: SessionIndex::new(0),
             initiated_session_by_peer: HashMap::new(),
             accepted_sessions_by_peer: BTreeSet::new(),
+            accepted_max_timestamp_by_peer: HashMap::new(),
             ip_session_counts: HashMap::new(),
             established_peers_by_ip: HashMap::new(),
             total_sessions: 0,
@@ -208,10 +210,7 @@ impl<M> State<M> {
             return true;
         }
 
-        self.accepted_sessions_by_peer
-            .range((*public_key, SessionIndex::new(0))..=(*public_key, SessionIndex::new(u32::MAX)))
-            .next()
-            .is_some()
+        self.has_accepted_by_public_key(public_key)
     }
 
     pub fn has_initiator_session_by_public_key(&self, public_key: &monad_secp::PubKey) -> bool {
@@ -518,11 +517,7 @@ impl<M> State<M> {
             }
         }
 
-        self.accepted_sessions_by_peer
-            .remove(&(*remote_public_key, session_id));
-        self.metrics
-            .gauge(self.metric_names.state_accepted_sessions_by_peer_size)
-            .set(self.accepted_sessions_by_peer.len() as u64);
+        self.remove_accepted(remote_public_key, session_id);
     }
 
     #[cfg(test)]
@@ -581,12 +576,28 @@ impl<M> State<M> {
             .gauge(self.metric_names.state_responding_sessions)
             .set(self.responding_sessions.len() as u64);
         let remote_public_key = session.remote_public_key;
-        self.accepted_sessions_by_peer
-            .remove(&(remote_public_key, *session_index));
+        self.remove_accepted(&remote_public_key, *session_index);
+        Some(session)
+    }
+
+    fn remove_accepted(&mut self, remote_key: &monad_secp::PubKey, session_index: SessionIndex) {
+        if self
+            .accepted_sessions_by_peer
+            .remove(&(*remote_key, session_index))
+            && !self.has_accepted_by_public_key(remote_key)
+        {
+            self.accepted_max_timestamp_by_peer.remove(remote_key);
+        }
         self.metrics
             .gauge(self.metric_names.state_accepted_sessions_by_peer_size)
             .set(self.accepted_sessions_by_peer.len() as u64);
-        Some(session)
+    }
+
+    fn has_accepted_by_public_key(&self, remote_key: &monad_secp::PubKey) -> bool {
+        self.accepted_sessions_by_peer
+            .range((*remote_key, SessionIndex::new(0))..=(*remote_key, SessionIndex::new(u32::MAX)))
+            .next()
+            .is_some()
     }
 
     pub fn insert_initiator(
@@ -625,6 +636,12 @@ impl<M> State<M> {
         remote_key: monad_secp::PubKey,
     ) {
         let remote_addr = session.remote_addr;
+        if let Some(timestamp) = session.initiator_timestamp() {
+            self.accepted_max_timestamp_by_peer
+                .entry(remote_key)
+                .and_modify(|max| *max = (*max).max(timestamp))
+                .or_insert(timestamp);
+        }
         self.responding_sessions.insert(session_index, session);
         self.metrics
             .gauge(self.metric_names.state_responding_sessions)
@@ -652,15 +669,8 @@ impl<M> State<M> {
         self.cookies_by_public_key.put(remote_key, cookie);
     }
 
-    // TODO(dshulyak): Avoid scanning pending responders on every initiation by caching
-    // the maximum timestamp per peer key or bounding pending responders per key.
     pub fn get_max_timestamp(&self, remote_key: &monad_secp::PubKey) -> Option<Tai64N> {
-        let accepted_max = self
-            .accepted_sessions_by_peer
-            .range((*remote_key, SessionIndex::new(0))..=(*remote_key, SessionIndex::new(u32::MAX)))
-            .filter_map(|(_, session_id)| self.responding_sessions.get(session_id))
-            .filter_map(|s| s.initiator_timestamp())
-            .max();
+        let accepted_max = self.accepted_max_timestamp_by_peer.get(remote_key).copied();
 
         let open_max = self
             .last_established_session_by_public_key
@@ -1602,6 +1612,32 @@ mod tests {
         let public_key = keypair.pubkey();
         let key_bytes = public_key;
         assert!(state.get_max_timestamp(&key_bytes).is_none());
+    }
+
+    #[test]
+    fn test_get_max_timestamp_tracks_accepted_until_last_removed() {
+        let mut state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
+        let mut rng = rng();
+        let public_key = monad_secp::KeyPair::generate(&mut rng).pubkey();
+        let first = SessionIndex::new(10);
+        let second = SessionIndex::new(11);
+
+        let older = create_test_responder(&public_key, None);
+        let newer = create_test_responder(&public_key, None);
+        let older_ts = older.initiator_timestamp().unwrap();
+        let newer_ts = newer.initiator_timestamp().unwrap();
+        assert!(older_ts < newer_ts);
+
+        state.insert_responder(second, newer, public_key);
+        state.insert_responder(first, older, public_key);
+        assert_eq!(state.get_max_timestamp(&public_key), Some(newer_ts));
+
+        state.remove_responder(&second);
+        assert_eq!(state.get_max_timestamp(&public_key), Some(newer_ts));
+
+        let remote_addr = state.get_responder(&first).unwrap().remote_addr;
+        state.terminate_session(first, &public_key, remote_addr);
+        assert!(state.get_max_timestamp(&public_key).is_none());
     }
 
     #[test]
