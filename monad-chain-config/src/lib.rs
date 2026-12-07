@@ -66,12 +66,16 @@ pub struct MonadChainConfig {
     pub execution_v_one_activation: u64,
     pub execution_v_two_activation: u64,
     pub execution_v_four_activation: u64,
+    /// Unix timestamp in seconds. An omitted schedule keeps the revision disabled.
+    #[serde(default)]
+    pub execution_v_next_activation: Option<u64>,
 }
 
 #[derive(Debug, Error)]
 pub enum ChainConfigError {
     WrongOverrideChainId(u64),
     UnsupportedChainId(u64),
+    VNextBeforeVFour { v_next: u64, v_four: u64 },
 }
 
 impl std::fmt::Display for ChainConfigError {
@@ -105,6 +109,12 @@ impl MonadChainConfig {
                 return Err(ChainConfigError::WrongOverrideChainId(
                     override_config.chain_id,
                 ));
+            }
+            if let Some(v_next) = override_config.execution_v_next_activation {
+                let v_four = override_config.execution_v_four_activation;
+                if v_next < v_four {
+                    return Err(ChainConfigError::VNextBeforeVFour { v_next, v_four });
+                }
             }
 
             info!("Using override devnet chain config");
@@ -159,7 +169,12 @@ impl ChainConfig<MonadChainRevision> for MonadChainConfig {
     }
 
     fn get_execution_chain_revision(&self, execution_timestamp_s: u64) -> MonadExecutionRevision {
-        if execution_timestamp_s >= self.execution_v_four_activation {
+        if self
+            .execution_v_next_activation
+            .is_some_and(|at| execution_timestamp_s >= at)
+        {
+            MonadExecutionRevision::V_NEXT
+        } else if execution_timestamp_s >= self.execution_v_four_activation {
             MonadExecutionRevision::V_FOUR
         } else if execution_timestamp_s >= self.execution_v_two_activation {
             MonadExecutionRevision::V_TWO
@@ -187,10 +202,12 @@ const MONAD_DEVNET_CHAIN_CONFIG: MonadChainConfig = MonadChainConfig {
     execution_v_one_activation: 0,
     execution_v_two_activation: 0,
     execution_v_four_activation: 0,
+    execution_v_next_activation: Some(0),
 };
 
 const MONAD_HIVE_CHAIN_CONFIG: MonadChainConfig = MonadChainConfig {
     chain_id: HIVE_CHAIN_ID,
+    execution_v_next_activation: None,
     ..MONAD_DEVNET_CHAIN_CONFIG
 };
 
@@ -210,6 +227,7 @@ const MONAD_TESTNET_CHAIN_CONFIG: MonadChainConfig = MonadChainConfig {
     execution_v_one_activation: 0,
     execution_v_two_activation: 0,
     execution_v_four_activation: 0,
+    execution_v_next_activation: None,
 };
 
 // Mainnet uses latest version of testnet from genesis
@@ -229,10 +247,13 @@ const MONAD_MAINNET_CHAIN_CONFIG: MonadChainConfig = MonadChainConfig {
     execution_v_one_activation: 0,
     execution_v_two_activation: 0,
     execution_v_four_activation: 1762266600, // 2025-11-04T14:30:00.000Z
+    execution_v_next_activation: None,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MockChainConfig {
+    chain_id: u64,
+    execution_revision: MonadExecutionRevision,
     chain_params: &'static ChainParams,
     epoch_length: SeqNum,
     epoch_start_delay: Round,
@@ -246,6 +267,8 @@ impl Default for MockChainConfig {
 
 impl MockChainConfig {
     pub const DEFAULT: Self = Self {
+        chain_id: 1337,
+        execution_revision: MonadExecutionRevision::LATEST,
         chain_params: &CHAIN_PARAMS_LATEST,
         epoch_length: SeqNum::MAX,
         epoch_start_delay: Round::MAX,
@@ -254,8 +277,7 @@ impl MockChainConfig {
     pub const fn new(chain_params: &'static ChainParams) -> Self {
         Self {
             chain_params,
-            epoch_length: SeqNum::MAX,
-            epoch_start_delay: Round::MAX,
+            ..Self::DEFAULT
         }
     }
 
@@ -268,13 +290,24 @@ impl MockChainConfig {
             chain_params,
             epoch_length,
             epoch_start_delay,
+            ..Self::DEFAULT
         }
+    }
+
+    pub const fn with_execution_revision(mut self, revision: MonadExecutionRevision) -> Self {
+        self.execution_revision = revision;
+        self
+    }
+
+    pub const fn with_chain_id(mut self, chain_id: u64) -> Self {
+        self.chain_id = chain_id;
+        self
     }
 }
 
 impl ChainConfig<MockChainRevision> for MockChainConfig {
     fn chain_id(&self) -> u64 {
-        1337
+        self.chain_id
     }
 
     fn get_epoch_length(&self) -> SeqNum {
@@ -300,7 +333,7 @@ impl ChainConfig<MockChainRevision> for MockChainConfig {
     }
 
     fn get_execution_chain_revision(&self, _execution_timestamp_s: u64) -> MonadExecutionRevision {
-        MonadExecutionRevision::LATEST
+        self.execution_revision
     }
 }
 
@@ -310,6 +343,96 @@ mod tests {
         ChainConfigError, MonadChainConfig, HIVE_CHAIN_ID, MONAD_DEVNET_CHAIN_CONFIG,
         MONAD_DEVNET_CHAIN_ID, MONAD_MAINNET_CHAIN_ID, MONAD_TESTNET_CHAIN_ID,
     };
+
+    #[test]
+    fn legacy_devnet_override_keeps_native_transactions_disabled() {
+        let config: MonadChainConfig = toml::from_str(
+            r#"
+            chain_id = 20143
+            epoch_length = 10000
+            epoch_start_delay = 1000
+            v_0_7_0_activation = 0
+            v_0_8_0_activation = 0
+            v_0_10_0_activation = 0
+            v_0_11_0_activation = 0
+            v_0_12_0_activation = 0
+            execution_v_one_activation = 0
+            execution_v_two_activation = 0
+            execution_v_four_activation = 0
+            [staking_config]
+            staking_activation = 2
+            block_reward_v_one = { block_reward_activation = {Epoch = 2}, block_reward_mon = 10 }
+            block_reward_v_two = { block_reward_activation = {Epoch = 2}, block_reward_mon = 10 }
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            MonadChainConfig::new(MONAD_DEVNET_CHAIN_ID, Some(config))
+                .unwrap()
+                .execution_v_next_activation,
+            None
+        );
+    }
+
+    #[test]
+    fn devnet_override_requires_v_four_before_or_at_v_next() {
+        let mut config = MONAD_DEVNET_CHAIN_CONFIG;
+        config.execution_v_four_activation = 42;
+        config.execution_v_next_activation = Some(41);
+        assert!(matches!(
+            MonadChainConfig::new(MONAD_DEVNET_CHAIN_ID, Some(config)),
+            Err(ChainConfigError::VNextBeforeVFour {
+                v_next: 41,
+                v_four: 42
+            })
+        ));
+        for activation in [None, Some(42), Some(43)] {
+            config.execution_v_next_activation = activation;
+            assert_eq!(
+                MonadChainConfig::new(MONAD_DEVNET_CHAIN_ID, Some(config)).unwrap(),
+                config
+            );
+        }
+    }
+
+    #[test]
+    fn native_transactions_follow_the_execution_timestamp() {
+        use super::{execution_revision::MonadExecutionRevision, ChainConfig};
+        for id in [
+            HIVE_CHAIN_ID,
+            MONAD_MAINNET_CHAIN_ID,
+            MONAD_TESTNET_CHAIN_ID,
+        ] {
+            let config = MonadChainConfig::new(id, None).unwrap();
+            for time in [0, u64::MAX] {
+                assert!(
+                    !config
+                        .get_execution_chain_revision(time)
+                        .execution_chain_params()
+                        .monad_tx_enabled
+                );
+            }
+        }
+        let mut devnet = MONAD_DEVNET_CHAIN_CONFIG;
+        assert_eq!(
+            devnet.get_execution_chain_revision(0),
+            MonadExecutionRevision::V_NEXT
+        );
+        devnet.execution_v_next_activation = Some(42);
+        assert_eq!(
+            devnet.get_execution_chain_revision(41),
+            MonadExecutionRevision::V_FOUR
+        );
+        assert_eq!(
+            devnet.get_execution_chain_revision(42),
+            MonadExecutionRevision::V_NEXT
+        );
+        assert!(
+            !MonadExecutionRevision::LATEST
+                .execution_chain_params()
+                .monad_tx_enabled
+        );
+    }
 
     #[test]
     fn new_accepts_supported_chain_ids() {
