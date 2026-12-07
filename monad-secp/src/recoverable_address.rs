@@ -13,8 +13,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use alloy_consensus::TxEnvelope;
 use alloy_primitives::{keccak256, Address};
+use monad_transaction::TxEnvelope;
 use secp256k1::{
     ecdsa::{RecoverableSignature, RecoveryId},
     Message, Secp256k1,
@@ -28,6 +28,10 @@ pub trait RecoverableAddress {
 
 impl RecoverableAddress for TxEnvelope {
     fn secp256k1_recover(&self) -> Result<Address, Error> {
+        // A recoverable high-s signature is still invalid for native transactions under EIP-2.
+        if matches!(self, TxEnvelope::Monad(_)) && self.signature().normalize_s().is_some() {
+            return Err(secp256k1::Error::InvalidSignature.into());
+        }
         let signature_hash = self.signature_hash();
         let secp_message = Message::from_digest(*signature_hash.as_ref());
 
@@ -204,6 +208,31 @@ mod tests {
 
         let recovered_address = signed_tx.secp256k1_recover().unwrap();
         assert_eq!(recovered_address, expected_address);
+    }
+
+    #[test]
+    fn native_signature_recovery_enforces_canonical_scalars() {
+        let signer = PrivateKeySigner::from_signing_key(generate_random_private_key());
+        let tx = monad_transaction::TxMonad {
+            chain_id: 1,
+            gas_limit: 21_000,
+            to: generate_random_address().into(),
+            ..Default::default()
+        };
+        let sig = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+        let recover =
+            |signature| TxEnvelope::from(tx.clone().into_signed(signature)).secp256k1_recover();
+        assert_eq!(recover(sig).unwrap(), signer.address());
+
+        let order = U256::from_be_bytes(secp256k1::constants::CURVE_ORDER);
+        let high_s = Signature::new(sig.r(), order - sig.s(), !sig.v());
+        for invalid in [
+            high_s,
+            Signature::new(U256::ZERO, sig.s(), sig.v()),
+            Signature::new(sig.r(), U256::ZERO, sig.v()),
+        ] {
+            assert!(recover(invalid).is_err());
+        }
     }
 
     #[test]
