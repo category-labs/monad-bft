@@ -19,7 +19,7 @@ use super::{
             fast::{CertifiedEntry, EnterFallbackVote},
             types::{Lanes, ProposalScope, Slot, VoteMsg},
         },
-        FallbackView, Metablock, Mvba, MvbaScope,
+        FallbackView, MVBAOutput, Metablock, Mvba, MvbaScope,
     },
     messages::FallbackCommitVote,
     test_helpers::*,
@@ -733,6 +733,81 @@ fn timing_out_re_arms_the_view_timer() {
         scheduled_timers(&outputs),
         vec![TimerEvent::ViewTimeout(view(1))],
         "the fire it consumed is replaced, so retransmission keeps running"
+    );
+}
+
+/// The timer of view `v` is 3Δ · 2^min(v−1, 6): a pure function of Δ and the
+/// view, which doubles until the cap
+#[test]
+fn the_view_timer_doubles_per_view_up_to_the_cap() {
+    let base = DELTA.checked_mul(3).expect("small");
+    let context = context(nodes()[0]);
+    let expected = [1, 2, 4, 8, 16, 32, 64, 64, 64, 64];
+    for (v, factor) in (1..).zip(expected) {
+        assert_eq!(
+            context.view_timeout(view(v)),
+            base.checked_mul(factor).expect("small"),
+            "view {v}"
+        );
+    }
+    assert_eq!(
+        context.view_timeout(FallbackView(u64::MAX - 1)),
+        base.checked_mul(64).expect("small"),
+        "the cap holds for any view"
+    );
+}
+
+/// The scheduled timers follow the backoff on entering a view, but a timed-out
+/// validator re-sends its timeout at the base period, whatever the view
+#[test]
+fn entering_a_view_arms_its_backed_off_timer_and_resends_stay_at_the_base() {
+    let base = DELTA.checked_mul(3).expect("small");
+    let durations = |outputs: &[Output]| -> Vec<_> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                MVBAOutput::ScheduleTimer {
+                    duration,
+                    timer_event,
+                } => Some((timer_event.clone(), *duration)),
+                MVBAOutput::Send(_) => None,
+            })
+            .collect()
+    };
+
+    let validator_data = validator_data();
+    let block = metablock(1, &validator_data);
+    let follower = nodes()[0];
+    let mut instance = started(follower, &block, &validator_data);
+    assert!(
+        durations(&drain(&mut instance)).contains(&(TimerEvent::ViewTimeout(view(1)), base)),
+        "view 1 runs on the base timeout"
+    );
+
+    // the other three's timeouts certify each view in turn, moving this
+    // validator up a view each time; it times out on the f+1 echo first
+    for (v, factor) in (1..=4).zip([2, 4, 8, 16]) {
+        feed_timeouts(&mut instance, view(v), None, &nodes()[1..]);
+        let next = TimerEvent::ViewTimeout(view(v + 1));
+        let armed: Vec<_> = durations(&drain(&mut instance))
+            .into_iter()
+            .filter(|(event, _)| *event == next)
+            .collect();
+        assert_eq!(
+            armed,
+            vec![(next, base.checked_mul(factor).expect("small"))],
+            "entering view {}",
+            v + 1
+        );
+    }
+
+    instance.handle_timer(TimerEvent::ViewTimeout(view(5)));
+    let outputs = drain(&mut instance);
+    assert_eq!(timed_out_view(&outputs), Some(view(5)));
+    assert_eq!(
+        durations(&outputs),
+        vec![(TimerEvent::ViewTimeout(view(5)), base)],
+        "re-sending the timeout does not slow down with the view"
     );
 }
 

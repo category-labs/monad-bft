@@ -718,3 +718,129 @@ fn staggered_starts_wait_on_the_leader_s_own_start() {
         );
     }
 }
+
+/// Latency of every link not into a slow validator, and of a validator to itself
+const BASE_LATENCY: Duration = Duration::from_millis(20);
+
+/// One run from identical inputs: validators 2 and 3 receive every message
+/// `slow` late, all other links take [`BASE_LATENCY`], so every quorum of
+/// three holds a slow validator. Delivery is reliable and all four are
+/// correct. Returns the decision times and how many `PrePrepare`s and
+/// `Timeout`s were sent
+fn run_with_two_slow_inbound(
+    slow: Duration,
+    horizon: Time,
+) -> (BTreeMap<NodeId, Time>, usize, usize) {
+    let nodes = fixtures::nodes();
+    let slow_nodes = [nodes[2], nodes[3]];
+    let pre_prepares = Arc::new(AtomicUsize::new(0));
+    let timeouts = Arc::new(AtomicUsize::new(0));
+    let (pp, to) = (pre_prepares.clone(), timeouts.clone());
+    let network = Network::with_link_latency(move |link, _| {
+        if link.from != link.to && slow_nodes.contains(&link.to) {
+            slow
+        } else {
+            BASE_LATENCY
+        }
+    })
+    .drop_if(move |_, message| {
+        // the payload types are crate-private: classify by the Debug name
+        if let SimMessage::Cadence(message) = message {
+            let name = format!("{message:?}");
+            if name.starts_with("PrePrepare") {
+                pp.fetch_add(1, Ordering::Relaxed);
+            } else if name.starts_with("Timeout") {
+                to.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        false
+    });
+    let validator_data = fixtures::validator_data();
+    let block = fixtures::fast_metablock(1, &validator_data);
+    let mut swarm = swarm(0, network, |_| block.clone());
+    swarm.run_until_all_decided(horizon);
+    if !swarm.decisions().is_empty() {
+        assert_eq!(expect_agreement(&swarm), block);
+    }
+    (
+        swarm
+            .decisions()
+            .into_iter()
+            .map(|(node, decision)| (node, decision.at))
+            .collect(),
+        pre_prepares.load(Ordering::Relaxed),
+        timeouts.load(Ordering::Relaxed),
+    )
+}
+
+/// T9. Two of four validators receive every message `D` late, with `D` above
+/// the 3Δ base view timeout. With a fixed timeout, in every view one side's
+/// timer fires before the other side's messages arrive, and no view ever
+/// completes. The view timeout doubles per view, so a view eventually
+/// outlasts the delay and all four decide
+#[test]
+fn two_slow_inbound_validators_still_decide() {
+    let horizon = Time(0) + Duration::from_secs(60);
+    // all runs first, so a failure still shows every delay's outcome
+    let runs: Vec<_> = [450, 500, 1_000, 1_500]
+        .into_iter()
+        .map(|slow_ms| {
+            let slow = Duration::from_millis(slow_ms);
+            let (decided, pre_prepares, timeouts) = run_with_two_slow_inbound(slow, horizon);
+            println!(
+                "slow inbound {slow_ms} ms: decided {decided:?}; PrePrepare sends \
+                 {pre_prepares}, Timeout sends {timeouts}"
+            );
+            (slow_ms, slow, decided)
+        })
+        .collect();
+    for (slow_ms, slow, decided) in runs {
+        assert_eq!(
+            decided.len(),
+            4,
+            "slow inbound {slow_ms} ms: not every validator decided within 60 s"
+        );
+        // the first view whose timeout covers a slow round trip, and the one
+        // after it in case its leader is slow: every earlier view at most
+        // runs its timer out, and the decision crosses the slow link once more
+        let first_long = (1..)
+            .find(|v| VIEW_TIMEOUT * (1 << (v - 1)) > 2 * slow + 2 * BASE_LATENCY)
+            .expect("the timeout doubles");
+        let deadline = Time(0)
+            + (1..=first_long + 1)
+                .map(|v| VIEW_TIMEOUT * (1 << (v - 1)))
+                .sum::<Duration>()
+            + slow;
+        for (node, at) in decided {
+            assert!(
+                at <= deadline,
+                "slow inbound {slow_ms} ms: {node:?} decided at {at:?}, after {deadline:?}"
+            );
+        }
+    }
+}
+
+/// T10. Below the base view timeout the backoff never engages: all four
+/// decide in the first view, the last two slow crossings and one fast one
+/// in, and no second view is ever led
+#[test]
+fn moderately_slow_inbound_validators_decide_in_the_first_view() {
+    let horizon = Time(0) + Duration::from_secs(60);
+    for slow_ms in [100, 200, 300, 400] {
+        let slow = Duration::from_millis(slow_ms);
+        let (decided, pre_prepares, timeouts) = run_with_two_slow_inbound(slow, horizon);
+        println!(
+            "slow inbound {slow_ms} ms: decided {decided:?}; PrePrepare sends {pre_prepares}, \
+             Timeout sends {timeouts}"
+        );
+        assert_eq!(decided.len(), 4);
+        let last = decided.values().max().expect("four decisions");
+        assert_eq!(
+            *last,
+            Time(0) + 2 * slow + BASE_LATENCY,
+            "slow inbound {slow_ms} ms: the last decision moved"
+        );
+        // one proposal to each of the four: no second view was ever led
+        assert_eq!(pre_prepares, 4, "slow inbound {slow_ms} ms: a view change");
+    }
+}

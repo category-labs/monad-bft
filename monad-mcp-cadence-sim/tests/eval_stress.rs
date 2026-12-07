@@ -27,7 +27,9 @@
 //!   `⊥` vote per slot is held past GST while a positive vote exists.
 //!
 //! Each run prints the metrics table plus scenario metrics (`extra`) and
-//! appends a JSON line to `$EVAL_OUT`, if set. Only safety is asserted.
+//! appends a JSON line to `$EVAL_OUT`, if set. Safety is asserted
+//! everywhere; liveness only by the F3 runs at 500 ms, a regression of the
+//! fallback MVBA's view timeout backoff.
 //!
 //! The conductor is built in one place, the protocol section: port the
 //! scenarios to another conductor by changing it.
@@ -656,18 +658,37 @@ fn f2_two_slow_n7_500ms_split() {
 // ---------------------------------------------------------------------------
 // F3: two slow validators at n = 4: on-time ones are 2 < 2f+1
 
-fn f3(name: &str, inbound_ms: u64) {
-    f3_for(name, inbound_ms, 10);
+fn f3(name: &str, inbound_ms: u64) -> Report {
+    f3_for(name, inbound_ms, 10)
 }
 
-fn f3_for(name: &str, inbound_ms: u64, seconds: u64) {
+fn f3_for(name: &str, inbound_ms: u64, seconds: u64) -> Report {
     let net = slow_inbound(base_net(), &[2, 3], Duration::from_millis(inbound_ms));
-    expect_safe(&run(Scenario::steady(name, 4, net, seconds), &protocol()));
+    let report = run(Scenario::steady(name, 4, net, seconds), &protocol());
+    expect_safe(&report);
+    report
+}
+
+/// Liveness, where a scenario asserts it: every judged slot finalized at
+/// every node
+fn expect_all_judged_finalized(report: &Report) {
+    let unfinalized = report
+        .extra
+        .iter()
+        .find(|(key, _)| key == "unfinalized_somewhere")
+        .map(|(_, value)| value.as_str())
+        .expect("slot_metrics reports it");
+    assert_eq!(
+        unfinalized, "0",
+        "{}: judged slots left unfinalized somewhere",
+        report.name
+    );
 }
 
 /// F3 at 500 ms for 60 s: does the fallback of the first slots ever end?
 /// Counts the fallback (MVBA) messages of slots 0..=4 sent after 30 s: a
-/// non-zero count with no finalization is a fallback that keeps cycling.
+/// non-zero count with no finalization is a fallback that keeps cycling, as
+/// it did with a fixed MVBA view timeout.
 #[test]
 fn f3_two_slow_n4_500ms_60s() {
     use std::sync::{
@@ -691,11 +712,15 @@ fn f3_two_slow_n4_500ms_60s() {
     );
     let scenario = Scenario::steady("f3_slow2_n4_500_60s", 4, net, 60);
     let report = run(scenario, &protocol());
-    println!(
-        "fallback messages of slots 0..=4 sent after 30 s: {}",
-        late_fallback.load(Ordering::Relaxed)
-    );
+    let late_fallback = late_fallback.load(Ordering::Relaxed);
+    println!("fallback messages of slots 0..=4 sent after 30 s: {late_fallback}");
     expect_safe(&report);
+    // with a fixed MVBA view timeout, 6192 such messages and no finalization
+    assert_eq!(
+        late_fallback, 0,
+        "the first slots' fallback is still cycling"
+    );
+    expect_all_judged_finalized(&report);
 }
 
 /// F3 at 150 and 200 ms, around Δ = 100 ms.
@@ -710,9 +735,15 @@ fn f3_two_slow_n4_250ms() {
     f3("f3_slow2_n4_250", 250);
 }
 
+/// F3 at 500 ms, above the 3Δ = 300 ms base view timeout of the fallback
+/// MVBA, whose fallback slots end only because the view timeout backs off.
+/// With a fixed timeout no view completed: 60 slot finalizations (15 per
+/// node), then the window stalled with 71 of the 86 judged slots unfinalized;
+/// with the backoff, 352 and none left
 #[test]
 fn f3_two_slow_n4_500ms() {
-    f3("f3_slow2_n4_500", 500);
+    let report = f3("f3_slow2_n4_500", 500);
+    expect_all_judged_finalized(&report);
 }
 
 #[test]

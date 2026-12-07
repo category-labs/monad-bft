@@ -90,8 +90,26 @@ const MAX_FUTURE_VIEWS: u64 = 10;
 /// TC
 const LOOKBACK_VIEWS: u64 = 1;
 
-/// View timeout in multiples of Δ: proposal, prepare round, commit round
+/// Base view timeout in multiples of Δ: proposal, prepare round, commit round.
+/// The timer of view 1, and the period at which a validator re-sends its own
+/// timeout in any view
 const VIEW_TIMEOUT_DELTAS: u64 = 3;
+
+/// Cap `K` of the view timeout's backoff: the timer of view `v` is
+/// `3Δ · 2^min(v−1, K)` (`ChorusContext::view_timeout`)
+///
+/// With a fixed timeout, a set of validators every quorum needs whose inbound
+/// delay `D` exceeds about 3Δ never completes a view: in each one, one side's
+/// timer fires before the other side's messages arrive, and timing out ends
+/// its voting in that view. Doubling per view lets some view outlast any
+/// bounded `D`. Growth must stop somewhere, though: an uncapped timer has no
+/// fixed worst-case MVBA latency `ℓ_MVBA`, and the fixed schedule's bound
+/// `Δ + Λ ≤ B·τ` rests on one. A cap `c = 2^K` tolerates `D` up to about
+/// `c · 3Δ` -- 64 · 450 ms ≈ 29 s at Δ = 150 ms. The price is in `ℓ_MVBA`:
+/// views that burn their whole timer now cost up to `c · 3Δ` each instead
+/// of 3Δ, and the views up to the first capped one alone sum to
+/// `(2c − 1) · 3Δ`. Safety does not depend on any timer value
+const VIEW_TIMEOUT_BACKOFF_CAP: u32 = 6;
 
 impl ChorusContext {
     /// Placeholder leader election
@@ -106,9 +124,24 @@ impl ChorusContext {
         ValidatorIndex::new_unchecked(index as usize)
     }
 
-    fn view_timeout(&self) -> TimestampDelta {
+    /// The period at which a validator re-sends its own timeout: the base
+    /// view timeout, whatever the view, so retransmission does not slow down
+    fn timeout_resend_period(&self) -> TimestampDelta {
         self.delta
             .checked_mul(VIEW_TIMEOUT_DELTAS)
+            .expect("view timeout overflows the timestamp range")
+    }
+
+    /// The timer of `view`: `3Δ · 2^min(v−1, K)`, with `K` =
+    /// [`VIEW_TIMEOUT_BACKOFF_CAP`]. A pure function of (Δ, view), so a replay
+    /// schedules the same timers (`monad-mcp-node/docs/determinism.md`)
+    fn view_timeout(&self, view: FallbackView) -> TimestampDelta {
+        let doublings = view
+            .get()
+            .saturating_sub(1)
+            .min(u64::from(VIEW_TIMEOUT_BACKOFF_CAP));
+        self.timeout_resend_period()
+            .checked_mul(1 << doublings)
             .expect("view timeout overflows the timestamp range")
     }
 }
@@ -732,10 +765,10 @@ where
         // re-armed unconditionally: scheduling replaces any pending timer for
         // the same event, so an echo-triggered timeout still leaves exactly
         // one live timer -- and its periodic fires are what retransmit this
-        // validator's timeout
+        // validator's timeout, at the base period, not the view's backed-off one
         let outputs = vec![
             MVBAOutput::ScheduleTimer {
-                duration: self.context.view_timeout(),
+                duration: self.context.timeout_resend_period(),
                 timer_event: TimerEvent::ViewTimeout(view),
             },
             self.broadcast(MvbaMessage::Timeout(timeout)),
@@ -756,7 +789,7 @@ where
         self.entry_tc = justification;
 
         vec![MVBAOutput::ScheduleTimer {
-            duration: self.context.view_timeout(),
+            duration: self.context.view_timeout(self.view()),
             timer_event: TimerEvent::ViewTimeout(self.view()),
         }]
     }
