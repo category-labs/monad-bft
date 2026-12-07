@@ -14,6 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 mod da;
+pub mod eval;
 mod mvba;
 mod node;
 pub mod partial_sync;
@@ -26,4 +27,4 @@ pub use da::{
 pub use mvba::{Decision, Message, MonadMvba, MvbaSwarm, MvbaSwarmBuilder, at_millis};
 pub use node::{SimMessage, SimNode};
 pub use proposing::MockSource;
-pub use swarm::{CadenceSwarm, CadenceSwarmBuilder, FinalizationLog};
+pub use swarm::{CadenceSwarm, CadenceSwarmBuilder, FinalizationLog, OutputObserver};
