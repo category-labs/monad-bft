@@ -1,0 +1,9 @@
+# Use with compose.yaml and images built from the matched type-0x40 branches.
+# Match the built-in devnet consensus schedule from genesis.
+services:
+  build_genesis:
+    environment:
+      MONAD_DEVNET_FORK_TS: "0"
+  monad_execution:
+    environment:
+      MONAD_DEVNET_FORK_TS: "0"

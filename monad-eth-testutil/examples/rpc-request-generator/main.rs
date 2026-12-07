@@ -30,6 +30,7 @@ use alloy_rpc_types_trace::geth::{
 use clap::Parser;
 use futures::{stream::FuturesUnordered, StreamExt};
 use itertools::Itertools;
+use monad_transaction::rpc;
 use rand::seq::IteratorRandom;
 use tokio::{
     task::JoinHandle,
@@ -300,13 +301,10 @@ impl RpcRequestGenerator {
     async fn get_block_by_number(
         client: &ReqwestClient,
         block_number: BlockNumber,
-    ) -> Result<alloy_rpc_types_eth::Block, BlockIndexError> {
+    ) -> Result<rpc::Block, BlockIndexError> {
         loop {
             match client
-                .request::<_, alloy_rpc_types_eth::Block>(
-                    "eth_getBlockByNumber",
-                    (U64::from(block_number), true),
-                )
+                .request::<_, rpc::Block>("eth_getBlockByNumber", (U64::from(block_number), true))
                 .await
             {
                 Ok(block) => return Ok(block),
@@ -336,10 +334,7 @@ impl RpcRequestGenerator {
                     .map(|txn| {
                         let params = [txn];
                         batch
-                            .add_call::<_, alloy_rpc_types_eth::Transaction>(
-                                "eth_getTransactionByHash",
-                                &params,
-                            )
+                            .add_call::<_, rpc::Transaction>("eth_getTransactionByHash", &params)
                             .unwrap()
                     })
                     .collect::<Vec<_>>();
@@ -364,10 +359,7 @@ impl RpcRequestGenerator {
     async fn get_transaction_receipts_by_hash<T: TransactionResponse>(
         client: &ReqwestClient,
         txn_hashes: BlockTransactionHashes<'_, T>,
-    ) -> Result<
-        Vec<alloy_rpc_types_eth::TransactionReceipt>,
-        RpcError<alloy_transport::TransportErrorKind>,
-    > {
+    ) -> Result<Vec<rpc::TransactionReceipt>, RpcError<alloy_transport::TransportErrorKind>> {
         let mut receipts = Vec::with_capacity(txn_hashes.size_hint().0);
         let txn_hashes = txn_hashes.into_iter().collect::<Vec<_>>();
         for chunk in txn_hashes.chunks(1000) {
@@ -379,7 +371,7 @@ impl RpcRequestGenerator {
                     .map(|txn| {
                         let params = [txn];
                         batch
-                            .add_call::<_, alloy_rpc_types_eth::TransactionReceipt>(
+                            .add_call::<_, rpc::TransactionReceipt>(
                                 "eth_getTransactionReceipt",
                                 &params,
                             )
@@ -408,13 +400,10 @@ impl RpcRequestGenerator {
     async fn get_block_receipts(
         client: &ReqwestClient,
         block_number: BlockNumber,
-    ) -> Result<
-        Vec<alloy_rpc_types_eth::TransactionReceipt>,
-        RpcError<alloy_transport::TransportErrorKind>,
-    > {
+    ) -> Result<Vec<rpc::TransactionReceipt>, RpcError<alloy_transport::TransportErrorKind>> {
         loop {
             let resp = client
-                .request::<_, Vec<alloy_rpc_types_eth::TransactionReceipt>>(
+                .request::<_, Vec<rpc::TransactionReceipt>>(
                     "eth_getBlockReceipts",
                     (U64::from(block_number),),
                 )
@@ -780,4 +769,36 @@ async fn main() {
         config.max_distance_from_tip,
     );
     indexer.run().await
+}
+
+#[cfg(test)]
+#[path = "../common/rpc_reader_tests.rs"]
+mod rpc_reader_tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn reads_mixed_transactions_and_receipts_by_hash() {
+    let block = rpc_reader_tests::mixed_block();
+    let asserter = alloy_transport::mock::Asserter::new();
+    for tx in block.transactions.txns() {
+        asserter.push_success(tx);
+    }
+    for receipt in rpc_reader_tests::receipts(&block) {
+        asserter.push_success(&receipt);
+    }
+    let client = ReqwestClient::mocked(asserter);
+    RpcRequestGenerator::get_transaction_by_hash(&client, block.transactions.hashes())
+        .await
+        .unwrap();
+    let result =
+        RpcRequestGenerator::get_transaction_receipts_by_hash(&client, block.transactions.hashes())
+            .await
+            .unwrap();
+    assert_eq!(
+        result
+            .iter()
+            .map(|r| r.transaction_hash)
+            .collect::<Vec<_>>(),
+        block.transactions.hashes().collect::<Vec<_>>()
+    );
 }

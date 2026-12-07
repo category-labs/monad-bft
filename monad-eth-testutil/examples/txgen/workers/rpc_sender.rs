@@ -18,8 +18,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use alloy_eips::eip2718::Encodable2718;
-use alloy_primitives::hex;
+use alloy_primitives::Bytes;
 use tokio::time::MissedTickBehavior;
 
 use super::*;
@@ -117,9 +116,12 @@ impl RpcSender {
                 }
 
                 // Server only accepts payloads under 2MB - split into multiple smaller batches if needed
-                let size_aware_batches = self.create_size_aware_batches(batch);
+                let size_aware_batches = Self::create_size_aware_batches(
+                    batch.iter().map(|(tx, _, _)| tx),
+                    MAX_BATCH_PAYLOAD_SIZE,
+                );
                 for sub_batch in size_aware_batches {
-                    self.spawn_send_batch(&sub_batch);
+                    self.spawn_send_batch(sub_batch);
                 }
 
                 // limit sending batch by interval
@@ -228,25 +230,27 @@ impl RpcSender {
         (total_txs as f64 / count as f64).round() as u64
     }
 
-    fn create_size_aware_batches(
-        &self,
-        txs: &[(TxEnvelope, Address, crate::shared::private_key::PrivateKey)],
-    ) -> Vec<Vec<(TxEnvelope, Address, crate::shared::private_key::PrivateKey)>> {
+    fn create_size_aware_batches<'a>(
+        txs: impl ExactSizeIterator<Item = &'a TxEnvelope>,
+        max_payload_size: usize,
+    ) -> Vec<Vec<(TxHash, Bytes)>> {
+        let total_txs = txs.len();
         let mut batches = Vec::new();
         let mut current_batch = Vec::new();
         let mut current_batch_size = 0;
 
-        for (tx, addr, _key) in txs {
-            let tx_size = self.calculate_tx_payload_size(tx);
+        for tx in txs {
+            let submission = Bytes::from(tx.encode_submission());
+            let tx_size = 2 + submission.len() * 2; // JSON hex string with the 0x prefix
 
             // Start new batch if this would exceed max payload
-            if !current_batch.is_empty() && current_batch_size + tx_size > MAX_BATCH_PAYLOAD_SIZE {
+            if !current_batch.is_empty() && current_batch_size + tx_size > max_payload_size {
                 batches.push(current_batch);
                 current_batch = Vec::new();
                 current_batch_size = 0;
             }
 
-            current_batch.push((tx.clone(), *addr, _key.clone()));
+            current_batch.push((*tx.tx_hash(), submission));
             current_batch_size += tx_size;
         }
 
@@ -255,7 +259,7 @@ impl RpcSender {
         }
 
         info!(
-            total_txs = txs.len(),
+            total_txs,
             num_batches = batches.len(),
             "Created size-aware batches"
         );
@@ -263,17 +267,7 @@ impl RpcSender {
         batches
     }
 
-    fn calculate_tx_payload_size(&self, tx: &TxEnvelope) -> usize {
-        let mut rlp_encoded_tx = Vec::new();
-        tx.encode_2718(&mut rlp_encoded_tx);
-        // Currently encoded as binary - get length as hex string prepended with "0x"
-        rlp_encoded_tx.len() * 2 + 2
-    }
-
-    fn spawn_send_batch(
-        &mut self,
-        batch: &[(TxEnvelope, Address, crate::shared::private_key::PrivateKey)],
-    ) {
+    fn spawn_send_batch(&mut self, batch: Vec<(TxHash, Bytes)>) {
         if batch.is_empty() {
             return;
         }
@@ -286,39 +280,33 @@ impl RpcSender {
 
         let metrics = self.metrics.clone();
         let sent_txs = self.sent_txs.clone();
-        let batch = Vec::from_iter(batch.iter().cloned()); // todo: make more performant
 
         tokio::spawn(async move {
             let now = Instant::now();
-            for (tx, _to, _key) in &batch {
-                let _ = sent_txs.insert(*tx.tx_hash(), now);
+            for (hash, _) in &batch {
+                let _ = sent_txs.insert(*hash, now);
             }
 
-            send_batch(&client, batch.iter().map(|(tx, _, _)| tx), &metrics).await;
+            send_batch(&client, batch.into_iter().map(|(_, raw)| raw), &metrics).await;
 
             trace!("Tx batch sent");
         });
     }
 }
 
-pub async fn send_batch(
+async fn send_batch(
     client: &ReqwestClient,
-    txs: impl Iterator<Item = &TxEnvelope>,
+    submissions: impl Iterator<Item = Bytes>,
     metrics: &Metrics,
 ) {
     let now = Instant::now();
 
     let mut batch_req = client.new_batch();
 
-    let mut futs = txs
-        .filter_map(|tx| {
-            let mut rlp_encoded_tx = Vec::new();
-            tx.encode_2718(&mut rlp_encoded_tx);
+    let mut futs = submissions
+        .filter_map(|raw| {
             batch_req
-                .add_call::<_, TxHash>(
-                    "eth_sendRawTransaction",
-                    &[format!("0x{}", hex::encode(rlp_encoded_tx))],
-                )
+                .add_call::<_, TxHash>("eth_sendRawTransaction", &[raw])
                 .ok() // todo: handle better
         })
         .collect::<FuturesUnordered<_>>();
@@ -338,4 +326,37 @@ pub async fn send_batch(
     }
 
     trace!(elapsed_ms = now.elapsed().as_millis(), "send_batch latency");
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_consensus::{SignableTransaction, TxEip1559};
+    use alloy_eips::eip2718::Encodable2718;
+    use alloy_primitives::Signature;
+    use monad_transaction::TxMonad;
+
+    use super::*;
+
+    #[test]
+    fn batches_size_and_send_submission_bytes_with_canonical_hashes() {
+        let signature = Signature::test_signature();
+        let native: TxEnvelope = TxMonad::default().into_signed(signature).into();
+        let eth: TxEnvelope = TxEip1559::default().into_signed(signature).into();
+        let canonical_limit = 4 + 2 * (native.encoded_2718().len() + eth.encoded_2718().len());
+        let batches =
+            RpcSender::create_size_aware_batches([&native, &eth].into_iter(), canonical_limit);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(
+            batches[0],
+            [(*native.tx_hash(), Bytes::from(native.encode_submission()))]
+        );
+        assert_eq!(
+            batches[1],
+            [(*eth.tx_hash(), Bytes::from(eth.encoded_2718()))]
+        );
+        assert_eq!(
+            TxEnvelope::decode_submission(&batches[0][0].1).unwrap(),
+            native
+        );
+    }
 }

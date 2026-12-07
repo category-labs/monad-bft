@@ -16,14 +16,15 @@
 use std::{fmt::Debug, ops::Deref};
 
 use ::serde::{Deserialize, Serialize};
-use alloy_consensus::{transaction::Recovered, Header, ReceiptEnvelope, TxEnvelope};
-use alloy_eips::eip7702::RecoveredAuthorization;
+use alloy_consensus::{transaction::Recovered, Header};
+use alloy_eips::{eip7702::RecoveredAuthorization, Decodable2718};
 use alloy_primitives::{Address, FixedBytes};
 use alloy_rlp::{
     encode_list, BytesMut, Decodable, Encodable, RlpDecodable, RlpDecodableWrapper, RlpEncodable,
     RlpEncodableWrapper,
 };
 use monad_crypto::NopPubKey;
+use monad_transaction::{ReceiptEnvelope, TxEnvelope};
 use monad_types::{Balance, ExecutionProtocol, FinalizedHeader, LimitedVec, Nonce, SeqNum};
 use serde_with::{serde_as, DisplayFromStr};
 
@@ -286,24 +287,8 @@ impl Encodable for ReceiptWithLogIndex {
 
 impl Decodable for ReceiptWithLogIndex {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let alloy_rlp::Header {
-            list,
-            payload_length: _,
-        } = alloy_rlp::Header::decode(buf)?;
-        if !list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-
-        let alloy_rlp::Header {
-            list,
-            payload_length: _,
-        } = alloy_rlp::Header::decode(buf)?;
-        if list {
-            return Err(alloy_rlp::Error::UnexpectedList);
-        }
-        let receipt = ReceiptEnvelope::decode(buf)?;
-        let starting_log_index = u64::decode(buf)?;
-
+        let (receipt, starting_log_index) =
+            decode_stored_record::<_, alloy_consensus::ReceiptEnvelope, u64>(buf)?;
         Ok(ReceiptWithLogIndex {
             receipt,
             starting_log_index,
@@ -328,26 +313,63 @@ impl Encodable for TxEnvelopeWithSender {
 
 impl Decodable for TxEnvelopeWithSender {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let alloy_rlp::Header {
-            list,
-            payload_length: _,
-        } = alloy_rlp::Header::decode(buf)?;
-        if !list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-
-        let alloy_rlp::Header {
-            list,
-            payload_length: _,
-        } = alloy_rlp::Header::decode(buf)?;
-        if list {
-            return Err(alloy_rlp::Error::UnexpectedList);
-        }
-        let tx = TxEnvelope::decode(buf)?;
-        let sender = Address::decode(buf)?;
-
+        let (tx, sender) = decode_stored_record::<_, alloy_consensus::TxEnvelope, Address>(buf)?;
         Ok(TxEnvelopeWithSender { tx, sender })
     }
+}
+
+/// Ethereum records retain the cursor semantics of the original Alloy reader.
+/// Native TrieDB records contain raw EIP-2718 bytes; archives wrap them in RLP.
+fn decode_stored_record<T, E, M>(buf: &mut &[u8]) -> alloy_rlp::Result<(T, M)>
+where
+    T: Decodable2718 + Decodable + From<E>,
+    E: Decodable,
+    M: Decodable,
+{
+    use alloy_rlp::Header;
+    let mut probe = *buf;
+    let headers = (|| {
+        let outer = Header::decode(&mut probe)?;
+        if !outer.list {
+            return Err(alloy_rlp::Error::UnexpectedString);
+        }
+        let contents = probe;
+        let inner = Header::decode(&mut probe)?;
+        if inner.list {
+            return Err(alloy_rlp::Error::UnexpectedList);
+        }
+        Ok((outer, contents, inner))
+    })();
+    let (outer, contents, inner) = headers.inspect_err(|_| *buf = probe)?;
+    let (record, rest) = contents.split_at(outer.payload_length);
+    let prefix_len = contents.len() - probe.len();
+    let after_prefix = record.get(prefix_len..).unwrap_or_default();
+    let bytes = &after_prefix[..inner.payload_length.min(after_prefix.len())];
+    let native_tag = Some(&monad_transaction::MONAD_TX_TYPE);
+    let raw = bytes.first() == native_tag;
+    let mut nested = bytes;
+    let wrapped = !raw
+        && Header::decode_bytes(&mut nested, false)
+            .is_ok_and(|payload| payload.first() == native_tag);
+    if !raw && !wrapped {
+        // Historical Ethereum records use Alloy's stream decoder and cursor semantics.
+        *buf = probe;
+        return Ok((E::decode(buf)?.into(), M::decode(buf)?));
+    }
+    let mut metadata = after_prefix
+        .get(inner.payload_length..)
+        .ok_or(alloy_rlp::Error::InputTooShort)?;
+    let envelope = if raw {
+        T::decode_2718_exact(bytes)?
+    } else {
+        alloy_rlp::decode_exact::<T>(bytes)?
+    };
+    let value = M::decode(&mut metadata)?;
+    if !metadata.is_empty() {
+        return Err(alloy_rlp::Error::UnexpectedLength);
+    }
+    *buf = rest;
+    Ok((envelope, value))
 }
 
 #[cfg(test)]

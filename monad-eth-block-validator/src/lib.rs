@@ -19,10 +19,8 @@ use std::{
 };
 
 use alloy_consensus::{
-    constants::EMPTY_WITHDRAWALS,
-    proofs::calculate_transaction_root,
-    transaction::{Recovered, Transaction},
-    TxEnvelope, EMPTY_OMMER_ROOT_HASH,
+    constants::EMPTY_WITHDRAWALS, proofs::calculate_transaction_root, transaction::Recovered,
+    Transaction, EMPTY_OMMER_ROOT_HASH,
 };
 use alloy_eips::eip7702::{RecoveredAuthority, RecoveredAuthorization};
 use alloy_primitives::U256;
@@ -55,6 +53,7 @@ use monad_eth_types::{
 use monad_execution_state_read::ExecutionStateRead;
 use monad_secp::RecoverableAddress;
 use monad_system_calls::{validator::SystemTransactionValidator, SYSTEM_SENDER_ETH_ADDRESS};
+use monad_transaction::TxEnvelope;
 use monad_types::Balance;
 use monad_validator::signature_collection::{SignatureCollection, SignatureCollectionPubKeyType};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
@@ -624,7 +623,7 @@ where
 mod test {
     use std::{collections::BTreeMap, time::Duration};
 
-    use alloy_consensus::{transaction::SignerRecoverable, Signed};
+    use alloy_consensus::Signed;
     use alloy_eips::eip7702::SignedAuthorization;
     use alloy_primitives::{Address, FixedBytes, Signature, B256, U256};
     use itertools::{FoldWhile, Itertools};
@@ -677,6 +676,51 @@ mod test {
             BASE_FEE_TREND,
             BASE_FEE_MOMENT,
         )
+    }
+
+    #[test]
+    fn native_block_body_activates_at_its_execution_timestamp() {
+        use alloy_consensus::SignableTransaction;
+        use alloy_primitives::TxKind;
+        use alloy_signer::SignerSync;
+        use alloy_signer_local::PrivateKeySigner;
+        use monad_chain_config::{MonadChainConfig, MONAD_DEVNET_CHAIN_ID};
+        use monad_eth_block_policy::validation::StaticValidationError;
+        use monad_transaction::TxMonad;
+
+        let mut config = MonadChainConfig::new(MONAD_DEVNET_CHAIN_ID, None).unwrap();
+        const FORK: u64 = 100;
+        config.execution_v_next_activation = Some(FORK);
+        let tx = TxMonad {
+            chain_id: config.chain_id(),
+            gas_limit: 21_000,
+            max_fee_per_gas: BASE_FEE,
+            to: TxKind::Call(Address::repeat_byte(1)),
+            ..Default::default()
+        };
+        let signer = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x0a)).unwrap();
+        let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+        let body = ConsensusBlockBody::new(ConsensusBlockBodyInner {
+            execution_body: EthBlockBody {
+                transactions: vec![tx.into_signed(signature).into()].into(),
+                ..Default::default()
+            },
+        });
+        let mut header = get_header(body.get_id());
+        let mut validate = |time: u64| {
+            header.timestamp_ns = u128::from(time) * 1_000_000_000;
+            header.execution_inputs.timestamp = time;
+            EthBlockValidator::<NopSignature, MockSignatures<NopSignature>>::validate_block_body(
+                &header, &body, &config,
+            )
+        };
+        assert!(matches!(
+            validate(FORK - 1),
+            Err(EthBlockValidationError::TxnError(
+                TxnError::StaticValidationError(StaticValidationError::UnsupportedTransactionType)
+            ))
+        ));
+        assert_eq!(validate(FORK).unwrap().1.len(), 1);
     }
 
     #[test]

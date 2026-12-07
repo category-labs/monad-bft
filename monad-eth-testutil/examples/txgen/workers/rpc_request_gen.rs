@@ -35,6 +35,7 @@ use futures::{
     SinkExt, StreamExt, TryStreamExt,
 };
 use itertools::Itertools;
+use monad_transaction::rpc;
 use serde::de::DeserializeOwned;
 use tokio::time::{Duration, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
@@ -164,13 +165,10 @@ impl RpcRequestGenerator {
     async fn get_block_by_number(
         client: &ReqwestClient,
         block_number: BlockNumber,
-    ) -> Result<alloy_rpc_types_eth::Block, BlockIndexError> {
+    ) -> Result<rpc::Block, BlockIndexError> {
         loop {
             match client
-                .request::<_, alloy_rpc_types_eth::Block>(
-                    "eth_getBlockByNumber",
-                    (U64::from(block_number), true),
-                )
+                .request::<_, rpc::Block>("eth_getBlockByNumber", (U64::from(block_number), true))
                 .await
             {
                 Ok(block) => return Ok(block),
@@ -189,13 +187,10 @@ impl RpcRequestGenerator {
     async fn get_block_receipts(
         client: &ReqwestClient,
         block_number: BlockNumber,
-    ) -> Result<
-        Vec<alloy_rpc_types_eth::TransactionReceipt>,
-        RpcError<alloy_transport::TransportErrorKind>,
-    > {
+    ) -> Result<Vec<rpc::TransactionReceipt>, RpcError<alloy_transport::TransportErrorKind>> {
         loop {
             let resp = client
-                .request::<_, Vec<alloy_rpc_types_eth::TransactionReceipt>>(
+                .request::<_, Vec<rpc::TransactionReceipt>>(
                     "eth_getBlockReceipts",
                     (U64::from(block_number),),
                 )
@@ -601,10 +596,7 @@ impl RpcRequestGenerator {
                 ),
                 async {
                     rpc_client
-                        .request::<_, alloy_rpc_types_eth::Block>(
-                            "eth_getBlockByNumber",
-                            (block_number, true),
-                        )
+                        .request::<_, rpc::Block>("eth_getBlockByNumber", (block_number, true))
                         .await
                 },
             )
@@ -919,13 +911,10 @@ impl RpcWsCompare {
     async fn get_block_by_number(
         client: &ReqwestClient,
         block_number: BlockNumber,
-    ) -> Option<alloy_rpc_types_eth::Block> {
+    ) -> Option<rpc::Block> {
         loop {
             match client
-                .request::<_, alloy_rpc_types_eth::Block>(
-                    "eth_getBlockByNumber",
-                    (U64::from(block_number), true),
-                )
+                .request::<_, rpc::Block>("eth_getBlockByNumber", (U64::from(block_number), true))
                 .await
             {
                 Ok(block) => return Some(block),
@@ -1023,3 +1012,7 @@ impl TipRefresher {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../common/rpc_reader_tests.rs"]
+mod rpc_reader_tests;
