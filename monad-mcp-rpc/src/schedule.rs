@@ -17,8 +17,8 @@
 //! a target slot one lead ahead of now, and among its proposers the one with
 //! the most tenure left, or with a latency matrix the nearest one with enough.
 //! Built from the colocated validator's own config.
-//! The fixed clock holds while chorus `DeadlineAgreement` proposes each
-//! window's natural deadline; its "compute next deadline" TODO would break it.
+//! The clock is the conductor's: the schedule of deadlines is fixed from
+//! genesis.
 
 use std::{cmp::Reverse, collections::HashMap, fmt, sync::Arc, time::Duration};
 

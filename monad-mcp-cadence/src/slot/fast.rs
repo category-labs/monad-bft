@@ -74,6 +74,11 @@ pub struct FastPath {
 
     // effects for the DA layer, drained by the slot consensus wrapper
     commands: VecDeque<ChorusDACommand>,
+
+    // Not participating, only the empty outcome is acted on: the vote at
+    // the deadline is all-negative, and only an all-negative fast block is
+    // commit-voted.
+    participating: bool,
 }
 
 impl FastPath {
@@ -96,9 +101,26 @@ impl FastPath {
             proposals: Lanes::new(num_lanes, |j| j),
             availability: Lanes::new_default(num_lanes),
             commands: VecDeque::new(),
+            participating: false,
 
             context,
         }
+    }
+
+    /// Participation unlocks recording proposals and a positive fast
+    /// commit vote. Returns the fast block to commit-vote, if one is held.
+    #[must_use]
+    pub(crate) fn participate(&mut self) -> Option<FastBlock> {
+        if self.participating {
+            return None;
+        }
+        self.participating = true;
+
+        // a declined slot serves its chunks once it participates
+        if self.phase != Phase::Initial {
+            self.emit(ChorusDACommand::ReleaseChunks);
+        }
+        self.try_cast_fast_commit_vote()
     }
 
     pub(crate) fn next_da_command(&mut self) -> Option<ChorusDACommand> {
@@ -253,13 +275,16 @@ impl FastPath {
         }
     }
 
-    // D_s
+    // D_s. Not participating, this declines the slot: the vote is negative
+    // for every proposer and records nothing.
     #[must_use]
     pub(crate) fn on_deadline(&mut self) -> Option<BatchVoteMsg> {
         // a FastBlock arriving before deadline can skip voting phase
         // (enter FastCommitVote). We will always serve our chunks
-        // after deadline regardless of current phase.
-        self.emit(ChorusDACommand::ReleaseChunks);
+        // after deadline regardless of current phase, once participating.
+        if self.participating {
+            self.emit(ChorusDACommand::ReleaseChunks);
+        }
 
         if self.phase != Phase::Initial {
             return None; // already voted; no-op
@@ -268,7 +293,11 @@ impl FastPath {
         self.phase = Phase::Vote;
 
         let votes = self.proposals.as_ref().map(|j| {
-            let entry = match self.availability[*j].fetch_proposal() {
+            let proposal = match self.participating {
+                true => self.availability[*j].fetch_proposal(),
+                false => None,
+            };
+            let entry = match proposal {
                 Some(proposal) => Entry::Positive(proposal.pid()),
                 None => Entry::Negative,
             };
@@ -519,6 +548,10 @@ impl FastPath {
         }
 
         let fast_block = self.try_form_fast_block()?;
+        if !self.participating && !fast_block.is_empty() {
+            // retried on participation
+            return None;
+        }
         self.phase = Phase::FastCommitVote;
         Some(fast_block)
     }
@@ -707,6 +740,12 @@ pub struct FastCommitVote {
 }
 
 impl FastCommitVote {
+    // negative in every lane
+    pub(crate) fn is_empty(&self) -> bool {
+        let mut entries = self.entries.as_ref().into_iter();
+        entries.all(|entry| *entry == Entry::Negative)
+    }
+
     pub(crate) fn validate_lanes(&self, context: &ChorusContext) -> bool {
         context.validate_lanes(self.entries.as_ref())
     }
@@ -743,6 +782,12 @@ impl FastBlock {
         let slot = self.slot();
         let mut qcs = self.0.as_ref().into_indexed_iter();
         qcs.all(|(j, qc)| qc.scope == ProposalScope::new(slot, j))
+    }
+
+    // negative in every lane
+    pub(crate) fn is_empty(&self) -> bool {
+        let mut qcs = self.0.as_ref().into_iter();
+        qcs.all(|qc| qc.verdict == Entry::Negative)
     }
 
     pub(crate) fn commit_vote(&self, context: &ChorusContext) -> FastCommitVoteMsg {
@@ -1334,7 +1379,9 @@ mod tests {
     // only lane
     fn fast_path() -> FastPath {
         let context = chorus_context_with(1, SLOT, 1, accept_dummy_signature());
-        FastPath::new(Arc::new(context))
+        let mut fast = FastPath::new(Arc::new(context));
+        assert!(fast.participate().is_none());
+        fast
     }
 
     // the pins among the drained commands, for proposal 0
@@ -1837,12 +1884,12 @@ mod tests {
 #[cfg(test)]
 mod rlp_tests {
     use bytes::Bytes;
-    use monad_mcp_common::{SlotDeadline, spec::KeyPair as _};
+    use monad_mcp_common::spec::KeyPair as _;
 
     use super::{
         super::{
             super::{
-                conductor::{CadenceConductor, acs::median::MedianAcs},
+                conductor::GateConductor,
                 message::CadenceWireMsg,
                 test_utils::{assert_roundtrip, chorus_context, dummy_signature},
             },
@@ -1998,7 +2045,7 @@ mod rlp_tests {
             }),
             ChorusMessage::EnterFallbackCert(enter),
         ];
-        type Wire = CadenceWireMsg<Chorus, CadenceConductor<MedianAcs<SlotDeadline>>>;
+        type Wire = CadenceWireMsg<Chorus, GateConductor>;
         // Check both the Chorus RLP payload and its enclosing Cadence byte serialization.
         for message in messages {
             assert_roundtrip(&message);

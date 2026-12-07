@@ -46,9 +46,15 @@ pub trait SlotConsensus: Sized {
         epoch_handle: &EpochHandle,
     ) -> Result<Self::Context, SlotOutOfBound>;
 
+    /// An instance starts out not participating.
     fn new(context: Self::Context) -> Self;
 
-    /// Called on the deadline of the slot
+    /// The slot is opened: participate from now on. `late_by` is how long
+    /// after the deadline the slot opened, zero if before it.
+    fn participate(&mut self, late_by: TimestampDelta);
+
+    /// Called on the deadline of the slot. An instance that does not
+    /// participate declines the slot. A second call does nothing.
     fn handle_deadline(&mut self);
 
     /// Handle a received message from a peer.

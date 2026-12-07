@@ -134,7 +134,7 @@ impl FinalizationCollector {
                 self.slots
                     .retain(|&slot, c| slot >= cap || c.finalized.is_some());
             }
-            SlotLifecycle::Completed { .. } => {}
+            SlotLifecycle::Declined { .. } | SlotLifecycle::Completed { .. } => {}
         }
     }
 

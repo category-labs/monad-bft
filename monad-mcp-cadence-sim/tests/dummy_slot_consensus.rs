@@ -23,7 +23,7 @@ use std::{
 
 use cadence::{
     CadenceOutput,
-    conductor::{CadenceConductor, ConductorConfig, acs::nop::NopAcs},
+    conductor::{GateConductor, GateConfig},
     slot::dummy::{DummySlotConsensus, DummySlotConsensusConfig},
 };
 use helper::expect_finalized_at;
@@ -35,13 +35,15 @@ use monad_mcp_common::{
 };
 use monad_mcp_epoch::stub::{EpochHandle, election::FixedProposerSchedule};
 
-const SLOTS_PER_WINDOW: NonZeroU64 = NonZeroU64::new(10).unwrap();
-const LAG_THRESHOLD: NonZeroU64 = SLOTS_PER_WINDOW; // one window behind triggers a cap jump
-const SYNC_BOUNDARY_SLOTS: NonZeroU64 = NonZeroU64::new(8).unwrap();
+const LAG_THRESHOLD: NonZeroU64 = NonZeroU64::new(10).unwrap(); // slots behind that trigger a cap jump
+// B: enough that steady state never waits on completion
+const CONCURRENCY: NonZeroU64 = NonZeroU64::new(8).unwrap();
+// start(s) = D_s − OPEN_LEAD
+const OPEN_LEAD: TimestampDelta = TimestampDelta::from_millis(100);
 const SLOT_INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
 const GENESIS_DEADLINE: SlotDeadline = SlotDeadline::from_millis(100);
 
-type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
+type Conductor = GateConductor;
 
 // the dummy slot consensus reads no proposer, so any election serves
 fn epoch_handle(num_validators: u64) -> EpochHandle {
@@ -50,15 +52,15 @@ fn epoch_handle(num_validators: u64) -> EpochHandle {
 }
 
 fn conductor(epoch_handle: &EpochHandle) -> Conductor {
-    let config = ConductorConfig::new(
-        SLOTS_PER_WINDOW,
-        SYNC_BOUNDARY_SLOTS,
-        SLOT_INTERVAL,
+    let config = GateConfig::new(
         GENESIS_DEADLINE,
+        SLOT_INTERVAL,
+        OPEN_LEAD,
+        CONCURRENCY,
         LAG_THRESHOLD,
     )
     .unwrap();
-    CadenceConductor::genesis(config, epoch_handle.clone(), ()).unwrap()
+    GateConductor::genesis(config, epoch_handle.clone())
 }
 
 fn add_dummy_node(

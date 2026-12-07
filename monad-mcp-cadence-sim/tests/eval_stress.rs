@@ -18,13 +18,14 @@
 //!
 //! * F1, fallbacks in steady state: some proposals reach too few validators
 //!   for either fast certificate, so their lane goes to the fallback path;
-//! * F2, mixed participation: validators with slow inbound links lag
-//!   behind the others;
+//! * F2, mixed participation: validators with slow inbound links lag, and
+//!   (with the gate) decline slots the others participate in;
 //! * F3, two slow validators at n = 4, so the on-time ones are short of
 //!   2f+1;
 //! * F4, a global stall with F1's split proposals in flight, released spread;
-//! * F5, a backlog without a Byzantine node: during a stall one correct
-//!   `⊥` vote per slot is held past GST while a positive vote exists.
+//! * F5, a stand-in for the backlog pattern of `FixedSchedule.md` §4.6
+//!   without a Byzantine node: during a stall one correct `⊥` vote per slot
+//!   is held past GST while a positive vote exists.
 //!
 //! Each run prints the metrics table plus scenario metrics (`extra`) and
 //! appends a JSON line to `$EVAL_OUT`, if set. Only safety is asserted.
@@ -45,7 +46,7 @@ use std::{
 
 use cadence::{
     CadenceMessage, CadenceRuntime, CadenceWireMsg,
-    conductor::{CadenceConductor, ConductorConfig, acs::nop::NopAcs},
+    conductor::{GateConductor, GateConfig},
     slot::chorus::{Chorus, ChorusConfig, ChorusMessage, Entry},
 };
 use monad_mcp_cadence::stub as cadence;
@@ -56,7 +57,7 @@ use monad_mcp_cadence_sim::{
     partial_sync::{Effect, Episode, Latency, PartialSync, Scope, Tampering},
 };
 use monad_mcp_common::{
-    FinalizationPath, Slot, SlotDeadline, SlotScoped as _, Timestamp, TimestampDelta,
+    FinalizationPath, Slot, SlotScoped as _, Timestamp, TimestampDelta,
     stub::{NodeCredential, NodeId, ValidatorData},
 };
 use monad_mcp_epoch::stub::{
@@ -88,34 +89,48 @@ fn proposer_config() -> ProposerScheduleConfig {
 // ---------------------------------------------------------------------------
 // The protocol under evaluation: the only conductor-specific part.
 
-type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
+type Conductor = GateConductor;
 
 struct Protocol<C> {
     label: String,
     make: Box<dyn Fn(&EpochHandle) -> C>,
 }
 
-const SLOTS_PER_WINDOW: NonZeroU64 = NonZeroU64::new(20).unwrap(); // W
-const SYNC_BOUNDARY_SLOTS: NonZeroU64 = NonZeroU64::new(16).unwrap(); // p
+const OPEN_LEAD: TimestampDelta = TimestampDelta::from_millis(300);
 const LAG_THRESHOLD: NonZeroU64 = NonZeroU64::new(20).unwrap();
+// the gate declines, so declines are counted
+const COUNT_DECLINES: bool = true;
 
-/// The windowed conductor: windows of `W` slots, the next window opened at
-/// the completion of the window's sync boundary slot `p`.
-fn protocol() -> Protocol<Conductor> {
-    let config = ConductorConfig::new(
-        SLOTS_PER_WINDOW,
-        SYNC_BOUNDARY_SLOTS,
-        SLOT_INTERVAL,
+fn protocol(concurrency: u64) -> Protocol<Conductor> {
+    let config = GateConfig::new(
         GENESIS_DEADLINE,
+        SLOT_INTERVAL,
+        OPEN_LEAD,
+        NonZeroU64::new(concurrency).unwrap(),
         LAG_THRESHOLD,
     )
     .unwrap();
     Protocol {
-        label: format!("windowed W={SLOTS_PER_WINDOW} p={SYNC_BOUNDARY_SLOTS} lag={LAG_THRESHOLD}"),
+        label: format!(
+            "gate B={concurrency} open_lead={}ms lag={LAG_THRESHOLD}",
+            OPEN_LEAD.as_millis()
+        ),
         make: Box::new(move |epoch_handle| {
-            Conductor::genesis(config.clone(), epoch_handle.clone(), ()).unwrap()
+            Conductor::genesis(config.clone(), epoch_handle.clone())
         }),
     }
+}
+
+/// The node's rule: the least `B` with `open_lead + 11Δ ≤ B·τ`, 14 here.
+fn default_protocol() -> Protocol<Conductor> {
+    let bound = OPEN_LEAD.as_nanos() + 11 * DELTA.as_nanos();
+    protocol(bound.div_ceil(SLOT_INTERVAL.as_nanos()))
+}
+
+/// The configurations a concurrency-sensitive scenario runs under, with the
+/// suffix of the scenario name.
+fn variants() -> Vec<(&'static str, Protocol<Conductor>)> {
+    vec![("b14", default_protocol()), ("b4", protocol(4))]
 }
 
 // ---------------------------------------------------------------------------
@@ -339,7 +354,7 @@ where
             scenario.net.describe(),
         ),
         deadline_of: Box::new(deadline_of),
-        count_declines: false,
+        count_declines: COUNT_DECLINES,
         latency: TimestampDelta::from_nanos(LATENCY.as_nanos() as u64),
         disturbance,
         end: scenario.end,
@@ -378,7 +393,7 @@ fn slot_list(slots: &BTreeSet<u64>) -> String {
 }
 
 /// Per-slot metrics over the judged slots (deadline at most `end − TAIL`):
-/// participation (opened by the deadline) versus not (not opened, or opened
+/// participation (opened by the deadline) versus not (declined, or opened
 /// late), mixed slots, fallback slots and their latency, never-finalized
 /// slots.
 fn slot_metrics(report: &mut Report, recorder: &Recorder, n: u64, end: Timestamp) {
@@ -575,7 +590,7 @@ fn f1_split_da_n4_dropped() {
     let net = split_da(base_net(), 4, 5, 2, 2, None);
     expect_safe(&run(
         Scenario::steady("f1_split_n4_drop", 4, net, 10),
-        &protocol(),
+        &default_protocol(),
     ));
 }
 
@@ -587,7 +602,7 @@ fn f1_split_da_n4_late() {
     let net = split_da(base_net(), 4, 5, 2, 2, late);
     expect_safe(&run(
         Scenario::steady("f1_split_n4_late", 4, net, 10),
-        &protocol(),
+        &default_protocol(),
     ));
 }
 
@@ -597,7 +612,7 @@ fn f1_split_da_n7_dropped() {
     let net = split_da(base_net(), 7, 5, 2, 3, None);
     expect_safe(&run(
         Scenario::steady("f1_split_n7_drop", 7, net, 10),
-        &protocol(),
+        &default_protocol(),
     ));
 }
 
@@ -607,7 +622,7 @@ fn f1_split_da_n7_late() {
     let net = split_da(base_net(), 7, 5, 2, 3, late);
     expect_safe(&run(
         Scenario::steady("f1_split_n7_late", 7, net, 10),
-        &protocol(),
+        &default_protocol(),
     ));
 }
 
@@ -615,8 +630,11 @@ fn f1_split_da_n7_late() {
 // F2: mixed participation
 
 fn f2(name: &str, n: u64, slow: &[u64], inbound_ms: u64) {
-    let net = slow_inbound(base_net(), slow, Duration::from_millis(inbound_ms));
-    expect_safe(&run(Scenario::steady(name, n, net, 10), &protocol()));
+    for (suffix, protocol) in variants() {
+        let net = slow_inbound(base_net(), slow, Duration::from_millis(inbound_ms));
+        let scenario = Scenario::steady(format!("{name}_{suffix}"), n, net, 10);
+        expect_safe(&run(scenario, &protocol));
+    }
 }
 
 /// n = 4, one validator with 500 ms inbound links.
@@ -625,7 +643,7 @@ fn f2_one_slow_n4_500ms() {
     f2("f2_slow1_n4_500", 4, &[3], 500);
 }
 
-/// n = 4, one validator with 1500 ms inbound links.
+/// n = 4, one validator with 1500 ms inbound links (beyond B·τ at B = 14).
 #[test]
 fn f2_one_slow_n4_1500ms() {
     f2("f2_slow1_n4_1500", 4, &[3], 1_500);
@@ -644,13 +662,15 @@ fn f2_two_slow_n7_1500ms() {
 }
 
 /// F2 with fallbacks: n = 7, two slow validators and every 5th slot split
-/// (3 of 7), so the fallback path runs with laggards.
+/// (3 of 7), so the fallback path runs with laggards that declined.
 #[test]
 fn f2_two_slow_n7_500ms_split() {
-    let net = slow_inbound(base_net(), &[5, 6], Duration::from_millis(500));
-    let net = split_da(net, 7, 5, 2, 3, Some(TimestampDelta::from_millis(150)));
-    let scenario = Scenario::steady("f2_slow2_n7_500_split", 7, net, 10);
-    expect_safe(&run(scenario, &protocol()));
+    for (suffix, protocol) in variants() {
+        let net = slow_inbound(base_net(), &[5, 6], Duration::from_millis(500));
+        let net = split_da(net, 7, 5, 2, 3, Some(TimestampDelta::from_millis(150)));
+        let scenario = Scenario::steady(format!("f2_slow2_n7_500_split_{suffix}"), 7, net, 10);
+        expect_safe(&run(scenario, &protocol));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -661,8 +681,11 @@ fn f3(name: &str, inbound_ms: u64) {
 }
 
 fn f3_for(name: &str, inbound_ms: u64, seconds: u64) {
-    let net = slow_inbound(base_net(), &[2, 3], Duration::from_millis(inbound_ms));
-    expect_safe(&run(Scenario::steady(name, 4, net, seconds), &protocol()));
+    for (suffix, protocol) in variants() {
+        let net = slow_inbound(base_net(), &[2, 3], Duration::from_millis(inbound_ms));
+        let scenario = Scenario::steady(format!("{name}_{suffix}"), 4, net, seconds);
+        expect_safe(&run(scenario, &protocol));
+    }
 }
 
 /// F3 at 500 ms for 60 s: does the fallback of the first slots ever end?
@@ -674,28 +697,31 @@ fn f3_two_slow_n4_500ms_60s() {
         Arc,
         atomic::{AtomicU64, Ordering},
     };
-    let late_fallback = Arc::new(AtomicU64::new(0));
-    let count = late_fallback.clone();
-    let net = slow_inbound(base_net(), &[2, 3], Duration::from_millis(500)).tamper(
-        "count only",
-        move |_, _, sent, message| {
-            if let SimMessage::Cadence(CadenceMessage::Slot(chorus @ ChorusMessage::Fallback(_))) =
-                wire(message)
-                && chorus.slot().0 <= 4
-                && sent >= Timestamp::from_millis(30 * SECOND)
-            {
-                count.fetch_add(1, Ordering::Relaxed);
-            }
-            None
-        },
-    );
-    let scenario = Scenario::steady("f3_slow2_n4_500_60s", 4, net, 60);
-    let report = run(scenario, &protocol());
-    println!(
-        "fallback messages of slots 0..=4 sent after 30 s: {}",
-        late_fallback.load(Ordering::Relaxed)
-    );
-    expect_safe(&report);
+    for (suffix, protocol) in variants() {
+        let late_fallback = Arc::new(AtomicU64::new(0));
+        let count = late_fallback.clone();
+        let net = slow_inbound(base_net(), &[2, 3], Duration::from_millis(500)).tamper(
+            "count only",
+            move |_, _, sent, message| {
+                if let SimMessage::Cadence(CadenceMessage::Slot(
+                    chorus @ ChorusMessage::Fallback(_),
+                )) = wire(message)
+                    && chorus.slot().0 <= 4
+                    && sent >= Timestamp::from_millis(30 * SECOND)
+                {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                None
+            },
+        );
+        let scenario = Scenario::steady(format!("f3_slow2_n4_500_60s_{suffix}"), 4, net, 60);
+        let report = run(scenario, &protocol);
+        println!(
+            "fallback messages of slots 0..=4 sent after 30 s: {}",
+            late_fallback.load(Ordering::Relaxed)
+        );
+        expect_safe(&report);
+    }
 }
 
 /// F3 at 150 and 200 ms, around Δ = 100 ms.
@@ -724,9 +750,11 @@ fn f3_two_slow_n4_1500ms() {
 // F4: a global stall with fallbacks in flight
 
 fn f4(name: &str, n: u64, reach: u64, stall_seconds: u64, late: Option<TimestampDelta>) {
-    let net = split_da(base_net(), n, 5, 2, reach, late).spread_release(DELTA.as_duration());
-    let scenario = Scenario::stalled(name, n, net, stall_seconds);
-    expect_safe(&run(scenario, &protocol()));
+    for (suffix, protocol) in variants() {
+        let net = split_da(base_net(), n, 5, 2, reach, late).spread_release(DELTA.as_duration());
+        let scenario = Scenario::stalled(format!("{name}_{suffix}"), n, net, stall_seconds);
+        expect_safe(&run(scenario, &protocol));
+    }
 }
 
 #[test]
@@ -764,7 +792,7 @@ fn f4_stall_10s_split_n4() {
 }
 
 // ---------------------------------------------------------------------------
-// F5: a backlog of held votes, without a Byzantine node
+// F5: the §4.6 pattern, without a Byzantine node
 
 /// A 3 s global stall. Every slot's lane-0 proposal reaches only its
 /// proposer (one positive vote, from a correct validator that participated
@@ -773,13 +801,19 @@ fn f4_stall_10s_split_n4() {
 /// the receivers hold 2 `⊥` + 1 positive = 2f `⊥` + 1 positive. The
 /// positive vote exists only where its proposer opened the slot on time.
 fn f5(name: &str, hold: TimestampDelta) {
-    let window = stall_window(3);
-    let net = split_da(base_net(), 4, 1, 0, 1, None);
-    let voters = BTreeSet::from([node(3)]);
-    let net = hold_negative_votes(net, voters, window.end, window.end + hold)
+    for (suffix, protocol) in variants() {
+        let window = stall_window(3);
+        let net = split_da(base_net(), 4, 1, 0, 1, None);
+        let net = hold_negative_votes(
+            net,
+            BTreeSet::from([node(3)]),
+            window.end,
+            window.end + hold,
+        )
         .spread_release(DELTA.as_duration());
-    let scenario = Scenario::stalled(name, 4, net, 3);
-    expect_safe(&run(scenario, &protocol()));
+        let scenario = Scenario::stalled(format!("{name}_{suffix}"), 4, net, 3);
+        expect_safe(&run(scenario, &protocol));
+    }
 }
 
 /// Held ⊥ votes arrive 1 s after GST (beyond GST + Δ, outside the model).
@@ -801,6 +835,6 @@ fn f5_control_no_stall() {
     let net = split_da(base_net(), 4, 1, 0, 1, None);
     expect_safe(&run(
         Scenario::steady("f5_control_n4", 4, net, 10),
-        &protocol(),
+        &default_protocol(),
     ));
 }

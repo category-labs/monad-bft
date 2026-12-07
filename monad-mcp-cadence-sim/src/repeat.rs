@@ -139,7 +139,7 @@ impl<M: Clone> Repeater<M> {
 
     pub(crate) fn handle_lifecycle(&mut self, event: SlotLifecycle) {
         match event {
-            SlotLifecycle::Opened { .. } => {}
+            SlotLifecycle::Opened { .. } | SlotLifecycle::Declined { .. } => {}
             // finalized or faulted: nothing of the slot is repeated further
             SlotLifecycle::Completed { slot } => {
                 self.undecided.remove(&slot);

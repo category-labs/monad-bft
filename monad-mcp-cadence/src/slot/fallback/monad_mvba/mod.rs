@@ -445,6 +445,13 @@ where
         self.input.is_some() && !self.abandoned && !self.phase.is_decided()
     }
 
+    /// Asks for a block as a running instance does, for tests of the layer
+    /// above: without an input, the instance asks for nothing by itself.
+    #[cfg(test)]
+    pub(crate) fn want_block(&mut self, entries: &V::Entries) {
+        self.outputs.extend(self.block_store.want(entries));
+    }
+
     /// Each iteration takes the phase by value and gets a new one back, so no
     /// caller can observe a half-applied transition
     fn try_advance(&mut self) {

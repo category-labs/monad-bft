@@ -15,10 +15,11 @@
 
 //! Evaluation scenarios: n = 4 proposer nodes under steady state, global
 //! and per-node asynchrony (also with the held messages released spread
-//! over Δ), a dropped partition, slow links and jitter. Each run prints a
-//! metrics table (see monad_mcp_cadence_sim::eval) and appends a JSON line
-//! to `$EVAL_OUT`, if set. Only safety is asserted: the other metrics are
-//! reported, so a slow protocol does not fail a test.
+//! over Δ, and with a smaller `B`), a dropped partition, slow links and
+//! jitter. Each
+//! run prints a metrics table (see monad_mcp_cadence_sim::eval) and appends
+//! a JSON line to `$EVAL_OUT`, if set. Only safety is asserted: the other
+//! metrics are reported, so a slow protocol does not fail a test.
 //!
 //! The conductor is built in one place, [`protocol`]: port the scenarios to
 //! another conductor by changing it (and [`Conductor`]).
@@ -30,7 +31,7 @@ use std::{collections::BTreeSet, num::NonZeroU64, ops::Range, time::Duration};
 
 use cadence::{
     CadenceRuntime, CadenceWireMsg,
-    conductor::{CadenceConductor, ConductorConfig, acs::nop::NopAcs},
+    conductor::{GateConductor, GateConfig},
     slot::chorus::{Chorus, ChorusConfig},
 };
 use monad_mcp_cadence::stub as cadence;
@@ -41,7 +42,7 @@ use monad_mcp_cadence_sim::{
     partial_sync::{Effect, Episode, Latency, PartialSync, Scope},
 };
 use monad_mcp_common::{
-    Slot, SlotDeadline, Timestamp, TimestampDelta,
+    Slot, Timestamp, TimestampDelta,
     stub::{NodeCredential, NodeId, ValidatorData},
 };
 use monad_mcp_epoch::stub::{
@@ -74,34 +75,43 @@ fn proposer_config() -> ProposerScheduleConfig {
 // ---------------------------------------------------------------------------
 // The protocol under evaluation: the only conductor-specific part.
 
-type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
+type Conductor = GateConductor;
 
 struct Protocol<C> {
     label: String,
     make: Box<dyn Fn(&EpochHandle) -> C>,
 }
 
-const SLOTS_PER_WINDOW: NonZeroU64 = NonZeroU64::new(20).unwrap(); // W
-const SYNC_BOUNDARY_SLOTS: NonZeroU64 = NonZeroU64::new(16).unwrap(); // p
+// a slot opens OPEN_LEAD before its deadline, at least the proposer's lead
+const OPEN_LEAD: TimestampDelta = TimestampDelta::from_millis(300);
 const LAG_THRESHOLD: NonZeroU64 = NonZeroU64::new(20).unwrap();
 
-/// The windowed conductor: windows of `W` slots, the next window opened at
-/// the completion of the window's sync boundary slot `p`.
-fn protocol() -> Protocol<Conductor> {
-    let config = ConductorConfig::new(
-        SLOTS_PER_WINDOW,
-        SYNC_BOUNDARY_SLOTS,
-        SLOT_INTERVAL,
+/// The gate conductor: slots on the fixed schedule, at most `concurrency`
+/// (`B`) past the completed prefix, declined at their deadline if not open.
+fn protocol(concurrency: u64) -> Protocol<Conductor> {
+    let config = GateConfig::new(
         GENESIS_DEADLINE,
+        SLOT_INTERVAL,
+        OPEN_LEAD,
+        NonZeroU64::new(concurrency).unwrap(),
         LAG_THRESHOLD,
     )
     .unwrap();
     Protocol {
-        label: format!("windowed W={SLOTS_PER_WINDOW} p={SYNC_BOUNDARY_SLOTS} lag={LAG_THRESHOLD}"),
+        label: format!(
+            "gate B={concurrency} open_lead={}ms lag={LAG_THRESHOLD}",
+            OPEN_LEAD.as_millis()
+        ),
         make: Box::new(move |epoch_handle| {
-            Conductor::genesis(config.clone(), epoch_handle.clone(), ()).unwrap()
+            Conductor::genesis(config.clone(), epoch_handle.clone())
         }),
     }
+}
+
+/// The node's rule: the least `B` with `open_lead + 11Δ ≤ B·τ`, 14 here.
+fn default_protocol() -> Protocol<Conductor> {
+    let bound = OPEN_LEAD.as_nanos() + 11 * DELTA.as_nanos();
+    protocol(bound.div_ceil(SLOT_INTERVAL.as_nanos()))
 }
 
 // ---------------------------------------------------------------------------
@@ -223,7 +233,7 @@ where
             scenario.net.describe(),
         ),
         deadline_of: Box::new(deadline_of),
-        count_declines: false,
+        count_declines: true,
         latency: TimestampDelta::from_nanos(LATENCY.as_nanos() as u64),
         disturbance,
         end: scenario.end,
@@ -250,62 +260,74 @@ fn last_node() -> Scope {
 #[test]
 fn s1_steady_state() {
     let net = PartialSync::new(Latency::Constant(LATENCY));
-    let report = run(Scenario::steady("s1_steady", net, 10), &protocol());
+    let report = run(Scenario::steady("s1_steady", net, 10), &default_protocol());
     expect_safe(&report);
 }
 
 #[test]
 fn s2_global_asynchrony_1s() {
     let scenario = Scenario::disturbed("s2_global_1s", Scope::All, Effect::Delay, 1);
-    expect_safe(&run(scenario, &protocol()));
+    expect_safe(&run(scenario, &default_protocol()));
 }
 
 #[test]
 fn s2_global_asynchrony_3s() {
     let scenario = Scenario::disturbed("s2_global_3s", Scope::All, Effect::Delay, 3);
-    expect_safe(&run(scenario, &protocol()));
+    expect_safe(&run(scenario, &default_protocol()));
 }
 
 #[test]
 fn s2_global_asynchrony_10s() {
     let scenario = Scenario::disturbed("s2_global_10s", Scope::All, Effect::Delay, 10);
-    expect_safe(&run(scenario, &protocol()));
+    expect_safe(&run(scenario, &default_protocol()));
+}
+
+#[test]
+fn s2_global_asynchrony_3s_b4() {
+    let scenario = Scenario::disturbed("s2_global_3s_b4", Scope::All, Effect::Delay, 3);
+    expect_safe(&run(scenario, &protocol(4)));
+}
+
+#[test]
+fn s2_global_asynchrony_10s_b4() {
+    let scenario = Scenario::disturbed("s2_global_10s_b4", Scope::All, Effect::Delay, 10);
+    expect_safe(&run(scenario, &protocol(4)));
 }
 
 #[test]
 fn s2_global_asynchrony_3s_spread() {
     let scenario = Scenario::disturbed("s2_global_3s_spread", Scope::All, Effect::Delay, 3);
-    expect_safe(&run(scenario.spread(), &protocol()));
+    expect_safe(&run(scenario.spread(), &default_protocol()));
 }
 
 #[test]
 fn s2_global_asynchrony_10s_spread() {
     let scenario = Scenario::disturbed("s2_global_10s_spread", Scope::All, Effect::Delay, 10);
-    expect_safe(&run(scenario.spread(), &protocol()));
+    expect_safe(&run(scenario.spread(), &default_protocol()));
 }
 
 #[test]
 fn s3_one_node_cut_off_1s() {
     let scenario = Scenario::disturbed("s3_cutoff_1s", last_node(), Effect::Delay, 1);
-    expect_safe(&run(scenario, &protocol()));
+    expect_safe(&run(scenario, &default_protocol()));
 }
 
 #[test]
 fn s3_one_node_cut_off_5s() {
     let scenario = Scenario::disturbed("s3_cutoff_5s", last_node(), Effect::Delay, 5);
-    expect_safe(&run(scenario, &protocol()));
+    expect_safe(&run(scenario, &default_protocol()));
 }
 
 #[test]
 fn s3_one_node_cut_off_30s() {
     let scenario = Scenario::disturbed("s3_cutoff_30s", last_node(), Effect::Delay, 30);
-    expect_safe(&run(scenario, &protocol()));
+    expect_safe(&run(scenario, &default_protocol()));
 }
 
 #[test]
 fn s4_one_node_cut_off_with_drop_5s() {
     let scenario = Scenario::disturbed("s4_cutoff_drop_5s", last_node(), Effect::Drop, 5);
-    expect_safe(&run(scenario, &protocol()));
+    expect_safe(&run(scenario, &default_protocol()));
 }
 
 #[test]
@@ -313,7 +335,10 @@ fn s5_one_node_with_slow_inbound_links() {
     let slow = Latency::Constant(Duration::from_millis(250));
     let net =
         PartialSync::new(Latency::Constant(LATENCY)).slow_inbound(NodeId::dummy(NODES - 1), slow);
-    let report = run(Scenario::steady("s5_slow_inbound", net, 10), &protocol());
+    let report = run(
+        Scenario::steady("s5_slow_inbound", net, 10),
+        &default_protocol(),
+    );
     expect_safe(&report);
 }
 
@@ -325,7 +350,7 @@ fn s6_jittered_latency() {
     };
     let report = run(
         Scenario::steady("s6_jitter", PartialSync::new(jitter), 10),
-        &protocol(),
+        &default_protocol(),
     );
     expect_safe(&report);
 }

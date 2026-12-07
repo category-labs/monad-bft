@@ -24,14 +24,14 @@ use super::{
     Outbound, SlotConsensus, SlotOutput,
     types::{
         EpochHandle, IsVote, KeyPair, NodeId, RepeatUntil, Slot, SlotOutOfBound, SlotScoped,
-        VoteMsg,
+        TimestampDelta, VoteMsg,
     },
 };
 use crate::spec::vote::{SigningDomain, assert_signing_prefix};
 
 /// A dummy one-slot, proposal-less algorithm for testing
 ///
-/// 1. On deadline, cast a vote.
+/// 1. On deadline, cast a vote, whether participating or declining.
 /// 2. On each received vote, finalize the slot once quorum is met.
 pub struct DummySlotConsensus {
     slot: Slot, // only used as FinalizationData
@@ -40,6 +40,7 @@ pub struct DummySlotConsensus {
     // it knows no validator set, so it counts distinct senders of a
     // well-formed vote for its slot
     voters: HashSet<NodeId>,
+    voted: bool,
 }
 
 #[derive(Clone)]
@@ -101,11 +102,17 @@ impl SlotConsensus for DummySlotConsensus {
             slot,
             config,
             voters: HashSet::new(),
+            voted: false,
             outputs: VecDeque::new(),
         }
     }
 
+    fn participate(&mut self, _late_by: TimestampDelta) {}
+
     fn handle_deadline(&mut self) {
+        if std::mem::replace(&mut self.voted, true) {
+            return;
+        }
         let vote = VoteMsg::new_signed(self.slot, DummyVote, &self.config.key);
         let outbound = Outbound::broadcast(vote);
         let outbound = outbound.repeat_until(RepeatUntil::Commit(self.slot));

@@ -24,7 +24,7 @@ use std::{
 
 use cadence::{
     CadenceMessage, CadenceWireMsg,
-    conductor::{CadenceConductor, ConductorConfig, acs::nop::NopAcs},
+    conductor::{GateConductor, GateConfig},
     slot::chorus::{BatchVoteMsg, Chorus, ChorusConfig, ChorusMessage, Entry, SlotFinalization},
     types::{IsVote, ProposalId},
 };
@@ -45,9 +45,10 @@ use monad_mcp_epoch::stub::{
 use monad_mcp_proposing::stub::{FixedLeadConfig, FixedLeadPlanner};
 use monad_sim_swarm::{Link, Network};
 
-const SLOTS_PER_WINDOW: NonZeroU64 = NonZeroU64::new(10).unwrap();
-const LAG_THRESHOLD: NonZeroU64 = SLOTS_PER_WINDOW;
-const SYNC_BOUNDARY_SLOTS: NonZeroU64 = NonZeroU64::new(8).unwrap();
+const LAG_THRESHOLD: NonZeroU64 = NonZeroU64::new(10).unwrap();
+// B: the least with OPEN_LEAD + 11Δ ≤ B·τ
+const CONCURRENCY: NonZeroU64 = NonZeroU64::new(12).unwrap();
+const OPEN_LEAD: TimestampDelta = TimestampDelta::from_millis(100);
 const SLOT_INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
 const GENESIS_DEADLINE: SlotDeadline = SlotDeadline::from_millis(100);
 const LATENCY: TimestampDelta = TimestampDelta::from_millis(50);
@@ -59,7 +60,7 @@ const END: Timestamp = Timestamp::from_millis(4_100);
 // the lane a PositiveForEverything node votes positive on
 const ATTACKED: Lane = Lane::new_unchecked(1);
 
-type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
+type Conductor = GateConductor;
 type Wire = SimMessage<CadenceWireMsg<Chorus, Conductor>>;
 
 // what a node finalized at a slot: the path and the pid of each lane
@@ -67,15 +68,15 @@ type Finalized = (FinalizationPath, Lanes<Option<ProposalId>>);
 type FinalizedLog = Arc<Mutex<BTreeMap<(NodeId, Slot), Finalized>>>;
 
 fn conductor(epoch_handle: &EpochHandle) -> Conductor {
-    let config = ConductorConfig::new(
-        SLOTS_PER_WINDOW,
-        SYNC_BOUNDARY_SLOTS,
-        SLOT_INTERVAL,
+    let config = GateConfig::new(
         GENESIS_DEADLINE,
+        SLOT_INTERVAL,
+        OPEN_LEAD,
+        CONCURRENCY,
         LAG_THRESHOLD,
     )
     .unwrap();
-    Conductor::genesis(config, epoch_handle.clone(), ()).unwrap()
+    Conductor::genesis(config, epoch_handle.clone())
 }
 
 fn deadline_of(slot: Slot) -> Timestamp {
@@ -396,8 +397,8 @@ fn positive_for_everything_votes_for_slots_it_never_opened() {
             assert_eq!(sent, [&expected], "{slot:?} to {peer:?}");
         }
     }
-    // its own proposals on the lane, past the first window too, have a header
-    assert!(own_lane.iter().any(|slot| slot.0 >= SLOTS_PER_WINDOW.get()));
+    // its own proposals on the lane, past the first B slots too, have a header
+    assert!(own_lane.iter().any(|slot| slot.0 >= CONCURRENCY.get()));
     let announced = announced.lock().unwrap();
     for slot in &own_lane {
         assert!(announced.contains(slot), "no header for {slot:?}");

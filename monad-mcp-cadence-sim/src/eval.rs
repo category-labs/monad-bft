@@ -75,7 +75,7 @@ pub struct NodeRecord {
     pub open_series: Vec<(Timestamp, usize)>,
     pub cap: Option<Slot>,
     // slots below a cap advance without a local finalization, opened or not
-    // (a jump skips slots the node never opened), with when
+    // (a jump skips declined slots the node never opened), with when
     pub closed_unfinalized: BTreeMap<Slot, Timestamp>,
 }
 
@@ -107,7 +107,9 @@ impl NodeRecord {
                 let finalized = summarize(now, data);
                 self.finalized.insert(*slot, finalized);
             }
-            CadenceOutput::Local(..) | CadenceOutput::CommitOptimistic(_) => return,
+            CadenceOutput::Local(..)
+            | CadenceOutput::CommitOptimistic(_)
+            | CadenceOutput::Lifecycle(SlotLifecycle::Declined { .. }) => return,
         }
         let open = self.open.len();
         self.max_open = self.max_open.max(open);
@@ -177,7 +179,7 @@ pub struct RunSpec {
     pub name: String,
     /// free-form `key=value` description of the configuration
     pub params: String,
-    /// the nominal deadline of a slot
+    /// the deadline of a slot under the (fixed) schedule
     pub deadline_of: Box<dyn Fn(Slot) -> Timestamp>,
     /// the nominal one-way latency: the slack of the recovery bound
     pub latency: TimestampDelta,

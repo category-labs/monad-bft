@@ -13,21 +13,21 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use monad_mcp_common::{Slot, SlotDeadline, Timestamp};
+use monad_mcp_common::{Slot, Timestamp};
 
 use super::Component;
 use crate::{
     cadence::{
         CadenceOutput as LocalOut, CadenceRuntime, Inbound, Outbound, Runtime as _, SlotLifecycle,
         SlotManager,
-        conductor::{CadenceConductor, acs::nop::NopAcs},
+        conductor::GateConductor,
         slot::chorus::{Chorus, ChorusDACommand, ChorusDAEvent, ChorusLocalOut, SlotFinalization},
     },
     epoch::EpochHandle,
     proposing::VoteReceived,
 };
 
-pub type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
+pub type Conductor = GateConductor;
 pub type CadenceWireMsg = crate::cadence::CadenceWireMsg<Chorus, Conductor>;
 
 pub enum CadenceInput {

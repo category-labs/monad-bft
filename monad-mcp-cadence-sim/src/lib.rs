@@ -34,4 +34,4 @@ pub use mvba::{Decision, Message, MonadMvba, MvbaSwarm, MvbaSwarmBuilder, at_mil
 pub use node::{SimMessage, SimNode};
 pub use proposing::MockSource;
 pub use repeat::{RepeatConfig, RepeatStatus};
-pub use swarm::{CadenceSwarm, CadenceSwarmBuilder, FinalizationLog, OutputObserver};
+pub use swarm::{CadenceSwarm, CadenceSwarmBuilder, FinalizationLog, LogEvent, OutputObserver};

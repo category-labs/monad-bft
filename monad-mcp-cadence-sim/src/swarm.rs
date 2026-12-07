@@ -25,7 +25,7 @@ use cadence::{
 };
 use monad_mcp_cadence::stub as cadence;
 use monad_mcp_common::{
-    Slot, Timestamp,
+    Slot, SlotLifecycle, Timestamp,
     stub::{NodeId, ValidatorData},
 };
 use monad_mcp_epoch::stub::EpochHandle;
@@ -167,11 +167,8 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
             if let Some(observe) = &mut observe {
                 observe(now, &output);
             }
-            let CadenceOutput::Finalized(slot, _) = output else {
-                return;
-            };
             if let Some(record) = &mut record {
-                record(now, slot);
+                record(now, &output);
             }
         };
 
@@ -216,13 +213,12 @@ impl<S: SlotConsensus, C: Conductor> CadenceSwarmBuilder<S, C> {
             if let Some(observe) = &mut observe {
                 observe(now, &output);
             }
-            let CadenceOutput::Finalized(slot, data) = output else {
-                return;
-            };
             if let Some(record) = &mut record {
-                record(now, slot);
+                record(now, &output);
             }
-            observer(now, slot, &data);
+            if let CadenceOutput::Finalized(slot, data) = output {
+                observer(now, slot, &data);
+            }
         };
 
         let harness = ProposerHarness {
@@ -362,9 +358,16 @@ where
     }
 }
 
-// Per-node finalization histories, shared with the output handlers of the
-// nodes.
-type PerNodeLog = Arc<Mutex<Vec<(Timestamp, Slot)>>>;
+// Per-node finalization and opening histories, shared with the output
+// handlers of the nodes.
+type PerNodeLog = Arc<Mutex<Vec<(Timestamp, Slot, LogEvent)>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LogEvent {
+    Opened,
+    Finalized,
+}
+
 pub struct FinalizationLog(HashMap<NodeId, PerNodeLog>);
 
 impl FinalizationLog {
@@ -372,23 +375,52 @@ impl FinalizationLog {
         Self(HashMap::new())
     }
 
-    pub fn allocate(&mut self, node: NodeId) -> impl FnMut(Timestamp, Slot) + Send + 'static {
+    pub fn allocate<S: SlotConsensus>(
+        &mut self,
+        node: NodeId,
+    ) -> impl FnMut(Timestamp, &CadenceOutput<S>) + Send + 'static {
         let log = self.0.entry(node).or_default().clone();
-        move |at: Timestamp, slot: Slot| log.lock().expect("not poisoned").push((at, slot))
+        move |at: Timestamp, output: &CadenceOutput<S>| {
+            let event = match output {
+                CadenceOutput::Finalized(slot, _) => (at, *slot, LogEvent::Finalized),
+                CadenceOutput::Lifecycle(SlotLifecycle::Opened { slot, .. }) => {
+                    (at, *slot, LogEvent::Opened)
+                }
+                _ => return,
+            };
+            log.lock().expect("not poisoned").push(event);
+        }
+    }
+
+    // the openings and finalizations of the node, in the order they happened
+    pub fn get_history(&self, node: NodeId) -> Vec<(Timestamp, Slot, LogEvent)> {
+        self.node_log(node).lock().expect("not poisoned").clone()
     }
 
     pub fn get_finalization_times(&self, node: NodeId) -> Vec<Timestamp> {
-        self.node_log(node)
-            .lock()
-            .expect("not poisoned")
-            .iter()
-            .map(|(at, _)| *at)
-            .collect()
+        let finalized = self.get_finalized(node).into_iter();
+        finalized.map(|(at, _)| at).collect()
     }
 
     pub fn get_finalized_slots(&self, node: NodeId) -> Vec<Slot> {
+        let finalized = self.get_finalized(node).into_iter();
+        finalized.map(|(_, slot)| slot).collect()
+    }
+
+    pub fn get_finalized(&self, node: NodeId) -> Vec<(Timestamp, Slot)> {
+        self.events(node, LogEvent::Finalized)
+    }
+
+    // the slots the node opened, with when; a slot it declined and finalized
+    // before its gate reached it is not among them
+    pub fn get_opened(&self, node: NodeId) -> Vec<(Timestamp, Slot)> {
+        self.events(node, LogEvent::Opened)
+    }
+
+    fn events(&self, node: NodeId, kind: LogEvent) -> Vec<(Timestamp, Slot)> {
         let log = self.node_log(node).lock().expect("not poisoned");
-        log.iter().map(|(_, slot)| *slot).collect()
+        let events = log.iter().filter(|(_, _, event)| *event == kind);
+        events.map(|(at, slot, _)| (*at, *slot)).collect()
     }
 
     fn node_log(&self, node: NodeId) -> &PerNodeLog {

@@ -65,11 +65,12 @@ pub async fn run_node(config: NodeConfig) -> Result<(), RunError> {
 }
 
 async fn run(config: NodeConfig) -> Result<(), RunError> {
-    let node = Node::new(&config)?;
+    let clock = Clock::start();
+    let node = Node::starting_at(&config, clock.now())?;
     let epoch_handle = node.epoch_handle().clone();
     let sink = LedgerSink::spawn(&config.ledger.dir)?;
 
-    let mut node = AsyncNode::spawn(node, Clock::start());
+    let mut node = AsyncNode::spawn(node, clock);
     let (handle, transport) = TransportHandle::pair();
     node.set_transport(handle);
     let mut recorder = Recorder::new(epoch_handle.clone(), sink);

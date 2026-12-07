@@ -55,7 +55,7 @@ use std::{
 
 use cadence::{
     CadenceMessage, CadenceRuntime, CadenceWireMsg,
-    conductor::{CadenceConductor, ConductorConfig, acs::nop::NopAcs},
+    conductor::{GateConductor, GateConfig},
     slot::chorus::{Chorus, ChorusConfig, ChorusMessage, Entry},
 };
 use monad_mcp_cadence::stub as cadence;
@@ -67,7 +67,7 @@ use monad_mcp_cadence_sim::{
     partial_sync::{Effect, Episode, Latency, PartialSync, Scope, Tampering},
 };
 use monad_mcp_common::{
-    FinalizationPath, Lane, Slot, SlotDeadline, SlotScoped as _, Timestamp, TimestampDelta,
+    FinalizationPath, Lane, Slot, SlotScoped as _, Timestamp, TimestampDelta,
     stub::{NodeCredential, NodeId, ValidatorData},
 };
 use monad_mcp_epoch::stub::{
@@ -101,34 +101,38 @@ fn proposer_config() -> ProposerScheduleConfig {
 // ---------------------------------------------------------------------------
 // The protocol under evaluation: the only conductor-specific part.
 
-type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
+type Conductor = GateConductor;
 
 struct Protocol<C> {
     label: String,
     make: Box<dyn Fn(&EpochHandle) -> C>,
 }
 
-const SLOTS_PER_WINDOW: NonZeroU64 = NonZeroU64::new(20).unwrap(); // W
-const SYNC_BOUNDARY_SLOTS: NonZeroU64 = NonZeroU64::new(16).unwrap(); // p
+const OPEN_LEAD: TimestampDelta = TimestampDelta::from_millis(300);
 const LAG_THRESHOLD: NonZeroU64 = NonZeroU64::new(20).unwrap();
-// the windowed conductor does not decline
-const COUNT_DECLINES: bool = false;
+// the node's rule: the least B with open_lead + 11Δ ≤ B·τ
+const CONCURRENCY: NonZeroU64 = NonZeroU64::new(14).unwrap();
+// the gate declines, so declines are counted
+const COUNT_DECLINES: bool = true;
 
-/// The windowed conductor: windows of `W` slots, the next window opened at
-/// the completion of the window's sync boundary slot `p`.
+/// The gate conductor: slots on the fixed schedule, at most `B` past the
+/// completed prefix, declined at their deadline if not open.
 fn protocol() -> Protocol<Conductor> {
-    let config = ConductorConfig::new(
-        SLOTS_PER_WINDOW,
-        SYNC_BOUNDARY_SLOTS,
-        SLOT_INTERVAL,
+    let config = GateConfig::new(
         GENESIS_DEADLINE,
+        SLOT_INTERVAL,
+        OPEN_LEAD,
+        CONCURRENCY,
         LAG_THRESHOLD,
     )
     .unwrap();
     Protocol {
-        label: format!("windowed W={SLOTS_PER_WINDOW} p={SYNC_BOUNDARY_SLOTS} lag={LAG_THRESHOLD}"),
+        label: format!(
+            "gate B={CONCURRENCY} open_lead={}ms lag={LAG_THRESHOLD}",
+            OPEN_LEAD.as_millis()
+        ),
         make: Box::new(move |epoch_handle| {
-            Conductor::genesis(config.clone(), epoch_handle.clone(), ()).unwrap()
+            Conductor::genesis(config.clone(), epoch_handle.clone())
         }),
     }
 }

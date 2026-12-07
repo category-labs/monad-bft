@@ -28,7 +28,7 @@ use std::{
 };
 
 use cadence::{
-    conductor::{CadenceConductor, ConductorConfig, acs::nop::NopAcs},
+    conductor::{GateConductor, GateConfig},
     slot::chorus::{Chorus, ChorusConfig, Entry, SlotFinalization},
 };
 use helper::{expect_finalized, expect_finalized_at};
@@ -47,9 +47,12 @@ use monad_mcp_epoch::stub::{
 use monad_mcp_proposing::stub::{FixedLeadConfig, FixedLeadPlanner};
 
 const NODES: u64 = 4;
-const SLOTS_PER_WINDOW: NonZeroU64 = NonZeroU64::new(10).unwrap();
-const LAG_THRESHOLD: NonZeroU64 = SLOTS_PER_WINDOW; // one window behind triggers a cap jump
-const SYNC_BOUNDARY_SLOTS: NonZeroU64 = NonZeroU64::new(8).unwrap();
+const LAG_THRESHOLD: NonZeroU64 = NonZeroU64::new(10).unwrap(); // slots behind that trigger a cap jump
+// B: enough that steady state never waits on completion
+const CONCURRENCY: NonZeroU64 = NonZeroU64::new(8).unwrap();
+// start(s) = D_s − OPEN_LEAD; at least LEAD, so a sealed proposal finds its
+// slot open
+const OPEN_LEAD: TimestampDelta = TimestampDelta::from_millis(100);
 const SLOT_INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
 const GENESIS_DEADLINE: SlotDeadline = SlotDeadline::from_millis(100);
 const LATENCY: TimestampDelta = TimestampDelta::from_millis(50); // networking latency
@@ -61,22 +64,22 @@ const LEAD: TimestampDelta = TimestampDelta::from_millis(60);
 // below LEAD: the withhold gate is exercised in monad-mcp-proposing, not here
 const MIN_LEAD: TimestampDelta = TimestampDelta::from_millis(30);
 
-type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
+type Conductor = GateConductor;
 
 // Per-node record of the finalized entries: (node, slot) -> entries by
 // lane.
 type EntriesLog = Arc<Mutex<BTreeMap<(NodeId, Slot), Vec<Entry>>>>;
 
 fn conductor(epoch_handle: &EpochHandle) -> Conductor {
-    let config = ConductorConfig::new(
-        SLOTS_PER_WINDOW,
-        SYNC_BOUNDARY_SLOTS,
-        SLOT_INTERVAL,
+    let config = GateConfig::new(
         GENESIS_DEADLINE,
+        SLOT_INTERVAL,
+        OPEN_LEAD,
+        CONCURRENCY,
         LAG_THRESHOLD,
     )
     .unwrap();
-    Conductor::genesis(config, epoch_handle.clone(), ()).unwrap()
+    GateConductor::genesis(config, epoch_handle.clone())
 }
 
 fn deadline_of_slot(slot: u64) -> Timestamp {

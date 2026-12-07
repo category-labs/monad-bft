@@ -25,7 +25,7 @@ use std::{
 
 use cadence::{
     CadenceMessage,
-    conductor::{CadenceConductor, ConductorConfig, acs::nop::NopAcs},
+    conductor::{GateConductor, GateConfig},
     slot::{
         chorus::{Chorus, ChorusConfig},
         dummy::{DummySlotConsensus, DummySlotConsensusConfig},
@@ -45,9 +45,9 @@ use monad_sim::Time;
 use monad_sim_swarm::Network;
 
 const NODES: u64 = 4;
-const SLOTS_PER_WINDOW: NonZeroU64 = NonZeroU64::new(4).unwrap();
-const LAG_THRESHOLD: NonZeroU64 = SLOTS_PER_WINDOW;
-const SYNC_BOUNDARY_SLOTS: NonZeroU64 = NonZeroU64::new(2).unwrap();
+const CONCURRENCY: NonZeroU64 = NonZeroU64::new(4).unwrap();
+const LAG_THRESHOLD: NonZeroU64 = CONCURRENCY;
+const OPEN_LEAD: TimestampDelta = TimestampDelta::from_millis(100);
 const SLOT_INTERVAL: u64 = 100;
 const LATENCY: u64 = 50;
 const DELTA: u64 = 100;
@@ -55,18 +55,18 @@ const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(100);
 // short against the production 5 s, so a test spans few slots
 const INTERVAL: TimestampDelta = TimestampDelta::from_millis(200);
 
-type Conductor = CadenceConductor<NopAcs<monad_mcp_common::SlotDeadline>>;
+type Conductor = GateConductor;
 
 fn conductor(epoch_handle: &EpochHandle) -> Conductor {
-    let config = ConductorConfig::new(
-        SLOTS_PER_WINDOW,
-        SYNC_BOUNDARY_SLOTS,
-        TimestampDelta::from_millis(SLOT_INTERVAL),
+    let config = GateConfig::new(
         GENESIS_DEADLINE,
+        TimestampDelta::from_millis(SLOT_INTERVAL),
+        OPEN_LEAD,
+        CONCURRENCY,
         LAG_THRESHOLD,
     )
     .unwrap();
-    Conductor::genesis(config, epoch_handle.clone(), ()).unwrap()
+    Conductor::genesis(config, epoch_handle.clone())
 }
 
 fn slot_deadline(slot: u64) -> Timestamp {
@@ -287,7 +287,7 @@ fn a_certificate_is_repeated_until_the_cap_passes_it() {
         // every finalized slot certified on the fast path; only the most
         // recent ones, which the cap has not passed by the retention, remain
         let oldest = status.certified.first().expect("a recent certificate").0;
-        assert!(oldest + RETENTION + SLOTS_PER_WINDOW.get() > last);
+        assert!(oldest + RETENTION + CONCURRENCY.get() > last);
         assert!(!status.certified.contains(&Slot(0)));
         for slot in &status.undecided {
             assert!(!finalized.contains(slot));
