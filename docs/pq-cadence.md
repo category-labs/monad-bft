@@ -907,6 +907,9 @@ mcp_test (8 hosts over the WAN, stub signatures, deploy defaults: Δ = 150 ms, s
 | Run | Finalization after deadline (source ewr-002) | Txs via the pq rpc (`report.sh --tx 200`, submit → finalized) |
 |---|---|---|
 | new genesis, steady state | 954 slots, 100 % fast, p50 24 / p99 67 ms | 200/200 committed, p50 234 / p99 332 / max 383 ms |
+| steady state, 4 h 20 min after genesis | 10 000 slots, 100 % fast, p50 59 / p99 67 ms | 200 txs per channel from ewr-002, submit → visible in its explorer: explorer max 554, rpc max 554, direct udp max 687 ms (round-robin to all 8 validators), 0 lost |
+| lax-001 stopped (`run-one stop`) | still 100 % fast | explorer/rpc max 568 ms, 0 lost; direct udp to the 7 live validators max 673 ms; the 25 sent straight to the stopped lax-001 were lost (raw udp, no resend) |
+| lax-001 restarted, inside its 18 s boot guard | 6000 slots, 100 % fast, p99 225 ms | explorer/rpc max 721, direct udp max 853 ms (to lax-001 itself 843 ms: it forwards), 0 lost; `report.sh --logs`: 3131 slots, 0 conflicts, 0 evidence/warnings/errors on every host |
 | after `live-upgrade --hosts ams-001,vin-002` (restart guard waited out per host) | 2289 slots, 100 % fast except 1 Coda view-1 slot (448 ms), p99 227 ms; no evidence on any host | 200/200 committed, p50 264 / p99 315 / max 316 ms |
 
 Fixed on the way: `e2e_load.py` once picked a paused validator whose lane was assigned but empty (udp tail 1.1–1.3 s; it now needs a pid); the rpc without a latency matrix resent to a dead leader (14 lost, 2.5 s tail; the local scripts now write a uniform matrix).
