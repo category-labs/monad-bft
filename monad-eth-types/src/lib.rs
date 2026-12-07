@@ -327,39 +327,49 @@ where
     M: Decodable,
 {
     use alloy_rlp::Header;
-    let original = *buf;
-    if !Header::decode(buf)?.list {
-        return Err(alloy_rlp::Error::UnexpectedString);
-    }
-    if Header::decode(buf)?.list {
-        return Err(alloy_rlp::Error::UnexpectedList);
-    }
-    let raw = buf.first() == Some(&monad_transaction::MONAD_TX_TYPE);
-    let mut peek = *buf;
+    let mut probe = *buf;
+    let headers = (|| {
+        let outer = Header::decode(&mut probe)?;
+        if !outer.list {
+            return Err(alloy_rlp::Error::UnexpectedString);
+        }
+        let contents = probe;
+        let inner = Header::decode(&mut probe)?;
+        if inner.list {
+            return Err(alloy_rlp::Error::UnexpectedList);
+        }
+        Ok((outer, contents, inner))
+    })();
+    let (outer, contents, inner) = headers.inspect_err(|_| *buf = probe)?;
+    let (record, rest) = contents.split_at(outer.payload_length);
+    let prefix_len = contents.len() - probe.len();
+    let after_prefix = record.get(prefix_len..).unwrap_or_default();
+    let bytes = &after_prefix[..inner.payload_length.min(after_prefix.len())];
+    let native_tag = Some(&monad_transaction::MONAD_TX_TYPE);
+    let raw = bytes.first() == native_tag;
+    let mut nested = bytes;
     let wrapped = !raw
-        && Header::decode(&mut peek).is_ok_and(|h| {
-            !h.list
-                && h.payload_length > 0
-                && peek.first() == Some(&monad_transaction::MONAD_TX_TYPE)
-        });
+        && Header::decode_bytes(&mut nested, false)
+            .is_ok_and(|payload| payload.first() == native_tag);
     if !raw && !wrapped {
+        // Historical Ethereum records use Alloy's stream decoder and cursor semantics.
+        *buf = probe;
         return Ok((E::decode(buf)?.into(), M::decode(buf)?));
     }
-
-    let mut rest = original;
-    let mut record = Header::decode_bytes(&mut rest, true)?;
-    let bytes = Header::decode_bytes(&mut record, false)?;
+    let mut metadata = after_prefix
+        .get(inner.payload_length..)
+        .ok_or(alloy_rlp::Error::InputTooShort)?;
     let envelope = if raw {
         T::decode_2718_exact(bytes)?
     } else {
         alloy_rlp::decode_exact::<T>(bytes)?
     };
-    let metadata = M::decode(&mut record)?;
-    if !record.is_empty() {
+    let value = M::decode(&mut metadata)?;
+    if !metadata.is_empty() {
         return Err(alloy_rlp::Error::UnexpectedLength);
     }
     *buf = rest;
-    Ok((envelope, metadata))
+    Ok((envelope, value))
 }
 
 #[cfg(test)]

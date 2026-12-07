@@ -982,6 +982,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_native_archive_and_index_preserve_signed_bytes_and_receipt_offsets() {
+        use monad_transaction::{TxMonad, TxType};
+
+        use crate::{
+            model::index_repr::IndexDataStorageRepr, rlp_offset_scanner::get_all_tx_offsets,
+        };
+
+        let signer = PrivateKeySigner::from_bytes(&B256::with_last_byte(1)).unwrap();
+        let native = TxMonad {
+            chain_id: 20143,
+            gas_limit: 21000,
+            ..Default::default()
+        };
+        let sig = signer.sign_hash_sync(&native.signature_hash()).unwrap();
+        let mut block = create_test_block(1);
+        block.body.transactions.push(TxEnvelopeWithSender {
+            tx: native.into_signed(sig).into(),
+            sender: signer.address(),
+        });
+        let receipts: BlockReceipts = [TxType::Eip1559, TxType::Monad]
+            .into_iter()
+            .enumerate()
+            .map(|(index, ty)| ReceiptWithLogIndex {
+                receipt: ReceiptEnvelope::try_from_typed(ty, make_receipt(1)).unwrap(),
+                starting_log_index: index as u64,
+            })
+            .collect();
+        let traces = vec![vec![1u8], vec![2, 3]];
+        let archive = BlockDataArchive::new(MemoryStorage::new("mixed-native"));
+        archive
+            .archive_block(block.clone(), WritePolicy::NoClobber)
+            .await
+            .unwrap();
+        archive
+            .archive_receipts(receipts.clone(), 1, WritePolicy::NoClobber)
+            .await
+            .unwrap();
+        assert_eq!(
+            archive
+                .get_block_by_number(1)
+                .await
+                .unwrap()
+                .body
+                .transactions,
+            block.body.transactions
+        );
+        assert_eq!(archive.get_block_receipts(1).await.unwrap(), receipts);
+
+        let block_bytes = alloy_rlp::encode(&block);
+        let receipt_bytes = alloy_rlp::encode(&receipts);
+        let trace_bytes = alloy_rlp::encode(&traces);
+        let offsets = get_all_tx_offsets(&block_bytes, &receipt_bytes, &trace_bytes).unwrap();
+        assert_eq!(offsets.len(), 2);
+        for (i, offset) in offsets.into_iter().enumerate() {
+            let tx = &block.body.transactions[i];
+            let stored: TxEnvelopeWithSender =
+                alloy_rlp::decode_exact(&block_bytes[offset.tx.start..offset.tx.end]).unwrap();
+            assert_eq!(stored, *tx);
+            let receipt: ReceiptWithLogIndex =
+                alloy_rlp::decode_exact(&receipt_bytes[offset.receipt.start..offset.receipt.end])
+                    .unwrap();
+            assert_eq!(receipt, receipts[i]);
+            let trace: Vec<u8> =
+                alloy_rlp::decode_exact(&trace_bytes[offset.trace.start..offset.trace.end])
+                    .unwrap();
+            assert_eq!(trace, traces[i]);
+            let entry = TxIndexedData {
+                tx: stored,
+                receipt,
+                trace,
+                header_subset: HeaderSubset {
+                    block_number: 1,
+                    tx_index: i as u64,
+                    ..Default::default()
+                },
+            };
+            let encoded = IndexDataStorageRepr::InlineV1(entry.clone()).encode();
+            let IndexDataStorageRepr::InlineV1(decoded) =
+                IndexDataStorageRepr::decode(&encoded).unwrap()
+            else {
+                panic!("expected inline V1 index")
+            };
+            assert_eq!(decoded, entry);
+            assert_eq!(decoded.tx.tx.hash(), tx.tx.hash());
+        }
+    }
+
+    #[tokio::test]
     async fn test_basic_block_operations() {
         let store = MemoryStorage::new("test");
         let failure_ptr = store.should_fail.clone();

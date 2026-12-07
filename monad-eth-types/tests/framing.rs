@@ -95,6 +95,17 @@ fn assert_record_bounds<T: Decodable>(raw: &[u8], network: &[u8], metadata: &[u8
         }
         let payload_with_suffix = [payload.to_vec(), vec![0x80]].concat();
         assert!(T::decode(&mut record(&payload_with_suffix, metadata).as_slice()).is_err());
+        // A recognized native record commits the stream cursor only after its metadata succeeds.
+        for invalid in [
+            record(payload, &[]),
+            record(payload, &[0xc0]),
+            record(&payload_with_suffix, metadata),
+        ] {
+            let stream = [invalid, record(payload, metadata)].concat();
+            let mut cursor = stream.as_slice();
+            assert!(T::decode(&mut cursor).is_err());
+            assert_eq!(cursor, stream);
+        }
         let extra_element = list(&[fields, vec![0x80]].concat());
         assert!(T::decode(&mut extra_element.as_slice()).is_err());
         // A list cannot replace the record's byte string field.
@@ -196,6 +207,15 @@ fn ethereum_record_decoders_preserve_the_base_cursor() {
             );
         }
     }
+}
+
+#[test]
+fn empty_stored_field_does_not_read_a_native_tag_from_metadata() {
+    let stream = record(&[], &[0x40]);
+    let (mut reference, mut actual) = (stream.as_slice(), stream.as_slice());
+    assert!(ethereum_record::<alloy_consensus::ReceiptEnvelope, u64>(&mut reference).is_err());
+    assert!(ReceiptWithLogIndex::decode(&mut actual).is_err());
+    assert_eq!(actual, reference);
 }
 
 #[test]

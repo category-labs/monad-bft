@@ -7,14 +7,14 @@ Snapshot: 2026-11-12; RPC compatibility fixes: 2026-11-13; numeric-bound amendme
 - Consensus base on `master` is `d008766007e5e8e5560ccad9e1831ad2b8ce369c`.
 - Execution base on `main` is `616b743998f340a1aeee8dccb9d6f7416ad02c7c`. The `monad-execution` submodule pins `049c1fd53d19861d0510a861289abd4a7af6a955`.
 - RPC and its archive readers live in [monad-services](https://github.com/category-labs/monad-services). Its workspace pins BFT and the matching execution revision so RPC, archive readers and consensus share one transaction type. See the [RPC compatibility report](https://github.com/category-labs/monad-services/blob/feat/monad-type-40/docs/rpc-type40-compatibility.md).
-- Viem vector source: `40e3a58c1c8c9c0326558eee8991992173059ea4`.
-- Protocol source: the supplied universal transaction draft's main injection design, SHA-256 `79ce4f8c4910a71e3a2932c1083312577e2ef99774a98ddba081bf20face1cb9`.
+- Viem vector source: `04a83e04a783932e7aae1bd260d0de7ffa259671`.
+- Protocol source: the supplied universal transaction draft's main injection design, SHA-256 `48d720dc86f3fc1f6b0fccee761df24228ab0e354ce149167d9b1e7402f24813`.
 
 Build the consensus node, execution engine and RPC service from the matched revisions. The execution client preserves partially specified native fee caps, and native receipts require an explicit success or failure status.
 
 ## Scope and commitments
 
-This profile accepts ordinary sender-paid, single-call or contract-creation transactions from the configured native execution revision. It supports access lists. It rejects authorization-list feature `0x05`, sponsorship, batching, unknown features, nonempty auxiliary data and nonempty receipt extensions.
+This profile accepts ordinary sender-paid, single-call or contract-creation transactions from the configured native execution revision. Feature 0x03 contains ordered fields 0x08 (destination), 0x09 (value), and 0x0a (input). The node accepts uint128 fee caps. It supports access lists. It rejects authorization-list feature `0x05`, sponsorship, batching, unknown features, nonempty auxiliary data and nonempty receipt extensions.
 
 Execution enables native transactions in `MONAD_NEXT`. BFT uses `V_NEXT` at the matching block timestamp. Mainnet, testnet and Hive have no activation scheduled.
 
