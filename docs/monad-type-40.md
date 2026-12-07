@@ -5,7 +5,7 @@ Snapshot: 2026-11-12; RPC compatibility fixes: 2026-11-13; numeric-bound amendme
 ## Matched revisions
 
 - Consensus base on `master` is `d008766007e5e8e5560ccad9e1831ad2b8ce369c`.
-- Execution base on `main` is `616b743998f340a1aeee8dccb9d6f7416ad02c7c`. The `monad-execution` submodule pins `049c1fd53d19861d0510a861289abd4a7af6a955`.
+- Execution base on `main` is `616b743998f340a1aeee8dccb9d6f7416ad02c7c`. The `monad-execution` submodule pins `59b63ec087ddf7d6535c1f02f3e17cd3eaa14667`.
 - RPC and its archive readers live in [monad-services](https://github.com/category-labs/monad-services). Its workspace pins BFT and the matching execution revision so RPC, archive readers and consensus share one transaction type. See the [RPC compatibility report](https://github.com/category-labs/monad-services/blob/feat/monad-type-40/docs/rpc-type40-compatibility.md).
 - Viem vector source: `04a83e04a783932e7aae1bd260d0de7ffa259671`.
 - Protocol source: the supplied universal transaction draft's main injection design, SHA-256 `48d720dc86f3fc1f6b0fccee761df24228ab0e354ce149167d9b1e7402f24813`.
