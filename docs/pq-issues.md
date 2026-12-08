@@ -1,7 +1,7 @@
 # Quantum Cadence: issues in the paper and in the prototype
 
 This report lists the issues of the Quantum Cadence **paper** (part A) and of the **prototype** on
-`mcp-dev-pq-claude` @ 88fd09a94 (part B). I-4 and I-10 also affect the fixed-schedule prototype;
+`mcp-dev-pq-claude` @ 849dc59f3 (part B). I-4 and I-10 also affect the fixed-schedule prototype;
 issues of that prototype alone are out of scope.
 
 Sources: a code survey of the prototype; the baseline evaluation (the suite in
@@ -31,28 +31,27 @@ equivocation; S8 a restart and a late join; S9 scale (n = 4 to 32).
 
 ## Commits
 
-The test infrastructure and the fixes are two stacked branches off
-`lars/pq/mcp-dev-pq-claude-rebased` @ 849dc59f3 (the prototype, `mcp-dev-pq-claude` @ 88fd09a94,
-rebased onto mcp-dev): `lars/pq/r/stack-1-support` (test and simulation infrastructure, no change
-to the runtime) and `lars/pq/r/stack-2-fixes` on top of
-it (this report, then one commit per fix). Commits are named by
+The test infrastructure and the fixes are commits on `mcp-dev-pq-claude`, on top of the prototype
+(849dc59f3; 88fd09a94 before its rebase onto mcp-dev): first the support commits (test and
+simulation infrastructure, no change to the runtime), then this report and one commit per fix.
+Commits are named by
 subject below. Each has one topic; at each of them `cargo test -p monad-pq-chorus -p monad-pq-da
 -p monad-pq-node` is green and clippy (the `CHECKS.sh` lint set) is clean for the pq crates.
 
-| branch | commit | what | regression test |
+| kind | commit | what | regression test |
 |---|---|---|---|
-| stack-2 | `pq-doc: the source-address check does not stop spoofing; drop stale paths` | I-14: spoofing claim, stale paths | none (docs and comments only) |
-| stack-2 | `pq: skip verifying own looped-back votes; remember failed signature checks` | I-8: own looped-back votes unverified; failed checks remembered | `slot::tests::own_looped_back_votes_are_not_verified`, `…a_resent_invalid_vote_is_verified_once` (fail on the baseline) |
-| stack-2 | `pq: back off the retransmission of a slot without progress` | I-4: backoff of slots without progress, limit 2Δ | `slot::tests::a_slot_without_progress_backs_off_its_retransmissions` and 5 more |
-| stack-2 | `pq: a peer cap advance needs f + 1 validators and a plausible cap` | I-1: `CapGuard`, f + 1 announcements and a plausible cap | `scenarios::byzantine_cap::one_byzantine_cap_advance_skips_no_slot`, `…one_byzantine_cap_advance_far_ahead_stalls_no_one` (fail on the baseline), `cap_guard::tests` (3) |
-| stack-1 | `pq-test: per-node clock offsets in the chorus swarm harness` | per-node clock offsets in the chorus swarm harness | `tests/skew.rs` |
-| stack-1 | `pq-test: a randomized adversarial sweep of the chorus swarm` | randomized adversarial sweep of the baseline runtime; finds I-15 | `tests/sweep.rs`: `adversarial_sweep` (`#[ignore]`), `adversarial_sweep_smoke` (3 seeds, by default) |
-| stack-1 | `pq-test: spoofed injections and forged-sender reproducers` | spoofing injection; I-3 reproducers, `#[ignore]` | `tests/spoofing.rs`: `forged_strong_finalized_breaks_agreement`, `forged_weak_finalized_with_made_up_roots_breaks_agreement`, `forged_cap_advance_skips_slots` (fail), `without_forgery_every_node_finalizes_every_slot` (control) |
-| stack-1 | `pq-test: reproducer for one restart beside f silent validators` | I-6 reproducer, `#[ignore]` | `scenarios::reproducers::a_restart_beside_f_silent_validators_keeps_the_chain_moving` (fails) |
+| fix | `pq-doc: the source-address check does not stop spoofing; drop stale paths` | I-14: spoofing claim, stale paths | none (docs and comments only) |
+| fix | `pq: skip verifying own looped-back votes; remember failed signature checks` | I-8: own looped-back votes unverified; failed checks remembered | `slot::tests::own_looped_back_votes_are_not_verified`, `…a_resent_invalid_vote_is_verified_once` (fail on the baseline) |
+| fix | `pq: back off the retransmission of a slot without progress` | I-4: backoff of slots without progress, limit 2Δ | `slot::tests::a_slot_without_progress_backs_off_its_retransmissions` and 5 more |
+| fix | `pq: a peer cap advance needs f + 1 validators and a plausible cap` | I-1: `CapGuard`, f + 1 announcements and a plausible cap | `scenarios::byzantine_cap::one_byzantine_cap_advance_skips_no_slot`, `…one_byzantine_cap_advance_far_ahead_stalls_no_one` (fail on the baseline), `cap_guard::tests` (3) |
+| support | `pq-test: per-node clock offsets in the chorus swarm harness` | per-node clock offsets in the chorus swarm harness | `tests/skew.rs` |
+| support | `pq-test: a randomized adversarial sweep of the chorus swarm` | randomized adversarial sweep of the baseline runtime; finds I-15 | `tests/sweep.rs`: `adversarial_sweep` (`#[ignore]`), `adversarial_sweep_smoke` (3 seeds, by default) |
+| support | `pq-test: spoofed injections and forged-sender reproducers` | spoofing injection; I-3 reproducers, `#[ignore]` | `tests/spoofing.rs`: `forged_strong_finalized_breaks_agreement`, `forged_weak_finalized_with_made_up_roots_breaks_agreement`, `forged_cap_advance_skips_slots` (fail), `without_forgery_every_node_finalizes_every_slot` (control) |
+| support | `pq-test: reproducer for one restart beside f silent validators` | I-6 reproducer, `#[ignore]` | `scenarios::reproducers::a_restart_beside_f_silent_validators_keeps_the_chain_moving` (fails) |
 
 ## Summary
 
-| id | sev | class | issue | verified | branch |
+| id | sev | class | issue | verified | commit |
 |---|---|---|---|---|---|
 | P-1 | high | liveness | No absolute bound on Coda latency after GST (T-bounded); every "constant" bound depends on it | code-read | – |
 | P-2 | high | conformance | The Conductor (§6) is an outline: ACS, FinalizedUpTo, catch-up, payload retrieval, ledger totality are unspecified | code-read | – |
@@ -67,21 +66,21 @@ subject below. Each has one topic; at each of them `cargo test -p monad-pq-choru
 | P-11 | info | doc | Halting bound in two forms (prose max(T,H,GST)+2Δ vs Lemma 5 max(T,GST)+Δ) | code-read | – |
 | P-12 | info | conformance | Thresholds and proofs assume n = 3f + 1 with equal weight | code-read | – |
 | P-13 | high | liveness | Round-robin Coda leaders: up to f faulty leaders in a row, so the Coda bound and everything built on it grow linearly with f (87 s at n = 190, Δ = 150 ms) | code-read | – |
-| I-1 | **critical** | liveness / dos | One Byzantine validator's `CapAdvance` makes every correct node skip any number of slots, or stall for good | reproduced | cap guard commit (stack-2) |
+| I-1 | **critical** | liveness / dos | One Byzantine validator's `CapAdvance` makes every correct node skip any number of slots, or stall for good | reproduced | cap guard commit |
 | I-2 | medium | liveness / conformance | A `CapAdvance` jump leaves permanent ledger gaps, including live slots, although the peers still hold what is missing | reproduced (eval) | – |
-| I-3 | high | safety | Unsigned Finalized, Coda and CapAdvance; the source-address check does not stop spoofing | reproduced | spoofing commit (stack-1), docs commit (stack-2) |
-| I-4 | medium | dos / performance | Overdue slots retransmit every Δ without backoff or bound (17 MB/s per node with ML-DSA in a stall) | reproduced | backoff commit (stack-2) |
+| I-3 | high | safety | Unsigned Finalized, Coda and CapAdvance; the source-address check does not stop spoofing | reproduced | spoofing commit, docs commit |
+| I-4 | medium | dos / performance | Overdue slots retransmit every Δ without backoff or bound (17 MB/s per node with ML-DSA in a stall) | reproduced | backoff commit |
 | I-5 | medium | performance | The Finalized repeater is 79 % of steady-state messages | reproduced (eval) | – (options below) |
-| I-6 | high | liveness | No vote persistence: one restart beside f silent validators stops the chain for good | reproduced | reproducer commit (stack-1) |
+| I-6 | high | liveness | No vote persistence: one restart beside f silent validators stops the chain for good | reproduced | reproducer commit |
 | I-7 | low | safety | The boot guard trusts the wall clock across restarts | code-read | – |
-| I-8 | low | dos / performance | No negative cache for bad signatures; own looped-back votes are verified | reproduced | signature commit (stack-2) |
+| I-8 | low | dos / performance | No negative cache for bad signatures; own looped-back votes are verified | reproduced | signature commit |
 | I-9 | low | conformance / doc | A committed lane DA never resolves reaches the ledger 50 slots late, as an empty payload that reads back as a decode error | code-read | – |
 | I-10 | low | liveness (latent) | A slot whose proposer schedule fails is inert and stalls the cap | code-read | – |
 | I-11 | low | liveness (latent) | Classic `CadenceRuntime`: `SlotOutput::Fault` never reaches the conductor | code-read | – |
 | I-12 | low | performance | A restarted or late node reopens window 0 and votes ⊥ in 100 past slots | reproduced (eval) | – |
 | I-13 | info | performance | With ML-DSA a vote is two fragments, which doubles effective loss | reproduced (eval) | – |
-| I-14 | low | doc | Wrong spoofing claim in the transport docs; stale paths in `docs/pq-cadence.md` | code-read | docs commit (stack-2) |
-| I-15 | **critical** | liveness | Permanent halt of every correct node after GST, with no Byzantine validator: one-shot `CapAdvance` and jumped nodes that never repeat Finalized | reproduced (sweep) | sweep commit (stack-1) (no fix) |
+| I-14 | low | doc | Wrong spoofing claim in the transport docs; stale paths in `docs/pq-cadence.md` | code-read | docs commit |
+| I-15 | **critical** | liveness | Permanent halt of every correct node after GST, with no Byzantine validator: one-shot `CapAdvance` and jumped nodes that never repeat Finalized | reproduced (sweep) | sweep commit (no fix) |
 | N-1 | info | performance / doc | A globally distributed network needs Δ ≈ 200 ms; the deployment uses 150 ms | code-read | – |
 
 ---
@@ -477,7 +476,7 @@ Eval before → after (seed 1, the eval suite on the unfixed prototype, and with
 | S4 on WAN (Δ = 150 ms, limit 300 ms), K = 50 / 300 recovery | 531 / 914 ms | **640 / 1 078 ms** | not measured |
 | S1–S3, S5–S8 (paths, latency, gaps, resume) | – | identical | identical |
 
-The off-grid and WAN rows were measured with all fixes of `lars/pq/stack-2-fixes` (the other
+The off-grid and WAN rows were measured with all fixes applied (the other
 two do not touch retransmission timing).
 
 **Trade-off.** The backoff makes recovery after a heal slower by up to `limit − interval`
@@ -726,7 +725,7 @@ The first part alone would rescue node 1 in seed 1853 (a jump past 30). Whether 
 
 ## B.2 Test infrastructure and the baseline sweep
 
-| commit (`lars/pq/stack-1-support`) | what |
+| support commit | what |
 |---|---|
 | `pq-test: per-node clock offsets in the chorus swarm harness` | per-node clock offsets in the chorus swarm harness (`Scenario::clock_offsets`) |
 | `pq-test: a randomized adversarial sweep of the chorus swarm` | `monad-pq-chorus/tests/sweep.rs`: randomized adversarial sweep of the baseline runtime |
