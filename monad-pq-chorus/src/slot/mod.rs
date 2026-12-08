@@ -16,8 +16,15 @@
 //! Quantum Chorus (Alg. 1) as a `SlotConsensus`. The ledger-visible
 //! finalization is `Local(PqLocalOut::Event(PqEvent::Final))`; `Finalize`
 //! closes the slot at halt (D4).
+//!
+//! On the fixed schedule (`docs/pq-fixed-schedule.md` §4) an instance may
+//! also exist for a slot the validator did not open by its deadline: see
+//! [`Participation`], [`QuantumChorus::not_participating`] and
+//! [`QuantumChorus::participate`].
 
 pub(crate) mod availability;
+#[cfg(test)]
+mod decline_tests;
 pub mod evidence;
 mod gadget;
 mod retransmit;
@@ -26,7 +33,7 @@ mod second_round;
 pub(crate) mod test_util;
 #[cfg(test)]
 mod tests;
-mod verify;
+pub(crate) mod verify;
 mod votes;
 
 use std::{
@@ -59,6 +66,7 @@ use crate::{
     finalization::{PqEvent, PqHalt, PqPath},
     message::{PathVoteBody, PqMessage, PqSlotMessage, VoteBody},
     quorum::Quorum,
+    schedule::message::{PathVoteKind, RangePathVote, RangeVote, SignedRange, VoteKind},
     sig::{PqSigner, PqVerifier, Signed},
     types::{
         CodaValue, Entry, Metablock, NodeId, PathEntry, ProposalId, ProposalIndex, ProposalMap,
@@ -92,6 +100,74 @@ pub enum PqTimer {
     Coda(u64),
 }
 
+/// What the validator does in a slot (Lean `QChorus.lean`, the guard table
+/// of `local_declined`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Participation {
+    /// Opened by the gate: every rule of Alg. 1.
+    Participating,
+    /// Declined at the deadline, not opened: its all-⊥ vote is cast; only
+    /// the steps of the empty outcome (all-fast-⊥ path vote, empty fast
+    /// finalization) and the halting gadget, for any meta-block. Never a
+    /// positive vote, a fallback entry, acceptance, adoption or Coda.
+    Declined,
+    /// Boot-guarded (design §7): no own vote or path vote ever; the gadget
+    /// only.
+    Passive,
+}
+
+/// The state a [`QuantumChorus::not_participating`] instance starts from:
+/// what the validator already sent for the slot without an instance.
+#[derive(Clone, Debug)]
+pub struct DeclineSeed {
+    /// The own all-⊥ range vote covering the slot; None: passive.
+    pub own_vote: Option<RangeVote>,
+    /// The own all-fast-⊥ range path vote covering the slot, if cast.
+    pub own_path_vote: Option<RangePathVote>,
+    /// Finalized empty already, on this path; its `Final` event was
+    /// emitted and its `Finalized` sent.
+    pub finalized: Option<PqPath>,
+}
+
+/// An own message with every entry ⊥ that the instance leaves to the
+/// runtime (design §5): the runtime adds the slot to its own run of that
+/// kind, signs and broadcasts the grown run at once, and hands the signed
+/// range back ([`QuantumChorus::own_range_vote`],
+/// [`QuantumChorus::own_range_path_vote`]). Decline is control flow only: a
+/// vote with every entry ⊥ is the same message whether the slot was opened
+/// or declined, and it travels in the sender's range either way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BotCast {
+    /// the all-⊥ vote
+    Vote,
+    /// the all-fast-⊥ path vote
+    PathVote,
+    /// `Finalized` of the empty meta-block
+    Finalized,
+}
+
+/// A sender's vote or path vote as an instance holds it: the per-slot
+/// signed message, or the sender's signed range covering the slot, which
+/// stands for the all-⊥ (all-fast-⊥) message of every slot in it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Held<B, K> {
+    Slot(Signed<B>),
+    Range(SignedRange<K>),
+}
+
+pub type HeldVote = Held<VoteBody, VoteKind>;
+pub type HeldPathVote = Held<PathVoteBody, PathVoteKind>;
+
+impl<B, K> Held<B, K> {
+    /// The per-slot signed message, the form evidence and proofs carry.
+    pub fn signed(&self) -> Option<&Signed<B>> {
+        match self {
+            Self::Slot(signed) => Some(signed),
+            Self::Range(_) => None,
+        }
+    }
+}
+
 // once-flags of the time guards; duplicate timer firings are no-ops (D17)
 #[derive(Default)]
 struct Gates {
@@ -123,8 +199,9 @@ pub struct QuantumChorus {
     sent_vote: bool,
     speculated: bool,
     released: bool,
-    votes: BTreeMap<NodeId, Signed<VoteBody>>,
-    path_votes: BTreeMap<NodeId, Signed<PathVoteBody>>,
+    participation: Participation,
+    votes: BTreeMap<NodeId, HeldVote>,
+    path_votes: BTreeMap<NodeId, HeldPathVote>,
     // what this validator signed, recognized when it loops back
     own_vote: Option<Signed<VoteBody>>,
     own_path_vote: Option<Signed<PathVoteBody>>,
@@ -145,6 +222,12 @@ pub struct QuantumChorus {
     gates: Gates,
     coda: Coda<Entry>,
     retransmit: Retransmit,
+    // a peer message re-armed a backed-off retransmission chain since the
+    // runtime last asked (FS-17: the runtime then resets every instance)
+    backoff_reset: bool,
+    // all-⊥ messages go to the runtime's ranges, not per slot (BotCast)
+    bot_in_ranges: bool,
+    bot_casts: Vec<BotCast>,
     evidence: EvidenceLog,
     outputs: VecDeque<SlotOutput<QuantumChorus>>,
 }
@@ -181,6 +264,7 @@ impl SlotConsensus for QuantumChorus {
             quantum: config.quantum.clone(),
             context: config.context.clone(),
             proposers,
+            bot_in_ranges: false,
         })
     }
 
@@ -190,6 +274,7 @@ impl SlotConsensus for QuantumChorus {
             quantum: cfg,
             context: ctx,
             proposers,
+            bot_in_ranges,
         } = context;
         // an inert slot has no lanes
         let k = proposers.as_ref().map_or(0, ProposerSet::num_lanes);
@@ -213,6 +298,7 @@ impl SlotConsensus for QuantumChorus {
             sent_vote: false,
             speculated: false,
             released: false,
+            participation: Participation::Participating,
             votes: BTreeMap::new(),
             path_votes: BTreeMap::new(),
             own_vote: None,
@@ -229,24 +315,16 @@ impl SlotConsensus for QuantumChorus {
             gates: Gates::default(),
             coda: Coda::new(slot, ctx.node_id, ctx.validators().clone(), q, k),
             retransmit,
+            backoff_reset: false,
+            bot_in_ranges,
+            bot_casts: Vec::new(),
             evidence: EvidenceLog::default(),
             outputs: VecDeque::new(),
         }
     }
 
     fn handle_deadline(&mut self) {
-        if self.inactive() || self.gates.deadline_passed {
-            return;
-        }
-        self.gates.deadline_passed = true;
-        let delta = self.cfg.delta;
-        let grace = self.cfg.decode_grace;
-        self.schedule(delta, PqTimer::PathVoteGate);
-        self.schedule(delta + grace, PqTimer::DecodeGrace);
-        self.schedule(delta * 2, PqTimer::Adoption);
-        self.schedule(delta * 2 + grace, PqTimer::Accountability(0));
-        self.schedule(delta * 4 + grace, PqTimer::Accountability(1));
-        self.settle();
+        self.deadline_passed_since(TimestampDelta::ZERO);
     }
 
     fn handle_message(&mut self, sender: NodeId, message: PqSlotMessage) {
@@ -255,8 +333,10 @@ impl SlotConsensus for QuantumChorus {
             return;
         }
         match message.message {
-            PqMessage::Vote(vote) => self.on_vote(sender, vote),
-            PqMessage::PathVote(path_vote) => self.on_path_vote(sender, path_vote),
+            PqMessage::Vote(vote) => self.on_vote(sender, Held::Slot(vote), false),
+            PqMessage::PathVote(path_vote) => {
+                self.on_path_vote(sender, Held::Slot(path_vote), false)
+            }
             PqMessage::Finalized(metablock) => self.on_finalized(sender, metablock),
             PqMessage::Coda(message) => self.coda.handle_message(sender, message),
         }
@@ -268,9 +348,9 @@ impl SlotConsensus for QuantumChorus {
             return;
         }
         match timer {
-            PqTimer::PathVoteGate => self.gates.path_vote = true,
-            PqTimer::DecodeGrace => self.gates.decode_grace_over = true,
-            PqTimer::Adoption => self.gates.adopt = true,
+            PqTimer::PathVoteGate | PqTimer::DecodeGrace | PqTimer::Adoption => {
+                self.pass_gate(&timer)
+            }
             PqTimer::Accountability(round) => self.on_accountability(round),
             PqTimer::Retransmit(generation) => self.on_retransmit(generation),
             PqTimer::Coda(view) => self.coda.on_timeout(view),
@@ -288,7 +368,8 @@ impl SlotConsensus for QuantumChorus {
         if j >= self.k || self.vacant(j) {
             return;
         }
-        if self.cfg.release_chunks == ReleaseChunks::Receipt {
+        let participating = self.participating();
+        if participating && self.cfg.release_chunks == ReleaseChunks::Receipt {
             self.release_chunks();
         }
         let seen = match &event {
@@ -301,7 +382,7 @@ impl SlotConsensus for QuantumChorus {
         if let Some(pid) = seen {
             self.missing_headers.retain(|missing| *missing != (j, pid));
         }
-        if !self.gates.deadline_passed && self.chunk[j].is_none() {
+        if participating && !self.gates.deadline_passed && self.chunk[j].is_none() {
             self.chunk[j] = self.da[j].fetch_proposal().map(|header| header.pid());
         }
         self.settle();
@@ -313,6 +394,220 @@ impl SlotConsensus for QuantumChorus {
 }
 
 impl QuantumChorus {
+    /// An instance for a slot the validator has not opened and whose
+    /// deadline has passed: declined (its all-⊥ vote cast) or passive. It
+    /// takes only the steps [`Participation`] allows until
+    /// [`Self::participate`]; it never sends a message conflicting with the
+    /// seed.
+    pub fn not_participating(context: PqSlotContext, seed: DeclineSeed) -> Self {
+        let mut this = Self::new(context);
+        this.gates.deadline_passed = true;
+        // one vote per validator and slot: a declined slot's is its ⊥
+        // vote, a passive slot's is unknown and never cast
+        this.sent_vote = true;
+        this.participation = match seed.own_vote {
+            Some(_) => Participation::Declined,
+            None => Participation::Passive,
+        };
+        let me = this.me;
+        if let Some(range) = seed.own_vote {
+            this.on_vote(me, Held::Range(range), true);
+        }
+        if let Some(range) = seed.own_path_vote {
+            debug_assert_eq!(this.participation, Participation::Declined);
+            let entries = ProposalMap::new(this.k, |_| PathEntry::Fast(Entry::Bot));
+            this.path_vote = Some(entries);
+            this.on_path_vote(me, Held::Range(range), true);
+        }
+        if let Some(path) = seed.finalized {
+            let empty = ProposalMap::new(this.k, |_| Entry::Bot);
+            this.finalized = Some((empty.clone(), path));
+            this.gadget.add(me, empty);
+        }
+        this.settle();
+        this
+    }
+
+    /// The deadline passed `since` ago (the runtime ran late, e.g. after a
+    /// clock jump): the timers stay relative to the deadline (D10). Gates
+    /// already due pass at once; accountability rounds already due are
+    /// skipped, as the lateness is this validator's own.
+    pub fn deadline_passed_since(&mut self, since: TimestampDelta) {
+        if self.inactive() || self.gates.deadline_passed {
+            return;
+        }
+        self.gates.deadline_passed = true;
+        let delta = self.cfg.delta;
+        let grace = self.cfg.decode_grace;
+        for (offset, timer) in [
+            (delta, PqTimer::PathVoteGate),
+            (delta + grace, PqTimer::DecodeGrace),
+            (delta * 2, PqTimer::Adoption),
+            (delta * 2 + grace, PqTimer::Accountability(0)),
+            (delta * 4 + grace, PqTimer::Accountability(1)),
+        ] {
+            match offset.as_nanos().checked_sub(since.as_nanos()) {
+                Some(left) if left > 0 => self.schedule(TimestampDelta::from_nanos(left), timer),
+                _ => match timer {
+                    PqTimer::Accountability(round) => {
+                        self.gates.accountability[round as usize] = true
+                    }
+                    timer => self.pass_gate(&timer),
+                },
+            }
+        }
+        self.settle();
+    }
+
+    /// The gate opened a declined slot after its deadline: the instance
+    /// continues from its state, its vote cast (Lean: `participate` after
+    /// `decline`). The time guards `D + Δ` and `D + 2Δ` stay relative to the
+    /// deadline (D10): those `since_deadline` already passed hold at once.
+    /// A declined slot is not timely, so no accountability evidence.
+    pub fn participate(&mut self, since_deadline: TimestampDelta) {
+        if self.participation != Participation::Declined {
+            debug_assert!(
+                self.participation == Participation::Participating,
+                "a passive slot is never opened"
+            );
+            return;
+        }
+        self.participation = Participation::Participating;
+        self.gates.accountability = [true, true];
+        if self.inactive() {
+            return;
+        }
+        let delta = self.cfg.delta;
+        let grace = self.cfg.decode_grace;
+        for (offset, timer) in [
+            (delta, PqTimer::PathVoteGate),
+            (delta + grace, PqTimer::DecodeGrace),
+            (delta * 2, PqTimer::Adoption),
+        ] {
+            match offset.as_nanos().checked_sub(since_deadline.as_nanos()) {
+                Some(left) if left > 0 => self.schedule(TimestampDelta::from_nanos(left), timer),
+                _ => self.pass_gate(&timer),
+            }
+        }
+        self.settle();
+    }
+
+    /// A vote the caller verified: a per-slot vote, or the sender's range
+    /// covering this slot.
+    pub fn inject_vote(&mut self, sender: NodeId, vote: HeldVote) {
+        if self.inactive() {
+            return;
+        }
+        self.on_vote(sender, vote, true);
+        self.settle();
+    }
+
+    /// A path vote the caller verified, as [`Self::inject_vote`].
+    pub fn inject_path_vote(&mut self, sender: NodeId, path_vote: HeldPathVote) {
+        if self.inactive() {
+            return;
+        }
+        self.on_path_vote(sender, path_vote, true);
+        self.settle();
+    }
+
+    /// The own all-⊥ vote the runtime signed as part of its range for a
+    /// [`BotCast::Vote`]: held as the own vote, as a looped-back per-slot
+    /// vote was.
+    pub fn own_range_vote(&mut self, range: RangeVote) {
+        if self.inactive() {
+            return;
+        }
+        let me = self.me;
+        self.on_vote(me, Held::Range(range), true);
+        self.settle();
+    }
+
+    /// As [`Self::own_range_vote`], for a [`BotCast::PathVote`].
+    pub fn own_range_path_vote(&mut self, range: RangePathVote) {
+        if self.inactive() {
+            return;
+        }
+        let me = self.me;
+        self.on_path_vote(me, Held::Range(range), true);
+        self.settle();
+    }
+
+    /// The all-⊥ messages cast since asked, for the runtime's ranges.
+    pub fn take_bot_casts(&mut self) -> Vec<BotCast> {
+        std::mem::take(&mut self.bot_casts)
+    }
+
+    pub fn slot(&self) -> Slot {
+        self.slot
+    }
+
+    pub fn participation(&self) -> Participation {
+        self.participation
+    }
+
+    pub fn is_halted(&self) -> bool {
+        self.halted
+    }
+
+    /// The finalized meta-block and its path, once finalized.
+    pub fn finalized(&self) -> Option<&(Metablock, PqPath)> {
+        self.finalized.as_ref()
+    }
+
+    /// Whether the slot entered the fallback (Coda has its input).
+    pub fn in_fallback(&self) -> bool {
+        self.adopted.is_some()
+    }
+
+    /// Whether a range vote of `sender` would tell the instance anything:
+    /// it holds no vote of the sender, or one with a root (a conflict).
+    pub fn wants_range_vote(&self, sender: &NodeId) -> bool {
+        self.votes.get(sender).is_none_or(|held| {
+            vote_entries(held, self.k)
+                .into_iter()
+                .any(|e| e != Entry::Bot)
+        })
+    }
+
+    /// As [`Self::wants_range_vote`], for an all-fast-⊥ range path vote.
+    pub fn wants_range_path_vote(&self, sender: &NodeId) -> bool {
+        self.path_votes.get(sender).is_none_or(|held| {
+            path_vote_entries(held, self.k)
+                .into_iter()
+                .any(|e| e != PathEntry::Fast(Entry::Bot))
+        })
+    }
+
+    /// Whether a `Finalized` of `sender` would tell the instance anything:
+    /// the gadget counts one per sender (R-5).
+    pub fn wants_finalized(&self, sender: &NodeId) -> bool {
+        !self.gadget.has(sender)
+    }
+
+    /// Outputs not yet polled (the runtime's drain check).
+    pub fn has_output(&self) -> bool {
+        !self.outputs.is_empty()
+    }
+
+    /// The number of proposal indices of the slot.
+    pub fn num_lanes(&self) -> usize {
+        self.k
+    }
+
+    fn participating(&self) -> bool {
+        self.participation == Participation::Participating
+    }
+
+    fn pass_gate(&mut self, timer: &PqTimer) {
+        match timer {
+            PqTimer::PathVoteGate => self.gates.path_vote = true,
+            PqTimer::DecodeGrace => self.gates.decode_grace_over = true,
+            PqTimer::Adoption => self.gates.adopt = true,
+            _ => {}
+        }
+    }
+
     fn inactive(&self) -> bool {
         self.halted || self.proposers.is_none()
     }
@@ -353,9 +648,32 @@ impl QuantumChorus {
         }
     }
 
+    // a new peer message: retransmit at the base interval again
+    fn progress(&mut self) {
+        if let Some((generation, gap)) = self.retransmit.progress() {
+            self.backoff_reset = true;
+            self.schedule(gap, PqTimer::Retransmit(generation));
+        }
+    }
+
+    /// FS-17: a chain that backed off retransmits again from the base
+    /// interval (the runtime calls this on every instance once any shows
+    /// progress, or the decline book decides: the stall is over for all of
+    /// them, and the chains of one slot fire in phase at every node).
+    pub fn reset_backoff(&mut self) {
+        if let Some((generation, gap)) = self.retransmit.progress() {
+            self.schedule(gap, PqTimer::Retransmit(generation));
+        }
+    }
+
+    /// Whether a peer message re-armed a backed-off chain, since asked.
+    pub fn take_backoff_reset(&mut self) -> bool {
+        std::mem::take(&mut self.backoff_reset)
+    }
+
     // ln:qv:vote, at D or early once every occupied index has a chunk
     fn try_vote(&mut self) -> bool {
-        if self.sent_vote {
+        if self.sent_vote || !self.participating() {
             return false;
         }
         let early =
@@ -365,6 +683,14 @@ impl QuantumChorus {
         }
         self.sent_vote = true;
         let entries = ProposalMap::new(self.k, |j| self.chunk[j].map_or(Entry::Bot, Entry::Root));
+        if self.cast_in_range(entries.as_ref().into_iter().all(|e| *e == Entry::Bot)) {
+            debug!(slot = ?self.slot, "all-⊥ vote cast in the own range");
+            self.bot_casts.push(BotCast::Vote);
+            if self.cfg.release_chunks == ReleaseChunks::Vote {
+                self.release_chunks();
+            }
+            return true;
+        }
         let vote = Signed::sign(
             self.slot,
             self.me,
@@ -380,31 +706,57 @@ impl QuantumChorus {
         true
     }
 
-    // ln:qv:allornothing, without chunks (D1, D2)
-    fn on_vote(&mut self, sender: NodeId, vote: Signed<VoteBody>) {
-        if !self.is_validator(&sender) || vote.body.entries.size() != self.k {
+    // ln:qv:allornothing, without chunks (D1, D2). `verified`: the caller
+    // checked the signature. A validator that does not participate takes
+    // only all-⊥ votes (VoteNotOwed); it is owed the rest from its opening.
+    fn on_vote(&mut self, sender: NodeId, vote: HeldVote, verified: bool) {
+        if !self.is_validator(&sender) {
             return;
         }
-        if let Some(differs) = self.votes.get(&sender).map(|first| *first != vote) {
-            if differs && self.vote_signed(sender, &vote) {
-                let evidence = Evidence::ConflictingVotes {
-                    signer: sender,
-                    a: self.votes[&sender].clone(),
-                    b: vote,
+        let entries = match &vote {
+            Held::Slot(signed) if signed.body.entries.size() == self.k => {
+                signed.body.entries.clone()
+            }
+            Held::Range(range) if range.range.contains(self.slot) => {
+                ProposalMap::new(self.k, |_| Entry::Bot)
+            }
+            _ => return,
+        };
+        let all_bot = entries.as_ref().into_iter().all(|e| *e == Entry::Bot);
+        if !self.participating() && !all_bot {
+            return;
+        }
+        if let Some(first) = self.votes.get(&sender).cloned() {
+            if vote_entries(&first, self.k) != entries
+                && (verified || self.verify_vote(sender, &vote))
+            {
+                let evidence = match (first, vote) {
+                    (Held::Slot(a), Held::Slot(b)) => Evidence::ConflictingVotes {
+                        signer: sender,
+                        a,
+                        b,
+                    },
+                    (Held::Range(range), Held::Slot(vote))
+                    | (Held::Slot(vote), Held::Range(range)) => Evidence::ConflictingRangeVote {
+                        signer: sender,
+                        range,
+                        vote,
+                    },
+                    (Held::Range(_), Held::Range(_)) => unreachable!("ranges are all-⊥"),
                 };
                 self.file(evidence);
             }
             return;
         }
-        if !self.vote_signed(sender, &vote) {
+        if !verified && !self.verify_vote(sender, &vote) {
             debug!(slot = ?self.slot, ?sender, "vote with an invalid signature");
             return;
         }
-        if !self.roots_only_at_occupied(vote.body.entries.as_ref().into_iter().copied()) {
+        if !self.roots_only_at_occupied(entries.as_ref().into_iter().copied()) {
             debug!(slot = ?self.slot, ?sender, "vote with a root at a vacant index");
             return;
         }
-        let positives = self.tally.add(sender, &vote.body.entries);
+        let positives = self.tally.add(sender, &entries);
         self.votes.insert(sender, vote);
         self.progress();
         for (j, pid) in positives {
@@ -412,16 +764,27 @@ impl QuantumChorus {
         }
     }
 
-    fn vote_signed(&mut self, sender: NodeId, vote: &Signed<VoteBody>) -> bool {
-        let own = self.own_vote.as_ref();
+    // own looped-back votes are not verified; failed checks are remembered
+    fn verify_vote(&mut self, sender: NodeId, vote: &HeldVote) -> bool {
         let verifier = self.verifier.as_ref();
-        (self.checks).check(self.slot, self.me, sender, vote, own, verifier)
+        match vote {
+            Held::Slot(signed) => {
+                let own = self.own_vote.as_ref();
+                (self.checks).check(self.slot, self.me, sender, signed, own, verifier)
+            }
+            Held::Range(range) => (self.checks).check_range(sender, range, verifier),
+        }
     }
 
-    fn path_vote_signed(&mut self, sender: NodeId, path_vote: &Signed<PathVoteBody>) -> bool {
-        let own = self.own_path_vote.as_ref();
+    fn verify_path_vote(&mut self, sender: NodeId, path_vote: &HeldPathVote) -> bool {
         let verifier = self.verifier.as_ref();
-        (self.checks).check(self.slot, self.me, sender, path_vote, own, verifier)
+        match path_vote {
+            Held::Slot(signed) => {
+                let own = self.own_path_vote.as_ref();
+                (self.checks).check(self.slot, self.me, sender, signed, own, verifier)
+            }
+            Held::Range(range) => (self.checks).check_range(sender, range, verifier),
+        }
     }
 
     // §4.2: pull a root with f+1 positive voters, and its header if unseen
@@ -468,40 +831,60 @@ impl QuantumChorus {
         self.command_da(command);
     }
 
-    fn on_path_vote(&mut self, sender: NodeId, path_vote: Signed<PathVoteBody>) {
-        if !self.is_validator(&sender) || path_vote.body.entries.size() != self.k {
+    fn on_path_vote(&mut self, sender: NodeId, path_vote: HeldPathVote, verified: bool) {
+        if !self.is_validator(&sender) {
             return;
         }
-        if let Some(differs) = self
-            .path_votes
-            .get(&sender)
-            .map(|first| *first != path_vote)
-        {
-            if differs && self.path_vote_signed(sender, &path_vote) {
-                let evidence = Evidence::ConflictingPathVotes {
-                    signer: sender,
-                    a: self.path_votes[&sender].clone(),
-                    b: path_vote,
+        let entries = match &path_vote {
+            Held::Slot(signed) if signed.body.entries.size() == self.k => {
+                signed.body.entries.clone()
+            }
+            Held::Range(range) if range.range.contains(self.slot) => {
+                ProposalMap::new(self.k, |_| PathEntry::Fast(Entry::Bot))
+            }
+            _ => return,
+        };
+        let all_fast_bot = entries
+            .as_ref()
+            .into_iter()
+            .all(|e| *e == PathEntry::Fast(Entry::Bot));
+        if !self.participating() && !all_fast_bot {
+            return;
+        }
+        if let Some(first) = self.path_votes.get(&sender).cloned() {
+            if path_vote_entries(&first, self.k) != entries
+                && (verified || self.verify_path_vote(sender, &path_vote))
+            {
+                let evidence = match (first, path_vote) {
+                    (Held::Slot(a), Held::Slot(b)) => Evidence::ConflictingPathVotes {
+                        signer: sender,
+                        a,
+                        b,
+                    },
+                    (Held::Range(range), Held::Slot(path_vote))
+                    | (Held::Slot(path_vote), Held::Range(range)) => {
+                        Evidence::ConflictingRangePathVote {
+                            signer: sender,
+                            range,
+                            path_vote,
+                        }
+                    }
+                    (Held::Range(_), Held::Range(_)) => unreachable!("ranges are all-fast-⊥"),
                 };
                 self.file(evidence);
             }
             return;
         }
-        if !self.path_vote_signed(sender, &path_vote) {
+        if !verified && !self.verify_path_vote(sender, &path_vote) {
             debug!(slot = ?self.slot, ?sender, "path vote with an invalid signature");
             return;
         }
-        let values = path_vote
-            .body
-            .entries
-            .as_ref()
-            .into_iter()
-            .map(PathEntry::value);
+        let values = entries.as_ref().into_iter().map(PathEntry::value);
         if !self.roots_only_at_occupied(values) {
             debug!(slot = ?self.slot, ?sender, "path vote with a root at a vacant index");
             return;
         }
-        self.second.add(sender, &path_vote.body.entries);
+        self.second.add(sender, &entries);
         self.path_votes.insert(sender, path_vote);
         self.progress();
     }
@@ -509,6 +892,9 @@ impl QuantumChorus {
     // ln:qv:accept: a fast entry is corroborated by f+1 matching votes; a
     // root additionally needs DA to have resolved it (D1)
     fn try_accept(&mut self) -> bool {
+        if !self.participating() {
+            return false;
+        }
         let (tally, da, weak) = (&self.tally, &self.da, self.q.weak);
         self.second.try_accept(|j, value| match value {
             Entry::Root(pid) => tally.positive(j, &pid) >= weak && da[j].is_resolved(&pid),
@@ -521,6 +907,19 @@ impl QuantumChorus {
     fn try_path_vote(&mut self) -> bool {
         if self.path_vote.is_some() {
             return false;
+        }
+        match self.participation {
+            Participation::Participating => {}
+            Participation::Passive => return false,
+            // only the all-fast-⊥ path vote, from 2f+1 ⊥ at every index
+            Participation::Declined => {
+                let strong = self.q.strong;
+                if !(0..self.k).all(|j| self.tally.quorum_value(j, strong) == Some(Entry::Bot)) {
+                    return false;
+                }
+                let entries = ProposalMap::new(self.k, |_| PathEntry::Fast(Entry::Bot));
+                return self.cast_path_vote(entries, true);
+            }
         }
         let strong = self.q.strong;
         let all_fast = (0..self.k).all(|j| self.tally.quorum_value(j, strong).is_some());
@@ -537,7 +936,20 @@ impl QuantumChorus {
             }
         }
         let entries = ProposalMap::new(self.k, |j| entries[j]);
+        self.cast_path_vote(entries, all_fast)
+    }
+
+    fn cast_path_vote(&mut self, entries: ProposalMap<PathEntry>, all_fast: bool) -> bool {
         self.path_vote = Some(entries.clone());
+        let all_fast_bot = entries
+            .as_ref()
+            .into_iter()
+            .all(|e| *e == PathEntry::Fast(Entry::Bot));
+        if self.cast_in_range(all_fast_bot) {
+            debug!(slot = ?self.slot, "all-fast-⊥ path vote cast in the own range");
+            self.bot_casts.push(BotCast::PathVote);
+            return true;
+        }
         let path_vote = Signed::sign(
             self.slot,
             self.me,
@@ -571,7 +983,7 @@ impl QuantumChorus {
 
     // ln:qv:speccheck, ln:qv:speculate
     fn try_speculate(&mut self) -> bool {
-        if self.speculated || self.finalized.is_some() {
+        if self.speculated || self.finalized.is_some() || !self.participating() {
             return false;
         }
         let Some(entries) = &self.path_vote else {
@@ -599,15 +1011,20 @@ impl QuantumChorus {
 
     // ln:qv:fastcheck, ln:qv:fastdecide
     fn try_fast_finalize(&mut self) -> bool {
-        if self.finalized.is_some() {
+        if self.finalized.is_some() || self.participation == Participation::Passive {
             return false;
         }
+        let participating = self.participating();
         let mut values = Vec::with_capacity(self.k);
         let mut voters = std::collections::BTreeSet::new();
         for j in 0..self.k {
             let Some((value, senders)) = self.second.fast_quorum(j) else {
                 return false;
             };
+            // a declined validator finalizes only the empty meta-block
+            if !participating && value != Entry::Bot {
+                return false;
+            }
             let checked = match value {
                 Entry::Bot => Some(Entry::Bot),
                 Entry::Root(pid) if self.tally.positive(j, &pid) >= self.q.weak => {
@@ -621,9 +1038,10 @@ impl QuantumChorus {
             values.push(checked);
             voters.extend(senders.iter().copied());
         }
+        // the proof carries per-slot path votes; a range's is not one
         let path_votes = voters
             .into_iter()
-            .map(|voter| (voter, self.path_votes[&voter].clone()))
+            .filter_map(|voter| Some((voter, self.path_votes[&voter].signed()?.clone())))
             .collect();
         let metablock = ProposalMap::new(self.k, |j| values[j]);
         self.finalize(metablock, PqPath::Fast, None, path_votes);
@@ -632,7 +1050,11 @@ impl QuantumChorus {
 
     // ln:qv:adopt, ln:qv:input, at D + 2Δ once every index has a clean set
     fn try_adopt(&mut self) -> bool {
-        if self.adopted.is_some() || !self.gates.adopt || !self.second.all_clean() {
+        if self.adopted.is_some()
+            || !self.participating()
+            || !self.gates.adopt
+            || !self.second.all_clean()
+        {
             return false;
         }
         let mut values = Vec::with_capacity(self.k);
@@ -685,13 +1107,6 @@ impl QuantumChorus {
         }
     }
 
-    // a new peer message: retransmit at the base interval again
-    fn progress(&mut self) {
-        if let Some((generation, gap)) = self.retransmit.progress() {
-            self.schedule(gap, PqTimer::Retransmit(generation));
-        }
-    }
-
     // ln:qv:echo, ln:qv:halt
     fn try_gadget(&mut self) -> bool {
         if self.finalized.is_none()
@@ -721,7 +1136,15 @@ impl QuantumChorus {
         }
         self.finalized = Some((metablock.clone(), path));
         debug!(slot = ?self.slot, ?path, ?metablock, "finalized");
-        self.broadcast(PqMessage::Finalized(metablock.clone()));
+        let empty = metablock.as_ref().into_iter().all(|e| *e == Entry::Bot);
+        if self.cast_in_range(empty) {
+            // the own Finalized counts at once; no loopback of a range
+            let me = self.me;
+            self.gadget.add(me, metablock.clone());
+            self.bot_casts.push(BotCast::Finalized);
+        } else {
+            self.broadcast(PqMessage::Finalized(metablock.clone()));
+        }
         for j in 0..self.k {
             let pid = metablock[j].root();
             self.command_da(PqDACommand::PinFinal { j, pid });
@@ -734,6 +1157,7 @@ impl QuantumChorus {
             let node_ids: Vec<NodeId> = self
                 .path_votes
                 .iter()
+                .filter_map(|(sender, vote)| Some((sender, vote.signed()?)))
                 .filter(|(_, vote)| vote.body.entries[j] == PathEntry::Fallback(Entry::Root(pid)))
                 .map(|(sender, _)| *sender)
                 .collect();
@@ -810,17 +1234,24 @@ impl QuantumChorus {
             let Some(header) = self.da[j].first_header().cloned() else {
                 continue;
             };
-            let negatives: Vec<_> = self
-                .tally
-                .negative_voters(j)
-                .iter()
-                .map(|voter| (*voter, self.votes[voter].clone()))
-                .collect();
-            if negatives.len() >= threshold {
+            // design §5: an all-⊥ vote travels in its sender's range,
+            // whether the sender opened the slot or declined it; both count
+            // (the lemma presumes a timely slot, which no correct validator
+            // declines)
+            let mut negatives = Vec::new();
+            let mut negative_ranges = Vec::new();
+            for voter in self.tally.negative_voters(j) {
+                match &self.votes[voter] {
+                    Held::Slot(vote) => negatives.push((*voter, vote.clone())),
+                    Held::Range(range) => negative_ranges.push((*voter, range.clone())),
+                }
+            }
+            if negatives.len() + negative_ranges.len() >= threshold {
                 self.file(Evidence::PartialDissemination {
                     j,
                     header,
                     negatives,
+                    negative_ranges,
                 });
             }
         }
@@ -835,8 +1266,8 @@ impl QuantumChorus {
             let path_votes: Vec<_> = self
                 .path_votes
                 .iter()
+                .filter_map(|(sender, vote)| Some((*sender, vote.signed()?.clone())))
                 .filter(|(_, vote)| !vote.body.entries[j].is_fast())
-                .map(|(sender, vote)| (*sender, vote.clone()))
                 .collect();
             if path_votes.len() >= self.q.strong {
                 self.file(Evidence::FallbackQuorum {
@@ -846,13 +1277,26 @@ impl QuantumChorus {
                 });
             }
         }
-        let votes = self.votes.iter().map(|(s, v)| (*s, v.clone())).collect();
-        let path_votes = self
-            .path_votes
-            .iter()
-            .map(|(s, v)| (*s, v.clone()))
-            .collect();
-        self.file(Evidence::VoteDump { votes, path_votes });
+        let (mut votes, mut range_votes) = (Vec::new(), Vec::new());
+        for (sender, vote) in &self.votes {
+            match vote {
+                Held::Slot(vote) => votes.push((*sender, vote.clone())),
+                Held::Range(range) => range_votes.push((*sender, range.clone())),
+            }
+        }
+        let (mut path_votes, mut range_path_votes) = (Vec::new(), Vec::new());
+        for (sender, path_vote) in &self.path_votes {
+            match path_vote {
+                Held::Slot(path_vote) => path_votes.push((*sender, path_vote.clone())),
+                Held::Range(range) => range_path_votes.push((*sender, range.clone())),
+            }
+        }
+        self.file(Evidence::VoteDump {
+            votes,
+            path_votes,
+            range_votes,
+            range_path_votes,
+        });
     }
 
     fn file(&mut self, evidence: Evidence) {
@@ -872,6 +1316,19 @@ impl QuantumChorus {
         if !std::mem::replace(&mut self.released, true) {
             self.command_da(PqDACommand::ReleaseChunks);
         }
+    }
+
+    // design §5: an all-⊥ message cast at or after the deadline goes in the
+    // runtime's own range. The runtime retransmits that range; the chain
+    // still runs (unsent) for the re-pulls of DA it carries
+    fn cast_in_range(&mut self, all_bot: bool) -> bool {
+        if !(self.bot_in_ranges && all_bot && self.gates.deadline_passed) {
+            return false;
+        }
+        if let Some((generation, gap)) = self.retransmit.arm() {
+            self.schedule(gap, PqTimer::Retransmit(generation));
+        }
+        true
     }
 
     // a broadcast kept alive until halt or abandonment (§7)
@@ -906,5 +1363,20 @@ impl QuantumChorus {
     fn schedule(&mut self, delta: TimestampDelta, timer: PqTimer) {
         self.outputs
             .push_back(SlotOutput::ScheduleTimer(delta, timer));
+    }
+}
+
+// the entries a held vote stands for
+fn vote_entries(vote: &HeldVote, k: usize) -> ProposalMap<Entry> {
+    match vote {
+        Held::Slot(signed) => signed.body.entries.clone(),
+        Held::Range(_) => ProposalMap::new(k, |_| Entry::Bot),
+    }
+}
+
+fn path_vote_entries(path_vote: &HeldPathVote, k: usize) -> ProposalMap<PathEntry> {
+    match path_vote {
+        Held::Slot(signed) => signed.body.entries.clone(),
+        Held::Range(_) => ProposalMap::new(k, |_| PathEntry::Fast(Entry::Bot)),
     }
 }

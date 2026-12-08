@@ -25,12 +25,17 @@ use monad_mcp_cadence::stub::types::SignedProposalHeader;
 use crate::{
     message::{PathVoteBody, VoteBody},
     rlp::{decode_signed_list, signed_list},
+    schedule::message::{RangePathVote, RangeVote},
     sig::Signed,
     types::{NodeId, ProposalIndex},
 };
 
 pub type SignedVotes = Vec<(NodeId, Signed<VoteBody>)>;
 pub type SignedPathVotes = Vec<(NodeId, Signed<PathVoteBody>)>;
+/// Signed ranges, each covering the slot of the evidence: the sender's
+/// all-⊥ vote (all-fast-⊥ path vote) of that slot (design §5).
+pub type RangeVotes = Vec<(NodeId, RangeVote)>;
+pub type RangePathVotes = Vec<(NodeId, RangePathVote)>;
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Evidence {
@@ -52,11 +57,14 @@ pub enum Evidence {
         b: Signed<PathVoteBody>,
     },
     /// `lem:qv:acc-half` (2): a header with ⌊f/2⌋+1 negative votes; convicts
-    /// only under at most ⌊f/2⌋ Byzantine validators
+    /// only under at most ⌊f/2⌋ Byzantine validators. A negative is a
+    /// per-slot vote with ⊥ at j, or an all-⊥ vote, which travels in the
+    /// sender's range (design §5); together at least the threshold.
     PartialDissemination {
         j: ProposalIndex,
         header: SignedProposalHeader,
         negatives: SignedVotes,
+        negative_ranges: RangeVotes,
     },
     /// `lem:qv:acc-f` case 1: `strong` path votes with a fallback entry
     FallbackQuorum {
@@ -65,10 +73,26 @@ pub enum Evidence {
         path_votes: SignedPathVotes,
     },
     /// D20: every signed vote of an unfinalized slot, for offline
-    /// comparison across validators (`lem:qv:acc-f` case 2)
+    /// comparison across validators (`lem:qv:acc-f` case 2); all-⊥ votes and
+    /// all-fast-⊥ path votes as the ranges that carried them
     VoteDump {
         votes: SignedVotes,
         path_votes: SignedPathVotes,
+        range_votes: RangeVotes,
+        range_path_votes: RangePathVotes,
+    },
+    /// an all-⊥ range vote and a per-slot vote with a root of one
+    /// validator for a slot the range covers (design §5)
+    ConflictingRangeVote {
+        signer: NodeId,
+        range: RangeVote,
+        vote: Signed<VoteBody>,
+    },
+    /// an all-fast-⊥ range path vote and a different per-slot path vote
+    ConflictingRangePathVote {
+        signer: NodeId,
+        range: RangePathVote,
+        path_vote: Signed<PathVoteBody>,
     },
 }
 
@@ -81,6 +105,8 @@ impl Evidence {
             Self::PartialDissemination { .. } => "suspect-partial-dissemination",
             Self::FallbackQuorum { .. } => "fallback-quorum",
             Self::VoteDump { .. } => "votes",
+            Self::ConflictingRangeVote { .. } => "conflicting-range-vote",
+            Self::ConflictingRangePathVote { .. } => "conflicting-range-path-vote",
         }
     }
 
@@ -88,9 +114,10 @@ impl Evidence {
     pub fn culprit(&self) -> Option<NodeId> {
         match self {
             Self::EquivocatingHeaders { a, .. } => Some(header_signer(a)),
-            Self::ConflictingVotes { signer, .. } | Self::ConflictingPathVotes { signer, .. } => {
-                Some(*signer)
-            }
+            Self::ConflictingVotes { signer, .. }
+            | Self::ConflictingPathVotes { signer, .. }
+            | Self::ConflictingRangeVote { signer, .. }
+            | Self::ConflictingRangePathVote { signer, .. } => Some(*signer),
             Self::PartialDissemination { header, .. } => Some(header_signer(header)),
             Self::FallbackQuorum { proposer, .. } => Some(*proposer),
             Self::VoteDump { .. } => None,
@@ -142,6 +169,8 @@ const CONFLICTING_PATH_VOTES: u8 = 3;
 const PARTIAL_DISSEMINATION: u8 = 4;
 const FALLBACK_QUORUM: u8 = 5;
 const VOTE_DUMP: u8 = 6;
+const CONFLICTING_RANGE_VOTE: u8 = 7;
+const CONFLICTING_RANGE_PATH_VOTE: u8 = 8;
 
 impl Evidence {
     fn with_fields<R>(&self, f: impl FnOnce(&[&dyn Encodable]) -> R) -> R {
@@ -155,15 +184,41 @@ impl Evidence {
                 j,
                 header,
                 negatives,
-            } => f(&[&PARTIAL_DISSEMINATION, j, header, &signed_list(negatives)]),
+                negative_ranges,
+            } => f(&[
+                &PARTIAL_DISSEMINATION,
+                j,
+                header,
+                &signed_list(negatives),
+                &signed_list(negative_ranges),
+            ]),
             Self::FallbackQuorum {
                 j,
                 proposer,
                 path_votes,
             } => f(&[&FALLBACK_QUORUM, j, proposer, &signed_list(path_votes)]),
-            Self::VoteDump { votes, path_votes } => {
-                f(&[&VOTE_DUMP, &signed_list(votes), &signed_list(path_votes)])
-            }
+            Self::VoteDump {
+                votes,
+                path_votes,
+                range_votes,
+                range_path_votes,
+            } => f(&[
+                &VOTE_DUMP,
+                &signed_list(votes),
+                &signed_list(path_votes),
+                &signed_list(range_votes),
+                &signed_list(range_path_votes),
+            ]),
+            Self::ConflictingRangeVote {
+                signer,
+                range,
+                vote,
+            } => f(&[&CONFLICTING_RANGE_VOTE, signer, range, vote]),
+            Self::ConflictingRangePathVote {
+                signer,
+                range,
+                path_vote,
+            } => f(&[&CONFLICTING_RANGE_PATH_VOTE, signer, range, path_vote]),
         }
     }
 }
@@ -202,6 +257,7 @@ impl Decodable for Evidence {
                 j: Decodable::decode(p)?,
                 header: Decodable::decode(p)?,
                 negatives: decode_signed_list(p)?,
+                negative_ranges: decode_signed_list(p)?,
             },
             FALLBACK_QUORUM => Self::FallbackQuorum {
                 j: Decodable::decode(p)?,
@@ -211,6 +267,18 @@ impl Decodable for Evidence {
             VOTE_DUMP => Self::VoteDump {
                 votes: decode_signed_list(p)?,
                 path_votes: decode_signed_list(p)?,
+                range_votes: decode_signed_list(p)?,
+                range_path_votes: decode_signed_list(p)?,
+            },
+            CONFLICTING_RANGE_VOTE => Self::ConflictingRangeVote {
+                signer: Decodable::decode(p)?,
+                range: Decodable::decode(p)?,
+                vote: Decodable::decode(p)?,
+            },
+            CONFLICTING_RANGE_PATH_VOTE => Self::ConflictingRangePathVote {
+                signer: Decodable::decode(p)?,
+                range: Decodable::decode(p)?,
+                path_vote: Decodable::decode(p)?,
             },
             _ => return Err(alloy_rlp::Error::Custom("unknown Evidence tag")),
         };
@@ -270,6 +338,7 @@ mod tests {
                 j: 0,
                 header: header(Slot(3), 4, 1),
                 negatives: vec![vote(1, Entry::Bot), vote(2, Entry::Bot)],
+                negative_ranges: vec![(NodeId::dummy(3), range_vote(3))],
             },
             Evidence::FallbackQuorum {
                 j: 1,
@@ -279,8 +348,32 @@ mod tests {
             Evidence::VoteDump {
                 votes: vec![],
                 path_votes: vec![path_vote(0)],
+                range_votes: vec![(NodeId::dummy(1), range_vote(1))],
+                range_path_votes: vec![(NodeId::dummy(2), range_path_vote(2))],
+            },
+            Evidence::ConflictingRangeVote {
+                signer: NodeId::dummy(1),
+                range: range_vote(1),
+                vote: vote(1, Entry::Root(crate::types::test_util::pid(2))).1,
+            },
+            Evidence::ConflictingRangePathVote {
+                signer: NodeId::dummy(2),
+                range: range_path_vote(2),
+                path_vote: path_vote(2).1,
             },
         ]
+    }
+
+    fn range_vote(signer: u64) -> RangeVote {
+        let signer = NodeId::dummy(signer);
+        let range = crate::schedule::SlotRange::new(Slot(1), Slot(9)).unwrap();
+        RangeVote::sign(range, signer, &StubPq::default().signer(signer))
+    }
+
+    fn range_path_vote(signer: u64) -> RangePathVote {
+        let signer = NodeId::dummy(signer);
+        let range = crate::schedule::SlotRange::new(Slot(1), Slot(9)).unwrap();
+        RangePathVote::sign(range, signer, &StubPq::default().signer(signer))
     }
 
     #[test]

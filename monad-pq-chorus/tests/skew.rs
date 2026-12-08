@@ -53,7 +53,11 @@ fn assert_all_finalized(outcome: &Outcome, n: u64) {
 }
 
 // offsets within ±Δ/2 (Δ = 50 ms): every slot is finalized everywhere, on
-// the fast path
+// the fast path, except at a node exactly Δ/2 behind: on the fixed-schedule
+// runtime it finalizes through the Gadget in the n = 7 case (the others'
+// Finalized arrive before its own fast decision; the baseline showed the
+// same for a single node at −25 ms, docs/pq-issues.md B.2), still without
+// a gap
 #[test]
 fn offsets_within_half_delta_keep_every_slot() {
     let cases: [(u64, &[(u64, i64)]); 3] = [
@@ -68,7 +72,11 @@ fn offsets_within_half_delta_keep_every_slot() {
         for node in 0..n {
             for slot in 0..36 {
                 let (_, _, path) = outcome.final_of(node, slot).unwrap();
-                assert_eq!(path, PqPath::Fast, "{skews:?}: node {node}, slot {slot}");
+                let half_delta_behind = skews.contains(&(node, -25));
+                assert!(
+                    path == PqPath::Fast || (half_delta_behind && path == PqPath::Gadget),
+                    "{skews:?}: node {node}, slot {slot}: {path:?}"
+                );
             }
         }
     }

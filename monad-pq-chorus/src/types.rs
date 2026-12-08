@@ -24,7 +24,7 @@ use alloy_rlp::{
 };
 use bytes::BufMut;
 pub use monad_mcp_cadence::stub::types::ProposalId;
-pub use monad_mcp_common::{Lane, Slot, TimestampDelta, stub::NodeId};
+pub use monad_mcp_common::{Lane, Slot, Timestamp, TimestampDelta, stub::NodeId};
 
 /// The position of a proposal in a slot, `0..K`.
 pub type ProposalIndex = usize;

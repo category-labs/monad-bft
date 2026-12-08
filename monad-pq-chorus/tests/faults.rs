@@ -21,12 +21,9 @@ mod common;
 use std::{ops::Range, sync::Arc};
 
 use common::{LanePlan, Params, Scenario, lane_header, lane_pid};
-use monad_mcp_cadence::stub::{CadenceMessage, Outbound, SlotOutput};
+use monad_mcp_cadence::stub::{CadenceMessage, Outbound, Recipients};
 use monad_mcp_cadence_sim::SimMessage;
-use monad_mcp_common::{
-    Slot, SlotRecipients,
-    stub::{NodeId, ValidatorData},
-};
+use monad_mcp_common::{Slot, stub::NodeId};
 use monad_pq_chorus::{
     Evidence, PqMessage, PqPath, PqSlotMessage,
     message::VoteBody,
@@ -84,8 +81,8 @@ fn parallel_engine_reproduces_the_sequential_run() {
 }
 
 // f = 1 of 4 cut off for a second: the other three keep the fast path;
-// after the heal the laggard catches up through the Repeater's Finalized
-// messages or a cap jump
+// after the heal the laggard catches up through the Finalized its Status
+// beacon is served, without a gap in its log
 #[test]
 fn partitioned_minority_catches_up_after_heal() {
     let mut params = Params::new(4, 4);
@@ -100,16 +97,53 @@ fn partitioned_minority_catches_up_after_heal() {
         for slot in 0..36 {
             assert_eq!(outcome.final_of(node, slot).unwrap().2, PqPath::Fast);
         }
+        assert!(
+            outcome.log(node).served > 0,
+            "node {node} served the laggard"
+        );
     }
-    let laggard = outcome.finalized_slots(3);
     assert!(
-        (20..36).all(|slot| laggard.contains(&slot)),
-        "laggard resumed: {laggard:?}"
+        outcome.log_len(3) >= 36,
+        "the laggard's log: {}",
+        outcome.log_len(3)
     );
     // slots whose votes all fell into the partition: learned through the
-    // Repeater's Finalized messages, or skipped by a cap jump
-    for slot in (3..11).filter(|slot| laggard.contains(slot)) {
-        assert_eq!(outcome.final_of(3, slot).unwrap().2, PqPath::Gadget);
+    // served Finalized messages
+    for slot in 3..11 {
+        assert_eq!(
+            outcome.final_of(3, slot).unwrap().2,
+            PqPath::Gadget,
+            "slot {slot}"
+        );
+    }
+    // FS-4: the first Status after the heal is served at once and in full:
+    // every slot due before the heal is finalized at the laggard within a
+    // status interval and two hops of it
+    let cfg = params.schedule_config();
+    let by = 1_250 + cfg.status_interval.as_nanos() / 1_000_000 + 4 * params.latency;
+    for slot in (0..12).filter(|slot| ms(&params, *slot) < 1_250) {
+        let at = outcome.final_of(3, slot).unwrap().0;
+        let at = at.as_nanos() as u64 / 1_000_000;
+        assert!(at <= by, "slot {slot} at {at} ms, after {by} ms");
+    }
+}
+
+// FS-11: no validator lags in steady state, so nobody sends Status
+#[test]
+fn no_status_in_steady_state() {
+    let mut params = Params::new(4, 4);
+    params.slots = 30;
+    let outcome = Scenario::new(params.clone()).run_until_ms(ms(&params, 30));
+    outcome.assert_safety();
+    for node in 0..4 {
+        let log = outcome.log(node);
+        assert!(log.cap() >= 28, "node {node} at {}", log.cap());
+        let status = log
+            .sent
+            .iter()
+            .filter(|(_, sent)| matches!(sent, common::Sent::Status(_)))
+            .count();
+        assert_eq!(status, 0, "node {node}");
     }
 }
 
@@ -190,24 +224,24 @@ fn equivocating_voter_is_convicted_by_its_receiver() {
     let mut scenario = Scenario::new(params.clone());
     scenario.faulty.insert(
         3,
-        Arc::new(|me, slot, output| match output {
-            SlotOutput::Send(Outbound {
-                to: SlotRecipients::Broadcast,
+        Arc::new(|me, _now, outbound| match outbound {
+            Outbound {
+                to: Recipients::Validators(..),
                 message:
-                    PqSlotMessage {
+                    CadenceMessage::Slot(PqSlotMessage {
+                        slot,
                         message: PqMessage::Vote(vote),
-                        ..
-                    },
+                    }),
                 ..
-            }) => {
+            } => {
                 let mut entries = vote.body.entries.clone();
                 entries[1] = Entry::Bot;
                 let signer = StubPq::default().signer(me);
                 let rival = Signed::sign(slot, me, VoteBody { entries }, &signer);
-                // dummy validator i has index i
-                let unicast = |to, message| {
-                    let message = PqSlotMessage { slot, message };
-                    SlotOutput::Send(Outbound::unicast(ValidatorData::dummy_index(to), message))
+                let unicast = |to, message| Outbound {
+                    to: Recipients::Node(NodeId::dummy(to)),
+                    message: CadenceMessage::Slot(PqSlotMessage { slot, message }),
+                    qos: Default::default(),
                 };
                 let mut sends: Vec<_> = (0..4)
                     .map(|to| unicast(to, PqMessage::Vote(vote.clone())))

@@ -53,6 +53,12 @@ impl Retransmit {
     /// timer for when the chain is not running yet, or runs backed off.
     pub fn add(&mut self, message: PqMessage) -> Option<(u32, TimestampDelta)> {
         self.alive.push(message);
+        self.arm()
+    }
+
+    /// Runs the chain without a message to keep alive (one the runtime
+    /// retransmits in its ranges): as [`Self::add`].
+    pub fn arm(&mut self) -> Option<(u32, TimestampDelta)> {
         if self.armed {
             return self.progress();
         }

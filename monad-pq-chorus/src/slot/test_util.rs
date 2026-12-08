@@ -31,12 +31,13 @@ use monad_mcp_common::{
 };
 use monad_mcp_epoch::stub::election::{Election, ScheduleError};
 
-use super::{PqLocalOut, PqTimer, QuantumChorus};
+use super::{BotCast, DeclineSeed, PqLocalOut, PqTimer, QuantumChorus};
 use crate::{
     config::{PqSlotConfig, QuantumConfig, QuantumContext},
     da::{ChorusDAEvent, PqDACommand, ProposalDAEvent},
     finalization::{PqEvent, PqHalt},
     message::{PathVoteBody, PqMessage, PqSlotMessage, VoteBody},
+    schedule::message::{RangePathVote, RangeVote, SlotRange},
     sig::{PqVerifier, Signed, StubPq},
     types::{Entry, NodeId, PathEntry, ProposalId, ProposalMap, Slot, TimestampDelta, lane},
 };
@@ -133,6 +134,20 @@ pub fn signed_path_vote(signer: u64, entries: &[PathEntry]) -> PqMessage {
     PqMessage::PathVote(Signed::sign(SLOT, id, body, &StubPq::default().signer(id)))
 }
 
+/// `signer`'s all-⊥ range vote over `[from, to)`.
+pub fn range_vote(signer: u64, from: u64, to: u64) -> RangeVote {
+    let id = NodeId::dummy(signer);
+    let range = SlotRange::new(Slot(from), Slot(to)).expect("non-empty");
+    RangeVote::sign(range, id, &StubPq::default().signer(id))
+}
+
+/// `signer`'s all-fast-⊥ range path vote over `[from, to)`.
+pub fn range_path_vote(signer: u64, from: u64, to: u64) -> RangePathVote {
+    let id = NodeId::dummy(signer);
+    let range = SlotRange::new(Slot(from), Slot(to)).expect("non-empty");
+    RangePathVote::sign(range, id, &StubPq::default().signer(id))
+}
+
 pub fn metablock(entries: &[Entry]) -> ProposalMap<Entry> {
     ProposalMap::new(entries.len(), |j| entries[j])
 }
@@ -145,6 +160,8 @@ pub enum Out {
     Da(PqDACommand),
     Event(PqEvent),
     Halt(PqHalt),
+    /// an all-⊥ message left to the runtime's ranges
+    Cast(BotCast),
 }
 
 /// One slot instance of validator `me`, its own broadcasts looped back as
@@ -186,7 +203,63 @@ impl Harness {
         }
     }
 
+    /// An instance as the fixed-schedule runtime opens it: its all-⊥
+    /// messages go to the ranges, which [`Self::drain`] signs over the slot
+    /// and hands back as the runtime does.
+    pub fn with_ranges(me: u64, n: u64, proposers: Arc<dyn Election + Send + Sync>) -> Self {
+        let config = PqSlotConfig::new(config(), context(me, n));
+        let epoch_handle = epoch_handle(n, proposers);
+        let mut context =
+            QuantumChorus::context_at(&config, SLOT, &epoch_handle).expect("never fails");
+        context.bot_in_ranges = true;
+        Self {
+            slot: QuantumChorus::new(context),
+            me: NodeId::dummy(me),
+            loopback: true,
+        }
+    }
+
+    /// An instance of a slot `me` did not open by its deadline.
+    pub fn not_participating(
+        me: u64,
+        n: u64,
+        proposers: Arc<dyn Election + Send + Sync>,
+        seed: DeclineSeed,
+    ) -> Self {
+        let config = PqSlotConfig::new(config(), context(me, n));
+        let epoch_handle = epoch_handle(n, proposers);
+        let context = QuantumChorus::context_at(&config, SLOT, &epoch_handle).expect("never fails");
+        Self {
+            slot: QuantumChorus::not_participating(context, seed),
+            me: NodeId::dummy(me),
+            loopback: true,
+        }
+    }
+
     pub fn drain(&mut self) -> Vec<Out> {
+        let mut outs = Vec::new();
+        loop {
+            outs.extend(self.drain_outputs());
+            let casts = self.slot.take_bot_casts();
+            if casts.is_empty() {
+                return outs;
+            }
+            let me = u64::from(self.me);
+            let s = SLOT.get();
+            for cast in casts {
+                outs.push(Out::Cast(cast));
+                match (cast, self.loopback) {
+                    (BotCast::Vote, true) => self.slot.own_range_vote(range_vote(me, s, s + 1)),
+                    (BotCast::PathVote, true) => {
+                        self.slot.own_range_path_vote(range_path_vote(me, s, s + 1))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn drain_outputs(&mut self) -> Vec<Out> {
         let mut outs = Vec::new();
         while let Some(output) = self.slot.poll() {
             let out = match output {

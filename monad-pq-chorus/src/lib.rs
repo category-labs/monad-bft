@@ -23,6 +23,7 @@ pub mod finalization;
 pub mod message;
 pub mod quorum;
 mod rlp;
+pub mod schedule;
 pub mod sig;
 pub mod slot;
 pub mod types;
@@ -30,4 +31,7 @@ pub mod types;
 pub use config::{PqSlotConfig, PqSlotContext, QuantumConfig, QuantumContext};
 pub use finalization::{PqEvent, PqHalt, PqPath, PqProof};
 pub use message::{PqMessage, PqSlotMessage};
-pub use slot::{PqLocalOut, PqTimer, QuantumChorus, evidence::Evidence};
+pub use slot::{
+    BotCast, DeclineSeed, Held, HeldPathVote, HeldVote, Participation, PqLocalOut, PqTimer,
+    QuantumChorus, evidence::Evidence,
+};

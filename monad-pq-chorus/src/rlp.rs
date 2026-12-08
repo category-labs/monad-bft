@@ -16,7 +16,7 @@
 use alloy_rlp::{Decodable, Encodable, Header, encode_list, list_length};
 use bytes::BufMut;
 
-use crate::{sig::Signed, types::NodeId};
+use crate::types::NodeId;
 
 /// Pre-encoded RLP spliced into a list.
 pub(crate) struct Raw(pub Vec<u8>);
@@ -31,9 +31,9 @@ impl Encodable for Raw {
     }
 }
 
-struct SignedBy<'a, B>(&'a (NodeId, Signed<B>));
+struct SignedBy<'a, T>(&'a (NodeId, T));
 
-impl<B: Encodable> Encodable for SignedBy<'_, B> {
+impl<T: Encodable> Encodable for SignedBy<'_, T> {
     fn encode(&self, out: &mut dyn BufMut) {
         let fields: [&dyn Encodable; 2] = [&self.0.0, &self.0.1];
         encode_list::<_, dyn Encodable>(&fields, out);
@@ -45,23 +45,23 @@ impl<B: Encodable> Encodable for SignedBy<'_, B> {
     }
 }
 
-/// `[[signer, signed], ..]`
-pub(crate) fn signed_list<B: Encodable>(items: &[(NodeId, Signed<B>)]) -> Raw {
-    let wrapped: Vec<SignedBy<'_, B>> = items.iter().map(SignedBy).collect();
+/// `[[signer, signed], ..]`: per-slot signed messages or signed ranges
+pub(crate) fn signed_list<T: Encodable>(items: &[(NodeId, T)]) -> Raw {
+    let wrapped: Vec<SignedBy<'_, T>> = items.iter().map(SignedBy).collect();
     let mut out = Vec::new();
     encode_list(&wrapped, &mut out);
     Raw(out)
 }
 
-pub(crate) fn decode_signed_list<B: Decodable>(
+pub(crate) fn decode_signed_list<T: Decodable>(
     buf: &mut &[u8],
-) -> alloy_rlp::Result<Vec<(NodeId, Signed<B>)>> {
+) -> alloy_rlp::Result<Vec<(NodeId, T)>> {
     let mut payload = Header::decode_bytes(buf, true)?;
     let mut items = Vec::new();
     while !payload.is_empty() {
         let mut item = Header::decode_bytes(&mut payload, true)?;
         let signer = NodeId::decode(&mut item)?;
-        let signed = Signed::<B>::decode(&mut item)?;
+        let signed = T::decode(&mut item)?;
         if !item.is_empty() {
             return Err(alloy_rlp::Error::UnexpectedLength);
         }

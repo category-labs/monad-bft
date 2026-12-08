@@ -19,6 +19,7 @@
 use std::sync::Arc;
 
 use monad_mcp_cadence::stub::types::{ProposerSet, SignedProposalHeader};
+use monad_mcp_common::TimestampDelta;
 use monad_mcp_epoch::stub::election::{
     Election, FixedProposerSchedule, ProposerScheduleConfig, RotatingProposerSchedule,
     RoundRobinLeaderSchedule, ScheduleError,
@@ -125,6 +126,36 @@ fn early_vote_once_every_chunk_arrived() {
     // the deadline does not vote again
     let outs = harness.deadline();
     assert!(votes(&outs).is_empty());
+}
+
+// FS-6: an instance that learns of its deadline late keeps its timers
+// relative to the deadline; due gates pass at once, due accountability
+// rounds are skipped
+#[test]
+fn a_late_deadline_runs_its_timers_from_the_deadline() {
+    let mut harness = harness();
+    harness.chunk(1, &h(1, 2));
+    let delta = config().delta;
+    let grace = config().decode_grace;
+    let since = delta * 2 + grace + TimestampDelta::from_millis(1);
+    harness.slot.deadline_passed_since(since);
+    let outs = harness.drain();
+    assert_eq!(entries_of(&outs), vec![Entry::Bot, root(1, 2)]);
+    let armed: Vec<_> = outs
+        .iter()
+        .filter_map(|out| match out {
+            Out::Timer(delay, timer) => Some((timer.clone(), *delay)),
+            _ => None,
+        })
+        .filter(|(timer, _)| !matches!(timer, PqTimer::Retransmit(_)))
+        .collect();
+    let left = (delta * 4 + grace).as_nanos() - since.as_nanos();
+    assert_eq!(
+        armed,
+        vec![(PqTimer::Accountability(1), TimestampDelta::from_nanos(left))]
+    );
+    // the gates due by now passed
+    assert!(harness.slot.gates.path_vote && harness.slot.gates.adopt);
 }
 
 #[test]

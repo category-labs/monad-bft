@@ -38,6 +38,10 @@ impl FinalizedTally {
         true
     }
 
+    pub fn has(&self, sender: &NodeId) -> bool {
+        self.senders.contains(sender)
+    }
+
     /// A metablock `threshold` validators announced.
     pub fn reached(&self, threshold: usize) -> Option<&Metablock> {
         self.tally

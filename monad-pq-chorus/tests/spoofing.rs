@@ -14,23 +14,22 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 //! Unauthenticated messages under a forged sender. `Finalized` is
-//! unsigned ("the authenticated channel names the sender") and so is the
-//! conductor's `CapAdvance`; over UDP an off-path attacker can forge the
-//! source address, which the transport's source-address check accepts.
-//! Each test injects forged messages straight into one correct node and
-//! asserts what an authenticated channel would guarantee, so each FAILS on
-//! the baseline.
+//! unsigned ("the authenticated channel names the sender") and so are the
+//! fixed schedule's `RangeFinalized` and `Status` (R-1 in
+//! docs/pq-fixed-schedule-findings.md); over UDP an off-path attacker can
+//! forge the source address, which the transport's source-address check
+//! accepts. Each test injects forged messages straight into one correct
+//! node and asserts what an authenticated channel would guarantee, so each
+//! FAILS today.
 
 mod common;
 
 use common::{Injection, Params, Scenario, Wire, lane_pid};
-use monad_mcp_cadence::stub::{
-    CadenceMessage,
-    conductor::{CapAdvance, ConductorMessage},
-};
+use monad_mcp_cadence::stub::CadenceMessage;
 use monad_mcp_common::Slot;
 use monad_pq_chorus::{
     PqMessage, PqSlotMessage,
+    schedule::{ScheduleMessage, SlotRange},
     types::{Entry, Metablock, ProposalMap},
 };
 
@@ -100,31 +99,27 @@ fn forged_weak_finalized_with_made_up_roots_breaks_agreement() {
     outcome.assert_safety();
 }
 
-/// (c) One forged `CapAdvance { cap }` with `cap` = the lag threshold
-/// above validator 3's cap, claimed from validator 0, at 550 ms (validator
-/// 3's cap is then 5). Validator 3 jumps its cap to 15 and closes slots
-/// 5..14 without finalizing them; nothing ever undoes that. On the
-/// baseline: `node 3 skipped slots [5, ..., 14]`.
+/// (c) A forged strong quorum of `RangeFinalized` (the fixed schedule's
+/// unsigned "every slot of the range finalized empty"). n = 4: `[5, 8)`
+/// claimed from validators 0, 1 and 2 reaches validator 3 before slot 5's
+/// deadline. The baseline runtime had no range message; its analogue was
+/// one forged `CapAdvance` that made the node skip `lag_threshold` slots.
 #[test]
-#[ignore = "no authenticated channel: one forged CapAdvance makes a correct node skip lag_threshold slots"]
-fn forged_cap_advance_skips_slots() {
+#[ignore = "no authenticated channel: forged strong RangeFinalized makes a correct node halt slots empty that no one decided"]
+fn forged_strong_range_finalized_breaks_agreement() {
     let params = Params::new(4, 4);
-    let at_ms = ms(&params, SLOT) - 50;
-    let inject = vec![Injection {
-        at_ms,
-        to: TARGET,
-        claimed_from: 0,
-        message: CadenceMessage::Conductor(ConductorMessage::CapAdvance(CapAdvance {
-            cap: Slot(SLOT + params.lag_threshold),
-        })),
-    }];
+    let range = SlotRange::new(Slot(SLOT), Slot(SLOT + 3)).expect("non-empty");
+    let inject = [0, 1, 2]
+        .into_iter()
+        .map(|claimed_from| Injection {
+            at_ms: ms(&params, SLOT) - 70,
+            to: TARGET,
+            claimed_from,
+            message: CadenceMessage::Conductor(ScheduleMessage::RangeFinalized(range)),
+        })
+        .collect();
     let outcome = run(&params, inject);
     outcome.assert_safety();
-    for node in 0..4 {
-        let finalized = outcome.finalized_slots(node);
-        let skipped: Vec<u64> = (0..17).filter(|slot| !finalized.contains(slot)).collect();
-        assert!(skipped.is_empty(), "node {node} skipped slots {skipped:?}");
-    }
 }
 
 /// The control: the same run without injections finalizes slots 0..16 at

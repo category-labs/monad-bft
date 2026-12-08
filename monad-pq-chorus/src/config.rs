@@ -206,6 +206,11 @@ pub struct PqSlotContext {
     pub context: Arc<QuantumContext>,
     /// None: the epoch could not name the slot's proposers; the slot is inert
     pub proposers: Option<ProposerSet>,
+    /// The fixed schedule (`docs/pq-fixed-schedule.md` §5): the instance's
+    /// all-⊥ vote, all-fast-⊥ path vote and `Finalized(empty)`, cast at or
+    /// after the deadline, travel in the runtime's range messages, not per
+    /// slot ([`crate::slot::BotCast`]). False for a standalone instance.
+    pub bot_in_ranges: bool,
 }
 
 #[cfg(test)]

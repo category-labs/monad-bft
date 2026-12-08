@@ -26,19 +26,20 @@ use std::{
 use monad_mcp_cadence::{
     spec::ProposalHeader as _,
     stub::{
-        CadenceOutput, CadenceRuntime, Inbound, Outbound, Runtime, SlotConsensus, SlotLifecycle,
+        Inbound, Outbound, Runtime,
         types::{ProposalId, SignedProposalHeader},
     },
 };
 use monad_mcp_common::{Slot, Timestamp, TimestampDelta, stub::NodeId};
 use monad_mcp_epoch::stub::election::Election;
 use monad_pq_chorus::{
-    PqHalt, PqLocalOut, PqSlotMessage,
+    PqLocalOut,
     da::{ChorusDAEvent, PqDACommand, ProposalDAEvent},
+    schedule::{FixedScheduleRuntime, Lifecycle, ScheduleOutput},
     types::lane,
 };
 
-use super::{Conductor, LogHandle, Params, Plan, Wire, repeater::Repeater};
+use super::{LogHandle, Params, Plan, Rewrite, Wire};
 
 type Pending = BTreeMap<(Timestamp, u64), (Slot, ChorusDAEvent)>;
 
@@ -85,8 +86,9 @@ fn occupied(schedule: &dyn Election, slot: Slot) -> Vec<usize> {
         .unwrap_or_default()
 }
 
-pub struct ScriptedDa<S: SlotConsensus> {
-    inner: CadenceRuntime<S, Conductor>,
+pub struct ScriptedDa {
+    inner: FixedScheduleRuntime,
+    me: NodeId,
     pending: Pending,
     seq: u64,
     commands: Vec<(Slot, PqDACommand)>,
@@ -94,11 +96,11 @@ pub struct ScriptedDa<S: SlotConsensus> {
     pull_delay: TimestampDelta,
     now: Timestamp,
     log: LogHandle,
-    repeater: Repeater,
+    // Byzantine: sends rewritten, not monitored
+    rewrite: Option<Rewrite>,
     outbox: VecDeque<Outbound<Wire>>,
 }
 
-/// The scripted events of `node`, at absolute times.
 pub fn script(
     node: NodeId,
     params: &Params,
@@ -133,41 +135,46 @@ pub fn script(
     events
 }
 
-impl<S> ScriptedDa<S>
-where
-    S: SlotConsensus<
-            Message = PqSlotMessage,
-            LocalIn = ChorusDAEvent,
-            LocalOut = PqLocalOut,
-            FinalizationData = PqHalt,
-        >,
-{
+impl ScriptedDa {
     pub fn new(
-        inner: CadenceRuntime<S, Conductor>,
+        inner: FixedScheduleRuntime,
         log: LogHandle,
-        repeater: Repeater,
         events: Vec<(Timestamp, Slot, ChorusDAEvent)>,
         registry: Arc<Registry>,
         params: &Params,
+        rewrite: Option<Rewrite>,
+        now: Timestamp,
     ) -> Self {
+        let cap = inner.gate().cap();
+        {
+            let mut handle = log.clone();
+            handle.restart(cap);
+            handle.lock().monitor.start(cap);
+        }
         let mut this = Self {
+            me: NodeId::dummy(0),
             inner,
             pending: BTreeMap::new(),
             seq: 0,
             commands: Vec::new(),
             registry,
             pull_delay: TimestampDelta::from_millis(params.pull_delay),
-            now: Timestamp::GENESIS,
+            now,
             log,
-            repeater,
+            rewrite,
             outbox: VecDeque::new(),
         };
+        this.me = this.inner.me();
         for (at, slot, event) in events {
             this.push(at, slot, event);
         }
         // what the runtime output while starting up
-        this.drain_outputs();
+        this.drain();
         this
+    }
+
+    pub fn runtime(&self) -> &FixedScheduleRuntime {
+        &self.inner
     }
 
     fn push(&mut self, at: Timestamp, slot: Slot, event: ChorusDAEvent) {
@@ -175,27 +182,92 @@ where
         self.pending.insert((at, self.seq), (slot, event));
     }
 
-    // the runtime's local outputs: DA commands are served, the rest observed
-    fn drain_outputs(&mut self) {
+    // after every runtime input: its sends (monitored or rewritten), its
+    // outputs (DA commands served, the rest observed and monitored), then
+    // the invariants that hold between inputs
+    fn drain(&mut self) {
         let now = self.now;
+        let monitored = self.rewrite.is_none();
+        let mut log = self.log.clone();
+        // outputs first: the monitor learns of declines before their votes
         while let Some(output) = self.inner.poll_output() {
+            log.lock()
+                .monitor
+                .output(now, self.inner.gate(), self.inner.config(), &output);
             match output {
-                CadenceOutput::Local(slot, PqLocalOut::DA(command)) => {
+                ScheduleOutput::Local(slot, PqLocalOut::DA(command)) => {
                     self.commands.push((slot, command));
                 }
-                CadenceOutput::Local(slot, PqLocalOut::Event(event)) => {
-                    self.log.event(now, slot, &event);
+                ScheduleOutput::Local(slot, PqLocalOut::Event(event)) => {
+                    log.event(now, slot, &event);
                 }
-                CadenceOutput::Finalized(slot, halt) => {
-                    self.log.halt(now, slot, &halt);
-                    self.repeater.record(slot, &halt);
+                ScheduleOutput::Halted(slot, halt) => log.halt(now, slot, &halt),
+                ScheduleOutput::Appended {
+                    slot, metablock, ..
+                } => {
+                    let mut guard = log.lock();
+                    let previous = guard.appended.get(&slot).map(|(x, _)| x.clone());
+                    match previous {
+                        // appended again after a restart
+                        Some(x) => {
+                            if x != metablock {
+                                guard
+                                    .monitor
+                                    .violations
+                                    .push(format!("{slot:?} appended again differently"));
+                            }
+                        }
+                        None => {
+                            guard.appended.insert(slot, (metablock, now));
+                        }
+                    }
                 }
-                CadenceOutput::Lifecycle(SlotLifecycle::CapAdvance { cap }) => {
-                    self.log.cap(now, cap);
-                    self.repeater.cap_advance(cap);
+                ScheduleOutput::Lifecycle(lifecycle) => {
+                    let mut guard = log.lock();
+                    match lifecycle {
+                        Lifecycle::Opened { slot, .. } => {
+                            guard.opened.insert(slot, now);
+                        }
+                        Lifecycle::Materialized { slot, .. } => {
+                            guard.materialized.insert(slot, now);
+                        }
+                        Lifecycle::Declined { slots } => {
+                            for s in slots.as_range() {
+                                guard.declined.insert(Slot(s), now);
+                            }
+                        }
+                        Lifecycle::CapAdvance { cap } => guard.caps.push((now, cap.get())),
+                    }
                 }
-                CadenceOutput::Lifecycle(_) | CadenceOutput::CommitOptimistic(_) => {}
             }
+        }
+        while let Some(outbound) = self.inner.poll_msg() {
+            let mut guard = log.lock();
+            let sent = guard.monitor.send(
+                now,
+                self.inner.gate(),
+                self.inner.config(),
+                &outbound.message,
+            );
+            guard.sent.push((now, sent));
+            drop(guard);
+            match &self.rewrite {
+                None => self.outbox.push_back(outbound),
+                Some(rewrite) => self.outbox.extend(rewrite(self.me, now, outbound)),
+            }
+        }
+        {
+            let mut guard = log.lock();
+            if monitored {
+                guard
+                    .monitor
+                    .after(now, self.inner.gate(), self.inner.config());
+            } else {
+                guard.monitor.violations.clear();
+            }
+            let stats = self.inner.stats();
+            guard.max_instances = stats.max_instances;
+            guard.served = stats.served;
         }
         self.serve_commands();
     }
@@ -247,7 +319,7 @@ where
             }
             let (slot, event) = entry.remove();
             self.inner.handle_input(now, (slot, event));
-            self.drain_outputs();
+            self.drain();
         }
     }
 }
@@ -259,15 +331,7 @@ fn resolution(pid: ProposalId, valid: bool) -> ProposalDAEvent {
     }
 }
 
-impl<S> Runtime for ScriptedDa<S>
-where
-    S: SlotConsensus<
-            Message = PqSlotMessage,
-            LocalIn = ChorusDAEvent,
-            LocalOut = PqLocalOut,
-            FinalizationData = PqHalt,
-        >,
-{
+impl Runtime for ScriptedDa {
     type Message = Wire;
     type LocalIn = Infallible;
     type LocalOut = Infallible;
@@ -275,11 +339,11 @@ where
     fn receive(&mut self, now: Timestamp, inbound: Inbound<Wire>) {
         self.now = now;
         self.inner.receive(now, inbound);
-        self.drain_outputs();
+        self.drain();
     }
 
     fn poll_msg(&mut self) -> Option<Outbound<Wire>> {
-        self.inner.poll_msg().or_else(|| self.outbox.pop_front())
+        self.outbox.pop_front()
     }
 
     fn handle_input(&mut self, _now: Timestamp, input: Infallible) {
@@ -294,15 +358,11 @@ where
         self.now = now;
         self.deliver_due(now);
         self.inner.handle_due(now);
-        self.drain_outputs();
-        self.outbox.extend(self.repeater.tick(now));
+        self.drain();
     }
 
     fn next_due(&self) -> Option<Timestamp> {
         let da = self.pending.keys().next().map(|(at, _)| *at);
-        [self.inner.next_due(), da, self.repeater.next_due()]
-            .into_iter()
-            .flatten()
-            .min()
+        [self.inner.next_due(), da].into_iter().flatten().min()
     }
 }

@@ -16,22 +16,23 @@
 //! A monad-sim process around one node's boxed runtime (correct or
 //! Byzantine), after `monad-mcp-cadence-sim`'s crate-private `SimNode`.
 
-use std::{convert::Infallible, sync::Arc};
+use std::sync::Arc;
 
 use monad_mcp_cadence::stub::{Inbound, Outbound, Recipients, Runtime};
 use monad_mcp_cadence_sim::SimMessage;
 use monad_mcp_common::{
-    Timestamp, ValidatorIndex,
+    Slot, Timestamp, ValidatorIndex,
     spec::ValidatorData as _,
     stub::{NodeId, ValidatorData},
 };
+use monad_pq_chorus::schedule::Start;
 use monad_sim::{CancelToken, ClockDiff, Ctx, Handle, StepLabel, Time};
 use monad_sim_swarm::{Net, SimClient};
 
-use super::Wire;
+use super::{Wire, scripted_da::ScriptedDa};
 
-pub type NodeRuntime =
-    Box<dyn Runtime<Message = Wire, LocalIn = Infallible, LocalOut = Infallible> + Send>;
+/// Builds a node's runtime: at genesis, or after a restart.
+pub type Build = Box<dyn FnMut(Start, Timestamp) -> ScriptedDa + Send>;
 
 type SimNet = Net<NodeId, SimMessage<Wire>>;
 
@@ -44,7 +45,13 @@ fn to_timestamp(time: Time) -> Timestamp {
 }
 
 pub struct SimNode {
-    runtime: NodeRuntime,
+    build: Build,
+    // None while crashed: inputs are lost
+    runtime: Option<ScriptedDa>,
+    // (crash, boot): the node stops, and starts again from its last cap
+    restart: Option<(Time, Time)>,
+    // the cap at the crash: the ledger's
+    ledger_cap: u64,
     // resolves the recipients the runtime names by validator index
     validators: Arc<ValidatorData>,
     /// The one live timer step, at the runtime's last polled `next_due`.
@@ -58,9 +65,16 @@ pub struct SimNode {
 }
 
 impl SimNode {
-    pub fn new(runtime: NodeRuntime, validators: Arc<ValidatorData>) -> Self {
+    pub fn new(
+        build: Build,
+        restart: Option<(Time, Time)>,
+        validators: Arc<ValidatorData>,
+    ) -> Self {
         Self {
-            runtime,
+            build,
+            runtime: None,
+            restart,
+            ledger_cap: 0,
             validators,
             due_alarm: None,
             me: None,
@@ -89,23 +103,66 @@ impl SimNode {
     }
 
     pub fn init(&mut self, ctx: &mut Ctx) {
+        let me = self.me.expect("node not wired");
+        let now = self.local_now(ctx);
+        self.runtime = Some((self.build)(Start::Genesis, now));
+        if let Some((crash, boot)) = self.restart {
+            ctx.schedule(me, crash, StepLabel::source("crash"), |node, ctx| {
+                node.crash(ctx)
+            });
+            ctx.schedule(me, boot, StepLabel::source("boot"), |node, ctx| {
+                node.boot(ctx)
+            });
+        }
+        self.process(ctx);
+    }
+
+    fn crash(&mut self, _ctx: &mut Ctx) {
+        // R-11: like the node, which restarts from its ledger's contiguous
+        // prefix: the log's end, which can lie above the gate's cap (slots
+        // finalized and appended, not yet halted)
+        if let Some(runtime) = self.runtime.take() {
+            self.ledger_cap = runtime.runtime().log_next().get();
+        }
+        if let Some((_, token)) = self.due_alarm.take() {
+            token.cancel();
+        }
+    }
+
+    fn boot(&mut self, ctx: &mut Ctx) {
+        let now = self.local_now(ctx);
+        let start = Start::Restart {
+            cap: Slot(self.ledger_cap),
+            boot: now,
+        };
+        self.runtime = Some((self.build)(start, now));
         self.process(ctx);
     }
 
     fn handle_due(&mut self, ctx: &mut Ctx) {
         self.due_alarm = None;
         let now = self.local_now(ctx);
-        self.runtime.handle_due(now);
+        let Some(runtime) = self.runtime.as_mut() else {
+            return;
+        };
+        runtime.handle_due(now);
         self.process(ctx);
     }
 
     // interpret all pending runtime events into monad-sim steps
     fn process(&mut self, ctx: &mut Ctx) {
-        while let Some(event) = self.runtime.poll_msg() {
-            self.interpret(event, ctx);
+        let Some(runtime) = self.runtime.as_mut() else {
+            return;
+        };
+        let mut sends = Vec::new();
+        while let Some(event) = runtime.poll_msg() {
+            sends.push(event);
         }
-        if let Some(never) = self.runtime.poll_output() {
+        if let Some(never) = runtime.poll_output() {
             match never {}
+        }
+        for event in sends {
+            self.interpret(event, ctx);
         }
         self.arm_due_alarm(ctx);
     }
@@ -116,7 +173,8 @@ impl SimNode {
         let me = self.me.expect("node not wired");
         let at = self
             .runtime
-            .next_due()
+            .as_ref()
+            .and_then(|runtime| runtime.next_due())
             .map(|due| self.sim_time_of(due).max(ctx.now()));
         if self.due_alarm.as_ref().map(|(at, _)| *at) == at {
             return;
@@ -168,11 +226,14 @@ impl SimClient for SimNode {
         match message {
             SimMessage::Cadence(message) => {
                 let now = self.local_now(ctx);
+                let Some(runtime) = self.runtime.as_mut() else {
+                    return;
+                };
                 let inbound = Inbound {
                     sender: from,
                     message,
                 };
-                self.runtime.receive(now, inbound);
+                runtime.receive(now, inbound);
                 self.process(ctx);
             }
             // no mock DA here: the script reports availability

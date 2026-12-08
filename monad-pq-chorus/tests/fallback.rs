@@ -144,8 +144,8 @@ fn diverging_adoption_with_a_silent_leader_decides_in_view_three() {
     const SLOT: u64 = 4;
     let mut params = Params::new(7, 3);
     params.slots = 16;
-    // one window for the whole run: slot 4 holds the cap for about 1 s
-    params.slots_per_window = 20;
+    // slot 4 holds the cap for about 1 s: B (21 for n = 7) keeps the slots
+    // behind it open, so none of them is declined
     // B's pulls of the lane miss the decode grace
     params.pull_delay = 1_000;
     let (lead, h) = (params.lead as i64, params.latency as i64);
@@ -174,9 +174,11 @@ fn diverging_adoption_with_a_silent_leader_decides_in_view_three() {
     });
     let outcome = scenario.run_until_ms(params.deadline(16).as_nanos() as u64 / 1_000_000);
     outcome.assert_safety();
+    assert!(params.b() > 10);
 
     for node in 0..6 {
         let log = outcome.log(node);
+        assert!(log.declined.is_empty(), "node {node}");
         assert_eq!(
             log.coda_views.get(&Slot(SLOT)),
             Some(&3),

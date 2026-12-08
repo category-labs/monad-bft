@@ -258,6 +258,8 @@ mod tests {
         Evidence::VoteDump {
             votes: Vec::new(),
             path_votes: Vec::new(),
+            range_votes: Vec::new(),
+            range_path_votes: Vec::new(),
         }
     }
 
