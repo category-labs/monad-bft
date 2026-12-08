@@ -35,18 +35,26 @@
 //! - [`Timers`] — the re-arming timer set (one armed timeout per key) that every
 //!   node needs for pacemaker-style timeouts.
 //!
+//! [`RegionTable`] and [`Placer`] describe geographic topologies; [`Geo`]
+//! turns a placement into a network (latency, jitter, uplink, loss), its
+//! parallel domains and per-node clock offsets.
+//!
 //! Protocol-specific inspection (finalized blocks, current round, agreement
 //! assertions) deliberately does *not* live here; it belongs to each protocol's
 //! adapter, layered over [`Swarm::with_node`].
 
+mod geo;
 mod net;
 mod swarm;
 mod timers;
 mod topology;
 
+pub use geo::{default_last_mile, normal_clock_offsets, Geo, Links};
 pub use net::{
     Conditions, Deliver, LatencyMatrix, Link, Net, Network, NetworkModel, SenderModel, Wiring,
 };
 pub use swarm::{deliver_to, Parallel, SimClient, Swarm};
 pub use timers::Timers;
-pub use topology::{PlacedNode, Placement, Placer, Provenance, RegionTable, Regions, Stake};
+pub use topology::{
+    weights, PlacedNode, Placement, Placer, Provenance, RegionTable, Regions, Stake,
+};

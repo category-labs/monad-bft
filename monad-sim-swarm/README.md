@@ -36,7 +36,8 @@ engine.
   A model returns the delays at which *copies* of a message are delivered: an
   empty result drops it, more than one duplicates it, and reordering needs no
   special handling — a smaller delay simply arrives first.
-- **`RegionTable` / `Placer`** — predefined latency topologies (see
+- **`RegionTable` / `Placer` / `Geo`** — predefined latency topologies,
+  node placement, and a whole geographic network from a placement (see
   [Topologies](#topologies)).
 - **`Deliver` / `deliver_to`** — a *type-erased* per-node delivery thunk, so
   the network only ever names `Addr` and `Msg`. One net can therefore carry
@@ -103,14 +104,29 @@ diagonal, is positive. Presets:
 | preset | regions | source |
 |---|---|---|
 | `RegionTable::public_internet()` | FRA, AMS, LON, NYC, CHI, LAX, SGP, TYO, SYD, SAO | median RTTs from the [WonderNetwork](https://wondernetwork.com/pings) public dataset of 2020-07-19/20, halved |
+| `RegionTable::public_internet_eu_na_heavy()` | the same | the same latencies, weights `weights::PUBLIC_INTERNET_EU_NA_HEAVY` |
+| `RegionTable::mcp_testnet()` | ams, deu, ewr, lax, ltu, sgp, swe, vin | the 8 hosts of the `mcp_test` deployment: measured p50 RTTs (2026-10-03), halved |
 | `RegionTable::single_region(local)` | 1 | synthetic |
 | `RegionTable::two_clusters(near, far)` | 2 | synthetic |
 | `RegionTable::ring(n, local, hop)` | n | synthetic |
 | `RegionTable::star(leaves, local, spoke)` | hub + leaves | synthetic |
 
-`RegionTable::new` and `RegionTable::from_rtt` build your own, for example
-from a measured matrix of a specific deployment; such data belongs with the
-code that uses it, not in this crate.
+`RegionTable::new` and `RegionTable::from_rtt` build your own from a
+measured matrix; `mcp_testnet` is here because both node crates simulate
+that deployment. `with_same_region(local)` replaces the diagonal (the
+latency between two nodes of one region), `with_weights` the weights.
+
+Region weights of `public_internet` (`weights::*`, table order; both are
+assumptions, not measured validator data):
+
+| weights | Europe (FRA AMS LON) | North America (NYC CHI LAX) | edge (SGP TYO SYD SAO) |
+|---|---|---|---|
+| `PUBLIC_INTERNET_ILLUSTRATIVE` (default) | 20 12 10 = 42 % | 15 8 8 = 31 % | 10 9 4 4 = 27 % |
+| `PUBLIC_INTERNET_EU_NA_HEAVY` | 20 14 11 = 45 % | 18 11 11 = 40 % | 5 4 3 3 = 15 % |
+
+Apportioned, `EU_NA_HEAVY` puts 8 / 16 / 32 / 64 / 100 / 190 nodes as
+4-4-0 / 7-7-2 / 14-13-5 / 29-25-10 / 45-40-15 / 86-76-28 (Europe, North
+America, edge).
 
 A `Placer` spreads nodes over a table's regions by weight, with fixed
 (apportioned) or sampled counts, optionally with a per-node last mile,
@@ -130,6 +146,25 @@ let network = Network::with_matrix(placement.matrix(), jitter);
 // placement.nodes(): region, last mile and stake share per address
 ```
 
+`Geo` assembles a whole geographic network from a placement, generic over
+the address and message types; a protocol supplies a message's wire size
+and, for priority classes, its class:
+
+```rust
+let table = RegionTable::public_internet_eu_na_heavy();
+let geo = Geo::place(&Placer::new(&table).last_mile(default_last_mile()), addrs, seed);
+let links = Links {
+    jitter_max: millis(3),            // U[0, 3 ms] per message
+    uplink_bps: Some(1_000_000_000),  // serial uplink per sender
+    priority_depth: Some(1),          // strict classes, class 0 first
+    loss: 0.0,                        // i.i.d.
+};
+let network = geo.network(&links, wire_size, priority_class);
+let parallel = geo.by_region();       // one domain per region
+let offsets = normal_clock_offsets(seed, n, millis(4)); // ClockDiff per node
+// geo.labels(), geo.one_way(), geo.members(), geo.max_one_way() describe it
+```
+
 ## Inspection & lifecycle
 
 `with_node` / `with_node_mut` inspect or mutate a node between steps;
@@ -145,4 +180,5 @@ cargo test -p monad-sim-swarm
 
 `tests/swarm.rs` demonstrates heterogeneous node types sharing one network,
 the swarm broadcast, and predicate drops. `tests/network.rs` covers the
-latency matrix and egress, and `tests/topology.rs` the presets and the placer.
+latency matrix and egress, `tests/topology.rs` the presets and the placer,
+and `tests/geo.rs` the geographic network helper.

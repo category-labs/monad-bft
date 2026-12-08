@@ -152,6 +152,17 @@ impl RegionTable {
         &self.weights
     }
 
+    /// Replace every same-region latency (the diagonal) with `local`, e.g.
+    /// for nodes in one metro that are not in one data centre. Panics if
+    /// `local` is zero.
+    pub fn with_same_region(mut self, local: Duration) -> Self {
+        assert!(!local.is_zero(), "the same-region latency must be positive");
+        for (i, row) in self.one_way.iter_mut().enumerate() {
+            row[i] = local;
+        }
+        self
+    }
+
     /// The index of the region called `name`.
     pub fn region(&self, name: &str) -> Option<usize> {
         self.regions.iter().position(|r| r == name)
@@ -215,7 +226,6 @@ impl RegionTable {
             &[274, 290, 279, 201, 251, 138, 94, 114],
             &[192, 188, 179, 127, 150, 165, 375, 281, 330],
         ];
-        const WEIGHTS: [f64; 10] = [20.0, 12.0, 10.0, 15.0, 8.0, 8.0, 10.0, 9.0, 4.0, 4.0];
 
         let rtt_ms = |i: usize, j: usize| match i.cmp(&j) {
             std::cmp::Ordering::Equal => SAME_REGION_RTT_MS,
@@ -242,7 +252,64 @@ impl RegionTable {
             REGIONS,
             rtt,
         )
-        .with_weights(WEIGHTS)
+        .with_weights(weights::PUBLIC_INTERNET_ILLUSTRATIVE)
+    }
+
+    /// [`public_internet`](RegionTable::public_internet) with the
+    /// [`weights::PUBLIC_INTERNET_EU_NA_HEAVY`] weights.
+    pub fn public_internet_eu_na_heavy() -> Self {
+        Self::public_internet().with_weights(weights::PUBLIC_INTERNET_EU_NA_HEAVY)
+    }
+
+    /// The eight hosts of the `mcp_test` deployment, one region per host:
+    /// ams (Amsterdam), deu (Germany), ewr (Newark), lax (Los Angeles), ltu
+    /// (Lithuania), sgp (Singapore), swe (Sweden), vin (Vint Hill, VA).
+    ///
+    /// Measured p50 RTTs between the hosts (`deploy/config/latency.toml` of
+    /// the node crates, 2026-10-03), halved; rows are senders, so the few
+    /// pairs whose two directions were measured differently stay
+    /// asymmetric. The measurement has a zero diagonal; same-region pairs
+    /// get 1 ms one way, as in [`public_internet`](RegionTable::public_internet).
+    /// Equal weights: [`Regions::Apportioned`] puts node `i` of 8 on its own
+    /// host. Four hosts are in Europe, three in North America and one in
+    /// Asia, so the largest one-way latency (sgp to vin, 119 ms) is well
+    /// below the global tail of `public_internet` (SGP to SAO, 187.5 ms).
+    pub fn mcp_testnet() -> Self {
+        const REGIONS: [&str; 8] = ["ams", "deu", "ewr", "lax", "ltu", "sgp", "swe", "vin"];
+        const SAME_REGION_RTT_MS: f64 = 2.0;
+        // p50 RTT in ms, row = from; 0 on the diagonal as measured
+        const RTT_MS: [[f64; 8]; 8] = [
+            [0.0, 6.71, 69.7, 162.0, 34.4, 163.0, 19.6, 88.4],
+            [6.7, 0.0, 75.2, 150.0, 27.8, 153.0, 18.8, 88.1],
+            [69.7, 75.2, 0.0, 61.6, 110.0, 207.0, 89.3, 6.97],
+            [162.0, 150.0, 61.7, 0.0, 172.0, 176.0, 162.0, 65.6],
+            [34.4, 27.8, 110.0, 172.0, 0.0, 195.0, 13.0, 114.0],
+            [163.0, 153.0, 207.0, 176.0, 195.0, 0.0, 182.0, 238.0],
+            [19.6, 18.8, 89.2, 162.0, 13.0, 182.0, 0.0, 116.0],
+            [88.4, 88.1, 6.97, 65.5, 114.0, 238.0, 116.0, 0.0],
+        ];
+        let rtt = RTT_MS
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|&ms| {
+                        let ms = if ms == 0.0 { SAME_REGION_RTT_MS } else { ms };
+                        Duration::from_secs_f64(ms / 1000.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        Self::from_rtt(
+            Provenance::new(
+                "mcp-testnet-8",
+                "mcp_test deployment, deploy/config/latency.toml of the node \
+                 crates: p50 RTT between the 8 hosts, one-way = RTT / 2; \
+                 same host = 1 ms (assumed)",
+                "2026-10-03",
+            ),
+            REGIONS,
+            rtt,
+        )
     }
 
     /// One region: every link has latency `local`.
@@ -300,6 +367,28 @@ impl RegionTable {
     }
 }
 
+/// Named region weight sets for the presets (see
+/// [`RegionTable::with_weights`]).
+pub mod weights {
+    /// The default weights of [`RegionTable::public_internet`], in its region
+    /// order FRA, AMS, LON, NYC, CHI, LAX, SGP, TYO, SYD, SAO: illustrative,
+    /// skewed towards Europe and North America (Europe 42 %, North America
+    /// 31 %, the edge regions 27 %).
+    pub const PUBLIC_INTERNET_ILLUSTRATIVE: [f64; 10] =
+        [20.0, 12.0, 10.0, 15.0, 8.0, 8.0, 10.0, 9.0, 4.0, 4.0];
+
+    /// Weights for [`RegionTable::public_internet`] with the larger clusters
+    /// in Europe and North America and a small share at the edges: Europe
+    /// 45 % (FRA 20, AMS 14, LON 11), North America 40 % (NYC 18, CHI 11,
+    /// LAX 11), edge 15 % (SGP 5, TYO 4, SYD 3, SAO 3).
+    ///
+    /// An assumption about a globally distributed validator set on public
+    /// IPs, not measured data. Apportioned, n = 8 puts no node at the edge
+    /// (its share is 1.2 nodes); n = 190 gives 86 / 76 / 28.
+    pub const PUBLIC_INTERNET_EU_NA_HEAVY: [f64; 10] =
+        [20.0, 14.0, 11.0, 18.0, 11.0, 11.0, 5.0, 4.0, 3.0, 3.0];
+}
+
 fn synthetic(name: &str) -> Provenance {
     Provenance::new(name, "synthetic", "2026-10-28")
 }
@@ -354,6 +443,11 @@ impl<'a> Placer<'a> {
             asymmetry: None,
             stake: Stake::Equal,
         }
+    }
+
+    /// The table the nodes are placed on.
+    pub fn table(&self) -> &'a RegionTable {
+        self.table
     }
 
     pub fn regions(mut self, regions: Regions) -> Self {
