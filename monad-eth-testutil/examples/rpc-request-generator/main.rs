@@ -781,7 +781,7 @@ async fn reads_mixed_transactions_and_receipts_by_hash() {
     let block = rpc_reader_tests::mixed_block();
     let asserter = alloy_transport::mock::Asserter::new();
     for tx in block.transactions.txns() {
-        asserter.push_success(tx);
+        asserter.push_success(&rpc_reader_tests::projected_transaction(tx));
     }
     for receipt in rpc_reader_tests::receipts(&block) {
         asserter.push_success(&receipt);

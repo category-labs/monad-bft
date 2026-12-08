@@ -28,7 +28,13 @@ pub(super) fn mixed_block() -> rpc::Block {
     let signature = Signature::test_signature();
     let txs: [TxEnvelope; 2] = [
         TxEip1559::default().into_signed(signature).into(),
-        TxMonad::default().into_signed(signature).into(),
+        TxMonad {
+            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: 1,
+            ..Default::default()
+        }
+        .into_signed(signature)
+        .into(),
     ];
     let transactions = txs
         .into_iter()
@@ -43,6 +49,17 @@ pub(super) fn mixed_block() -> rpc::Block {
         transactions: BlockTransactions::Full(transactions),
         ..Default::default()
     }
+}
+
+pub(super) fn projected_transaction(tx: &rpc::Transaction) -> Value {
+    let mut json = serde_json::to_value(tx).unwrap();
+    if tx.inner.is_monad() {
+        assert!(tx.inner.as_monad().unwrap().tx().access_list.is_none());
+        json["accessList"] = json!([]);
+        json["authorizationList"] = json!([]);
+        json["gasPrice"] = json!("0x1");
+    }
+    json
 }
 
 pub(super) fn receipts(block: &rpc::Block) -> Vec<Value> {
@@ -69,8 +86,22 @@ pub(super) fn receipts(block: &rpc::Block) -> Vec<Value> {
 async fn reads_full_mixed_blocks_and_receipts() {
     let block = mixed_block();
     let asserter = Asserter::new();
-    asserter.push_success(&block);
+    let mut full = serde_json::to_value(&block).unwrap();
+    full["transactions"] = Value::Array(
+        block
+            .transactions
+            .txns()
+            .map(projected_transaction)
+            .collect(),
+    );
+    let native = block
+        .transactions
+        .txns()
+        .find(|tx| tx.inner.is_monad())
+        .unwrap();
+    asserter.push_success(&full);
     asserter.push_success(&receipts(&block));
+    asserter.push_success(&projected_transaction(native));
     let client = ReqwestClient::mocked(asserter);
     assert_eq!(
         RpcRequestGenerator::get_block_by_number(&client, 1)
@@ -85,4 +116,11 @@ async fn reads_full_mixed_blocks_and_receipts() {
         result.iter().map(|r| r.inner.ty()).collect::<Vec<_>>(),
         [2, 0x40]
     );
+    let lookup: rpc::Transaction = client
+        .request("eth_getTransactionByHash", [native.inner.tx_hash()])
+        .await
+        .unwrap();
+    assert_eq!(lookup.inner.tx_hash(), native.inner.tx_hash());
+    assert!(lookup.inner.as_monad().unwrap().tx().access_list.is_none());
+    assert_eq!(lookup.effective_gas_price, Some(1));
 }
