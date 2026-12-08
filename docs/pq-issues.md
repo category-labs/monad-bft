@@ -8,7 +8,9 @@ Sources: a code survey of the prototype; the baseline evaluation on a global WAN
 (`docs/pq-eval-baseline.md`: the suite in `monad-pq-node/tests/eval` on the prototype with the
 fixes listed in part B; every eval number quoted here is from that evaluation, on a
 network of ten public-internet regions with Δ = 200 ms, unless it says the 8-host `mcp_test`
-table); a Lean formalization of the protocol; the paper (`quantum-cadence` repository @ 4e799f2).
+table or "earlier LAN run": a few figures are from the suite's first run on the unfixed
+prototype, on a LAN (n = 8, Δ = 50 ms, 10 ms one-way) and on the `mcp_test` matrix (Δ = 150 ms),
+whose "anomaly" numbers they cite; that run's report is not in the repository); a Lean formalization of the protocol; the paper (`quantum-cadence` repository @ 4e799f2).
 Every lead was checked against the baseline code or the paper text before it was listed here.
 Several were corrected in the process; see "Leads that did not hold" at the end.
 
@@ -272,7 +274,7 @@ is not covered by the paper's proofs.
   (`sections/5-coda.tex:86`, Alg. `algorithms/coda.tex:64`). The termination proof uses only that
   the rotation eventually reaches a correct leader (`appendix/b-coda-proofs.tex:347`).
 - The prototype makes the rotation concrete: the leader of view V in slot s is validator
-  (s + V) mod n over the sorted validators (`monad-pq-chorus/src/coda/mod.rs:214–218`,
+  (s + V) mod n over the sorted validators (`monad-pq-chorus/src/coda/mod.rs`,
   `Coda::leader`; `docs/pq-cadence.md` D9). The offset by slot only moves the start.
 - So up to f consecutive views can have Byzantine (or crashed) leaders, in every slot whose
   offset lines them up. A correct leader is reached only within k = f + 1 views after GST.
@@ -319,7 +321,7 @@ the worst case (f faulty leaders in a row) was not exercised.
 ### I-1 (critical, liveness/dos): one Byzantine `CapAdvance` makes every correct node skip slots
 
 **Evidence (code).**
-- `CadenceConductor::handle_cap_advance` (`monad-mcp-cadence/src/conductor/mod.rs:470–490`)
+- `CadenceConductor::handle_cap_advance` (`monad-mcp-cadence/src/conductor/cadence.rs`)
   jumps on a single peer cap at least `lag_threshold` above the local one.
 - `handle_cap_advance_msg` (`:524–537`) checks only that the sender is a validator.
 - Nothing bounds the cap against the clock. `jump_to` closes every slot below it without
@@ -362,8 +364,10 @@ Tests: `cap_guard::tests` (3) and the 2 scenarios. All pq tests are green and cl
 
 ### I-2 (medium, liveness/conformance): `CapAdvance` jumps leave permanent ledger gaps
 
-**Evidence (measured).** The baseline evaluation (anomaly 1) shows these gaps. I reproduced
-the same gaps in my own runs of the suite (seed 1).
+**Evidence (measured).** The earlier LAN run (anomaly 1) showed these gaps; the table is from
+that run (n = 8, seed 1). On the global WAN the same gaps appear: K − 1 or K − 2 slots per
+cut-off node in S5 at n = 32, 29 / 99 slots after a restart / late join (`docs/pq-eval-baseline.md`,
+S5 and S8).
 
 | run | gap at the affected nodes | what it means |
 |---|---|---|
@@ -402,7 +406,7 @@ difference.
 **Evidence.**
 - `PqMessage::Finalized(Metablock)` carries no signature (`monad-pq-chorus/src/message.rs`).
 - The gadget counts it per transport sender: `on_finalized`, `try_gadget`,
-  `monad-pq-chorus/src/slot/mod.rs:627–651`. weak matching ones finalize, strong ones halt.
+  `monad-pq-chorus/src/slot/mod.rs`. weak matching ones finalize, strong ones halt.
 - Coda messages and `CapAdvance` are unsigned as well.
 - The transport drops a frame whose UDP source is not the claimed id's configured address
   (`monad-pq-node/src/transport.rs`). UDP has no handshake, so a forged source address passes
@@ -437,8 +441,9 @@ on the global WAN.
      sender, since the gadget keeps the first (339 → up to 528, +56 %; signature CPU 18.9 →
      29.3 ms per slot).
    - Bytes: a Finalized grows by 2 420 B and no longer fits one 1 463-byte frame
-     (`wire.rs:127`). The classic network repeater keeps one frame per slot, and the router
-     refuses to repeat a fragmented certificate (`router.rs:316–324`). Post-halt repetition
+     (`MAX_PAYLOAD_LEN`, `monad-pq-node/src/wire.rs`). The classic network repeater keeps one
+     frame per slot, and the router refuses to repeat a fragmented certificate
+     (`PqNodeRouter::send_cadence`, `monad-pq-node/src/router.rs`). Post-halt repetition
      would therefore stop, and laggards would have only `CapAdvance` left.
    - Fixing that needs a change in `monad-mcp-node`'s repeater, or a pq-side post-halt
      repeater. With today's repeater cadence (about 1 260 Finalized sent per node and slot at
@@ -450,10 +455,10 @@ on the global WAN.
 ### I-4 (medium, dos/performance): retransmission of overdue slots without backoff or bound
 
 **Evidence.**
-- `slot/retransmit.rs`, `QuantumChorus::on_retransmit` (`slot/mod.rs:708–728`): every open slot
+- `slot/retransmit.rs`, `QuantumChorus::on_retransmit` (`slot/mod.rs`): every open slot
   re-sends its alive set every `retransmit_interval` (Δ) until it halts.
 - During a stall that means every overdue window slot (up to 120 open).
-- Eval S4 (anomaly 2): K = 300 vs K = 50 is 6 930 extra vote messages/s per node, and
+- Eval S4, earlier LAN run (anomaly 2): K = 300 vs K = 50 is 6 930 extra vote messages/s per node, and
   **17 MB/s per node with ML-DSA-44**. Votes are 2 306 / 4 628 messages per slot over the run,
   against 56 in steady state.
 
@@ -468,7 +473,8 @@ on the global WAN.
   grows by at most the limit until its first new message. Documented as D27 in `docs/pq-cadence.md`
   by the fix.
 
-Eval before → after (seed 1, the eval suite on the unfixed prototype, and with this fix alone):
+Eval before → after (seed 1, the earlier LAN run of the suite on the unfixed prototype, and with
+this fix alone; "WAN" is the 8-host `mcp_test` matrix):
 
 | run | unfixed | backoff, limit 2Δ (default) | backoff, limit 4Δ |
 |---|---|---|---|
@@ -476,7 +482,7 @@ Eval before → after (seed 1, the eval suite on the unfixed prototype, and with
 | S4 K = 300 stub, KB/slot | 455 | 395 | 365 |
 | S4 K = 50 / 300 recovery, heal on the 100 ms slot grid | 70 / 130 ms | 70 / 130 ms | 170 / 230 ms |
 | S4 K = 50 / 300 recovery, heal 50 ms off the grid | 70 / 130 ms | **120 / 180 ms** | not measured |
-| S4 on WAN (Δ = 150 ms, limit 300 ms), K = 50 / 300 recovery | 531 / 914 ms | **640 / 1 078 ms** | not measured |
+| S4 on `mcp_test` (Δ = 150 ms, limit 300 ms), K = 50 / 300 recovery | 531 / 914 ms | **640 / 1 078 ms** | not measured |
 | S1–S3, S5–S8 (paths, latency, gaps, resume) | – | identical | identical |
 
 The off-grid and WAN rows were measured with all fixes applied (the other
@@ -486,7 +492,7 @@ two do not touch retransmission timing).
 (Δ at the default). A heal is not observable: the first message across it is the next firing of
 a backed-off chain, and every overdue slot's chain fires in phase at the backed-off gap. When the
 heal coincides with a firing (on the slot grid in the eval) nothing changes; 50 ms off the grid
-recovery is 50 ms later on LAN, and on WAN 109–164 ms later. Re-firing at once on progress
+recovery is 50 ms later on the LAN, and on `mcp_test` 109–164 ms later. Re-firing at once on progress
 (instead of re-arming at Δ) was tried and changed no recovery figure, because the delay is the wait
 for that first firing, which no local rule can see; the limit is the knob (equal to the interval:
 no backoff, no delay). The 4Δ limit saves more but delays even on-grid recovery by 2Δ, so 2Δ is
@@ -501,13 +507,16 @@ Tests (`monad-pq-chorus/src/slot/tests.rs`, added by the fix):
 
 ### I-5 (medium, performance): the Finalized repeater dominates steady-state traffic
 
-**Evidence.** In S1, Finalized is 79 % of the messages (1 347 per slot, where n(n − 1) = 56
-would deliver each once) and 41 % of the bytes. The repeater resends every certificate every
-4Δ for `certificate_retention` = 50 slots, about 25 times. On WAN it is 11×. It grows as n²: 86 %
-of all messages at n = 32.
+**Evidence.** In S1 of the earlier LAN run, Finalized is 79 % of the messages (1 347 per slot,
+where n(n − 1) = 56 would deliver each once) and 41 % of the bytes. The repeater resends every
+certificate every 4Δ for `certificate_retention` = 50 slots, about 25 times. On `mcp_test` it was
+11×. It grows as n²: 86 % of all messages at n = 32. On the global WAN the repeater is 0.6 / 2.7 /
+13.2 Mbit/s of 3.6 / 7.1 / 23.3 Mbit/s sent per node at n = 8 / 32 / 190 with stub signatures
+(57 % at n = 190; `docs/pq-eval-baseline.md`, S1).
 
-A run of the baseline with retention 20 and a 1 000 ms interval measured 1 701 → 520
-msgs/slot. At 1–30 % loss, paths, latency tails and non-empty slots were within seed noise.
+A LAN run of the baseline with retention 20 and a 1 000 ms interval measured 1 701 → 520
+msgs/slot; at 1–30 % loss, paths, latency tails and non-empty slots were within seed noise. On
+the global WAN that setting ("tuned") brings the repeater from 13.2 to 6.8 Mbit/s at n = 190.
 
 **Not changed.** No default is clearly better without trade-offs.
 - Retention below 50 makes I-2 worse: with the heal off the grid, the repeater fills most of
@@ -568,7 +577,7 @@ clock is below the marker's last recorded time.
 
 ### I-8 (low, dos/performance): re-verification of bad signatures; self-verification
 
-**Evidence.** `on_vote` / `on_path_vote` (`slot/mod.rs:352–457`):
+**Evidence.** `on_vote` / `on_path_vote` (`slot/mod.rs`):
 - an invalid message is verified again every time it is resent;
 - so is a conflicting one;
 - the own looped-back Vote and PathVote are verified too, 2 of 2n verifications per node and
@@ -591,7 +600,7 @@ pass after):
 
 ### I-9 (low, conformance/doc): DA-unresolved committed lanes in the ledger
 
-**The lead** (eval anomaly 8: "a slot … whose committed lanes DA never resolves does not appear
+**The lead** (earlier LAN run, anomaly 8: "a slot … whose committed lanes DA never resolves does not appear
 in the ledger at all") **does not hold as stated.**
 
 `PqFinalizationCollector::give_up_below` (`monad-pq-node/src/finalization.rs`) releases a
@@ -602,7 +611,7 @@ lanes listed in `unresolved` and a `warn!`. The cap advances on every completion
 
 **What remains.**
 - The slot reaches the ledger about 5 s late, and out of order.
-- `pq_new_block` (`ledger.rs:56–58`) stores the lane with its pid and an **empty payload, which
+- `pq_new_block` (`monad-pq-node/src/ledger.rs`) stores the lane with its pid and an **empty payload, which
   reads back as `decode_error`**. That is indistinguishable from a proposer's undecodable
   payload, so a local DA failure looks like proposer misbehaviour.
 
@@ -612,9 +621,10 @@ records (`payloadless`).
 
 ### I-10 (low, latent liveness): an inert slot stalls the cap
 
-`QuantumChorus::new` (`slot/mod.rs:157–165`) makes a slot inert when
-`proposers_at(slot)` fails. The slot never completes, so the cap stalls. The schedule's errors
-(`InvalidConfig`, `NotEnoughValidators`, `DuplicateValidator`, `BeforeAnchor`) are deterministic
+`QuantumChorus::context_at` (`slot/mod.rs`) makes a slot inert (no proposers, no lanes) when
+the epoch handle's `proposers_at(slot)` fails. The slot never completes, so the cap stalls. The
+election's errors (`ScheduleError`: `InvalidConfig`, `NotEnoughValidators`, `DuplicateValidator`,
+`BeforeAnchor`; `EpochHandle::proposers_at` reports them as `SlotOutOfBound`) are deterministic
 in the configuration and the slot. With the single static epoch of the prototype they either hit
 every slot of every node or none, and the first case is a misconfiguration.
 
@@ -624,7 +634,7 @@ epochs exist.
 
 ### I-11 (low, latent liveness, classic crate): `Fault` never reaches the conductor
 
-`monad-mcp-cadence/src/runtime.rs:194–197`: `SlotOutput::Fault` completes and closes the slot
+`monad-mcp-cadence/src/runtime.rs`, the `SlotOutput::Fault` arm: completes and closes the slot
 but never calls `conductor.handle_slot_finalization`, so the cap never passes the slot. The pq
 slot never emits `Fault` (doc §3.1). This is a latent defect of the classic crate.
 
@@ -635,7 +645,7 @@ classic runtime's owner: the conductor would advance past a slot that never fina
 
 `CadenceConductor::genesis` on every boot (`node.rs`). A restarted or late node opens window 0
 (100 past slots, `opened_late` = 100), votes ⊥ in each (deadline timers already due), and then
-jumps (`closed_uncompleted` 131 / 102 in eval S8, anomaly 5). This is harmless (the boot guard
+jumps (`closed_uncompleted` 131 / 102 in S8 of the earlier LAN run, anomaly 5). This is harmless (the boot guard
 drops the restart's votes) but wasteful.
 
 **Fix (not done):** start the conductor at the window of `now`. That needs a classic-crate
@@ -680,7 +690,7 @@ caps freeze at 30 / 7 / 30 / 23 from about 3.4 s on.
    - So node 2 never sends or repeats Finalized for them (D6 keeps only Finalized it sent).
 3. **Node 1 is never sent a cap to jump on.** It is 23 slots behind (≥ the threshold), but
    `CapAdvance` is sent **once per cap advance** and never retransmitted
-   (`CadenceConductor::announce_cap`, `conductor/mod.rs:443–448`). All copies were lost before
+   (`CadenceConductor::announce_cap`, `conductor/cadence.rs`). All copies were lost before
    GST, and no cap advances after GST, so nobody ever announces again.
 
 Nothing in the baseline recovers from this.
@@ -708,10 +718,10 @@ The first part alone would rescue node 1 in seed 1853 (a jump past 30). Whether 
 
 ### I-16 (medium, performance): the chaining gate withholds proposals when finalization is slow
 
-**Evidence (code).** The proposal planner (`ProposalPlanner::chained` / `drop_late`,
-`monad-mcp-cadence/src/proposing.rs`) seals the lane of slot r only once r < cap + y, i.e. once
+**Evidence (code).** The proposal planner (`FixedLeadPlanner::chained` / `drop_late`,
+`monad-mcp-proposing/src/planner/fixed_lead.rs`) seals the lane of slot r only once r < cap + y, i.e. once
 slot r − y is in the local contiguous completed prefix, with the observation cutoff y = 5
-(`OBSERVATION_CUTOFF`, `monad-mcp-node/src/config.rs:356`). A seal not released by
+(`OBSERVATION_CUTOFF`, `monad-mcp-node/src/config.rs`). A seal not released by
 D_r − `withhold_before_deadline` (L − 10 ms) is dropped. So a proposal is withheld whenever slot
 r − 5 has not finalized at this node within
 
@@ -825,7 +835,7 @@ fails on the baseline as stated:
 
 ## Leads that did not hold, or hold only in part
 
-- **"Consensus-final slots silently missing from the ledger"** (eval anomaly 8). They are
+- **"Consensus-final slots silently missing from the ledger"** (earlier LAN run, anomaly 8). They are
   released 50 slots later, with a warning and lanes marked; see I-9 for what remains.
 - **Head-of-line blocking behind a DA-unresolved slot.** The baseline collector releases slots out
   of order, so it does not apply to the baseline.

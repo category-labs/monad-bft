@@ -11,6 +11,11 @@ cap` (own looped-back votes not verified, retransmission backoff, a cap advance 
 announcements of a plausible cap; issues I-1, I-4, I-8 in `docs/pq-issues.md`).
 Raw records: `docs/pq-eval-data/baseline/` (one JSON per run; `compare.py`
 tabulates or diffs them).
+The records were measured on the prototype before its rebase onto mcp-dev
+(849dc59f3). Re-runs on the rebased code (S1 at n = 32 with stub and ML-DSA-44
+signatures, S4, S5 and S6 at n = 32, S1 at n = 190) reproduce them field for
+field, apart from wall time and memory: the rebase changed the bytes of the stub
+proposal signature but not its length.
 
 Every run is on a **globally distributed network** (below): the protocol runs
 in production only on a WAN with about 190 validators spread over the public

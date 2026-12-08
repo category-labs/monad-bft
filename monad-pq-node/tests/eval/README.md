@@ -240,7 +240,7 @@ Runs are matched by file name (`<scenario>--n<n>-<sig>-seed<seed>.json`).
   `finalized`, `traffic`, `crash`, `restart`, `start_down`, `evidence`),
   `node_config`, `node_seed`, `start_swarm`, `geo`, `geo_network`,
   `assert_agreement`; `tests/scenarios/tamper.rs`.
-- `PqNode::new`, `map_router`, `da_handle`, `epoch_handle`;
+- `PqNode::new`, `map_router`, `da_context`, `epoch_handle`;
   `PqNodeOutput::{Transport, Ledger, Evidence}`; `PqFinalizedSlot`
   (`slot`, `at`, `path`, `at_view`, `pids()`, `proposals`).
 - `router::{PqRouter, PqEffect, PqRouted}` (the probe and the byzantine hooks
