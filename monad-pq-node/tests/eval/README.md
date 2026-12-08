@@ -6,6 +6,9 @@ network (see [Network](#network)). Every run asserts agreement (no two nodes
 finalize different metablocks for a slot) and otherwise only measures; it
 writes one JSON record and prints a markdown row.
 
+Lessons on setting up scenarios and running large simulations efficiently (memory,
+the parallel engine, pitfalls) are in `docs/pq-simulation-guide.md`.
+
 ```sh
 source ./ENV.sh
 # the default suite (S1, S3–S9 at n = 8, S9 at n ∈ {4, 8, 16}) on the global WAN
