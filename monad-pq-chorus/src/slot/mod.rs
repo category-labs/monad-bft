@@ -26,6 +26,7 @@ mod second_round;
 pub(crate) mod test_util;
 #[cfg(test)]
 mod tests;
+mod verify;
 mod votes;
 
 use std::{
@@ -48,6 +49,7 @@ use monad_mcp_common::SlotScoped as _;
 use retransmit::Retransmit;
 use second_round::SecondRound;
 use tracing::{debug, error, warn};
+use verify::SignatureChecks;
 use votes::VoteTally;
 
 use crate::{
@@ -123,6 +125,10 @@ pub struct QuantumChorus {
     released: bool,
     votes: BTreeMap<NodeId, Signed<VoteBody>>,
     path_votes: BTreeMap<NodeId, Signed<PathVoteBody>>,
+    // what this validator signed, recognized when it loops back
+    own_vote: Option<Signed<VoteBody>>,
+    own_path_vote: Option<Signed<PathVoteBody>>,
+    checks: SignatureChecks,
 
     // the root chosen for the decode case of the path vote, fixed once made
     fallback_choice: Vec<Option<ProposalId>>,
@@ -208,6 +214,9 @@ impl SlotConsensus for QuantumChorus {
             released: false,
             votes: BTreeMap::new(),
             path_votes: BTreeMap::new(),
+            own_vote: None,
+            own_path_vote: None,
+            checks: SignatureChecks::default(),
             fallback_choice: vec![None; k],
             tally: VoteTally::new(k),
             second: SecondRound::new(q, k),
@@ -362,6 +371,7 @@ impl QuantumChorus {
             self.signer.as_ref(),
         );
         debug!(slot = ?self.slot, early = !self.gates.deadline_passed, "vote cast");
+        self.own_vote = Some(vote.clone());
         self.broadcast(PqMessage::Vote(vote));
         if self.cfg.release_chunks == ReleaseChunks::Vote {
             self.release_chunks();
@@ -374,18 +384,18 @@ impl QuantumChorus {
         if !self.is_validator(&sender) || vote.body.entries.size() != self.k {
             return;
         }
-        if let Some(first) = self.votes.get(&sender) {
-            if *first != vote && vote.verify(self.slot, sender, self.verifier.as_ref()) {
+        if let Some(differs) = self.votes.get(&sender).map(|first| *first != vote) {
+            if differs && self.vote_signed(sender, &vote) {
                 let evidence = Evidence::ConflictingVotes {
                     signer: sender,
-                    a: first.clone(),
+                    a: self.votes[&sender].clone(),
                     b: vote,
                 };
                 self.file(evidence);
             }
             return;
         }
-        if !vote.verify(self.slot, sender, self.verifier.as_ref()) {
+        if !self.vote_signed(sender, &vote) {
             debug!(slot = ?self.slot, ?sender, "vote with an invalid signature");
             return;
         }
@@ -398,6 +408,18 @@ impl QuantumChorus {
         for (j, pid) in positives {
             self.request_root(j, pid);
         }
+    }
+
+    fn vote_signed(&mut self, sender: NodeId, vote: &Signed<VoteBody>) -> bool {
+        let own = self.own_vote.as_ref();
+        let verifier = self.verifier.as_ref();
+        (self.checks).check(self.slot, self.me, sender, vote, own, verifier)
+    }
+
+    fn path_vote_signed(&mut self, sender: NodeId, path_vote: &Signed<PathVoteBody>) -> bool {
+        let own = self.own_path_vote.as_ref();
+        let verifier = self.verifier.as_ref();
+        (self.checks).check(self.slot, self.me, sender, path_vote, own, verifier)
     }
 
     // §4.2: pull a root with f+1 positive voters, and its header if unseen
@@ -448,18 +470,22 @@ impl QuantumChorus {
         if !self.is_validator(&sender) || path_vote.body.entries.size() != self.k {
             return;
         }
-        if let Some(first) = self.path_votes.get(&sender) {
-            if *first != path_vote && path_vote.verify(self.slot, sender, self.verifier.as_ref()) {
+        if let Some(differs) = self
+            .path_votes
+            .get(&sender)
+            .map(|first| *first != path_vote)
+        {
+            if differs && self.path_vote_signed(sender, &path_vote) {
                 let evidence = Evidence::ConflictingPathVotes {
                     signer: sender,
-                    a: first.clone(),
+                    a: self.path_votes[&sender].clone(),
                     b: path_vote,
                 };
                 self.file(evidence);
             }
             return;
         }
-        if !path_vote.verify(self.slot, sender, self.verifier.as_ref()) {
+        if !self.path_vote_signed(sender, &path_vote) {
             debug!(slot = ?self.slot, ?sender, "path vote with an invalid signature");
             return;
         }
@@ -516,6 +542,7 @@ impl QuantumChorus {
             self.signer.as_ref(),
         );
         debug!(slot = ?self.slot, all_fast, "path vote cast");
+        self.own_path_vote = Some(path_vote.clone());
         self.broadcast(PqMessage::PathVote(path_vote));
         true
     }

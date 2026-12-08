@@ -37,7 +37,7 @@ use crate::{
     da::{ChorusDAEvent, PqDACommand, ProposalDAEvent},
     finalization::{PqEvent, PqHalt},
     message::{PathVoteBody, PqMessage, PqSlotMessage, VoteBody},
-    sig::{Signed, StubPq},
+    sig::{PqVerifier, Signed, StubPq},
     types::{Entry, NodeId, PathEntry, ProposalId, ProposalMap, Slot, TimestampDelta, lane},
 };
 
@@ -80,11 +80,15 @@ pub fn validators(n: u64) -> ValidatorData {
 }
 
 pub fn context(me: u64, n: u64) -> QuantumContext {
+    context_with_verifier(me, n, Arc::new(StubPq::default()))
+}
+
+pub fn context_with_verifier(me: u64, n: u64, verifier: Arc<dyn PqVerifier>) -> QuantumContext {
     let scheme = StubPq::default();
     QuantumContext::new(
         NodeId::dummy(me),
         Arc::new(scheme.signer(NodeId::dummy(me))),
-        Arc::new(scheme),
+        verifier,
         validator_data(n),
         header_auth(),
     )
@@ -162,7 +166,17 @@ impl Harness {
         proposers: Arc<dyn Election + Send + Sync>,
         config: QuantumConfig,
     ) -> Self {
-        let config = PqSlotConfig::new(config, context(me, n));
+        Self::with_context(me, n, proposers, context(me, n), config)
+    }
+
+    pub fn with_context(
+        me: u64,
+        n: u64,
+        proposers: Arc<dyn Election + Send + Sync>,
+        context: QuantumContext,
+        config: QuantumConfig,
+    ) -> Self {
+        let config = PqSlotConfig::new(config, context);
         let epoch_handle = epoch_handle(n, proposers);
         let context = QuantumChorus::context_at(&config, SLOT, &epoch_handle).expect("never fails");
         Self {

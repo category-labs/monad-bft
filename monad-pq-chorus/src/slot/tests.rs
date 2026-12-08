@@ -867,3 +867,78 @@ fn unknown_schedule_leaves_the_slot_inert() {
     );
     assert!(harness.timer(PqTimer::Adoption).is_empty());
 }
+
+// StubPq, counting its verifications
+#[derive(Default)]
+struct CountingVerifier(std::sync::atomic::AtomicUsize);
+
+impl crate::sig::PqVerifier for CountingVerifier {
+    fn verify(&self, signer: NodeId, msg: &[u8], sig: &crate::sig::PqSignature) -> bool {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::sig::StubPq::default().verify(signer, msg, sig)
+    }
+
+    fn max_sig_len(&self) -> usize {
+        crate::sig::StubPq::default().max_sig_len()
+    }
+}
+
+fn counting_harness() -> (Harness, Arc<CountingVerifier>) {
+    let verifier = Arc::new(CountingVerifier::default());
+    let context = context_with_verifier(0, N, verifier.clone());
+    (
+        Harness::with_context(0, N, two_proposers(), context, config()),
+        verifier,
+    )
+}
+
+fn verifications(verifier: &CountingVerifier) -> usize {
+    verifier.0.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[test]
+fn own_looped_back_votes_are_not_verified() {
+    let (mut harness, verifier) = counting_harness();
+    // the deadline vote and, once votes from 1 and 2 make every entry fast,
+    // the path vote loop back through the harness as the node's router does
+    let outs = harness.deadline();
+    assert_eq!(votes(&outs).len(), 1);
+    assert_eq!(verifications(&verifier), 0, "own vote verified");
+    let outs = votes_from(&mut harness, &[1, 2], &[Entry::Bot, Entry::Bot]);
+    assert_eq!(path_votes(&outs).len(), 1);
+    assert_eq!(verifications(&verifier), 2, "own path vote verified");
+    assert!(harness.slot.votes.contains_key(&NodeId::dummy(0)));
+    assert!(harness.slot.path_votes.contains_key(&NodeId::dummy(0)));
+}
+
+#[test]
+fn a_forged_own_vote_is_still_verified_and_rejected() {
+    let (mut harness, verifier) = counting_harness();
+    harness.loopback = false;
+    harness.deadline();
+    // a message claiming to be ours but not the one we signed
+    harness.message(0, signed_vote(1, &[Entry::Bot, Entry::Bot]));
+    assert_eq!(verifications(&verifier), 1);
+    assert!(harness.slot.votes.is_empty());
+}
+
+#[test]
+fn a_resent_invalid_vote_is_verified_once() {
+    let (mut harness, verifier) = counting_harness();
+    // validator 1's vote claimed by validator 2, resent ten times
+    for _ in 0..10 {
+        harness.message(2, signed_vote(1, &[Entry::Bot, Entry::Bot]));
+    }
+    assert_eq!(verifications(&verifier), 1);
+    assert!(harness.slot.votes.is_empty());
+    // the valid vote of 2 still counts
+    harness.message(2, signed_vote(2, &[Entry::Bot, Entry::Bot]));
+    assert_eq!(verifications(&verifier), 2);
+    assert!(harness.slot.votes.contains_key(&NodeId::dummy(2)));
+    // and an invalid conflicting vote of 2 is verified once too
+    for _ in 0..10 {
+        harness.message(2, signed_vote(1, &[root(0, 1), Entry::Bot]));
+    }
+    assert_eq!(verifications(&verifier), 3);
+    assert!(events(&harness.message(2, signed_vote(1, &[root(0, 1), Entry::Bot]))).is_empty());
+}
