@@ -25,6 +25,7 @@ monad-pq-da = { path = "../monad-pq-da" }
 
 [dev-dependencies]
 monad-mcp-rpc = { path = "../monad-mcp-rpc" }
+monad-pq-chorus = { path = "../monad-pq-chorus", features = ["metering"] }
 monad-sim = { workspace = true }
 monad-sim-swarm = { workspace = true }
 rand = { workspace = true }

@@ -22,6 +22,7 @@ mod equivocation;
 mod forwarding;
 mod harness;
 mod loss;
+mod metering;
 mod ml_dsa;
 mod mute;
 mod partition;

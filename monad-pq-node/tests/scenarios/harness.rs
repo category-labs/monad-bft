@@ -34,9 +34,10 @@ use monad_pq_node::{
     PqNode, PqNodeOutput,
     cadence::types::ProposalId,
     common::NodeId,
+    component::PqCadenceWireMsg,
     config::{PqNodeConfig, QuantumSection},
     router::PqRouter,
-    wire::{FORWARDED_TX_MARKER, FRAGMENT_MARKER, MAX_PAYLOAD_LEN},
+    wire::{self, FORWARDED_TX_MARKER, FRAGMENT_HEADER_LEN, FRAGMENT_MARKER, MAX_PAYLOAD_LEN},
 };
 use monad_sim::{CancelToken, Ctx, Handle, StepLabel, Time};
 use monad_sim_swarm::{Net, Network, Parallel, SimClient, Swarm};
@@ -70,16 +71,130 @@ pub struct Finalized {
     pub path: PqPath,
     // when the slot finalized at this node
     pub at: Timestamp,
+    // the Coda view of the decision, on the Coda path
+    pub at_view: Option<u64>,
     // the txs of its committed lanes; none for a random-source payload
     pub txs: Vec<Tx>,
+    // committed lanes whose payload DA never resolved here: the slot went
+    // to the ledger without them
+    #[allow(dead_code)] // tests/eval
+    pub unresolved: usize,
 }
 
 // a message and its priority, which only the network's priority classes
-// see: it costs no bytes and never reaches the receiver
+// see, and its kind, which only the meters and network predicates see:
+// neither costs bytes nor reaches the receiver
 #[derive(Clone)]
 pub struct SimMessage {
     pub message: WireAppMessage,
     pub priority: WirePriority,
+    pub kind: &'static str,
+}
+
+// the kind of a cadence message that does not decode as this build's
+// cadence wire message
+pub const UNKNOWN_CADENCE_KIND: &str = "cadence-unknown";
+// a fragment whose message the meter could not reassemble
+pub const FRAGMENT_KIND: &str = "fragment";
+
+// The meter's name of a wire message: DA, tx and forwarded-tx frames by
+// their frame kind, a cadence message by `wire::kind` of its decoded value.
+// `fragments` maps a fragmented message's id to its kind.
+pub fn wire_kind(
+    message: &WireAppMessage,
+    fragments: &BTreeMap<u32, &'static str>,
+) -> &'static str {
+    match message {
+        WireAppMessage::Chunk(_) => "da-chunk",
+        WireAppMessage::ChunkRequest(_) => "da-chunk-request",
+        WireAppMessage::Tx(_) => "tx",
+        WireAppMessage::Cadence(payload) => match payload.first() {
+            Some(&FORWARDED_TX_MARKER) => "forwarded-tx",
+            Some(&FRAGMENT_MARKER) => fragment_id(payload)
+                .and_then(|id| fragments.get(&id).copied())
+                .unwrap_or(FRAGMENT_KIND),
+            _ => cadence_kind(payload),
+        },
+    }
+}
+
+pub fn cadence_kind(payload: &[u8]) -> &'static str {
+    alloy_rlp::decode_exact::<PqCadenceWireMsg>(payload)
+        .map_or(UNKNOWN_CADENCE_KIND, |message| wire::kind(&message))
+}
+
+fn fragment_id(payload: &[u8]) -> Option<u32> {
+    let id = payload.get(1..5)?;
+    Some(u32::from_be_bytes(id.try_into().ok()?))
+}
+
+// the kinds of the fragmented messages whose every fragment is in
+// `payloads`, by message id
+fn fragment_kinds<'a>(payloads: impl Iterator<Item = &'a [u8]>) -> BTreeMap<u32, &'static str> {
+    let mut parts: BTreeMap<u32, BTreeMap<u8, &[u8]>> = BTreeMap::new();
+    let mut counts: BTreeMap<u32, u8> = BTreeMap::new();
+    for payload in payloads {
+        if payload.first() != Some(&FRAGMENT_MARKER) || payload.len() <= FRAGMENT_HEADER_LEN {
+            continue;
+        }
+        let Some(id) = fragment_id(payload) else {
+            continue;
+        };
+        counts.insert(id, payload[6]);
+        parts
+            .entry(id)
+            .or_default()
+            .insert(payload[5], &payload[FRAGMENT_HEADER_LEN..]);
+    }
+    parts
+        .into_iter()
+        .filter(|(id, parts)| parts.len() == usize::from(counts[id]))
+        .map(|(id, parts)| {
+            let whole: Vec<u8> = parts.into_values().flatten().copied().collect();
+            (id, cadence_kind(&whole))
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Traffic {
+    pub messages: u64,
+    pub bytes: u64,
+}
+
+impl Traffic {
+    fn add(&mut self, bytes: usize) {
+        self.messages += 1;
+        self.bytes += bytes as u64;
+    }
+
+    pub fn plus(self, other: Traffic) -> Traffic {
+        Traffic {
+            messages: self.messages + other.messages,
+            bytes: self.bytes + other.bytes,
+        }
+    }
+}
+
+// one node's traffic of one kind, at its network boundary: one copy per
+// recipient, payload bytes only (no udp or frame header), messages to
+// itself excluded
+#[derive(Clone, Copy, Default, Debug)]
+pub struct KindTraffic {
+    pub sent: Traffic,
+    // received from the network and handed to the node
+    pub delivered: Traffic,
+    // received while the node was down
+    pub discarded: Traffic,
+}
+
+pub fn payload_len(message: &WireAppMessage) -> usize {
+    match message {
+        WireAppMessage::Cadence(bytes)
+        | WireAppMessage::Chunk(bytes)
+        | WireAppMessage::ChunkRequest(bytes)
+        | WireAppMessage::Tx(bytes) => bytes.len(),
+    }
 }
 
 pub type SimInbound = WireInbound<WireAppMessage>;
@@ -96,6 +211,12 @@ pub struct SimNode {
     forwarded_sent: u64,
     // the cadence frames this node sent, indexed by WirePriority
     cadence_sent: [u64; 2],
+    // per message kind, at the network boundary
+    traffic: BTreeMap<&'static str, KindTraffic>,
+    // down: crashed or not yet booted; it neither steps nor receives
+    down: bool,
+    // how often the node was replaced by a fresh one (restart, late boot)
+    incarnation: u32,
     // every message delivered to this node, with its time, in delivery order
     delivery_hasher: RapidStreamHasherV3<'static>,
     // the one live timer step, at the node's last polled next_due
@@ -116,6 +237,9 @@ impl SimNode {
             fragments_sent: 0,
             forwarded_sent: 0,
             cadence_sent: [0; 2],
+            traffic: BTreeMap::new(),
+            down: false,
+            incarnation: 0,
             delivery_hasher: RapidStreamHasherV3::new(&DEFAULT_RAPID_SECRETS),
             due_alarm: None,
             me: None,
@@ -125,21 +249,28 @@ impl SimNode {
 
     pub fn init(&mut self, ctx: &mut Ctx) {
         let _span = self.span().entered();
+        if self.down {
+            return;
+        }
         self.process(ctx);
     }
 
     fn handle_due(&mut self, ctx: &mut Ctx) {
         let _span = self.span().entered();
         self.due_alarm = None;
+        if self.down {
+            return;
+        }
         self.node.handle_due(timestamp_of(ctx.now()));
         self.process(ctx);
     }
 
     // turn every pending node output into a sim step, then re-arm the timer
     fn process(&mut self, ctx: &mut Ctx) {
+        let mut transports = Vec::new();
         while let Some(output) = self.node.poll() {
             match output {
-                PqNodeOutput::Transport(outbound) => self.transmit(outbound, ctx),
+                PqNodeOutput::Transport(outbound) => transports.push(outbound),
                 PqNodeOutput::Ledger(finalized) => {
                     let txs = finalized
                         .proposals
@@ -153,18 +284,50 @@ impl SimNode {
                         pattern: finalized.pids(),
                         path: finalized.path,
                         at: finalized.at,
+                        at_view: finalized.at_view,
                         txs,
+                        unresolved: finalized.unresolved.len(),
                     };
-                    let previous = self.finalized.insert(finalized.slot, record);
-                    assert!(previous.is_none(), "{:?} finalized twice", finalized.slot);
+                    match self.finalized.get(&finalized.slot) {
+                        None => {
+                            self.finalized.insert(finalized.slot, record);
+                        }
+                        // a restarted node may finalize a slot again: it
+                        // must be the same metablock, and the first record stays
+                        Some(previous) if self.incarnation > 0 => assert_eq!(
+                            previous.pattern, record.pattern,
+                            "{:?} finalized differently after a restart",
+                            finalized.slot
+                        ),
+                        Some(_) => panic!("{:?} finalized twice", finalized.slot),
+                    }
                 }
                 PqNodeOutput::Evidence(slot, evidence) => self.evidence.push((slot, evidence)),
             }
         }
+        // a fragmented message leaves in one batch: name its fragments by it
+        let fragments =
+            fragment_kinds(
+                transports
+                    .iter()
+                    .filter_map(|outbound| match &outbound.message {
+                        WireAppMessage::Cadence(payload) => Some(payload.as_ref()),
+                        _ => None,
+                    }),
+            );
+        for outbound in transports {
+            let kind = wire_kind(&outbound.message, &fragments);
+            self.transmit(outbound, kind, ctx);
+        }
         self.arm_due_alarm(ctx);
     }
 
-    fn transmit(&mut self, outbound: WireOutbound<WireAppMessage>, ctx: &mut Ctx) {
+    fn transmit(
+        &mut self,
+        outbound: WireOutbound<WireAppMessage>,
+        kind: &'static str,
+        ctx: &mut Ctx,
+    ) {
         let net = self.net.expect("node not wired");
         let WireOutbound { to, message, qos } = outbound;
         if let WireAppMessage::Cadence(payload) = &message {
@@ -178,9 +341,16 @@ impl SimNode {
             self.cadence_sent[qos as usize] += 1;
         }
         let to: Vec<NodeId> = node_ids(&to, &self.epoch_handle).collect();
+        let len = payload_len(&message);
+        for node in &to {
+            if *node != self.id {
+                self.traffic.entry(kind).or_default().sent.add(len);
+            }
+        }
         let message = SimMessage {
             message,
             priority: qos,
+            kind,
         };
         ctx.schedule(
             net,
@@ -260,6 +430,46 @@ impl SimNode {
         self.cadence_sent[priority as usize]
     }
 
+    pub fn traffic(&self) -> &BTreeMap<&'static str, KindTraffic> {
+        &self.traffic
+    }
+
+    pub fn is_down(&self) -> bool {
+        self.down
+    }
+
+    pub fn incarnation(&self) -> u32 {
+        self.incarnation
+    }
+
+    // the node crashes: it loses every message and timer until `restart`
+    pub fn crash(&mut self) {
+        self.down = true;
+        if let Some((_, token)) = self.due_alarm.take() {
+            token.cancel();
+        }
+    }
+
+    // a fresh node takes this one's place and boots now; it keeps the
+    // finalized history and the meters of the earlier incarnations
+    pub fn restart<R: PqRouter + Send + 'static>(&mut self, node: PqNode<R>, ctx: &mut Ctx) {
+        self.epoch_handle = node.epoch_handle().clone();
+        self.node = Box::new(node);
+        self.down = false;
+        self.incarnation += 1;
+        if let Some((_, token)) = self.due_alarm.take() {
+            token.cancel();
+        }
+        self.init(ctx);
+    }
+
+    // a node that is down from time 0 until it is `restart`ed (a late joiner)
+    #[allow(dead_code)] // tests/eval
+    pub fn start_down(mut self) -> Self {
+        self.down = true;
+        self
+    }
+
     // every log line of a step names its node
     fn span(&self) -> tracing::Span {
         tracing::info_span!("node", id = u64::from(self.id))
@@ -277,6 +487,17 @@ impl SimClient for SimNode {
 
     fn receive(&mut self, sender: NodeId, message: SimMessage, ctx: &mut Ctx) {
         let _span = self.span().entered();
+        if sender != self.id {
+            let traffic = self.traffic.entry(message.kind).or_default();
+            let len = payload_len(&message.message);
+            match self.down {
+                true => traffic.discarded.add(len),
+                false => traffic.delivered.add(len),
+            }
+        }
+        if self.down {
+            return;
+        }
         self.record_delivery(ctx.now(), sender, &message.message);
         let message = message.message;
         self.node
