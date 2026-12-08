@@ -55,7 +55,7 @@ use monad_pq_chorus::{
     sig::StubPq,
     types::{Entry, Metablock, lane},
 };
-use monad_sim::{StepLabel, Time};
+use monad_sim::{ClockDiff, StepLabel, Time};
 use monad_sim_swarm::{Link, Network, Parallel};
 use network::Model;
 use node::{NodeRuntime, SimNode};
@@ -279,6 +279,9 @@ pub struct Scenario {
     /// validators that never run
     pub silent: BTreeSet<u64>,
     pub faulty: BTreeMap<u64, Rewrite>,
+    /// per-node clock offsets (positive: ahead of sim time). A node's
+    /// runtime, its DA script and its logged times are on its local clock.
+    pub clock_offsets: BTreeMap<u64, ClockDiff>,
     pub loss: f64,
     pub partitions: Vec<(Range<u64>, Vec<u64>)>,
     pub drop_if: Option<DropFn>,
@@ -305,6 +308,7 @@ impl Scenario {
             params,
             silent: BTreeSet::new(),
             faulty: BTreeMap::new(),
+            clock_offsets: BTreeMap::new(),
             loss: 0.0,
             partitions: Vec::new(),
             drop_if: None,
@@ -390,7 +394,9 @@ impl Scenario {
                     ))
                 }
             };
-            nodes.push((id, SimNode::new(runtime, validators.clone())));
+            let offset = self.clock_offsets.get(&i).copied().unwrap_or_default();
+            let node = SimNode::new(runtime, validators.clone()).with_clock_offset(offset);
+            nodes.push((id, node));
         }
         let mut swarm = match self.threads {
             None => Swarm::build(self.seed, network, nodes),

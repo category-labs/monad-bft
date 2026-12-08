@@ -25,7 +25,7 @@ use monad_mcp_common::{
     spec::ValidatorData as _,
     stub::{NodeId, ValidatorData},
 };
-use monad_sim::{CancelToken, Ctx, Handle, StepLabel, Time};
+use monad_sim::{CancelToken, ClockDiff, Ctx, Handle, StepLabel, Time};
 use monad_sim_swarm::{Net, SimClient};
 
 use super::Wire;
@@ -51,6 +51,10 @@ pub struct SimNode {
     due_alarm: Option<(Time, CancelToken)>,
     me: Option<Handle<Self>>,
     net: Option<Handle<SimNet>>,
+    /// The node's clock reads sim time + clock_offset (negative: behind).
+    /// The runtime, and the DA script inside it, see only the local clock;
+    /// alarms are converted back to sim time.
+    clock_offset: ClockDiff,
 }
 
 impl SimNode {
@@ -61,7 +65,27 @@ impl SimNode {
             due_alarm: None,
             me: None,
             net: None,
+            clock_offset: ClockDiff(0),
         }
+    }
+
+    /// The node's clock runs `offset` ahead of sim time (behind if
+    /// negative), as in the node scenario harnesses.
+    pub fn with_clock_offset(mut self, offset: ClockDiff) -> Self {
+        self.clock_offset = offset;
+        self
+    }
+
+    // the node's clock: every time the runtime sees comes from local_now,
+    // and its due times go back through sim_time_of; before the epoch it
+    // reads the epoch
+    fn local_now(&self, ctx: &Ctx) -> Timestamp {
+        to_timestamp((ctx.now() + self.clock_offset).max(Time(0)))
+    }
+
+    // the sim time at which the node's clock reads `at`
+    fn sim_time_of(&self, at: Timestamp) -> Time {
+        time_of(at) - self.clock_offset
     }
 
     pub fn init(&mut self, ctx: &mut Ctx) {
@@ -70,7 +94,7 @@ impl SimNode {
 
     fn handle_due(&mut self, ctx: &mut Ctx) {
         self.due_alarm = None;
-        let now = to_timestamp(ctx.now());
+        let now = self.local_now(ctx);
         self.runtime.handle_due(now);
         self.process(ctx);
     }
@@ -93,7 +117,7 @@ impl SimNode {
         let at = self
             .runtime
             .next_due()
-            .map(|due| time_of(due).max(ctx.now()));
+            .map(|due| self.sim_time_of(due).max(ctx.now()));
         if self.due_alarm.as_ref().map(|(at, _)| *at) == at {
             return;
         }
@@ -143,7 +167,7 @@ impl SimClient for SimNode {
     fn receive(&mut self, from: NodeId, message: SimMessage<Wire>, ctx: &mut Ctx) {
         match message {
             SimMessage::Cadence(message) => {
-                let now = to_timestamp(ctx.now());
+                let now = self.local_now(ctx);
                 let inbound = Inbound {
                     sender: from,
                     message,
