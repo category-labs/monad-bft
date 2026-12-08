@@ -349,6 +349,46 @@ mod test {
     }
 
     #[test]
+    fn native_transactions_cannot_act_as_system_calls() {
+        use monad_transaction::TxMonad;
+
+        use crate::staking_contract::StakingContractCall;
+
+        let config = MockChainConfig::DEFAULT;
+        let native = TxMonad {
+            chain_id: config.chain_id(),
+            to: StakingContractCall::STAKING_CONTRACT_ADDRESS.into(),
+            input: Bytes::copy_from_slice(StakingContractCall::REWARD_FUNCTION_SELECTOR.as_slice()),
+            ..Default::default()
+        };
+        let signed_by = |key| {
+            let signer = LocalSigner::from_bytes(key).unwrap();
+            let signature = signer.sign_hash_sync(&native.signature_hash()).unwrap();
+            let tx = TxEnvelope::from(native.clone().into_signed(signature));
+            let recovered = tx.recover_signer().unwrap();
+            Recovered::new_unchecked(tx, recovered)
+        };
+        assert!(matches!(
+            SystemTransactionValidator::static_validate_system_transaction(
+                &signed_by(&SYSTEM_SENDER_PRIV_KEY),
+                &config
+            ),
+            Err(SystemTransactionError::InvalidTxType)
+        ));
+
+        let header = test_header();
+        let user = signed_by(&monad_eth_testutil::S1);
+        assert!(matches!(
+            SystemTransactionValidator::extract_system_transactions(
+                &header,
+                [user].into(),
+                &config
+            ),
+            Err(SystemTransactionValidationError::UnexpectedSystemTransaction)
+        ));
+    }
+
+    #[test]
     fn test_invalid_gas_price() {
         let mut tx = get_valid_system_transaction();
         tx.gas_price = 1;
@@ -414,6 +454,26 @@ mod test {
         ));
     }
 
+    fn test_header()
+    -> ConsensusBlockHeader<NopSignature, MockSignatures<NopSignature>, EthExecutionProtocol> {
+        let nop_keypair = NopKeyPair::from_bytes(&mut [0_u8; 32]).unwrap();
+        ConsensusBlockHeader::new(
+            NodeId::new(nop_keypair.pubkey()),
+            Epoch(1),
+            Round(1),
+            Vec::new(), // delayed_execution_results
+            ProposedEthHeader::default(),
+            ConsensusBlockBodyId(Hash([0_u8; 32])),
+            QuorumCertificate::genesis_qc(),
+            GENESIS_SEQ_NUM + SeqNum(1),
+            1,
+            RoundSignature::new(Round(1), &nop_keypair),
+            BASE_FEE,
+            BASE_FEE_TREND,
+            BASE_FEE_MOMENT,
+        )
+    }
+
     #[test]
     fn test_unexpected_system_txn() {
         let unsigned_tx1 = make_legacy_tx(B256::repeat_byte(0xAu8), 0, 0, 0, 10);
@@ -429,28 +489,7 @@ mod test {
 
         let txs = vec![tx1, tx2];
 
-        // no expected system calls generated with this block header
-        let nop_keypair = NopKeyPair::from_bytes(&mut [0_u8; 32]).unwrap();
-        let block_header: ConsensusBlockHeader<
-            NopSignature,
-            MockSignatures<NopSignature>,
-            EthExecutionProtocol,
-        > = ConsensusBlockHeader::new(
-            NodeId::new(nop_keypair.pubkey()),
-            Epoch(1),
-            Round(1),
-            Vec::new(), // delayed_execution_results
-            ProposedEthHeader::default(),
-            ConsensusBlockBodyId(Hash([0_u8; 32])),
-            QuorumCertificate::genesis_qc(),
-            GENESIS_SEQ_NUM + SeqNum(1),
-            1,
-            RoundSignature::new(Round(1), &nop_keypair),
-            BASE_FEE,
-            BASE_FEE_TREND,
-            BASE_FEE_MOMENT,
-        );
-
+        let block_header = test_header();
         let result = SystemTransactionValidator::validate_system_transactions_input(
             &block_header,
             Epoch(1),

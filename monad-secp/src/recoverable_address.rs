@@ -230,6 +230,8 @@ mod tests {
             high_s,
             Signature::new(U256::ZERO, sig.s(), sig.v()),
             Signature::new(sig.r(), U256::ZERO, sig.v()),
+            Signature::new(order, sig.s(), sig.v()),
+            Signature::new(sig.r(), order, sig.v()),
         ] {
             assert!(recover(invalid).is_err());
         }

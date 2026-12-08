@@ -87,6 +87,104 @@ fn sanity_check_coherency() {
 }
 
 #[test]
+fn mixed_system_ethereum_and_native_block_checks_nonces_and_reserve() {
+    use alloy_consensus::TxEip1559;
+    use monad_consensus_types::block::{BlockPolicyBlockValidatorError, BlockPolicyError};
+    use monad_eth_block_policy::nonce_usage::NonceUsage;
+    use monad_system_calls::{SystemTransactionGenerator, SYSTEM_SENDER_ETH_ADDRESS};
+    use monad_transaction::TxMonad;
+
+    let (round, seq_num, policy, config) = genesis_setup();
+    let signer = PrivateKeySigner::from_bytes(&S1).unwrap();
+    let user = signer.address();
+    let to = TxKind::Call(Address::with_last_byte(2));
+    let ethereum = TxEip1559 {
+        chain_id: config.chain_id(),
+        gas_limit: 21_000,
+        max_fee_per_gas: 1_000_000_000_000,
+        max_priority_fee_per_gas: 2,
+        to,
+        ..Default::default()
+    };
+    let native = TxMonad {
+        chain_id: config.chain_id(),
+        nonce: 1,
+        gas_limit: 30_000,
+        max_fee_per_gas: ethereum.max_fee_per_gas,
+        max_priority_fee_per_gas: 3,
+        to,
+        ..Default::default()
+    };
+    let eth_sig = signer.sign_hash_sync(&ethereum.signature_hash()).unwrap();
+    let native_sig = signer.sign_hash_sync(&native.signature_hash()).unwrap();
+    let mut txs: Vec<Recovered<TxEnvelope>> =
+        SystemTransactionGenerator::generate_system_transactions(
+            seq_num,
+            Epoch(1),
+            round,
+            policy.get_last_commit_epoch(),
+            Address::ZERO,
+            0,
+            &config,
+        )
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    assert_eq!(txs.len(), 1);
+    txs.push(recover_tx(ethereum.into_signed(eth_sig).into()));
+    txs.push(recover_tx(native.into_signed(native_sig).into()));
+    let root =
+        calculate_transaction_root(&txs.iter().map(|tx| tx.inner().clone()).collect::<Vec<_>>());
+
+    let block = create_test_block_helper(&config, &policy, round, seq_num, txs, &[]);
+    assert_eq!(block.header().execution_inputs.transactions_root, root.0);
+    assert_eq!(block.header().execution_inputs.requests_hash, Some([0; 32]));
+    assert_eq!(block.system_txns.len(), 1);
+    assert_eq!(block.system_txns[0].signer(), SYSTEM_SENDER_ETH_ADDRESS);
+    assert_eq!(block.validated_txns.len(), 2);
+    assert!(block.validated_txns[0].is_eip1559() && block.validated_txns[1].is_monad());
+    assert_eq!(block.nonce_usages.get(&user), Some(&NonceUsage::Known(1)));
+    assert_eq!(
+        block.nonce_usages.get(&SYSTEM_SENDER_ETH_ADDRESS),
+        Some(&NonceUsage::Known(0))
+    );
+    let base_fee = U256::from(block.header().base_fee);
+    let eth_fee = U256::from(21_000) * (base_fee + U256::from(2));
+    let native_fee = U256::from(30_000) * (base_fee + U256::from(3));
+    assert_eq!(block.txn_fees[&user].first_txn_gas, eth_fee);
+    assert_eq!(block.txn_fees[&user].max_gas_cost, native_fee);
+    assert!(!block.txn_fees.contains_key(&SYSTEM_SENDER_ETH_ADDRESS));
+
+    let root_info = RootInfo {
+        round: GENESIS_ROUND,
+        seq_num: GENESIS_SEQ_NUM,
+        epoch: Epoch(1),
+        block_id: GENESIS_BLOCK_ID,
+        timestamp_ns: 0,
+    };
+    let check = |nonce, balance| {
+        let mut state = NopExecutionStateRead {
+            nonces: BTreeMap::from([(user, nonce)]),
+            balances: BTreeMap::from([(user, balance)]),
+            ..Default::default()
+        };
+        policy.check_coherency(&block, vec![], root_info, &mut state, &config)
+    };
+    let total = eth_fee + native_fee;
+    check(0, total).unwrap();
+    assert!(matches!(
+        check(1, total),
+        Err(BlockPolicyError::BlockNotCoherent)
+    ));
+    assert!(matches!(
+        check(0, total - U256::ONE),
+        Err(BlockPolicyError::BlockPolicyBlockValidatorError(
+            BlockPolicyBlockValidatorError::InsufficientReserveBalance
+        ))
+    ));
+}
+
+#[test]
 fn test_insufficient_single_emptying_transaction() {
     let (_round, _seq_num, block_policy, chain_config) = genesis_setup();
     let (txs, state_read) = insufficient_single_emptying_transaction_inputs();
