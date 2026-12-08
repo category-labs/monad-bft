@@ -28,4 +28,5 @@ mod records;
 mod restart;
 mod spoofing;
 mod tamper;
+mod traffic;
 mod vote_facts;

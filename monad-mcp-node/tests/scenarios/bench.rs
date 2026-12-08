@@ -43,7 +43,7 @@ use monad_sim::{DEFAULT_GROUPS, Grouping};
 use monad_sim_swarm::{Network, Parallel, RegionTable, Swarm};
 
 use crate::harness::{
-    ChunkBytes, SLOT_INTERVAL, SimNode, deadline_of_slot, geo, node_config, run_digest,
+    SLOT_INTERVAL, SimNode, Traffic, deadline_of_slot, geo, node_config, run_digest,
     scheme_from_env, start_swarm, time_of,
 };
 
@@ -101,14 +101,13 @@ fn progress(swarm: &Swarm<SimNode>) -> (u64, usize) {
 }
 
 // the chunk bytes delivered to every node, summed over the nodes
-fn chunk_bytes(swarm: &Swarm<SimNode>) -> ChunkBytes {
-    let mut total = ChunkBytes::default();
-    for id in swarm.node_ids() {
-        let node = swarm.with_node(&id, SimNode::chunk_bytes);
-        total.wire += node.wire;
-        total.charged += node.charged;
-    }
-    total
+fn chunk_bytes(swarm: &Swarm<SimNode>) -> Traffic {
+    swarm
+        .node_ids()
+        .iter()
+        .fold(Traffic::default(), |total, id| {
+            total.plus(swarm.with_node(id, SimNode::chunk_bytes))
+        })
 }
 
 // run `slots` slots; the wall time covers the run only, not the build

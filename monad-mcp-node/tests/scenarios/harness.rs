@@ -24,8 +24,11 @@ use monad_mcp_common::{
 };
 use monad_mcp_node::{
     Component, EpochHandle, Node, NodeOutput, Router,
-    cadence::types::ProposalId,
+    cadence::{
+        CadenceMessage, conductor::ConductorMessage, slot::chorus::ChorusMessage, types::ProposalId,
+    },
     common::{NodeId, ProposalKeyPair},
+    component::CadenceWireMsg,
     config::{
         CadenceConfig, DAConfig, LedgerConfig, NetworkConfig, NodeConfig, ProposalConfig,
         RepeaterSection, ValidatorConfig,
@@ -60,25 +63,115 @@ pub fn deadline_of_slot(slot: u64) -> Timestamp {
 // the finalized shape of a slot: which lanes committed
 pub type Pattern = Lanes<Option<ProposalId>>;
 
-// the chunk bytes delivered to a node: what crossed the sim's wire, and
-// what the sim charged for it
-#[derive(Clone, Copy, Default, Debug)]
-pub struct ChunkBytes {
+// messages of one kind and their payload bytes (no frame or IP/UDP
+// header): what crossed the sim's wire, and what the sim charged for it,
+// which differs only for hollow chunks (see `wire_size`)
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Traffic {
+    pub messages: u64,
     pub wire: u64,
     pub charged: u64,
 }
 
-// a message in the simulated network: the node's message and its priority.
-// The priority is simulation metadata for the network's priority classes and
-// the receivers' records: the receiving node never sees it, and it costs no
-// bytes
+impl Traffic {
+    fn add(&mut self, message: &WireAppMessage) {
+        self.messages += 1;
+        self.wire += payload_len(message) as u64;
+        self.charged += charged_len(message) as u64;
+    }
+
+    pub fn plus(self, other: Traffic) -> Traffic {
+        Traffic {
+            messages: self.messages + other.messages,
+            wire: self.wire + other.wire,
+            charged: self.charged + other.charged,
+        }
+    }
+}
+
+// one node's traffic of one message kind (see `wire_kind`) at its network
+// boundary, one copy per recipient; messages a node sends to itself count
+// too, as they cross the sim's network
+#[derive(Clone, Copy, Default, Debug)]
+pub struct KindTraffic {
+    pub sent: Traffic,
+    // received from the network and handed to the node
+    pub delivered: Traffic,
+    // received while the node was down
+    pub discarded: Traffic,
+}
+
+pub const CHUNK_KIND: &str = "da-chunk";
+
+// The meters' name of a wire message: DA and tx frames by their frame
+// kind, a cadence message by its decoded slot or conductor message.
+pub fn wire_kind(message: &WireAppMessage) -> &'static str {
+    match message {
+        WireAppMessage::Chunk(_) => CHUNK_KIND,
+        WireAppMessage::ChunkRequest(_) => "da-chunk-request",
+        WireAppMessage::Tx(_) => "tx",
+        WireAppMessage::Cadence(bytes) => cadence_kind(bytes),
+    }
+}
+
+fn cadence_kind(bytes: &[u8]) -> &'static str {
+    let Ok(message) = alloy_rlp::decode_exact::<CadenceWireMsg>(bytes) else {
+        return "cadence-unknown";
+    };
+    match message {
+        CadenceMessage::Slot(message) => match message {
+            ChorusMessage::BatchVote(_) => "batch-vote",
+            ChorusMessage::FastCommitVote(_) => "fast-commit-vote",
+            ChorusMessage::FastBlock(_) => "fast-block",
+            ChorusMessage::FallbackVote(_) => "fallback-vote",
+            ChorusMessage::FastCommitQc(_) => "fast-commit-qc",
+            ChorusMessage::EnterFallbackCert(_) => "enter-fallback-cert",
+            ChorusMessage::Fallback(_) => "fallback-mvba",
+            _ => "slot-unknown",
+        },
+        CadenceMessage::Conductor(ConductorMessage::DeadlineAgreement(_)) => "deadline-agreement",
+        CadenceMessage::Conductor(ConductorMessage::CapAdvance(_)) => "cap-advance",
+    }
+}
+
+fn payload_len(message: &WireAppMessage) -> usize {
+    match message {
+        WireAppMessage::Cadence(bytes)
+        | WireAppMessage::Chunk(bytes)
+        | WireAppMessage::ChunkRequest(bytes)
+        | WireAppMessage::Tx(bytes) => bytes.len(),
+    }
+}
+
+// a hollow chunk is charged as its d33 chunk
+fn charged_len(message: &WireAppMessage) -> usize {
+    match message {
+        WireAppMessage::Chunk(bytes) => da::nominal_len(bytes),
+        message => payload_len(message),
+    }
+}
+
+// a message in the simulated network: the node's message, its priority and
+// its kind. Priority and kind are simulation metadata for the network's
+// priority classes, the receivers' records and the meters: the receiving
+// node never sees them, and they cost no bytes
 #[derive(Clone)]
 pub struct SimMessage {
     pub message: WireAppMessage,
     pub priority: WirePriority,
+    pub kind: &'static str,
 }
 
 impl SimMessage {
+    pub fn new(message: WireAppMessage, priority: WirePriority) -> Self {
+        let kind = wire_kind(&message);
+        Self {
+            message,
+            priority,
+            kind,
+        }
+    }
+
     // only the first hop of a proposal sends chunks at high priority
     fn is_first_hop(&self) -> bool {
         self.priority == WirePriority::High && matches!(self.message, WireAppMessage::Chunk(_))
@@ -116,7 +209,8 @@ pub struct SimNode {
     // hashes every message delivered to this node, with its time, in
     // delivery order
     delivery_hasher: RapidStreamHasherV3<'static>,
-    chunk_bytes: ChunkBytes,
+    // per message kind, at the network boundary
+    traffic: BTreeMap<&'static str, KindTraffic>,
     // the node's clock reads sim time + clock_offset
     clock_offset: ClockDiff,
     // down: crashed, or not booted yet; it neither steps nor receives, and
@@ -124,8 +218,6 @@ pub struct SimNode {
     down: bool,
     // how often a fresh node took this one's place (restart, late boot)
     incarnation: u32,
-    // messages from others that arrived while down
-    discarded: u64,
     // the one live timer step, at the node's last polled next_due
     due_alarm: Option<(Time, CancelToken)>,
     me: Option<Handle<Self>>,
@@ -156,11 +248,10 @@ impl SimNode {
             paths: BTreeMap::new(),
             records: None,
             delivery_hasher: RapidStreamHasherV3::new(&DEFAULT_RAPID_SECRETS),
-            chunk_bytes: ChunkBytes::default(),
+            traffic: BTreeMap::new(),
             clock_offset: ClockDiff(0),
             down: false,
             incarnation: 0,
-            discarded: 0,
             due_alarm: None,
             me: None,
             net: None,
@@ -234,9 +325,9 @@ impl SimNode {
         self.incarnation
     }
 
-    // messages from others that arrived while the node was down
+    // the messages that arrived while the node was down, all kinds
     pub fn discarded(&self) -> u64 {
-        self.discarded
+        self.traffic.values().map(|t| t.discarded.messages).sum()
     }
 
     fn handle_due(&mut self, ctx: &mut Ctx) {
@@ -296,7 +387,11 @@ impl SimNode {
         let WireOutbound { to, message, qos } = outbound;
         let to: Vec<NodeId> = node_ids(&to, &self.epoch_handle).collect();
         let priority = qos;
-        let message = SimMessage { message, priority };
+        let message = SimMessage::new(message, priority);
+        let sent = &mut self.traffic.entry(message.kind).or_default().sent;
+        for _ in &to {
+            sent.add(&message.message);
+        }
         ctx.schedule(
             net,
             ctx.now(),
@@ -352,8 +447,17 @@ impl SimNode {
         &self.finalized
     }
 
-    pub fn chunk_bytes(&self) -> ChunkBytes {
-        self.chunk_bytes
+    // per message kind, what this node sent, was delivered and discarded
+    pub fn traffic(&self) -> &BTreeMap<&'static str, KindTraffic> {
+        &self.traffic
+    }
+
+    // the chunks delivered to this node
+    pub fn chunk_bytes(&self) -> Traffic {
+        self.traffic
+            .get(CHUNK_KIND)
+            .map(|t| t.delivered)
+            .unwrap_or_default()
     }
 
     // how each slot finalized here
@@ -389,10 +493,6 @@ impl SimNode {
     }
 
     fn record_delivery(&mut self, at: Time, from: NodeId, message: &WireAppMessage) {
-        if let WireAppMessage::Chunk(bytes) = message {
-            self.chunk_bytes.wire += bytes.len() as u64;
-            self.chunk_bytes.charged += da::nominal_len(bytes) as u64;
-        }
         let (kind, bytes) = match message {
             WireAppMessage::Cadence(bytes) => (0u8, bytes),
             WireAppMessage::Chunk(bytes) => (1, bytes),
@@ -424,12 +524,12 @@ impl SimClient for SimNode {
 
     fn receive(&mut self, sender: NodeId, message: SimMessage, ctx: &mut Ctx) {
         let _span = self.span().entered();
+        let traffic = self.traffic.entry(message.kind).or_default();
         if self.down {
-            if sender != self.id {
-                self.discarded += 1;
-            }
+            traffic.discarded.add(&message.message);
             return;
         }
+        traffic.delivered.add(&message.message);
         self.record_delivery(ctx.now(), sender, &message.message);
         self.record_inbound(ctx.now(), sender, &message);
         let message = message.message;
@@ -588,13 +688,7 @@ pub fn assert_consistent_progress(swarm: &Swarm<SimNode>, horizon: Slot) {
 // what one message costs on the wire: the frame (sender id, kind, payload)
 // plus the IPv4 and UDP headers. a hollow chunk costs its d33 chunk.
 pub fn wire_size(message: &WireAppMessage) -> usize {
-    let payload = match message {
-        WireAppMessage::Chunk(bytes) => da::nominal_len(bytes),
-        WireAppMessage::Cadence(bytes)
-        | WireAppMessage::ChunkRequest(bytes)
-        | WireAppMessage::Tx(bytes) => bytes.len(),
-    };
-    9 + payload + 20 + 8
+    9 + charged_len(message) + 20 + 8
 }
 
 // what a simulated message costs on the wire: its node message's cost

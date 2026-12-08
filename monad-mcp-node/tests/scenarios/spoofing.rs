@@ -52,10 +52,8 @@ const LAG_THRESHOLD: u64 = 20;
 fn cap_advance(cap: Slot) -> SimMessage {
     let message: CadenceWireMsg =
         CadenceMessage::Conductor(ConductorMessage::CapAdvance(CapAdvance { cap }));
-    SimMessage {
-        message: WireAppMessage::Cadence(alloy_rlp::encode(message).into()),
-        priority: WirePriority::Regular,
-    }
+    let message = WireAppMessage::Cadence(alloy_rlp::encode(message).into());
+    SimMessage::new(message, WirePriority::Regular)
 }
 
 // 4 validators on a 10 ms network; `forge` injects before the run
