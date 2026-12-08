@@ -183,8 +183,13 @@ fn s6_silent_and_mute() {
 
         // f validators spread evenly over the indices: the proposer
         // schedule's first rotations hold low indices, so `0..f` would
-        // silence every lane of the measured slots at n = 190
-        let spread: Vec<u64> = (0..f).map(|i| i * n / f.max(1)).collect();
+        // silence every lane of the measured slots at n = 190.
+        // EVAL_S6_FAULTY=low picks `0..f` instead
+        let spread: Vec<u64> = match std::env::var("EVAL_S6_FAULTY").as_deref() {
+            Ok("low") => (0..f).collect(),
+            Ok("spread") | Ok("") | Err(_) => (0..f).map(|i| i * n / f.max(1)).collect(),
+            Ok(other) => panic!("EVAL_S6_FAULTY={other}: spread or low"),
+        };
 
         // f proposers never disseminate: their lanes finalize ⊥
         let mut silent = Scenario::new("S6-silent", "proposers", &params, seed);

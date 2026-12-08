@@ -38,6 +38,7 @@ engine (sequential or parallel, any thread count); wall times do.
 | `EVAL_UPLINK_MBPS` | 1000 | serial uplink per validator with the node's priority classes (0: unlimited; `lan`: unlimited) |
 | `EVAL_SKEW_MS` | 4 | clock offsets: σ of normal(0, σ) per validator, seeded by the run's seed (0: synchronized clocks) |
 | `EVAL_SPLIT` | `geo` | how S4 / S5 choose their groups: `geo` or `index` (see [Partitions](#partitions)) |
+| `EVAL_S6_FAULTY` | `spread` | the f faulty validators of S6 `proposers` and `mute`: `spread` (`i·n/f`) or `low` (`0..f`) |
 | `EVAL_N` | 8 | validators (S1, S3–S8) |
 | `EVAL_SEEDS` | `1` | comma-separated seeds (decimal or `0x…`); one run per seed |
 | `EVAL_SLOTS` | 300 | measured slots of S1, S3, S6, S7 |
