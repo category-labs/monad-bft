@@ -27,13 +27,14 @@ use monad_mcp_node::{
     network::{Network, WireAppMessage, WireInbound, WireOutbound},
     proposing::Mempool,
 };
-use monad_pq_chorus::Evidence;
+use monad_pq_chorus::{
+    Evidence,
+    schedule::{FixedScheduleRuntime, RuntimeStats, Start},
+};
 
 use crate::{
-    cadence::{SlotManager, conductor::CadenceConductor},
-    cap_guard::CapGuard,
     component::{PqCadence, PqDA},
-    config::{PqConfigError, PqEpoch, PqNodeConfig},
+    config::{PqEpoch, PqNodeConfig},
     da::{self, DAConfig, DARuntime},
     finalization::{PqFinalizationCollector, PqFinalizedSlot},
     router::{PqEffect, PqNodeRouter, PqRouted, PqRouter},
@@ -65,7 +66,21 @@ pub(crate) struct Parts {
 }
 
 impl PqNode {
+    // a validator from genesis: no slot before it voted in
     pub fn new(config: &PqNodeConfig) -> Result<Self, RunError> {
+        Self::starting(config, Start::Genesis, Timestamp::GENESIS)
+    }
+
+    // a validator booting at `boot` after a crash, or joining late: nothing
+    // is persisted, so the slots that may have started before the boot are
+    // passive (§7); its log continues at `cap`, which its ledger holds
+    pub fn restarted(config: &PqNodeConfig, cap: Slot, boot: Timestamp) -> Result<Self, RunError> {
+        Self::starting(config, Start::Restart { cap, boot }, boot)
+    }
+
+    // the general form: `now` is the construction time; a `Start::Restart`
+    // whose boot lies ahead of it keeps the node passive until then
+    pub fn starting(config: &PqNodeConfig, start: Start, now: Timestamp) -> Result<Self, RunError> {
         config.validate()?;
         let PqEpoch {
             handle,
@@ -75,14 +90,21 @@ impl PqNode {
         } = config.epoch()?;
         let base = &config.base;
 
-        let weak = context.quorum().weak;
-        let slot_manager = SlotManager::new(config.slot_config(context), handle.clone());
-        let conductor_config = base.cadence.conductor(base.genesis_deadline)?;
-        let conductor = CadenceConductor::genesis(conductor_config, handle.clone(), ())?;
-        let cadence = PqCadence::new(slot_manager, conductor, handle.clone());
+        let runtime = FixedScheduleRuntime::new(
+            config.schedule_config(),
+            config.slot_config(context),
+            handle.clone(),
+            start,
+            now,
+        );
+        let first = runtime.log_next();
+        let first_active = runtime.gate().first_active();
+        let first_active_deadline = runtime.gate().schedule().deadline(first_active);
+        let cadence = PqCadence::new(runtime, now);
 
+        let da_retention = config.da_retention();
         let da_config = DAConfig {
-            completed_slot_retention: base.da.completed_slot_retention,
+            completed_slot_retention: da_retention,
             delta: base.cadence.delta,
         };
         let da = PqDA(DARuntime::new(da_config, &credential, handle.clone()));
@@ -99,25 +121,20 @@ impl PqNode {
                 Box::new(proposing)
             }
         };
-        let repeater = base
-            .repeater()
-            .ok_or_else(|| PqConfigError("[repeater] is required".into()))?;
-        let network = Network::new(credential.node_id, handle.clone()).with_repeater(repeater);
-        let collector = PqFinalizationCollector::new(base.da.completed_slot_retention);
+        // the runtime retransmits and serves Finalized: no network repeats
+        let network = Network::new(credential.node_id, handle.clone());
+        let collector = PqFinalizationCollector::new(da_retention, first);
 
-        let router = PqNodeRouter::new(
+        let mut router = PqNodeRouter::new(
             credential.node_id,
             handle.clone(),
             config.proposal_scheme(),
             config.slot_wire(),
             config.forward_config(),
-        )
-        .with_cap_guard(CapGuard::new(
-            weak,
-            base.genesis_deadline,
-            base.cadence.slot_interval,
-            config.cap_lookahead()?,
-        ));
+        );
+        if matches!(start, Start::Restart { .. }) {
+            router.set_first_active(Slot(first_active), first_active_deadline);
+        }
         let parts = Parts {
             cadence,
             da,
@@ -132,11 +149,6 @@ impl PqNode {
             parts,
             outbox: VecDeque::new(),
         })
-    }
-
-    // see PqNodeRouter::set_boot_guard
-    pub fn set_boot_guard(&mut self, until: Timestamp) {
-        self.router.set_boot_guard(until);
     }
 
     // the same node with a wrapped or replaced proposer, for scenarios
@@ -160,6 +172,17 @@ impl PqNode {
 impl<R> PqNode<R> {
     pub fn router(&self) -> &R {
         &self.router
+    }
+
+    // the schedule runtime's counters (max open instances, signatures, ...)
+    pub fn runtime_stats(&self) -> RuntimeStats {
+        self.parts.cadence.stats()
+    }
+
+    // slots this node stored without their payloads: further behind than
+    // the DA retention (FS-23); nonzero means state sync is needed
+    pub fn payloadless_slots(&self) -> u64 {
+        self.parts.collector.payloadless()
     }
 
     pub fn epoch_handle(&self) -> &EpochHandle {

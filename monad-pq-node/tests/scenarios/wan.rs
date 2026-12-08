@@ -26,7 +26,7 @@ use monad_sim_swarm::{Network, RegionTable, Swarm, normal_clock_offsets};
 use rand::distributions::Uniform;
 
 use crate::harness::{
-    SimMessage, SimNode, assert_consistent_progress, geo, geo_network, node_config,
+    DELTA, SimMessage, SimNode, assert_consistent_progress, geo, geo_network, node_config,
     parallel_from_env, run_through, start_swarm, wan_links,
 };
 
@@ -141,4 +141,60 @@ fn sixteen_nodes_finalize_on_the_global_wan_with_skewed_clocks() {
         });
     }
     assert!(fast * 10 >= total * 9, "{fast} of {total} fast");
+}
+
+// A proposer whose clock runs ahead of every peer's by more than the
+// latency seals its proposal before they open the slot. The schedule opens
+// a slot `lead ≥ L + clock_skew` before its deadline, so their DA still
+// takes the chunks and every lane of that proposer commits (with
+// `lead = L` the peers dropped the chunks as for a slot not open, voted ⊥
+// on the lane, and lost it)
+#[test]
+fn a_proposer_whose_clock_runs_ahead_keeps_its_lanes() {
+    const N: u64 = 4;
+    const SLOTS: u64 = 40;
+    const AHEAD: u64 = 0;
+    let ahead = ClockDiff(i128::from(DELTA.as_nanos()) * 4 / 5);
+    let ids: Vec<NodeId> = (0..N).map(NodeId::dummy).collect();
+    let nodes = ids
+        .iter()
+        .map(|&id| {
+            let config = node_config(SEED, u64::from(id), N);
+            let node = PqNode::new(&config).expect("config builds");
+            let offset = if u64::from(id) == AHEAD {
+                ahead
+            } else {
+                ClockDiff(0)
+            };
+            (id, SimNode::new(id, node).with_clock_offset(offset))
+        })
+        .collect();
+    let network = Network::reliable(Duration::from_millis(1));
+    let mut swarm = start_swarm(SEED, network, nodes, parallel_from_env());
+    run_through(&mut swarm, SLOTS);
+    assert_consistent_progress(&swarm, &ids, Slot(SLOTS - 5));
+
+    let proposers = node_config(SEED, AHEAD, N)
+        .base
+        .epoch_manager()
+        .expect("epoch")
+        .genesis();
+    let me = NodeId::dummy(AHEAD);
+    let ledger = swarm.with_node(&NodeId::dummy(1), |node| node.finalized().clone());
+    let (mut held, mut committed) = (0, 0);
+    for (slot, record) in ledger.range(Slot(2)..Slot(SLOTS - 5)) {
+        let set = proposers.proposers_at(*slot).expect("in the epoch");
+        let lanes = record.pattern.as_ref().into_indexed_iter();
+        for ((_, holder), (_, pid)) in set.iter().zip(lanes) {
+            if holder == Some(me) {
+                held += 1;
+                committed += u64::from(pid.is_some());
+            }
+        }
+    }
+    assert!(held > 0, "the proposer holds no lane");
+    assert_eq!(
+        committed, held,
+        "lanes of the proposer whose clock is ahead lost"
+    );
 }

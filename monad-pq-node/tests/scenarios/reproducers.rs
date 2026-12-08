@@ -18,7 +18,8 @@
 
 use std::time::Duration;
 
-use monad_mcp_common::Slot;
+use monad_mcp_common::{Slot, Timestamp};
+use monad_pq_chorus::schedule::Start;
 use monad_pq_node::{PqNode, common::NodeId, router::PqRouted};
 use monad_sim::Time;
 use monad_sim_swarm::{Network, Swarm};
@@ -39,16 +40,15 @@ fn drop_wire(routed: PqRouted) -> Vec<PqRouted> {
     }
 }
 
-// No vote persistence. A restarted node abstains (boot guard,
-// docs/pq-cadence.md D10) from every slot whose deadline is within about
-// two windows of its boot. With f = 2 validators silent, the 5 others are
-// below the strong quorum of 6 in those slots, so none of them finalizes.
-// Here node 0 is guarded through slot 40 from genesis (as on a restart) and
-// nodes 6 and 7 are mute: slots 40..99 of the open window finalize, slot 0
-// never does, the cap stays at 0, no window opens past 99, and nobody is
-// ahead to send a CapAdvance. The chain stops for good although node 0
-// acts again from slot 40. Fails with "node 0 skipped Slot(0); last
-// Some(Slot(99))".
+// No vote persistence. A restarted node is passive (no vote) in every slot
+// that may have started before its boot (docs/pq-fixed-schedule.md §7; on
+// the baseline runtime, the boot guard of docs/pq-cadence.md D10 did the
+// same for about two windows). With f = 2 validators silent, the 5 others
+// are below the strong quorum of 6 in those slots, so none of them
+// finalizes. Here node 0 restarts with an empty ledger and its boot at slot
+// 40's deadline, and nodes 6 and 7 are mute: slot 0 never finalizes and the
+// in-order log stops there for good (R-2 in docs/pq-fixed-schedule-review.md
+// for the swarm-level reproducer). Fails with "node 0 skipped Slot(0)".
 #[test]
 #[ignore = "no vote persistence: one restart plus f silent validators stalls the chain for good"]
 fn a_restart_beside_f_silent_validators_keeps_the_chain_moving() {
@@ -56,10 +56,21 @@ fn a_restart_beside_f_silent_validators_keeps_the_chain_moving() {
     let nodes = (0..VALIDATORS)
         .map(|id| {
             let node_id = NodeId::dummy(id);
-            let mut node = PqNode::new(&node_config(SEED, id, VALIDATORS)).expect("config builds");
-            if id == 0 {
-                node.set_boot_guard(deadline_of_slot(40));
+            let config = node_config(SEED, id, VALIDATORS);
+            // node 0 restarts with an empty ledger, its boot at slot 40's
+            // deadline: passive (no vote) in every slot started before
+            let node = match id {
+                0 => PqNode::starting(
+                    &config,
+                    Start::Restart {
+                        cap: Slot(0),
+                        boot: deadline_of_slot(40),
+                    },
+                    Timestamp::GENESIS,
+                ),
+                _ => PqNode::new(&config),
             }
+            .expect("config builds");
             let sim_node = if id >= 6 {
                 SimNode::new(
                     node_id,

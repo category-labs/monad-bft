@@ -20,19 +20,15 @@ address = "127.0.0.1:9290"
 [network]
 port = 9290
 
+# slot s has the deadline genesis_deadline + s * slot_interval (the fixed
+# schedule); window keys and [repeater] are not used by pq consensus
 [cadence]
 delta = 50
 slot_interval = 100
-slots_per_window = 100
-sync_boundary_slots = 80
-lag_threshold = 20
 
-# required: keeps Finalized alive after a slot halts (§7);
-# certificate_retention must be at least cadence.lag_threshold
-[repeater]
-interval = 200
-certificate_retention = 50
-
+# pq DA keeps proposals max(this, quantum.schedule.finalized_retention)
+# slots below the cap, so laggards can fetch every payload a peer can serve
+# a Finalized for; about 4.3 x the committed payload bytes per slot
 [da]
 completed_slot_retention = 50
 
@@ -53,6 +49,42 @@ rotation_slack = 95
 
 [ledger]
 dir = "/tmp/pq-demo/ledger"
+
+# the fixed schedule (docs/pq-fixed-schedule.md); every key optional
+[quantum.schedule]
+# ms before its deadline a slot opens; absent: max(cadence.delta,
+# proposal.propose_before_deadline + clock_skew); never below
+# propose_before_deadline (below propose_before_deadline + clock_skew a
+# proposer whose clock runs ahead seals before its peers open the slot)
+# lead = 150
+# B, the gate width: opened unhalted slots at most, which bounds the open
+# instances and their memory; absent: the proven bound
+# ceil((lead + Lambda) / slot_interval) from n, delta, coda_timeout_deltas
+# and lead (design §3; 13 for this file). Keep concurrency * slot_interval
+# >= lead + delta, or slots after an empty one get no proposals (FS-18)
+# concurrency = 13
+# ms of clock skew between correct validators (the lead, a restart, the
+# horizon of early messages); absent: cadence.delta
+# clock_skew = 50
+# ms between Status messages; absent: 2 * cadence.delta
+# status_interval = 100
+# ms between servings to one peer; absent: 2 * cadence.delta
+# serve_interval = 100
+# slots per serving (W); absent: max(2B, 1024)
+# serve_window = 1024
+# finalized slots kept to serve laggards, and (FS-23) the DA retention of
+# their payloads: the catch-up horizon; a node further behind needs state
+# sync. Memory: about 4.3 x the committed payload bytes per slot.
+# absent: max(W, 4096)
+# finalized_retention = 4096
+# ms: Status only while the cap's deadline is this far past; absent:
+# 2 * cadence.delta. status_always = true sends it every status_interval
+# status_lag = 100
+# ms past its deadline before a slot is served; absent: 0
+# serve_delay = 0
+# re-broadcasts of the own Finalized after a halt, retransmit_interval
+# apart; absent: 0
+# finalized_repeats = 0
 
 [quantum]
 # "stub" | "ml-dsa-44". ml-dsa-44 fragments messages over one frame; with

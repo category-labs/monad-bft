@@ -202,7 +202,10 @@ the last measured deadline.
   (most slot instances open at once), `opened`, `opened_late` (opened after
   their deadline), `closed_uncompleted` (closed by the runtime without a
   local completion, i.e. skipped by a cap jump), `cap_jumps`, `max_fallback`
-  (most instances in their fallback, Coda, at once and not completed).
+  (most open instances in their fallback, Coda, at once and not completed;
+  one runtime step can halt a slot, open another and start its Coda, and the
+  node hands out the step's messages before its lifecycle events, so a Coda
+  message of a slot not yet open counts from the slot's `Opened` on).
 - `timing`, for the multi-slot timing claims: `gst_ms` / `gst_slot` (the
   heal, else the last (re)boot, else none: genesis); `halt_after_gst_max_ms`
   (the most any slot took, at the last correct node, past max(GST, its

@@ -121,18 +121,36 @@ impl SlotCollection {
 // proposals, which arrive in either order
 pub struct PqFinalizationCollector {
     slots: BTreeMap<Slot, SlotCollection>,
+    // complete, waiting for every slot below: the ledger is written in slot
+    // order without gaps (the runtime's log is gapless)
+    done: BTreeMap<Slot, PqFinalizedSlot>,
+    // the next slot the ledger gets
+    next_out: Slot,
     ready: VecDeque<PqFinalizedSlot>,
     // DA's completed_slot_retention: it forgets slots this far below the cap
     da_retention: u64,
+    // slots released without every committed payload (`give_up_below`)
+    payloadless: u64,
 }
 
 impl PqFinalizationCollector {
-    pub fn new(da_retention: u64) -> Self {
+    // the ledger continues at `first`: genesis, or the restart cap
+    pub fn new(da_retention: u64, first: Slot) -> Self {
         Self {
             slots: BTreeMap::new(),
+            done: BTreeMap::new(),
+            next_out: first,
             ready: VecDeque::new(),
             da_retention,
+            payloadless: 0,
         }
+    }
+
+    // slots that went to the ledger without every committed payload: they
+    // finalized more than the DA retention below the cap, where no peer
+    // keeps the chunks either. Executing past one needs state sync
+    pub fn payloadless(&self) -> u64 {
+        self.payloadless
     }
 
     pub fn handle_final(&mut self, at: Timestamp, slot: Slot, finalized: PqFinal) {
@@ -181,7 +199,11 @@ impl PqFinalizationCollector {
     }
 
     // a finalized slot DA has forgotten never resolves: it goes out with
-    // its missing lanes marked rather than waiting forever
+    // its missing lanes marked (`unresolved`; the ledger stores them with an
+    // empty payload, which no real proposal has) rather than waiting
+    // forever. DA keeps every slot within the serving horizon
+    // (`PqNodeConfig::da_retention`), so this happens only to a node that
+    // fell further behind than any peer retains: it needs state sync
     fn give_up_below(&mut self, cap: Slot) {
         let Some(resolvable) = cap.checked_sub(self.da_retention) else {
             return;
@@ -189,11 +211,24 @@ impl PqFinalizationCollector {
         let kept = self.slots.split_off(&resolvable);
         for (slot, collection) in std::mem::replace(&mut self.slots, kept) {
             let finalized = collection.into_finalized(slot);
-            tracing::warn!(
-                slot = slot.0,
-                unresolved = ?finalized.unresolved,
-                "finalized slot never resolved here, stored with lanes missing"
-            );
+            if !finalized.unresolved.is_empty() {
+                self.payloadless += 1;
+                tracing::error!(
+                    slot = slot.0,
+                    unresolved = ?finalized.unresolved,
+                    total = self.payloadless,
+                    "finalized slot beyond the DA retention: stored without its payloads, \
+                     state sync needed to execute past it"
+                );
+            }
+            self.done.insert(slot, finalized);
+        }
+        self.release();
+    }
+
+    fn release(&mut self) {
+        while let Some(finalized) = self.done.remove(&self.next_out) {
+            self.next_out = Slot(self.next_out.0 + 1);
             self.ready.push_back(finalized);
         }
     }
@@ -210,7 +245,10 @@ impl PqFinalizationCollector {
             return;
         }
         let collection = self.slots.remove(&slot).expect("present");
-        self.ready.push_back(collection.into_finalized(slot));
+        if slot >= self.next_out {
+            self.done.insert(slot, collection.into_finalized(slot));
+        }
+        self.release();
     }
 }
 
@@ -256,7 +294,7 @@ mod tests {
 
     #[test]
     fn a_slot_completes_once_finalized_and_resolved_in_either_order() {
-        let mut collector = PqFinalizationCollector::new(RETENTION);
+        let mut collector = PqFinalizationCollector::new(RETENTION, Slot(3));
         collector.handle_final(Timestamp::from_millis(10), Slot(3), final_of(3));
         assert!(collector.poll().is_none());
         resolve(&mut collector, 3);
@@ -279,7 +317,7 @@ mod tests {
 
     #[test]
     fn an_all_bot_metablock_completes_at_once() {
-        let mut collector = PqFinalizationCollector::new(RETENTION);
+        let mut collector = PqFinalizationCollector::new(RETENTION, Slot(1));
         let mut finalized = final_of(1);
         finalized.metablock = ProposalMap::new(2, |_| Entry::Bot);
         collector.handle_final(Timestamp::from_millis(1), Slot(1), finalized);
@@ -291,7 +329,7 @@ mod tests {
 
     #[test]
     fn a_cap_advance_drops_unfinalized_slots_below_it() {
-        let mut collector = PqFinalizationCollector::new(RETENTION);
+        let mut collector = PqFinalizationCollector::new(RETENTION, Slot(0));
         resolve(&mut collector, 3);
         resolve(&mut collector, 5);
         collector.handle_final(Timestamp::from_millis(2), Slot(2), final_of(2));
@@ -304,21 +342,44 @@ mod tests {
 
     #[test]
     fn a_finalized_slot_da_forgot_goes_out_with_its_lanes_marked_missing() {
-        let mut collector = PqFinalizationCollector::new(RETENTION);
+        let mut collector = PqFinalizationCollector::new(RETENTION, Slot(2));
         collector.handle_final(Timestamp::from_millis(2), Slot(2), final_of(2));
         collector.handle_lifecycle(SlotLifecycle::CapAdvance {
             cap: Slot(2 + RETENTION),
         });
         assert!(collector.poll().is_none());
+        assert_eq!(collector.payloadless(), 0);
 
         collector.handle_lifecycle(SlotLifecycle::CapAdvance {
             cap: Slot(3 + RETENTION),
         });
+        assert_eq!(collector.payloadless(), 1);
         let done = collector.poll().unwrap();
         assert_eq!(done.slot, Slot(2));
         assert_eq!(done.unresolved, [0]);
         assert_eq!(done.pids()[0], Some(pid(2)));
         assert_eq!(done.proposals[0], None);
         assert!(collector.slots.is_empty());
+    }
+
+    // the ledger gets slots in order, without gaps, whatever order they
+    // complete in
+    #[test]
+    fn slots_go_out_in_slot_order() {
+        let mut collector = PqFinalizationCollector::new(RETENTION, Slot(2));
+        let empty = |slot| {
+            let mut finalized = final_of(slot);
+            finalized.metablock = ProposalMap::new(2, |_| Entry::Bot);
+            finalized
+        };
+        collector.handle_final(Timestamp::from_millis(4), Slot(4), empty(4));
+        collector.handle_final(Timestamp::from_millis(3), Slot(3), final_of(3));
+        assert!(collector.poll().is_none());
+        collector.handle_final(Timestamp::from_millis(2), Slot(2), empty(2));
+        assert_eq!(collector.poll().unwrap().slot, Slot(2));
+        assert!(collector.poll().is_none(), "3 waits for DA");
+        resolve(&mut collector, 3);
+        assert_eq!(collector.poll().unwrap().slot, Slot(3));
+        assert_eq!(collector.poll().unwrap().slot, Slot(4));
     }
 }

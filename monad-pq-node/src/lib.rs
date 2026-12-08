@@ -19,7 +19,6 @@
 //! transport is monad-mcp-node's plus a source-address check.
 
 mod async_node;
-pub mod cap_guard;
 mod clock;
 pub mod component;
 pub mod config;
@@ -40,7 +39,8 @@ use std::{
 
 pub use monad_mcp_cadence::stub as cadence;
 pub use monad_mcp_common::stub as common;
-use monad_mcp_common::{Timestamp, TimestampDelta};
+use monad_mcp_common::{Slot, Timestamp};
+use monad_mcp_ledger::LedgerReader;
 use monad_mcp_node::{RunError, ledger::LedgerSink, transport::TransportHandle};
 pub use monad_pq_da::stub as da;
 use tokio::task::JoinSet;
@@ -67,7 +67,24 @@ pub async fn run_node(config: PqNodeConfig) -> Result<(), RunError> {
 }
 
 async fn run(config: PqNodeConfig) -> Result<(), RunError> {
-    let mut node = PqNode::new(&config)?;
+    let clock = Clock::start();
+    let restarted = mark_booted(&config.base.ledger.dir, config.base.genesis_deadline)?;
+    // nothing but the ledger is persisted: after a restart the runtime keeps
+    // the slots that may have started before the boot passive (§7) and
+    // continues the log where the ledger ends
+    let node = if restarted {
+        let cap = ledger_cap(&config.base.ledger.dir)?;
+        let boot = clock.now();
+        tracing::info!(
+            cap = cap.0,
+            boot = boot.as_nanos(),
+            "restart: boot guard until the first slot starting after boot + skew"
+        );
+        PqNode::restarted(&config, cap, boot)?
+    } else {
+        tracing::info!("first boot");
+        PqNode::new(&config)?
+    };
     let epoch_handle = node.epoch_handle().clone();
     let sink = LedgerSink::spawn(&config.base.ledger.dir)?;
     let retention_slots = config.quantum.evidence_retention_slots;
@@ -75,20 +92,6 @@ async fn run(config: PqNodeConfig) -> Result<(), RunError> {
         .evidence_dir()
         .map(|dir| EvidenceSink::spawn(dir, config.base.node_id, retention_slots))
         .transpose()?;
-
-    let clock = Clock::start();
-    let restarted = mark_booted(&config.base.ledger.dir, config.base.genesis_deadline)?;
-    // without persistent memory, abstain from slots we may have acted in pre-crash;
-    // safety over liveness: more than f guarded nodes on one open slot can halt it
-    if restarted {
-        // assumes natural deadlines equal agreed ones (deadline_agreement.rs TODO),
-        // a shared propose_before_deadline, honest peer CapAdvance, no clock step back > 2δ
-        let until = clock.now() + boot_guard_span(&config)?;
-        tracing::info!(until = until.as_nanos(), "restart: boot guard until");
-        node.set_boot_guard(until);
-    } else {
-        tracing::info!("first boot: no guard");
-    }
 
     let mut node = PqAsyncNode::spawn(node, clock);
     let (handle, transport) = TransportHandle::pair();
@@ -109,12 +112,23 @@ async fn run(config: PqNodeConfig) -> Result<(), RunError> {
     Ok(())
 }
 
-fn boot_guard_span(config: &PqNodeConfig) -> Result<TimestampDelta, RunError> {
-    Ok(config.cap_lookahead()?)
+// the end of the ledger's contiguous run of blocks from its lowest: the
+// runtime appends without gaps and the ledger is written in slot order
+fn ledger_cap(ledger_dir: &Path) -> Result<Slot, RunError> {
+    let slots = LedgerReader::new(ledger_dir)
+        .scan()
+        .map_err(|error| format!("scan the ledger: {error}"))?;
+    let Some(&first) = slots.first() else {
+        return Ok(Slot(0));
+    };
+    let contiguous = slots
+        .iter()
+        .enumerate()
+        .take_while(|(i, slot)| **slot == first + *i as u64)
+        .count();
+    Ok(Slot(first + contiguous as u64))
 }
 
-// whether this node booted before on this ledger dir and genesis, marking it
-// booted durably either way; the marker is how a restart is told from a first boot
 fn mark_booted(ledger_dir: &Path, genesis: Timestamp) -> io::Result<bool> {
     fs::create_dir_all(ledger_dir)?;
     let marker = ledger_dir.join(BOOT_MARKER);

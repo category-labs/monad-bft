@@ -46,6 +46,8 @@ pub fn is_self_proving(evidence: &Evidence) -> bool {
         Evidence::EquivocatingHeaders { .. }
             | Evidence::ConflictingVotes { .. }
             | Evidence::ConflictingPathVotes { .. }
+            | Evidence::ConflictingRangeVote { .. }
+            | Evidence::ConflictingRangePathVote { .. }
     )
 }
 

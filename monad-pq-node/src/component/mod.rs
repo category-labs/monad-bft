@@ -13,9 +13,9 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! The pq components: the cadence over Quantum Chorus, the pq DA and the
-//! pq finalization collector. Proposing (with its mempool) and the network
-//! (with its repeater) are monad-mcp-node's own.
+//! The pq components: the cadence over Quantum Chorus on the fixed
+//! schedule, the pq DA and the pq finalization collector. Proposing (with
+//! its mempool) and the network are monad-mcp-node's own.
 
 mod cadence;
 mod da;
@@ -26,7 +26,7 @@ use monad_mcp_node::Component;
 
 pub(crate) use self::spawn::spawn;
 pub use self::{
-    cadence::{Conductor, PqCadence, PqCadenceInput, PqCadenceOutput, PqCadenceWireMsg},
+    cadence::{PqCadence, PqCadenceInput, PqCadenceOutput, PqCadenceWireMsg},
     da::{PqDA, PqDAInput},
     finalization::PqFinalizationInput,
 };

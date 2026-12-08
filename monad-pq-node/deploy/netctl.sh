@@ -363,7 +363,7 @@ health_host() {
 guard_host() {
     local host=$1 since=$2
     local prog='
-        /first boot: no guard/ { ok = 1; seen = 1 }
+        /first boot/ { ok = 1; seen = 1 }
         /restart: boot guard until/ { ok = 0; seen = 1 }
         /boot guard: acting from slot/ { ok = 1 }
         END {
@@ -374,14 +374,17 @@ guard_host() {
         | awk -v ok=0 -v seen=0 '$prog'"
 }
 
-# a restarted node's guard span in seconds (lib.rs boot_guard_span), rounded up
+# a restarted node's guard span in seconds, rounded up: its passive slots
+# are those starting before boot + clock skew (Δ); the first active one opens
+# a slot interval later at most. Lead: [quantum.schedule] lead, else
+# max(delta, propose_before_deadline); the cap must also have caught up
 guard_span_s() {
-    local host=$1 spw iv lead delta
-    spw=$(local_config_int "$host" slots_per_window)
+    local host=$1 iv lead delta
     iv=$(local_config_int "$host" slot_interval)
-    lead=$(local_config_int "$host" propose_before_deadline)
     delta=$(local_config_int "$host" delta)
-    echo $(((2 * spw * iv + lead + 2 * delta + 999) / 1000))
+    lead=$(local_config_int "$host" propose_before_deadline)
+    [ "$delta" -le "$lead" ] || lead=$delta
+    echo $(((lead + delta + iv + 999) / 1000))
 }
 
 cmd_live_upgrade() {

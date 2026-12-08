@@ -16,11 +16,9 @@
 //! The wiring of the pq node's effects (monad-mcp-node's router, with the
 //! slot observer channel of §3.2 and the cadence wire of §6.4).
 
-use std::collections::BTreeSet;
-
 use monad_mcp_common::{
-    FinalizationPath, Inbound, Lanes, Outbound, ProposalScope, Qos, Recipients, RepeatUntil, Slot,
-    Timestamp, WirePriority, spec::ValidatorData as _,
+    FinalizationPath, Inbound, Lanes, Outbound, ProposalScope, Qos, Recipients, Slot, Timestamp,
+    WirePriority, spec::ValidatorData as _,
 };
 use monad_mcp_ledger::Tx;
 use monad_mcp_node::{
@@ -28,11 +26,13 @@ use monad_mcp_node::{
     component::{ProposingInput, ProposingOutput},
     network::{NetworkInput, NetworkOutput, WireAppMessage, WireInbound, WireOutbound},
 };
-use monad_pq_chorus::{Evidence, PqEvent, PqMessage, PqPath};
+use monad_pq_chorus::{
+    Evidence, PqEvent, PqPath,
+    schedule::{Lifecycle, ScheduleMessage},
+};
 
 use crate::{
-    cadence::{CadenceMessage, SlotLifecycle, conductor::ConductorMessage},
-    cap_guard::CapGuard,
+    cadence::{CadenceMessage, SlotLifecycle},
     common::NodeId,
     component::{
         PqCadenceInput, PqCadenceOutput, PqCadenceWireMsg, PqDAInput, PqFinalizationInput,
@@ -40,7 +40,7 @@ use crate::{
     da::{DAOutput, ProposalScheme},
     finalization::{PqFinal, PqFinalizedSlot},
     forward::{ForwardConfig, TxIngress, TxRoute},
-    wire::{self, PqAppMessage, SlotWire},
+    wire::{PqAppMessage, SlotWire},
 };
 
 pub type PqNetworkInput = NetworkInput<PqAppMessage, WireAppMessage>;
@@ -75,47 +75,24 @@ pub trait PqRouter {
 
 // The local finalization prefix for the proposal planner (§3.4): every slot
 // below it finalized here, or was closed by the conductor.
+// the in-order finalized prefix: the runtime's appended log
 pub struct ChainGate {
-    finalized: BTreeSet<Slot>,
     prefix: Slot,
-    conductor: Slot,
-    fed: Slot,
 }
 
 impl Default for ChainGate {
     fn default() -> Self {
-        Self {
-            finalized: BTreeSet::new(),
-            prefix: Slot::MIN,
-            conductor: Slot::MIN,
-            fed: Slot::MIN,
-        }
+        Self { prefix: Slot::MIN }
     }
 }
 
 impl ChainGate {
     // the new gate cap, if it grew
-    pub fn on_final(&mut self, slot: Slot) -> Option<Slot> {
-        if slot >= self.prefix {
-            self.finalized.insert(slot);
-        }
-        self.advance()
-    }
-
-    pub fn on_conductor_cap(&mut self, cap: Slot) -> Option<Slot> {
-        self.conductor = self.conductor.max(cap);
-        self.advance()
-    }
-
-    fn advance(&mut self) -> Option<Slot> {
-        self.prefix = self.prefix.max(self.conductor);
-        self.finalized = self.finalized.split_off(&self.prefix);
-        while self.finalized.remove(&self.prefix) {
-            self.prefix = Slot(self.prefix.0 + 1);
-        }
-        (self.prefix > self.fed).then(|| {
-            self.fed = self.prefix;
-            self.prefix
+    pub fn on_appended(&mut self, slot: Slot) -> Option<Slot> {
+        let next = Slot(slot.0 + 1);
+        (next > self.prefix).then(|| {
+            self.prefix = next;
+            next
         })
     }
 }
@@ -129,14 +106,8 @@ pub struct PqNodeRouter {
     wire: Box<dyn SlotWire>,
     gate: ChainGate,
     ingress: TxIngress,
-    // restart guard: the node keeps no memory, so it abstains from every slot
-    // whose deadline is before this, which it may have acted in pre-crash
-    abstain_before: Option<Timestamp>,
-    // the first slot opened with a deadline at or after the guard; votes can
-    // precede their slot's Opened (cadence flushes messages first)
-    first_acting: Option<Slot>,
-    // filters peers' CapAdvance before the conductor trusts one (pq-cadence.md D13)
-    cap_guard: Option<CapGuard>,
+    // after a restart: the first slot this node acts in, until it opens
+    passive_until: Option<Slot>,
 }
 
 impl PqNodeRouter {
@@ -154,75 +125,58 @@ impl PqNodeRouter {
             proposal_scheme,
             wire,
             gate: ChainGate::default(),
-            abstain_before: None,
-            first_acting: None,
-            cap_guard: None,
+            passive_until: None,
         }
     }
 
-    // a peer CapAdvance reaches the conductor only through `guard`
-    pub fn with_cap_guard(mut self, guard: CapGuard) -> Self {
-        self.cap_guard = Some(guard);
-        self
+    // after a restart the runtime keeps the slots below `first_active`
+    // passive (no proposal, no vote): no lane to forward txs to here. The
+    // schedule is fixed, so the tx horizon runs from its deadline before
+    // any slot opens
+    pub fn set_first_active(&mut self, first_active: Slot, deadline: Timestamp) {
+        self.ingress.set_guard(Some(first_active));
+        self.ingress.on_slot_open(first_active, deadline);
+        self.passive_until = Some(first_active);
     }
 
-    // abstain (no proposal, vote, path vote or Coda) from every slot whose
-    // deadline is before `until`; Finalized still goes out
-    pub fn set_boot_guard(&mut self, until: Timestamp) {
-        self.abstain_before = Some(until);
-        self.ingress.set_guard(self.first_acting);
-    }
-
-    // whether the slot opened with this deadline is guarded; the first one
-    // that is not becomes first_acting (deadlines rise with the slot)
-    fn guard_on_open(&mut self, slot: Slot, deadline: Timestamp) -> bool {
-        let Some(until) = self.abstain_before else {
-            return false;
-        };
-        if deadline < until {
-            tracing::info!(slot = slot.0, "boot guard: abstaining from slot");
-            return true;
-        }
-        if self.first_acting.is_none() {
-            tracing::info!(slot = slot.0, "boot guard: acting from slot");
-            self.first_acting = Some(slot);
-            self.ingress.set_guard(self.first_acting);
-        }
-        false
-    }
-
-    fn is_guarded(&self, slot: Slot) -> bool {
-        self.abstain_before.is_some() && self.first_acting.is_none_or(|first| slot < first)
+    fn lifecycle(&mut self, event: SlotLifecycle, sink: &mut impl Sink<PqRouted>) {
+        sink.send(PqRouted::DA(PqDAInput::Lifecycle(event)));
+        sink.send(PqRouted::Network(NetworkInput::Lifecycle(event)));
+        sink.send(PqRouted::Finalization(PqFinalizationInput::Lifecycle(
+            event,
+        )));
     }
 
     fn route_cadence(&mut self, output: PqCadenceOutput, sink: &mut impl Sink<PqRouted>) {
         match output {
             PqCadenceOutput::Outbound(outbound) => self.send_cadence(outbound, sink),
 
-            PqCadenceOutput::Lifecycle(event) => {
-                sink.send(PqRouted::DA(PqDAInput::Lifecycle(event)));
-                // the network ends its repeats on these
-                sink.send(PqRouted::Network(NetworkInput::Lifecycle(event)));
-                match event {
-                    SlotLifecycle::Opened { slot, deadline } => {
-                        self.ingress.on_slot_open(slot, deadline);
-                        if !self.guard_on_open(slot, deadline) {
-                            let input = ProposingInput::Lifecycle(event);
-                            sink.send(PqRouted::Proposing(input));
-                        }
+            PqCadenceOutput::Lifecycle(event) => match event {
+                Lifecycle::Opened { slot, deadline } => {
+                    if self.passive_until.is_some_and(|first| slot >= first) {
+                        self.passive_until = None;
+                        tracing::info!(slot = slot.0, "boot guard: acting from slot");
                     }
-                    SlotLifecycle::Completed { .. } => {}
-                    SlotLifecycle::CapAdvance { cap } => {
-                        tracing::debug!(cap = cap.0, "chain advanced");
-                        if let Some(cap) = self.gate.on_conductor_cap(cap) {
-                            sink.send(PqRouted::Proposing(cap_advance(cap)));
-                        }
-                    }
+                    self.lifecycle(SlotLifecycle::Opened { slot, deadline }, sink);
+                    self.ingress.on_slot_open(slot, deadline);
+                    // the planner drops a seal whose time passed (a slot
+                    // opened late, after a stall)
+                    let opened = SlotLifecycle::Opened { slot, deadline };
+                    sink.send(PqRouted::Proposing(ProposingInput::Lifecycle(opened)));
                 }
-                sink.send(PqRouted::Finalization(PqFinalizationInput::Lifecycle(
-                    event,
-                )));
-            }
+                // DA retrieves the committed proposals of the slot; it is
+                // not open: no proposal, no tx routing
+                Lifecycle::Materialized { slot, deadline } => {
+                    self.lifecycle(SlotLifecycle::Opened { slot, deadline }, sink);
+                }
+                Lifecycle::Declined { slots } => {
+                    tracing::debug!(from = slots.from().0, to = slots.to().0, "declined");
+                }
+                Lifecycle::CapAdvance { cap } => {
+                    tracing::debug!(cap = cap.0, "cap advanced");
+                    self.lifecycle(SlotLifecycle::CapAdvance { cap }, sink);
+                }
+            },
 
             PqCadenceOutput::DACommand(slot, command) => {
                 sink.send(PqRouted::DA(PqDAInput::Command(slot, command)));
@@ -230,11 +184,21 @@ impl PqNodeRouter {
 
             PqCadenceOutput::Event(at, slot, event) => self.route_event(at, slot, event, sink),
 
-            // §7: after halt only Finalized stays alive, in the network's
-            // repeater (see send_cadence)
+            // after halt nothing of the slot is retransmitted (the runtime
+            // drops the instance; finalized_repeats defaults to 0, and there
+            // is no network repeater): a laggard learns the outcome from
+            // Status serving (design §10, R-8)
             PqCadenceOutput::Halted(at, slot, halt) => {
                 let path = halt.path();
                 tracing::info!(slot = slot.0, at = at.as_nanos(), ?path, "halted");
+                self.lifecycle(SlotLifecycle::Completed { slot }, sink);
+            }
+
+            // the ledger and the planner's chain follow the gapless log
+            PqCadenceOutput::Appended { slot, .. } => {
+                if let Some(cap) = self.gate.on_appended(slot) {
+                    sink.send(PqRouted::Proposing(cap_advance(cap)));
+                }
             }
         }
     }
@@ -275,9 +239,6 @@ impl PqNodeRouter {
                     }
                     None => tracing::warn!(slot = slot.0, "a metablock wider than the lanes"),
                 }
-                if let Some(cap) = self.gate.on_final(slot) {
-                    sink.send(PqRouted::Proposing(cap_advance(cap)));
-                }
 
                 let finalized = PqFinal {
                     metablock,
@@ -292,8 +253,9 @@ impl PqNodeRouter {
         }
     }
 
-    // §7: votes (Coda's too) and Finalized go High; repeats of Finalized (until
-    // cap > slot + certificate_retention) go Regular, and udp ignores priority
+    // §7: votes (Coda's and ranges too) and Finalized go High, Status
+    // Regular; nothing is repeated by the network (the runtime retransmits),
+    // and udp ignores priority
     fn send_cadence(
         &mut self,
         outbound: Outbound<PqCadenceWireMsg>,
@@ -304,40 +266,14 @@ impl PqNodeRouter {
             message,
             mut qos,
         } = outbound;
-        if let CadenceMessage::Slot(slot_message) = &message {
-            match slot_message.message {
-                PqMessage::Vote(_) | PqMessage::PathVote(_) | PqMessage::Coda(_) => {
-                    // dropped for loopback too: our tally must not count a vote
-                    // that may contradict one sent before a crash
-                    if self.is_guarded(slot_message.slot) {
-                        tracing::trace!(slot = slot_message.slot.0, "boot guard: vote dropped");
-                        return;
-                    }
-                    qos.priority = WirePriority::High;
-                }
-                PqMessage::Finalized(_) => {
-                    qos.priority = WirePriority::High;
-                    let slot = slot_message.slot;
-                    qos.repeat_until
-                        .get_or_insert(RepeatUntil::CapAdvanced(slot));
-                }
-            }
-        }
+        qos.priority = match &message {
+            CadenceMessage::Conductor(ScheduleMessage::Status { .. }) => WirePriority::Regular,
+            _ => WirePriority::High,
+        };
 
         let (to, loopback) = self.split_self(to);
         if !to.is_empty() {
             let payloads = self.wire.encode(&message);
-            // the repeater keeps one certificate frame per slot, which would be
-            // the last fragment alone; validate keeps Finalized to one frame
-            if payloads.len() > 1
-                && let Some(RepeatUntil::CapAdvanced(_)) = qos.repeat_until
-            {
-                qos.repeat_until = None;
-                tracing::warn!(
-                    kind = wire::kind(&message),
-                    "a fragmented certificate is not repeated"
-                );
-            }
             for payload in payloads {
                 let message = PqAppMessage::Cadence(payload);
                 let outbound = Outbound {
@@ -389,19 +325,9 @@ impl PqNodeRouter {
         let Inbound { sender, message } = inbound;
         match message {
             PqAppMessage::Cadence(payload) => {
-                let Some(mut message) = self.wire.decode(sender, payload, now) else {
+                let Some(message) = self.wire.decode(sender, payload, now) else {
                     return;
                 };
-                if let (
-                    Some(guard),
-                    CadenceMessage::Conductor(ConductorMessage::CapAdvance(advance)),
-                ) = (&mut self.cap_guard, &mut message)
-                {
-                    let Some(cap) = guard.admit(now, sender, advance.cap) else {
-                        return;
-                    };
-                    advance.cap = cap;
-                }
                 // D12 assumes authenticated links; the udp transport only
                 // binds the sender id to its configured source address
                 let input = PqCadenceInput::Message(Inbound { sender, message });
@@ -550,11 +476,13 @@ fn route_da(now: Timestamp, output: DAOutput, sink: &mut impl Sink<PqRouted>) {
 
 #[cfg(test)]
 mod tests {
+    use monad_pq_chorus::schedule::SlotRange;
+
     use super::*;
     use crate::{
         config::PqNodeConfig,
         forward,
-        wire::{largest_messages, slot_message},
+        wire::{largest_messages, largest_schedule_messages, slot_message},
     };
 
     fn router(config: &PqNodeConfig) -> PqNodeRouter {
@@ -571,15 +499,9 @@ mod tests {
         let mut router = router(&config);
         let slot = Slot(7);
         for message in largest_messages(5, 32) {
-            let expected = match &message {
-                PqMessage::Vote(_) | PqMessage::PathVote(_) | PqMessage::Coda(_) => Qos {
-                    priority: WirePriority::High,
-                    repeat_until: None,
-                },
-                PqMessage::Finalized(_) => Qos {
-                    priority: WirePriority::High,
-                    repeat_until: Some(RepeatUntil::CapAdvanced(slot)),
-                },
+            let expected = Qos {
+                priority: WirePriority::High,
+                repeat_until: None,
             };
             let outbound = Outbound {
                 to: Recipients::Nodes(vec![NodeId::dummy(1)]),
@@ -622,7 +544,7 @@ mod tests {
     fn client_txs_are_pooled_or_forwarded_once() {
         let config = forward::tests::config(0, forward::tests::VALIDATORS);
         let mut router = router(&config);
-        let opened = SlotLifecycle::Opened {
+        let opened = Lifecycle::Opened {
             slot: Slot(0),
             deadline: forward::tests::deadline(0),
         };
@@ -652,41 +574,11 @@ mod tests {
         assert!(inbound(&mut router, now, 99, forwarded).is_empty());
     }
 
-    fn open(router: &mut PqNodeRouter, slot: u64, deadline: Timestamp) -> Vec<PqRouted> {
-        let opened = SlotLifecycle::Opened {
-            slot: Slot(slot),
-            deadline,
-        };
+    fn lifecycle(router: &mut PqNodeRouter, event: Lifecycle) -> Vec<PqRouted> {
         let mut routed = Vec::new();
-        let output = PqCadenceOutput::Lifecycle(opened);
+        let output = PqCadenceOutput::Lifecycle(event);
         router.route(Timestamp::GENESIS, PqEffect::Cadence(output), &mut routed);
         routed
-    }
-
-    // (network sends, loopback inputs) of a slot message to a peer and to us
-    fn send_to_peer_and_self(
-        router: &mut PqNodeRouter,
-        slot: u64,
-        message: PqMessage,
-    ) -> (usize, usize) {
-        let me = router.me;
-        let outbound = Outbound {
-            to: Recipients::Nodes(vec![me, NodeId::dummy(1)]),
-            message: slot_message(Slot(slot), message),
-            qos: Qos::default(),
-        };
-        let mut routed = Vec::new();
-        let output = PqCadenceOutput::Outbound(outbound);
-        router.route(Timestamp::GENESIS, PqEffect::Cadence(output), &mut routed);
-        let sent = routed
-            .iter()
-            .filter(|routed| matches!(routed, PqRouted::Network(NetworkInput::Send(_))))
-            .count();
-        let looped = routed
-            .iter()
-            .filter(|routed| matches!(routed, PqRouted::Cadence(PqCadenceInput::Message(_))))
-            .count();
-        (sent, looped)
     }
 
     fn slot_open_sent(routed: &[PqRouted]) -> bool {
@@ -698,116 +590,80 @@ mod tests {
         })
     }
 
-    fn is_vote(message: &PqMessage) -> bool {
-        matches!(
-            message,
-            PqMessage::Vote(_) | PqMessage::PathVote(_) | PqMessage::Coda(_)
-        )
+    fn da_opened(routed: &[PqRouted]) -> bool {
+        routed.iter().any(|routed| {
+            matches!(
+                routed,
+                PqRouted::DA(PqDAInput::Lifecycle(SlotLifecycle::Opened { .. }))
+            )
+        })
     }
 
     fn config() -> PqNodeConfig {
         PqNodeConfig::single_node(0, Timestamp::from_millis(1_000), "unused-ledger")
     }
 
-    // every variant, so no case below is vacuous
-    fn messages() -> Vec<PqMessage> {
-        let messages = largest_messages(5, 32);
-        assert!(messages.iter().any(|m| matches!(m, PqMessage::Vote(_))));
-        assert!(messages.iter().any(|m| matches!(m, PqMessage::PathVote(_))));
-        assert!(messages.iter().any(|m| matches!(m, PqMessage::Coda(_))));
-        assert!(
-            messages
-                .iter()
-                .any(|m| matches!(m, PqMessage::Finalized(_)))
-        );
-        messages
-    }
-
+    // §8: an opened slot is proposed in; a materialized one only goes to DA
+    // and the collector
     #[test]
-    fn without_a_boot_guard_every_slot_is_acted_in() {
+    fn a_materialized_slot_is_opened_for_da_only() {
         let mut router = router(&config());
-        assert!(slot_open_sent(&open(
+        let deadline = Timestamp::from_millis(10);
+        let routed = lifecycle(
             &mut router,
-            3,
-            Timestamp::from_millis(10)
-        )));
-        for message in messages() {
-            let (sent, looped) = send_to_peer_and_self(&mut router, 3, message);
-            assert!(sent >= 1);
-            assert_eq!(looped, 1);
-        }
+            Lifecycle::Opened {
+                slot: Slot(3),
+                deadline,
+            },
+        );
+        assert!(slot_open_sent(&routed) && da_opened(&routed));
+        let routed = lifecycle(
+            &mut router,
+            Lifecycle::Materialized {
+                slot: Slot(4),
+                deadline,
+            },
+        );
+        assert!(!slot_open_sent(&routed) && da_opened(&routed));
+        let slots = SlotRange::from_range(5..9).unwrap();
+        assert!(lifecycle(&mut router, Lifecycle::Declined { slots }).is_empty());
     }
 
+    // ranges travel as votes; Status as a hint
     #[test]
-    fn the_boot_guard_abstains_from_slots_due_before_it() {
-        let until = Timestamp::from_millis(500);
+    fn schedule_messages_have_their_priorities() {
         let mut router = router(&config());
-        router.set_boot_guard(until);
-
-        let routed = open(&mut router, 3, Timestamp::from_millis(400));
-        assert!(!slot_open_sent(&routed));
-        // the rest of the lifecycle is unchanged
-        assert!(routed.iter().any(|r| matches!(r, PqRouted::DA(_))));
-        assert!(
-            routed
-                .iter()
-                .any(|r| matches!(r, PqRouted::Finalization(_)))
-        );
-        assert!(
-            routed
-                .iter()
-                .any(|r| matches!(r, PqRouted::Network(NetworkInput::Lifecycle(_))))
-        );
-
-        // until a slot opens past the guard, every slot is guarded, even one
-        // whose vote precedes its Opened
-        assert_guarded(&mut router, &[3, 5], true);
-
-        // a deadline at the guard is no longer guarded
-        assert!(slot_open_sent(&open(&mut router, 4, until)));
-        assert_guarded(&mut router, &[2, 3], true);
-        // slot 6 has not opened yet, but rises past the first acting slot
-        assert_guarded(&mut router, &[4, 6], false);
-    }
-
-    fn assert_guarded(router: &mut PqNodeRouter, slots: &[u64], guarded: bool) {
-        for message in messages() {
-            let vote = is_vote(&message);
-            for slot in slots {
-                let (sent, looped) = send_to_peer_and_self(router, *slot, message.clone());
-                if vote && guarded {
-                    assert_eq!((sent, looped), (0, 0), "a guarded vote is dropped");
-                } else {
-                    assert!(
-                        sent >= 1,
-                        "slot {slot}: Finalized or an unguarded vote goes out"
-                    );
-                    assert_eq!(looped, 1);
-                }
-            }
+        for message in largest_schedule_messages(32) {
+            let expected = match message {
+                ScheduleMessage::Status { .. } => WirePriority::Regular,
+                _ => WirePriority::High,
+            };
+            let outbound = Outbound {
+                to: Recipients::Nodes(vec![NodeId::dummy(1)]),
+                message: CadenceMessage::Conductor(message),
+                qos: Qos::default(),
+            };
+            let mut routed = Vec::new();
+            router.route(
+                Timestamp::GENESIS,
+                PqEffect::Cadence(PqCadenceOutput::Outbound(outbound)),
+                &mut routed,
+            );
+            let [PqRouted::Network(NetworkInput::Send(sent))] = &routed[..] else {
+                panic!("one frame to the peer");
+            };
+            assert_eq!(sent.qos.priority, expected);
+            assert_eq!(sent.qos.repeat_until, None);
         }
     }
 
     #[test]
-    fn the_gate_follows_the_contiguous_local_prefix() {
+    fn the_gate_follows_the_appended_log() {
         let mut gate = ChainGate::default();
-        assert_eq!(gate.on_final(Slot(1)), None);
-        assert_eq!(gate.on_final(Slot(0)), Some(Slot(2)));
-        assert_eq!(gate.on_final(Slot(3)), None);
-        assert_eq!(gate.on_final(Slot(2)), Some(Slot(4)));
-        // a duplicate or stale final changes nothing
-        assert_eq!(gate.on_final(Slot(2)), None);
-    }
-
-    #[test]
-    fn the_conductor_cap_lifts_the_gate_over_skipped_slots() {
-        let mut gate = ChainGate::default();
-        assert_eq!(gate.on_final(Slot(6)), None);
-        assert_eq!(gate.on_conductor_cap(Slot(5)), Some(Slot(5)));
-        assert_eq!(gate.on_final(Slot(5)), Some(Slot(7)));
-        // a cap behind the local prefix is ignored
-        assert_eq!(gate.on_conductor_cap(Slot(3)), None);
-        assert_eq!(gate.on_final(Slot(7)), Some(Slot(8)));
-        assert_eq!(gate.on_conductor_cap(Slot(10)), Some(Slot(10)));
+        assert_eq!(gate.on_appended(Slot(0)), Some(Slot(1)));
+        assert_eq!(gate.on_appended(Slot(1)), Some(Slot(2)));
+        // a restarted log appends again: no regression
+        assert_eq!(gate.on_appended(Slot(0)), None);
+        assert_eq!(gate.on_appended(Slot(2)), Some(Slot(3)));
     }
 }

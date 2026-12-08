@@ -80,7 +80,6 @@ pub struct Finalized {
     pub txs: Vec<Tx>,
     // committed lanes whose payload DA never resolved here: the slot went
     // to the ledger without them
-    #[allow(dead_code)] // tests/eval
     pub unresolved: usize,
 }
 

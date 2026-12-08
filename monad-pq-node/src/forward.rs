@@ -18,7 +18,7 @@
 //! forwarded tx could arrive (Δ), and the next `horizon_slots - 1`. Any
 //! other validator hands the tx, one hop, to a validator that holds the
 //! horizon; the receiver pools it and never forwards it again, unless it is
-//! under a restart's boot guard (it holds no lane then). A holder
+//! passive after a restart (it holds no lane then). A holder
 //! whose newest finalized lane went uncommitted is passed over while another
 //! qualifies.
 //!
@@ -145,7 +145,7 @@ impl TxIngress {
     }
 
     // an expired route still steers re-sends (keep once, then avoid) for a grace
-    // past its horizon; slots open a whole window ahead, so prune by the seal
+    // past its horizon; prune by the first slot it can still seal
     fn prune(&mut self, first: Slot) {
         while let Some(&(until, hash)) = self.expiry.first()
             && until.0.saturating_add(ROUTE_GRACE_SLOTS) < first.0

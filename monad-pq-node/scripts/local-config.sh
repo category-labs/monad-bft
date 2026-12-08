@@ -7,7 +7,7 @@
 #   write_pq_config <out> <node_id> <genesis_ms> <ledger_dir> <port_0> ... <port_n-1>
 #
 # Overrides (env): PQ_DELTA_MS (50), PQ_SLOT_MS (100), PQ_PROPOSE_MS (100),
-# PQ_WITHHOLD_MS (90), PQ_ROTATION_SLACK (95; 995 for a lone validator), PQ_REPEATER_MS (200),
+# PQ_WITHHOLD_MS (90), PQ_ROTATION_SLACK (95; 995 for a lone validator), PQ_CONCURRENCY (derived),
 # PQ_RETRANSMIT_MS (= delta), PQ_DECODE_GRACE_MS (= delta / 2),
 # PQ_SOURCE (mempool), PQ_RELEASE_CHUNKS (vote), PQ_EARLY_VOTE (true),
 # PQ_RPC_RESEND_MS (500), PQ_SIGNATURE (stub; ml-dsa-44 uses keys derived
@@ -46,13 +46,6 @@ port = ${ports[id]}
 [cadence]
 delta = $delta
 slot_interval = ${PQ_SLOT_MS:-100}
-slots_per_window = 100
-sync_boundary_slots = 80
-lag_threshold = 20
-
-[repeater]
-interval = ${PQ_REPEATER_MS:-200}
-certificate_retention = 50
 
 [da]
 completed_slot_retention = 50
@@ -76,6 +69,9 @@ decode_grace = ${PQ_DECODE_GRACE_MS:-$((delta / 2))}
 release_chunks = "${PQ_RELEASE_CHUNKS:-vote}"
 early_vote = ${PQ_EARLY_VOTE:-true}
 EOF
+        if [ -n "${PQ_CONCURRENCY:-}" ]; then
+            printf '\n[quantum.schedule]\nconcurrency = %s\n' "$PQ_CONCURRENCY"
+        fi
         if [ "${PQ_SOURCE:-mempool}" = mempool ]; then
             printf '\n[rpc]\nresend_after_ms = %s\nlatency = "latency.toml"\n' "${PQ_RPC_RESEND_MS:-500}"
         fi

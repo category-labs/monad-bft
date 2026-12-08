@@ -27,9 +27,9 @@ use monad_pq_node::{PqNode, common::NodeId, config::SignatureKind};
 use monad_sim_swarm::Network;
 
 use crate::harness::{
-    DELTA, FRAGMENT_KIND, KindTraffic, SLOT_INTERVAL, SimNode, Traffic, UNKNOWN_CADENCE_KIND,
-    assert_agreement, assert_consistent_progress, deadline_of_slot, node_config, parallel_from_env,
-    run_through, start_swarm, time_of,
+    FRAGMENT_KIND, KindTraffic, SimNode, Traffic, UNKNOWN_CADENCE_KIND, assert_agreement,
+    assert_consistent_progress, deadline_of_slot, node_config, parallel_from_env, run_through,
+    start_swarm, time_of,
 };
 
 fn total(swarm: &monad_sim_swarm::Swarm<SimNode>) -> BTreeMap<&'static str, KindTraffic> {
@@ -118,8 +118,9 @@ fn the_tap_names_every_message_and_the_meter_counts_signatures() {
     }
 }
 
-// a node crashes for a second and boots fresh under its boot guard: what
-// was sent to it meanwhile is discarded, it rejoins, and nobody diverges
+// a node crashes for a second and boots fresh, with the contiguous prefix
+// of its ledger and nothing else: what was sent to it meanwhile is
+// discarded, it rejoins, and nobody diverges
 #[test]
 fn a_crashed_node_restarts_and_rejoins() {
     const VALIDATORS: u64 = 4;
@@ -145,11 +146,15 @@ fn a_crashed_node_restarts_and_rejoins() {
     swarm
         .sim()
         .schedule(handle, time_of(boot_at), "restart", move |node, ctx| {
-            let mut fresh =
-                PqNode::new(&node_config(SEED ^ 1, CRASHED, VALIDATORS)).expect("config builds");
-            // past every slot a pre-crash vote can be in: two windows ahead
-            let guard = SLOT_INTERVAL.checked_mul(200).unwrap() + DELTA + DELTA + DELTA;
-            fresh.set_boot_guard(boot_at.checked_add_delta(guard).unwrap());
+            let cap = (0..)
+                .find(|slot| !node.finalized().contains_key(&Slot(*slot)))
+                .unwrap();
+            let fresh = PqNode::restarted(
+                &node_config(SEED ^ 1, CRASHED, VALIDATORS),
+                Slot(cap),
+                boot_at,
+            )
+            .expect("config builds");
             node.restart(fresh, ctx);
         });
     run_through(&mut swarm, SLOTS);

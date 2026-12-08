@@ -466,6 +466,10 @@ pub struct ProbeLog {
     cap: u64,
     // instances in their fallback (Coda), not completed
     fallback: BTreeSet<Slot>,
+    // Coda seen for a slot not (yet) open here: the node drains a runtime
+    // step's messages before its lifecycle events, so the Coda of a slot
+    // the step opened precedes its `Opened` (and the halt that made room)
+    fallback_unopened: BTreeSet<Slot>,
     // after a reboot, until the first close: the lowest slot the new
     // incarnation reported; it starts there (e.g. at its ledger's end), so
     // the slots below are not skipped by it
@@ -508,17 +512,24 @@ impl ProbeLog {
                         self.last_opened_late = self.last_opened_late.max(Some(slot.0));
                     }
                     self.max_open = self.max_open.max(self.open.len());
+                    if self.fallback_unopened.remove(&slot) {
+                        self.enter_fallback(slot);
+                    }
                 }
             }
             Life::Fallback { slot } => {
                 if slot.0 >= self.cap && !self.completed.contains(&slot) {
-                    self.fallback.insert(slot);
-                    self.max_fallback = self.max_fallback.max(self.fallback.len());
+                    if self.open.contains(&slot) {
+                        self.enter_fallback(slot);
+                    } else {
+                        self.fallback_unopened.insert(slot);
+                    }
                 }
             }
             Life::Completed { slot } => {
                 self.open.remove(&slot);
                 self.fallback.remove(&slot);
+                self.fallback_unopened.remove(&slot);
                 if slot.0 >= self.cap && self.completed.insert(slot) {
                     self.completed_count += 1;
                 }
@@ -537,15 +548,22 @@ impl ProbeLog {
                 self.cap = cap.0;
                 self.open = self.open.split_off(&cap);
                 self.fallback = self.fallback.split_off(&cap);
+                self.fallback_unopened = self.fallback_unopened.split_off(&cap);
                 self.completed = self.completed.split_off(&cap);
             }
         }
+    }
+
+    fn enter_fallback(&mut self, slot: Slot) {
+        self.fallback.insert(slot);
+        self.max_fallback = self.max_fallback.max(self.fallback.len());
     }
 
     // a fresh incarnation knows no slot
     fn reboot(&mut self) {
         self.open.clear();
         self.fallback.clear();
+        self.fallback_unopened.clear();
         self.completed.clear();
         self.cap = 0;
         self.rebooted_from = Some(u64::MAX);
@@ -915,4 +933,37 @@ fn per_node_domains() -> bool {
 
 fn domains_suffix() -> &'static str {
     if per_node_domains() { "" } else { "-region" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // one runtime step halts slot 0 (the cap), which opens slot B, and the
+    // new instance speaks Coda at once: the node hands out the Coda message
+    // before the step's halt, cap advance and open; still at most B in Coda
+    #[test]
+    fn probe_orders_the_coda_of_a_slot_opened_in_the_same_step() {
+        let mut probe = ProbeLog::default();
+        let now = Timestamp::from_millis(1_000);
+        let opened = |slot| Life::Opened {
+            slot: Slot(slot),
+            deadline: None,
+        };
+        for slot in 0..2 {
+            probe.observe(now, opened(slot));
+            probe.observe(now, Life::Fallback { slot: Slot(slot) });
+        }
+        probe.observe(now, Life::Fallback { slot: Slot(2) });
+        probe.observe(now, Life::Completed { slot: Slot(0) });
+        probe.observe(now, Life::Closed { cap: Slot(1) });
+        probe.observe(now, opened(2));
+        assert_eq!((probe.max_open, probe.max_fallback), (2, 2));
+        assert_eq!(probe.fallback.len(), 2);
+        // Coda of a slot that is never opened here is not an open instance
+        probe.observe(now, Life::Fallback { slot: Slot(5) });
+        probe.observe(now, Life::Closed { cap: Slot(6) });
+        assert_eq!(probe.max_fallback, 2);
+        assert!(probe.fallback_unopened.is_empty());
+    }
 }

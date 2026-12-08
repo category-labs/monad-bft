@@ -13,22 +13,21 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use monad_mcp_common::{Slot, SlotDeadline, Timestamp};
+//! The cadence: Quantum Chorus slots on the fixed schedule
+//! (`FixedScheduleRuntime`, docs/pq-fixed-schedule.md §8).
+
+use monad_mcp_common::{Slot, Timestamp};
 use monad_pq_chorus::{
-    PqEvent, PqHalt, PqLocalOut, QuantumChorus,
+    PqEvent, PqHalt, PqLocalOut, PqPath,
     da::{ChorusDAEvent, PqDACommand},
+    schedule::{FixedScheduleRuntime, FixedScheduleWire, Lifecycle, RuntimeStats, ScheduleOutput},
+    types::Metablock,
 };
 
 use super::Component;
-use crate::cadence::{
-    CadenceOutput as LocalOut, CadenceRuntime, CadenceWireMsg, Inbound, Outbound, Runtime as _,
-    SlotLifecycle, SlotManager,
-    conductor::{CadenceConductor, acs::nop::NopAcs},
-    types::EpochHandle,
-};
+use crate::cadence::{Inbound, Outbound, Runtime as _};
 
-pub type Conductor = CadenceConductor<NopAcs<SlotDeadline>>;
-pub type PqCadenceWireMsg = CadenceWireMsg<QuantumChorus, Conductor>;
+pub type PqCadenceWireMsg = FixedScheduleWire;
 
 pub enum PqCadenceInput {
     Message(Inbound<PqCadenceWireMsg>),
@@ -37,31 +36,38 @@ pub enum PqCadenceInput {
 
 pub enum PqCadenceOutput {
     Outbound(Outbound<PqCadenceWireMsg>),
-    Lifecycle(SlotLifecycle),
+    Lifecycle(Lifecycle),
     DACommand(Slot, PqDACommand),
     // the slot's observer channel (§3.2): speculation, finalization, evidence
     Event(Timestamp, Slot, PqEvent),
     // the slot halted and closed (D4), after its finalization
     Halted(Timestamp, Slot, PqHalt),
+    // the in-order log grew by this slot: every slot below is appended
+    Appended {
+        at: Timestamp,
+        slot: Slot,
+        metablock: Metablock,
+        path: PqPath,
+    },
 }
 
-// the unchanged cadence runtime over QuantumChorus
 pub struct PqCadence {
-    runtime: CadenceRuntime<QuantumChorus, Conductor>,
+    runtime: FixedScheduleRuntime,
     // the time of the latest input, which stamps the events it causes
     now: Timestamp,
 }
 
 impl PqCadence {
-    pub fn new(
-        slot_manager: SlotManager<QuantumChorus>,
-        conductor: Conductor,
-        epoch_handle: EpochHandle,
-    ) -> Self {
-        Self {
-            runtime: CadenceRuntime::new(slot_manager, conductor, epoch_handle),
-            now: Timestamp::GENESIS,
-        }
+    pub fn new(runtime: FixedScheduleRuntime, now: Timestamp) -> Self {
+        Self { runtime, now }
+    }
+
+    pub fn runtime(&self) -> &FixedScheduleRuntime {
+        &self.runtime
+    }
+
+    pub fn stats(&self) -> RuntimeStats {
+        self.runtime.stats()
     }
 }
 
@@ -70,7 +76,9 @@ impl Component for PqCadence {
     type Output = PqCadenceOutput;
 
     fn handle(&mut self, now: Timestamp, input: PqCadenceInput) {
-        self.now = now;
+        // inputs are stamped by the node's clock, which never runs back
+        self.now = now.max(self.now);
+        let now = self.now;
         match input {
             PqCadenceInput::Message(inbound) => self.runtime.receive(now, inbound),
             PqCadenceInput::DAEvent(slot, event) => self.runtime.handle_input(now, (slot, event)),
@@ -82,27 +90,33 @@ impl Component for PqCadence {
     }
 
     fn handle_due(&mut self, now: Timestamp) {
-        self.now = now;
-        self.runtime.handle_due(now);
+        self.now = now.max(self.now);
+        self.runtime.handle_due(self.now);
     }
 
-    // The ledger hangs on PqEvent::Final, so every runtime output is matched
-    // by name: the runtime drops CommitOptimistic data, which pq never emits.
     fn poll(&mut self) -> Option<PqCadenceOutput> {
         if let Some(outbound) = self.runtime.poll_msg() {
             return Some(PqCadenceOutput::Outbound(outbound));
         }
         let output = match self.runtime.poll_output()? {
-            LocalOut::Lifecycle(event) => PqCadenceOutput::Lifecycle(event),
-            LocalOut::Local(slot, PqLocalOut::DA(command)) => {
+            ScheduleOutput::Lifecycle(event) => PqCadenceOutput::Lifecycle(event),
+            ScheduleOutput::Local(slot, PqLocalOut::DA(command)) => {
                 PqCadenceOutput::DACommand(slot, command)
             }
-            LocalOut::Local(slot, PqLocalOut::Event(event)) => {
+            ScheduleOutput::Local(slot, PqLocalOut::Event(event)) => {
                 PqCadenceOutput::Event(self.now, slot, event)
             }
-            LocalOut::Finalized(slot, halt) => PqCadenceOutput::Halted(self.now, slot, halt),
-            // OptimisticCommitData is Infallible
-            LocalOut::CommitOptimistic(slot) => unreachable!("optimistic commit of {slot:?}"),
+            ScheduleOutput::Halted(slot, halt) => PqCadenceOutput::Halted(self.now, slot, halt),
+            ScheduleOutput::Appended {
+                slot,
+                metablock,
+                path,
+            } => PqCadenceOutput::Appended {
+                at: self.now,
+                slot,
+                metablock,
+                path,
+            },
         };
         Some(output)
     }

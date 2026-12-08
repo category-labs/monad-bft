@@ -13,8 +13,9 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! A node under a restart's boot guard abstains from its early slots: it
-//! holds no lane there, so client txs handed to it go to a live holder.
+//! A node restarted without persisted votes is passive in the slots that
+//! may have started before its boot (design §7): it holds no lane there, so
+//! client txs handed to it go to a live holder.
 
 use std::{collections::BTreeMap, time::Duration};
 
@@ -22,7 +23,7 @@ use bytes::Bytes;
 use monad_mcp_common::{Slot, Timestamp, TimestampDelta};
 use monad_mcp_ledger::Tx;
 use monad_mcp_node::{config::SourceKind, election::Election as _};
-use monad_pq_chorus::Evidence;
+use monad_pq_chorus::{Evidence, schedule::Start};
 use monad_pq_node::{PqNode, common::NodeId};
 use monad_sim_swarm::Network;
 
@@ -35,7 +36,7 @@ const VALIDATORS: u64 = 8;
 const SLOTS: u64 = 160;
 const SEED: u64 = 0xB007_6A2D;
 const GUARDED: u64 = 0;
-// the guard covers every slot whose deadline is before this one's
+// the first slot that starts after the boot plus the clock skew
 const FIRST_ACTING: u64 = 80;
 // lanes ramp up until slot 37: before, a lone holder has no one to forward to
 const FIRST_SEND: u64 = 40;
@@ -51,7 +52,8 @@ fn tx(nonce: u64) -> Tx {
     }
 }
 
-// 8 validators; node 0 boots guarded through slot 79. Client txs handed to
+// 8 validators; node 0 runs from genesis as a restart whose boot lies
+// ahead, so it is passive through slot 79. Client txs handed to
 // it while it would otherwise hold the horizon each commit within a second,
 // it signs no conflicting vote, and every node finalizes every slot
 #[test]
@@ -89,10 +91,18 @@ fn txs_sent_to_a_guarded_node_commit_through_a_live_holder() {
         .enumerate()
         .map(|(id, config)| {
             let node_id = NodeId::dummy(id as u64);
-            let mut node = PqNode::new(config).expect("config builds");
-            if id as u64 == GUARDED {
-                node.set_boot_guard(deadline_of_slot(FIRST_ACTING));
+            let node = if id as u64 == GUARDED {
+                // start(79) = D_79 − lead; the skew is Δ
+                let boot = deadline_of_slot(FIRST_ACTING - 1)
+                    .saturating_sub_delta(LEAD + DELTA)
+                    .checked_add_delta(TimestampDelta::from_millis(1))
+                    .unwrap();
+                let start = Start::Restart { cap: Slot(0), boot };
+                PqNode::starting(config, start, Timestamp::GENESIS)
+            } else {
+                PqNode::new(config)
             }
+            .expect("config builds");
             (node_id, SimNode::new(node_id, node))
         })
         .collect();
@@ -112,7 +122,9 @@ fn txs_sent_to_a_guarded_node_commit_through_a_live_holder() {
     let all: Vec<NodeId> = (0..VALIDATORS).map(NodeId::dummy).collect();
     assert_consistent_progress(&swarm, &all, Slot(SLOTS - 10));
 
-    // nonce -> the latest time any node finalized its first commit
+    // nonce -> the latest time any node finalized its first commit. The
+    // passive node learns a non-empty slot from its peers' Finalized and
+    // retrieves its lanes through DA only then: later, by about 4Δ
     let views: Vec<_> = all
         .iter()
         .map(|id| swarm.with_node(id, |node| node.finalized().clone()))

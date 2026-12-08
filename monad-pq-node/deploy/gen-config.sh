@@ -8,16 +8,16 @@ source "$(dirname "$0")/lib.sh"
 genesis=
 delta=150
 slot_interval=100
-slots_per_window=100
-sync_boundary=80
-lag_threshold=20
 num_lanes=5
 propose_before=150
 completed_slot_retention=50
-repeater_interval=500
-repeater_retention=50
 # empty: derived after parsing, so they follow --delta and --propose-before
 withhold_before=
+# the fixed schedule: a slot opens lead ms before its deadline (default
+# max(delta, propose-before + delta), the clock skew being delta);
+# concurrency B empty: the node derives it
+schedule_lead=
+concurrency=
 retransmit_interval=
 decode_grace=
 # lane vacant 5 of every 5 + 95 slots: all K lanes 95% of the time, tenure K * 100 slots
@@ -36,7 +36,7 @@ force=no
 only_genesis=no
 render_args=no
 
-usage="usage: gen-config.sh --genesis <unix_ms> [--keep-genesis] { --only-genesis | [--force] [--source mempool|random] [--port n] [--delta ms] [--slot-interval ms] [--slots-per-window n] [--sync-boundary n] [--lag-threshold n] [--num-lanes n] [--propose-before ms] [--withhold-before ms] [--repeater-interval ms] [--repeater-retention n] [--rotation-slack n] [--retransmit-interval ms] [--decode-grace ms] [--release-chunks vote|receipt] [--early-vote true|false] [--rpc-resend-after ms] [--signature stub|ml-dsa-44] }"
+usage="usage: gen-config.sh --genesis <unix_ms> [--keep-genesis] { --only-genesis | [--force] [--source mempool|random] [--port n] [--delta ms] [--slot-interval ms] [--num-lanes n] [--propose-before ms] [--withhold-before ms] [--lead ms] [--concurrency n] [--rotation-slack n] [--retransmit-interval ms] [--decode-grace ms] [--release-chunks vote|receipt] [--early-vote true|false] [--rpc-resend-after ms] [--signature stub|ml-dsa-44] }"
 
 while [ $# -gt 0 ]; do
     case $1 in --genesis | --keep-genesis | --force | --only-genesis) ;; *) render_args=yes ;; esac
@@ -49,14 +49,11 @@ while [ $# -gt 0 ]; do
         --port) port=${2:?$usage}; shift ;;
         --delta) delta=${2:?$usage}; shift ;;
         --slot-interval) slot_interval=${2:?$usage}; shift ;;
-        --slots-per-window) slots_per_window=${2:?$usage}; shift ;;
-        --sync-boundary) sync_boundary=${2:?$usage}; shift ;;
-        --lag-threshold) lag_threshold=${2:?$usage}; shift ;;
         --num-lanes) num_lanes=${2:?$usage}; shift ;;
         --propose-before) propose_before=${2:?$usage}; shift ;;
         --withhold-before) withhold_before=${2:?$usage}; shift ;;
-        --repeater-interval) repeater_interval=${2:?$usage}; shift ;;
-        --repeater-retention) repeater_retention=${2:?$usage}; shift ;;
+        --lead) schedule_lead=${2:?$usage}; shift ;;
+        --concurrency) concurrency=${2:?$usage}; shift ;;
         --rotation-slack) rotation_slack=${2:?$usage}; shift ;;
         --retransmit-interval) retransmit_interval=${2:?$usage}; shift ;;
         --decode-grace) decode_grace=${2:?$usage}; shift ;;
@@ -102,10 +99,13 @@ retransmit_interval=${retransmit_interval:-$delta}
 decode_grace=${decode_grace:-$((delta / 2))}
 # the node refuses these at startup; failing here keeps a bad render off the hosts
 [ $((decode_grace * 2)) -le "$delta" ] || die "--decode-grace $decode_grace exceeds delta / 2 ($delta / 2)"
-[ "$repeater_retention" -ge "$lag_threshold" ] \
-    || die "--repeater-retention $repeater_retention is below --lag-threshold $lag_threshold"
-[ "$retransmit_interval" -gt 0 ] && [ "$repeater_interval" -gt 0 ] \
-    || die "--retransmit-interval and --repeater-interval must be positive"
+[ "$retransmit_interval" -gt 0 ] || die "--retransmit-interval must be positive"
+if [ -z "$schedule_lead" ]; then
+    schedule_lead=$((propose_before + delta))
+fi
+[ "$schedule_lead" -ge "$propose_before" ] \
+    || die "--lead $schedule_lead is below --propose-before $propose_before"
+[ -z "$concurrency" ] || [[ $concurrency =~ ^[1-9][0-9]*$ ]] || die "--concurrency must be positive"
 [ "$withhold_before" -le "$propose_before" ] \
     || die "--withhold-before $withhold_before exceeds --propose-before $propose_before"
 
@@ -160,13 +160,6 @@ for host in $(hosts); do
         echo "[cadence]"
         echo "delta = $delta"
         echo "slot_interval = $slot_interval"
-        echo "slots_per_window = $slots_per_window"
-        echo "sync_boundary_slots = $sync_boundary"
-        echo "lag_threshold = $lag_threshold"
-        echo
-        echo "[repeater]"
-        echo "interval = $repeater_interval"
-        echo "certificate_retention = $repeater_retention"
         echo
         echo "[da]"
         echo "completed_slot_retention = $completed_slot_retention"
@@ -199,6 +192,10 @@ for host in $(hosts); do
         echo "early_vote = $early_vote"
         echo "ledger_proof = \"path-votes\""
         echo "evidence = true"
+        echo
+        echo "[quantum.schedule]"
+        echo "lead = $schedule_lead"
+        [ -z "$concurrency" ] || echo "concurrency = $concurrency"
         if [ "$proposal_source" = mempool ]; then
             echo
             echo "[rpc]"

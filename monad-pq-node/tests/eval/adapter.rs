@@ -15,17 +15,17 @@
 
 //! Everything the suite needs to know about the multi-slot runtime of the
 //! node under test. It is the only file to adapt when the runtime changes
-//! (classic `CadenceRuntime` + `CadenceConductor<NopAcs>` here); every
-//! metric is computed from the ledger, these lifecycle events and the
-//! network tap.
+//! (the fixed-schedule `FixedScheduleRuntime` here); every metric is
+//! computed from the ledger, these lifecycle events and the network tap.
 
-use monad_mcp_common::{Slot, Timestamp, TimestampDelta};
+use monad_mcp_common::{Slot, Timestamp};
+use monad_pq_chorus::{PqMessage, PqSlotMessage, schedule::Lifecycle};
 use monad_pq_node::{
-    PqNode, cadence::SlotLifecycle, component::PqCadenceOutput, config::PqNodeConfig,
+    PqNode, cadence::CadenceMessage, component::PqCadenceOutput, config::PqNodeConfig,
     router::PqEffect,
 };
 
-pub const RUNTIME: &str = "classic-cadence-nop-acs";
+pub const RUNTIME: &str = "fixed-schedule";
 
 // a slot instance's life at one node, as far as the runtime tells it
 #[derive(Clone, Copy, Debug)]
@@ -35,8 +35,7 @@ pub enum Life {
         slot: Slot,
         deadline: Option<Timestamp>,
     },
-    // the instance entered its fallback (Coda); not reported here
-    #[allow(dead_code)]
+    // the instance entered its fallback (Coda)
     Fallback {
         slot: Slot,
     },
@@ -50,42 +49,84 @@ pub enum Life {
     },
 }
 
+// Materialized instances (DA only, never opened) and declined slots are not
+// open instances; a declined slot completes when the book halts it
 pub fn life_of(effect: &PqEffect) -> Option<Life> {
-    let PqEffect::Cadence(PqCadenceOutput::Lifecycle(event)) = effect else {
+    let PqEffect::Cadence(output) = effect else {
         return None;
     };
-    Some(match *event {
-        SlotLifecycle::Opened { slot, deadline } => Life::Opened {
-            slot,
-            deadline: Some(deadline),
+    match output {
+        PqCadenceOutput::Lifecycle(Lifecycle::Opened { slot, deadline }) => Some(Life::Opened {
+            slot: *slot,
+            deadline: Some(*deadline),
+        }),
+        PqCadenceOutput::Lifecycle(Lifecycle::CapAdvance { cap }) => {
+            Some(Life::Closed { cap: *cap })
+        }
+        PqCadenceOutput::Halted(_, slot, _) => Some(Life::Completed { slot: *slot }),
+        // an instance speaks Coda once it adopted its input
+        PqCadenceOutput::Outbound(outbound) => match &outbound.message {
+            CadenceMessage::Slot(PqSlotMessage {
+                slot,
+                message: PqMessage::Coda(_),
+            }) => Some(Life::Fallback { slot: *slot }),
+            _ => None,
         },
-        SlotLifecycle::Completed { slot } => Life::Completed { slot },
-        SlotLifecycle::CapAdvance { cap } => Life::Closed { cap },
-    })
+        _ => None,
+    }
 }
 
-// runtime knobs a scenario does not set; the defaults of the config here
-pub fn tune(_config: &mut PqNodeConfig) {}
-
-// A node that boots at `boot` after a crash, on the same genesis: it must
-// not vote where it may have voted before the crash. Here, as in
-// `run_node` (lib.rs boot_guard_span): early votes reach two windows
-// ahead, plus the proposal lead and 2Δ of skew and transit. The ledger cap
-// is not needed here.
-pub fn restarted_node(config: &PqNodeConfig, boot: Timestamp, _cap: Slot) -> PqNode {
-    let mut node = PqNode::new(config).expect("config builds");
-    let cadence = &config.base.cadence;
-    let lookahead = cadence
-        .slot_interval
-        .checked_mul(2 * cadence.slots_per_window.get())
-        .expect("in range");
-    let span: TimestampDelta =
-        lookahead + config.base.proposal.propose_before_deadline + cadence.delta + cadence.delta;
-    node.set_boot_guard(boot.checked_add_delta(span).expect("in range"));
-    node
+fn knob<T: std::str::FromStr>(name: &str) -> Option<T> {
+    let value = std::env::var(name).ok().filter(|value| !value.is_empty())?;
+    let parsed = value.trim().parse();
+    Some(parsed.unwrap_or_else(|_| panic!("{name}={value} does not parse")))
 }
 
-// a node that boots for the first time at `boot`, later than the others
-pub fn late_node(config: &PqNodeConfig, _boot: Timestamp) -> PqNode {
-    PqNode::new(config).expect("config builds")
+// runtime knobs a scenario does not set ([quantum.schedule], absent: the
+// node's defaults): EVAL_B, the concurrency bound; EVAL_SERVE_WINDOW (W);
+// EVAL_FINALIZED_RETENTION; EVAL_STATUS_LAG_MS, or EVAL_STATUS_ALWAYS=1; EVAL_SERVE_DELAY_MS;
+// EVAL_FINALIZED_REPEATS; EVAL_BACKOFF_LIMIT_MS ([quantum]
+// retransmit_backoff_limit; equal to Δ: no backoff)
+pub fn tune(config: &mut PqNodeConfig) {
+    let schedule = &mut config.quantum.schedule;
+    if let Some(b) = knob::<u64>("EVAL_B") {
+        assert!(b > 0, "EVAL_B > 0");
+        schedule.concurrency = Some(b);
+    }
+    if let Some(w) = knob("EVAL_SERVE_WINDOW") {
+        schedule.serve_window = Some(w);
+    }
+    if let Some(retention) = knob("EVAL_FINALIZED_RETENTION") {
+        schedule.finalized_retention = Some(retention);
+    }
+    if let Some(lag) = knob("EVAL_STATUS_LAG_MS") {
+        schedule.status_lag = Some(lag);
+    }
+    if knob::<u8>("EVAL_STATUS_ALWAYS").is_some_and(|on| on > 0) {
+        schedule.status_always = true;
+    }
+    if let Some(delay) = knob("EVAL_SERVE_DELAY_MS") {
+        schedule.serve_delay = Some(delay);
+    }
+    if let Some(repeats) = knob("EVAL_FINALIZED_REPEATS") {
+        schedule.finalized_repeats = Some(repeats);
+    }
+    // the retransmission backoff (pq-cadence.md D27; absent: 2Δ)
+    if let Some(limit) = knob("EVAL_BACKOFF_LIMIT_MS") {
+        config.quantum.retransmit_backoff_limit = Some(limit);
+    }
+}
+
+// A node that boots at `boot` after a crash, on the same genesis, with the
+// contiguous prefix of its ledger below `cap`: the slots that may have
+// started before the boot are passive (no vote is persisted)
+pub fn restarted_node(config: &PqNodeConfig, boot: Timestamp, cap: Slot) -> PqNode {
+    PqNode::restarted(config, cap, boot).expect("config builds")
+}
+
+// a node that boots for the first time at `boot`, later than the others: it
+// cannot know whether it voted before, so it starts as a restart with an
+// empty ledger
+pub fn late_node(config: &PqNodeConfig, boot: Timestamp) -> PqNode {
+    PqNode::restarted(config, Slot(0), boot).expect("config builds")
 }

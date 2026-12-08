@@ -37,6 +37,7 @@ use monad_mcp_node::network::{AppMessage, Wire, WireAppMessage};
 use monad_pq_chorus::{
     PqMessage, PqSlotMessage,
     message::{CodaMessage, PathVoteBody, VoteBody},
+    schedule::{RangePathVote, RangeVote, ScheduleMessage, SlotRange},
     sig::{Signed, StubPq},
     types::{CodaValue, Entry, PathEntry, ProposalMap},
 };
@@ -401,7 +402,12 @@ impl SlotWire for Fragmenting {
 
 pub fn kind(message: &PqCadenceWireMsg) -> &'static str {
     match message {
-        CadenceMessage::Conductor(_) => "conductor",
+        CadenceMessage::Conductor(message) => match message {
+            ScheduleMessage::RangeVote(_) => "range-vote",
+            ScheduleMessage::RangePathVote(_) => "range-path-vote",
+            ScheduleMessage::RangeFinalized(_) => "range-finalized",
+            ScheduleMessage::Status { .. } => "status",
+        },
         CadenceMessage::Slot(message) => match &message.message {
             PqMessage::Vote(_) => "vote",
             PqMessage::PathVote(_) => "path-vote",
@@ -476,18 +482,34 @@ pub fn largest_messages(k: usize, sig_len: usize) -> Vec<PqMessage> {
 }
 
 // the first largest message longer than `limit`, with its encoded length
-fn first_longer_than(k: usize, sig_len: usize, limit: usize) -> Option<(&'static str, usize)> {
-    largest_messages(k, sig_len)
-        .into_iter()
-        .find_map(|message| {
-            let message = slot_message(LARGEST_SLOT, message);
-            let payload = serialize(&message);
-            (payload.len() > limit).then(|| (kind(&message), payload.len()))
-        })
+// the largest schedule-layer messages: ranges with the widest slot numbers
+pub fn largest_schedule_messages(sig_len: usize) -> Vec<ScheduleMessage> {
+    let signer = NodeId::dummy(u64::MAX);
+    let key = StubPq::new(sig_len).signer(signer);
+    let range = SlotRange::new(Slot(u64::MAX - 1), Slot(u64::MAX)).expect("non-empty");
+    vec![
+        ScheduleMessage::RangeVote(RangeVote::sign(range, signer, &key)),
+        ScheduleMessage::RangePathVote(RangePathVote::sign(range, signer, &key)),
+        ScheduleMessage::RangeFinalized(range),
+        ScheduleMessage::Status {
+            cap: Slot(u64::MAX),
+        },
+    ]
 }
 
-// `Unfragmented` sends each message in one frame: the first that cannot
-// fit, with its encoded length
+fn first_longer_than(k: usize, sig_len: usize, limit: usize) -> Option<(&'static str, usize)> {
+    let slot = largest_messages(k, sig_len)
+        .into_iter()
+        .map(|message| slot_message(LARGEST_SLOT, message));
+    let schedule = largest_schedule_messages(sig_len)
+        .into_iter()
+        .map(CadenceMessage::Conductor);
+    slot.chain(schedule).find_map(|message| {
+        let payload = serialize(&message);
+        (payload.len() > limit).then(|| (kind(&message), payload.len()))
+    })
+}
+
 pub fn first_misfit(k: usize, sig_len: usize) -> Option<(&'static str, usize)> {
     first_longer_than(k, sig_len, MAX_PAYLOAD_LEN)
 }

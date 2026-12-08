@@ -64,14 +64,13 @@ fn every_host_config_is_a_valid_pq_config_with_the_mcp_test_values() {
         assert_eq!(base.network.port, 8002);
         assert_eq!(base.cadence.delta, ms(150));
         assert_eq!(base.cadence.slot_interval, ms(100));
-        assert_eq!(base.cadence.lag_threshold.get(), 20);
         assert_eq!(base.proposal.source, SourceKind::Mempool);
         assert_eq!(base.proposal.num_lanes, 5);
         assert_eq!(base.proposal.propose_before_deadline, ms(150));
         assert_eq!(base.proposal.withhold_before_deadline, ms(140));
-        let repeater = base.repeater.unwrap();
-        assert_eq!(repeater.interval, ms(500));
-        assert_eq!(repeater.certificate_retention, 50);
+        // the fixed schedule: lead = propose_before_deadline + clock skew
+        // (delta)
+        assert_eq!(config.schedule_config().schedule.lead, ms(300));
         assert_eq!(
             base.ledger.dir,
             PathBuf::from("/home/monad/monad-pq/ledger")

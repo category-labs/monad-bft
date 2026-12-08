@@ -28,15 +28,13 @@ use bytes::Bytes;
 use monad_mcp_common::{Lane, MAX_PROPOSER_SET_SIZE, Proposal, Slot, Timestamp, TimestampDelta};
 use monad_mcp_node::{
     EpochHandle,
-    config::{
-        CadenceConfig, LeaderElectionConfig, NodeConfig, ProposalConfig, RepeaterSection,
-        SourceKind,
-    },
+    config::{CadenceConfig, LeaderElectionConfig, NodeConfig, ProposalConfig, SourceKind},
     da::ProposalScheme as McpProposalScheme,
 };
 use monad_pq_chorus::{
     PqSlotConfig, QuantumConfig, QuantumContext,
     config::{RETRANSMIT_BACKOFF_FACTOR, ReleaseChunks},
+    schedule::ScheduleConfig,
     sig::{
         ML_DSA_44_SIGNATURE_LEN, ML_DSA_SEED_LEN, MlDsa44PublicKey, MlDsa44Signer, MlDsa44Verifier,
         PqSigner, PqVerifier, STUB_SIGNATURE_LEN, StubPq,
@@ -121,6 +119,39 @@ pub struct QuantumSection {
     // a client tx committed less than this many slots ago is dropped on
     // arrival; covers the rpc's re-sends (5 × 3 s)
     pub committed_retention_slots: u64,
+    // the fixed slot schedule (docs/pq-fixed-schedule.md §8)
+    pub schedule: ScheduleSection,
+}
+
+// every key optional: absent, the runtime's default
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScheduleSection {
+    // ms before its deadline a slot opens; default max(delta,
+    // propose_before_deadline + clock_skew), and never below
+    // propose_before_deadline
+    pub lead: Option<u64>,
+    // B: opened, unhalted slots at most; default from the slot parameters
+    pub concurrency: Option<u64>,
+    // ms; default delta
+    pub clock_skew: Option<u64>,
+    // ms; default 2 delta
+    pub status_interval: Option<u64>,
+    // ms; default 2 delta
+    pub serve_interval: Option<u64>,
+    // slots per serving (W); default max(2B, 1024)
+    pub serve_window: Option<u64>,
+    // finalized slots kept to serve; default max(W, 4096)
+    pub finalized_retention: Option<u64>,
+    // ms: Status goes out only while the cap's deadline is this far past;
+    // default 2 delta
+    pub status_lag: Option<u64>,
+    // Status every status_interval even in steady state; default false
+    pub status_always: bool,
+    // ms past its deadline before a slot is served; default 0
+    pub serve_delay: Option<u64>,
+    // re-broadcasts of the own Finalized after a halt; default 0
+    pub finalized_repeats: Option<u32>,
 }
 
 impl Default for QuantumSection {
@@ -140,6 +171,7 @@ impl Default for QuantumSection {
             evidence: true,
             evidence_retention_slots: 1_000,
             committed_retention_slots: 1_000,
+            schedule: ScheduleSection::default(),
         }
     }
 }
@@ -182,14 +214,11 @@ pub struct PqEpoch {
 pub const DEMO_DELTA_MS: u64 = 50;
 pub const DEMO_PROPOSE_BEFORE_MS: u64 = 100;
 pub const DEMO_WITHHOLD_BEFORE_MS: u64 = 90;
-pub const DEMO_REPEATER_INTERVAL_MS: u64 = 200;
 // a lane rotates every 100 slots and is vacant for 5 of them
 pub const DEMO_ROTATION_SLACK: u64 = 95;
 // a repeater interval past this many deltas draws a warning
-pub const MAX_REPEATER_DELTAS: u32 = 4;
 // the next seal after Δ, and one more in case the planner withholds it
 pub const FORWARD_HORIZON_SLOTS: u64 = 2;
-const NANOS_PER_MS: u128 = TimestampDelta::NANOS_PER_MILLISECOND as u128;
 
 impl PqNodeConfig {
     pub fn parse(text: &str) -> Result<Self, PqConfigError> {
@@ -232,30 +261,14 @@ impl PqNodeConfig {
         base.leader_election = LeaderElectionConfig {
             rotation_slack: DEMO_ROTATION_SLACK,
         };
-        base.repeater = Some(RepeaterSection {
-            interval: TimestampDelta::from_millis(DEMO_REPEATER_INTERVAL_MS),
-            ..RepeaterSection::default()
-        });
+        // the runtime retransmits; the network repeats nothing
+        base.repeater = None;
         Self {
             base,
             quantum: QuantumSection::default(),
             proposal_key: 0,
             has_rpc: false,
         }
-    }
-
-    // How far before its deadline a slot can have been acted in (the boot
-    // guard) or completed (the cap guard): early votes go out on chunks of
-    // any open window's slots, up to two windows before their deadlines; 2δ
-    // is the clock-skew and transit margin.
-    pub fn cap_lookahead(&self) -> Result<TimestampDelta, PqConfigError> {
-        let cadence = &self.base.cadence;
-        let lookahead = cadence
-            .slot_interval
-            .checked_mul(2 * cadence.slots_per_window.get())
-            .ok_or_else(|| invalid("the window lookahead overflows"))?;
-        let lead = self.base.proposal.propose_before_deadline;
-        Ok(lookahead + lead + cadence.delta + cadence.delta)
     }
 
     pub fn quantum_config(&self) -> QuantumConfig {
@@ -281,21 +294,134 @@ impl PqNodeConfig {
         config
     }
 
+    // the slot schedule: deadlines from base.genesis_deadline every
+    // cadence.slot_interval, opened `lead` before; the cadence window keys
+    // (slots_per_window, sync_boundary_slots, lag_threshold) and [repeater]
+    // are not used
+    pub fn schedule_config(&self) -> ScheduleConfig {
+        let base = &self.base;
+        let section = &self.quantum.schedule;
+        let quantum = self.quantum_config();
+        let lead = match section.lead {
+            Some(ms) => TimestampDelta::from_millis(ms),
+            None => self.default_lead(),
+        };
+        let concurrency = section.concurrency.and_then(std::num::NonZeroU64::new);
+        let mut config = ScheduleConfig::with_lead(
+            base.genesis_deadline,
+            base.cadence.slot_interval,
+            &quantum,
+            base.validators.len(),
+            lead,
+            concurrency,
+        );
+        let ms = TimestampDelta::from_millis;
+        config.clock_skew = self.clock_skew();
+        if let Some(interval) = section.status_interval {
+            config.status_interval = ms(interval);
+        }
+        if let Some(interval) = section.serve_interval {
+            config.serve_interval = ms(interval);
+        }
+        if let Some(window) = section.serve_window {
+            config.serve_window = window;
+            config.limits.finalized_per_sender = (2 * window) as usize;
+            config.limits.window = window;
+        }
+        if let Some(lag) = section.status_lag {
+            config.status_lag = Some(ms(lag));
+        }
+        if section.status_always {
+            config.status_lag = None;
+        }
+        if let Some(delay) = section.serve_delay {
+            config.serve_delay = ms(delay);
+        }
+        if let Some(repeats) = section.finalized_repeats {
+            config.finalized_repeats = repeats;
+        }
+        if let Some(retention) = section.finalized_retention {
+            config.finalized_retention = retention;
+        } else {
+            config.finalized_retention = config.finalized_retention.max(config.serve_window);
+        }
+        config
+    }
+
+    // the bound on the clock difference of two correct validators
+    fn clock_skew(&self) -> TimestampDelta {
+        let section = &self.quantum.schedule;
+        section
+            .clock_skew
+            .map_or(self.base.cadence.delta, TimestampDelta::from_millis)
+    }
+
+    // max(Δ, L + clock_skew): a proposer whose clock runs ahead seals up to
+    // the skew earlier than L before the deadline by its peers' clocks; a
+    // peer whose slot is not open yet drops the chunks (DA keeps no slot it
+    // has not opened) and votes ⊥ on the lane
+    fn default_lead(&self) -> TimestampDelta {
+        let base = &self.base;
+        base.cadence
+            .delta
+            .max(base.proposal.propose_before_deadline + self.clock_skew())
+    }
+
+    // DA keeps a closed slot's proposals (and serves their chunks) this
+    // many slots below the cap: at least `[da] completed_slot_retention`,
+    // and never less than the schedule's `finalized_retention`, so a peer
+    // that can serve a slot's Finalized can serve its payloads too (FS-23).
+    // Memory: about 4.3 x the committed payload bytes per retained slot
+    // (the d33 encoding, redundancy 3 x 1.1, plus the decoded message)
+    pub fn da_retention(&self) -> u64 {
+        let finalized = self.schedule_config().finalized_retention;
+        self.base.da.completed_slot_retention.max(finalized)
+    }
+
     pub fn validate(&self) -> Result<(), PqConfigError> {
         self.base.validate().map_err(invalid)?;
         self.quantum_config().validate().map_err(invalid)?;
-        let Some(repeater) = self.base.repeater else {
-            return Err(invalid(
-                "[repeater] is required: it keeps Finalized alive after halt",
-            ));
-        };
-        self.check_repeater_interval(repeater.interval)?;
-        let lag_threshold = self.base.cadence.lag_threshold.get();
-        if repeater.certificate_retention < lag_threshold {
+        if self.quantum.schedule.concurrency == Some(0) {
+            return Err(invalid("quantum.schedule.concurrency must be positive"));
+        }
+        let schedule = self.schedule_config();
+        schedule
+            .validate()
+            .map_err(|e| invalid(format!("quantum.schedule: {e}")))?;
+        // the planner seals at deadline - propose_before_deadline: the slot
+        // must be open by then
+        let seal = self.base.proposal.propose_before_deadline;
+        if schedule.schedule.lead < seal {
             return Err(invalid(format!(
-                "repeater.certificate_retention {} must be at least cadence.lag_threshold {lag_threshold}",
-                repeater.certificate_retention
+                "quantum.schedule.lead {} ms is below proposal.propose_before_deadline {} ms",
+                schedule.schedule.lead.as_nanos() / 1_000_000,
+                seal.as_nanos() / 1_000_000
             )));
+        }
+        // a peer whose clock runs ahead by up to the skew seals before a
+        // slot opened only L before the deadline is open here
+        if schedule.schedule.lead < seal + schedule.clock_skew {
+            tracing::warn!(
+                lead_ms = schedule.schedule.lead.as_nanos() / 1_000_000,
+                "quantum.schedule.lead is below proposal.propose_before_deadline + clock_skew: \
+                 chunks of a proposer whose clock runs ahead can arrive before the slot opens"
+            );
+        }
+        // FS-18: below lead + Δ a slot halting at its deadline (an empty
+        // one) opens its successor B slots on too late to seal in it: once
+        // a slot is empty every later one is
+        let reach = u128::from(schedule.schedule.slot_interval.as_nanos())
+            * u128::from(schedule.concurrency.get());
+        let need = (schedule.schedule.lead + self.base.cadence.delta).as_nanos();
+        if reach < u128::from(need) {
+            tracing::warn!(
+                concurrency = schedule.concurrency.get(),
+                "quantum.schedule.concurrency * slot_interval is below lead + delta: \
+                 slots after an empty one open too late for proposals"
+            );
+        }
+        if self.base.repeater.is_some() {
+            tracing::warn!("[repeater] is ignored: the fixed-schedule runtime retransmits");
         }
         let stakes: HashSet<u64> = self.base.validators.iter().map(|v| v.stake).collect();
         if stakes.len() != 1 {
@@ -367,7 +493,7 @@ impl PqNodeConfig {
         }
         if let Some(len) = wire::finalized_misfit(k) {
             return Err(invalid(format!(
-                "a finalized of {len} bytes exceeds the {MAX_PAYLOAD_LEN}-byte frame at num_lanes {k}; the repeater resends one frame per slot"
+                "a finalized of {len} bytes exceeds the {MAX_PAYLOAD_LEN}-byte frame at num_lanes {k}; Finalized is served one frame per slot"
             )));
         }
         Ok(())
@@ -465,37 +591,6 @@ impl PqNodeConfig {
                 Box::new(Fragmenting::starting_at(ttl, first_id))
             }
         }
-    }
-
-    // a node behind the sync boundary needs at least two repeats of each
-    // Finalized before the window closes
-    fn check_repeater_interval(&self, interval: TimestampDelta) -> Result<(), PqConfigError> {
-        if interval == TimestampDelta::ZERO {
-            return Err(invalid("repeater.interval must be positive"));
-        }
-        let cadence = &self.base.cadence;
-        let tail_slots = cadence
-            .slots_per_window
-            .get()
-            .saturating_sub(cadence.sync_boundary_slots.get());
-        let bound = u128::from(cadence.slot_interval.as_nanos()) * u128::from(tail_slots) / 2;
-        let interval_ns = u128::from(interval.as_nanos());
-        if interval_ns > bound {
-            return Err(invalid(format!(
-                "repeater.interval {} ms exceeds half of the {tail_slots} slots after the sync boundary ({} ms)",
-                interval_ns / NANOS_PER_MS,
-                bound / NANOS_PER_MS
-            )));
-        }
-        let delta_ns = u128::from(cadence.delta.as_nanos());
-        if interval_ns > delta_ns * u128::from(MAX_REPEATER_DELTAS) {
-            tracing::warn!(
-                interval_ms = interval_ns / NANOS_PER_MS,
-                delta_ms = delta_ns / NANOS_PER_MS,
-                "repeater.interval above {MAX_REPEATER_DELTAS} deltas slows catch-up after halt"
-            );
-        }
-        Ok(())
     }
 
     // §4.2: with equal stake every validator holds a chunk of every
@@ -710,14 +805,6 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = base();
-        config.base.repeater = None;
-        assert!(config.validate().is_err());
-
-        let mut config = base();
-        config.base.repeater.as_mut().unwrap().certificate_retention = 19;
-        assert!(config.validate().is_err());
-
-        let mut config = base();
         config.has_rpc = true;
         config.base.proposal.source = SourceKind::Random;
         assert!(config.validate().is_err());
@@ -731,17 +818,45 @@ mod tests {
         assert!(config.validate().is_err());
     }
 
-    // 20 slots of 100 ms past the sync boundary: at most 1000 ms
+    // the slot must be open when the planner seals
     #[test]
-    fn a_repeater_too_slow_for_the_sync_window_is_rejected() {
+    fn the_schedule_lead_covers_the_seal() {
         let mut config = PqNodeConfig::parse(EXAMPLE).unwrap();
-        let repeater = config.base.repeater.as_mut().unwrap();
-        repeater.interval = TimestampDelta::from_millis(1_000);
+        let seal = config.base.proposal.propose_before_deadline;
+        let delta = config.base.cadence.delta;
+        config.quantum.schedule.lead = None;
+        assert_eq!(
+            config.schedule_config().schedule.lead,
+            (seal + delta).max(delta)
+        );
+        config.quantum.schedule.clock_skew = Some(5);
+        assert_eq!(
+            config.schedule_config().schedule.lead,
+            (seal + TimestampDelta::from_millis(5)).max(delta)
+        );
+        config.quantum.schedule.lead = Some(seal.as_nanos() / 1_000_000 - 1);
+        assert!(config.validate().is_err());
+        config.quantum.schedule.lead = Some(seal.as_nanos() / 1_000_000);
         config.validate().unwrap();
-        config.base.repeater.as_mut().unwrap().interval = TimestampDelta::from_millis(1_001);
+        config.quantum.schedule.concurrency = Some(0);
         assert!(config.validate().is_err());
-        config.base.repeater.as_mut().unwrap().interval = TimestampDelta::ZERO;
-        assert!(config.validate().is_err());
+        config.quantum.schedule.concurrency = Some(4);
+        config.validate().unwrap();
+        assert_eq!(config.schedule_config().concurrency.get(), 4);
+        assert_eq!(config.schedule_config().serve_window, 1_024);
+        config.quantum.schedule.serve_window = Some(7);
+        assert!(config.validate().is_err(), "W below 2B");
+    }
+
+    // FS-23: a peer that serves a slot's Finalized keeps its payloads
+    #[test]
+    fn da_retention_covers_the_finalized_retention() {
+        let mut config = PqNodeConfig::parse(EXAMPLE).unwrap();
+        assert_eq!(config.da_retention(), 4_096);
+        config.quantum.schedule.finalized_retention = Some(2_000);
+        assert_eq!(config.da_retention(), 2_000);
+        config.base.da.completed_slot_retention = 5_000;
+        assert_eq!(config.da_retention(), 5_000);
     }
 
     #[test]
