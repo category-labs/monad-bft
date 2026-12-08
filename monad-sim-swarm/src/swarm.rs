@@ -24,7 +24,9 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use monad_sim::{Ctx, Domain, Grouping, Handle, RunOutcome, Simulation, StepLabel, Time};
+use monad_sim::{
+    CancelToken, Ctx, Domain, Grouping, Handle, RunOutcome, Simulation, StepLabel, Time,
+};
 
 use crate::net::{Deliver, Net, Network, Wiring};
 
@@ -340,6 +342,26 @@ impl<N: SimClient> Swarm<N> {
     pub fn with_node_mut<R>(&mut self, addr: &N::Addr, f: impl FnOnce(&mut N) -> R) -> R {
         let handle = self.nodes[addr].node;
         self.sim.with_mut(handle, f)
+    }
+
+    /// Deliver `msg` to node `to` at time `at` as if it came from
+    /// `claimed_from`, bypassing the network model (no latency, uplink,
+    /// loss, partition or `drop_if`): an off-path attacker forging the
+    /// sender, e.g. a UDP source address. `claimed_from` need not be a node
+    /// of the swarm. `at` must not be in the past. Returns a token that
+    /// cancels the delivery. Panics if `to` is not a node of the swarm.
+    pub fn inject(
+        &mut self,
+        at: Time,
+        to: &N::Addr,
+        claimed_from: N::Addr,
+        msg: N::Message,
+    ) -> CancelToken {
+        let handle = self.nodes[to].node;
+        self.sim
+            .schedule(handle, at, StepLabel::source("inject"), move |node, ctx| {
+                node.receive(claimed_from, msg, ctx)
+            })
     }
 
     pub fn run_to_completion(&mut self) -> RunOutcome {

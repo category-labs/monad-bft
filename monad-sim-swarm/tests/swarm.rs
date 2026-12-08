@@ -174,3 +174,39 @@ fn drop_if_suppresses_delivery() {
 
     assert_eq!(sim.with(recv, |r| r.got), 0);
 }
+
+/// A node that records who each message claims to come from, and when.
+struct Log {
+    got: Vec<(Addr, Msg, Time)>,
+}
+
+impl SimClient for Log {
+    type Addr = Addr;
+    type Message = Msg;
+    fn receive(&mut self, from: Addr, msg: Msg, ctx: &mut Ctx) {
+        self.got.push((from, msg, ctx.now()));
+    }
+}
+
+/// `inject` hands a message to one node at the given time under a forged
+/// sender, past the network model: here a network that drops everything.
+#[test]
+fn inject_delivers_under_a_forged_sender_past_the_network() {
+    let nodes = (0..2).map(|a| (a, Log { got: Vec::new() }));
+    let network = Network::reliable(millis(10)).drop_if(|_, _| true);
+    let mut swarm = Swarm::build(0, network, nodes);
+
+    // claimed from node 0, and from 9, which is not in the swarm
+    swarm.inject(Time(0) + millis(3), &1, 0, 5);
+    swarm.inject(Time(0) + millis(4), &1, 9, 6);
+    let cancelled = swarm.inject(Time(0) + millis(5), &1, 0, 7);
+    cancelled.cancel();
+    swarm.run_to_completion();
+
+    let got = swarm.with_node(&1, |n| n.got.clone());
+    assert_eq!(
+        got,
+        vec![(0, 5, Time(0) + millis(3)), (9, 6, Time(0) + millis(4))]
+    );
+    assert!(swarm.with_node(&0, |n| n.got.is_empty()));
+}

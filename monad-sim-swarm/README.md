@@ -169,8 +169,11 @@ let offsets = normal_clock_offsets(seed, n, millis(4)); // ClockDiff per node
 
 `with_node` / `with_node_mut` inspect or mutate a node between steps;
 `add_node` / `remove_node` support restart scenarios (in-flight messages to a
-removed node are dropped); `set_network` swaps the model mid-run; and
-`swarm.sim()` exposes the raw engine for kickoff steps and custom run loops.
+removed node are dropped); `set_network` swaps the model mid-run;
+`inject(at, to, claimed_from, msg)` delivers a message to one node under a
+forged sender, past the network model (an off-path attacker spoofing source
+addresses); and `swarm.sim()` exposes the raw engine for kickoff steps and
+custom run loops.
 
 ## Running
 
