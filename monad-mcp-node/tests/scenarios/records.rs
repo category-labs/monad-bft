@@ -18,24 +18,27 @@
 //! recording changes nothing, d33 and hollow runs record alike, and the
 //! network exports as JSON.
 
+use std::time::Duration;
+
 use monad_mcp_common::{Slot, TimestampDelta};
 use monad_mcp_node::{Node, common::NodeId, config::SourceKind, da::ProposalScheme};
-use monad_sim_swarm::{RegionTable, Swarm};
+use monad_sim_swarm::{RegionTable, Swarm, normal_clock_offsets};
 
 use crate::harness::{
     SLOT_INTERVAL, SimNode, assert_progress, deadline_of_slot, first_hop_priority, geo,
-    node_config, normal_clock_offsets, run_digest, start_swarm, time_of, topology_json,
+    node_config, run_digest, start_swarm, time_of, topology_json,
 };
 
 const VALIDATORS: u64 = 8;
 const SLOTS: u64 = 30;
 const SEED: u64 = 0x5EC;
-const CLOCK_SIGMA_MS: f64 = 4.0;
+const CLOCK_SIGMA: Duration = Duration::from_millis(4);
+const NODES: usize = VALIDATORS as usize;
 
 fn run(scheme: ProposalScheme, recording: bool) -> Swarm<SimNode> {
     let mut geo = geo(&RegionTable::public_internet(), VALIDATORS, SEED);
     geo.network = first_hop_priority(geo.network);
-    let offsets = normal_clock_offsets(SEED, VALIDATORS, CLOCK_SIGMA_MS);
+    let offsets = normal_clock_offsets(SEED, NODES, CLOCK_SIGMA);
     let nodes = (0..VALIDATORS)
         .map(|id| {
             let node_id = NodeId::dummy(id);
@@ -109,24 +112,24 @@ fn hollow_runs_record_the_same_way() {
 #[test]
 fn the_network_exports_as_json() {
     let geo = geo(&RegionTable::public_internet(), VALIDATORS, SEED);
-    let offsets = normal_clock_offsets(SEED, VALIDATORS, CLOCK_SIGMA_MS);
-    assert_eq!(
-        offsets,
-        normal_clock_offsets(SEED, VALIDATORS, CLOCK_SIGMA_MS)
-    );
+    let offsets = normal_clock_offsets(SEED, NODES, CLOCK_SIGMA);
+    assert_eq!(offsets, normal_clock_offsets(SEED, NODES, CLOCK_SIGMA));
     assert!(offsets.iter().any(|offset| offset.0 != 0));
     assert!(
         offsets.iter().all(|offset| offset.0 % 1000 == 0),
         "whole µs"
     );
-    let zero = normal_clock_offsets(SEED, VALIDATORS, 0.0);
+    let zero = normal_clock_offsets(SEED, NODES, Duration::ZERO);
     assert!(zero.iter().all(|offset| offset.0 == 0));
 
     // the exported matrix is the one the network samples from
     let ids: Vec<NodeId> = (0..VALIDATORS).map(NodeId::dummy).collect();
     for (i, from) in ids.iter().enumerate() {
         for (j, to) in ids.iter().enumerate().filter(|(j, _)| *j != i) {
-            assert_eq!(geo.one_way[i][j], geo.matrix.latency(from, to));
+            assert_eq!(
+                geo.placement.one_way()[i][j],
+                geo.placement.matrix().latency(from, to)
+            );
         }
     }
 

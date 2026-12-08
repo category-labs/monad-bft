@@ -22,8 +22,8 @@ use monad_mcp_node::{Node, common::NodeId};
 use monad_sim_swarm::{Parallel, RegionTable, Swarm};
 
 use crate::harness::{
-    SLOT_INTERVAL, SimNode, assert_progress, by_region, deadline_of_slot, geo, node_config,
-    run_digest, start_swarm, time_of,
+    SLOT_INTERVAL, SimNode, assert_progress, deadline_of_slot, geo, node_config, run_digest,
+    start_swarm, time_of,
 };
 
 const VALIDATORS: u64 = 32;
@@ -57,7 +57,7 @@ fn public_internet_validators_finalize_the_same_in_parallel() {
     let per_node = run(|_| Some(Parallel::default().threads(4)));
     assert_eq!(run_digest(&per_node), digest, "one domain per node");
 
-    let per_region = run(|geo| Some(by_region(geo).threads(4)));
+    let per_region = run(|geo| Some(geo.placement.by_region().threads(4)));
     assert_eq!(run_digest(&per_region), digest, "one domain per region");
     // regions are far apart: a window is at least a few milliseconds
     assert!(per_region.simulation().window() >= std::time::Duration::from_millis(2));

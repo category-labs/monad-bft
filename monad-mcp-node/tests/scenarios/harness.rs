@@ -16,11 +16,7 @@
 //! A sync `Node` as a monad-sim process, and the checks the scenarios
 //! share.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    net::SocketAddr,
-    time::Duration,
-};
+use std::{collections::BTreeMap, net::SocketAddr};
 
 use monad_mcp_cadence::spec::ProposalHeader as _;
 use monad_mcp_common::{
@@ -39,10 +35,8 @@ use monad_mcp_node::{
 };
 use monad_sim::{CancelToken, ClockDiff, Ctx, Handle, StepLabel, Time};
 use monad_sim_swarm::{
-    LatencyMatrix, Net, Network, Parallel, Placer, Provenance, RegionTable, SimClient, Swarm,
+    Links, Net, Network, Parallel, Placer, RegionTable, SimClient, Swarm, default_last_mile,
 };
-use rand::{Rng as _, SeedableRng as _, distributions::Uniform};
-use rand_chacha::ChaCha8Rng;
 use rapidhash::v3::{DEFAULT_RAPID_SECRETS, RapidStreamHasherV3, rapidhash_v3};
 
 pub const DELTA: TimestampDelta = TimestampDelta::from_millis(200);
@@ -512,45 +506,6 @@ pub fn assert_consistent_progress(swarm: &Swarm<SimNode>, horizon: Slot) {
     }
 }
 
-// p50 RTT in ms between the testnet hosts, row = from
-// (monad-mcp-node/deploy/config/latency.toml, measured 2026-10-03):
-// ams, deu, ewr, lax, ltu, sgp, swe, vin. The diagonal is 0 there; a table
-// needs a positive one, so same-host pairs get 2 ms RTT as in
-// RegionTable::public_internet.
-const TESTNET_RTT_MS: [[f64; 8]; 8] = [
-    [0.0, 6.71, 69.7, 162.0, 34.4, 163.0, 19.6, 88.4],
-    [6.7, 0.0, 75.2, 150.0, 27.8, 153.0, 18.8, 88.1],
-    [69.7, 75.2, 0.0, 61.6, 110.0, 207.0, 89.3, 6.97],
-    [162.0, 150.0, 61.7, 0.0, 172.0, 176.0, 162.0, 65.6],
-    [34.4, 27.8, 110.0, 172.0, 0.0, 195.0, 13.0, 114.0],
-    [163.0, 153.0, 207.0, 176.0, 195.0, 0.0, 182.0, 238.0],
-    [19.6, 18.8, 89.2, 162.0, 13.0, 182.0, 0.0, 116.0],
-    [88.4, 88.1, 6.97, 65.5, 114.0, 238.0, 116.0, 0.0],
-];
-
-// the 8-host testnet as a region table, one region per host
-pub fn testnet_table() -> RegionTable {
-    let rtt = TESTNET_RTT_MS
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|&ms| Duration::from_secs_f64(if ms == 0.0 { 2.0 } else { ms } / 1000.0))
-                .collect()
-        })
-        .collect();
-    RegionTable::from_rtt(
-        Provenance::new(
-            "mcp testnet",
-            "monad-mcp-node/deploy/config/latency.toml, p50 RTT; diagonal 2 ms",
-            "2026-10-03",
-        ),
-        ["ams", "deu", "ewr", "lax", "ltu", "sgp", "swe", "vin"],
-        rtt,
-    )
-}
-
-const GBIT: u64 = 1_000_000_000;
-
 // what one message costs on the wire: the frame (sender id, kind, payload)
 // plus the IPv4 and UDP headers. a hollow chunk costs its d33 chunk.
 pub fn wire_size(message: &WireAppMessage) -> usize {
@@ -578,76 +533,19 @@ pub fn first_hop_priority(network: Network<NodeId, SimMessage>) -> Network<NodeI
     network.priority(|message: &SimMessage| message.priority as u8, 1)
 }
 
-// validators placed over a region table: a node-level latency matrix with a
-// last mile per node, up to 1 ms jitter, and a 1 Gbit/s uplink per node
+// validators placed over a region table (monad_sim_swarm::Geo with a
+// 50-250 µs last mile per node) and the network over the placement: up to
+// 1 ms jitter and a 1 Gbit/s uplink per node (Links::default())
 pub struct Geo {
     pub network: Network<NodeId, SimMessage>,
-    // each node's region, numbered densely from 0 in table order
-    pub region_of: BTreeMap<NodeId, u32>,
-    // per node in id order: its region's name, and its one-way base
-    // latency to every node (row = from), last miles included; 0 to itself
-    pub labels: Vec<String>,
-    pub one_way: Vec<Vec<Duration>>,
-    // the base latencies `network` samples from, for building a variant of
-    // it (e.g. with a time-varying delay on top)
-    pub matrix: LatencyMatrix<NodeId>,
-}
-
-// the per-message jitter `geo` adds to the base latency, uniform in [0, max]
-pub const GEO_JITTER_MAX: Duration = Duration::from_millis(1);
-
-pub fn geo_jitter() -> Uniform<Duration> {
-    Uniform::new_inclusive(Duration::ZERO, GEO_JITTER_MAX)
+    pub placement: monad_sim_swarm::Geo<NodeId>,
 }
 
 pub fn geo(table: &RegionTable, validators: u64, seed: u64) -> Geo {
-    let placement = Placer::new(table)
-        .last_mile(Duration::from_micros(50)..=Duration::from_micros(250))
-        .place(
-            (0..validators).map(NodeId::dummy),
-            &mut ChaCha8Rng::seed_from_u64(seed),
-        );
-    let regions: BTreeSet<usize> = placement.nodes().iter().map(|n| n.region).collect();
-    let dense: BTreeMap<usize, u32> = regions
-        .into_iter()
-        .enumerate()
-        .map(|(index, region)| (region, index as u32))
-        .collect();
-    let region_of = placement
-        .nodes()
-        .iter()
-        .map(|n| (n.addr, dense[&n.region]))
-        .collect();
-    let names = table.regions();
-    let labels = placement
-        .nodes()
-        .iter()
-        .map(|n| names[n.region].clone())
-        .collect();
-    let matrix = placement.matrix();
-    let addrs: Vec<NodeId> = placement.nodes().iter().map(|n| n.addr).collect();
-    let one_way = addrs
-        .iter()
-        .map(|from| {
-            let latency = |to: &NodeId| {
-                if from == to {
-                    Duration::ZERO
-                } else {
-                    matrix.latency(from, to)
-                }
-            };
-            addrs.iter().map(latency).collect()
-        })
-        .collect();
-    let network =
-        Network::with_matrix(placement.matrix(), geo_jitter()).egress(GBIT, sim_wire_size);
-    Geo {
-        network,
-        region_of,
-        labels,
-        one_way,
-        matrix,
-    }
+    let placer = Placer::new(table).last_mile(default_last_mile());
+    let placement = monad_sim_swarm::Geo::place(&placer, (0..validators).map(NodeId::dummy), seed);
+    let network = placement.network(&Links::default(), sim_wire_size, |_| 0);
+    Geo { network, placement }
 }
 
 // The network of `geo`, with equal stakes and the given clock offsets, as
@@ -655,47 +553,30 @@ pub fn geo(table: &RegionTable, validators: u64, seed: u64) -> Geo {
 // latencies (last miles included), the jitter bound, the uplink, the clock
 // offsets and the protocol timing. A scenario adds its own fields.
 pub fn topology_json(geo: &Geo, clock_offsets: &[ClockDiff]) -> serde_json::Value {
-    let n = geo.labels.len();
+    let links = Links::default();
+    let n = geo.placement.addrs().len();
     let ms = |nanos: f64| (nanos / 1e3).round() / 1e3;
     let one_way: Vec<Vec<f64>> = geo
-        .one_way
+        .placement
+        .one_way()
         .iter()
         .map(|row| row.iter().map(|d| ms(d.as_nanos() as f64)).collect())
         .collect();
     let offsets: Vec<f64> = clock_offsets.iter().map(|c| ms(c.0 as f64)).collect();
     serde_json::json!({
         "n": n,
-        "labels": geo.labels,
+        "labels": geo.placement.labels(),
         "stake": vec![1.0 / n as f64; n],
         "one_way_ms": one_way,
-        "jitter_max_ms": ms(GEO_JITTER_MAX.as_nanos() as f64),
+        "jitter_max_ms": ms(links.jitter_max.as_nanos() as f64),
         "clock_offset_ms": offsets,
-        "egress_bps": GBIT as f64,
+        "egress_bps": links.uplink_bps.expect("an uplink") as f64,
         "delta_ms": ms(DELTA.as_nanos() as f64),
         "slot_ms": ms(SLOT_INTERVAL.as_nanos() as f64),
         "notes": "one_way_ms: base latency per node pair (row = from), last miles \
                   included; every message adds uniform jitter in [0, jitter_max_ms]. \
                   A node's clock reads sim time + clock_offset_ms. Equal stakes.",
     })
-}
-
-// per node, a clock offset drawn from normal(0, sigma_ms), seeded, in
-// whole microseconds (so an export in ms is exact); all 0 for sigma 0
-pub fn normal_clock_offsets(seed: u64, validators: u64, sigma_ms: f64) -> Vec<ClockDiff> {
-    let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0xC10C_0FF5);
-    (0..validators)
-        .map(|_| {
-            if sigma_ms == 0.0 {
-                return ClockDiff(0);
-            }
-            // Box–Muller
-            let u1: f64 = 1.0 - rng.r#gen::<f64>();
-            let u2: f64 = rng.r#gen();
-            let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
-            let micros = (z * sigma_ms * 1000.0).round() as i128;
-            ClockDiff(micros * 1000)
-        })
-        .collect()
 }
 
 // the chunk data of a scenario's proposals from the environment variable
@@ -707,10 +588,4 @@ pub fn scheme_from_env(var: &str) -> ProposalScheme {
         Ok("d33_hollow") => ProposalScheme::D33Hollow,
         Ok(other) => panic!("{var} is d33 or d33_hollow, not {other}"),
     }
-}
-
-// one domain per region of `geo`
-pub fn by_region(geo: &Geo) -> Parallel<NodeId> {
-    let region_of = geo.region_of.clone();
-    Parallel::default().domains(move |node| region_of[node])
 }

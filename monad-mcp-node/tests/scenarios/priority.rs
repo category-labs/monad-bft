@@ -23,7 +23,7 @@ use monad_mcp_node::{Node, common::NodeId};
 use monad_sim_swarm::{Parallel, RegionTable, Swarm};
 
 use crate::harness::{
-    SLOT_INTERVAL, SimNode, assert_progress, by_region, deadline_of_slot, first_hop_priority, geo,
+    SLOT_INTERVAL, SimNode, assert_progress, deadline_of_slot, first_hop_priority, geo,
     node_config, run_digest, start_swarm, time_of,
 };
 
@@ -61,7 +61,7 @@ fn first_hop_priority_finalizes_the_same_in_parallel() {
     assert_progress(&sequential, Slot(SLOTS / 2));
     let digest = run_digest(&sequential);
 
-    let per_region = run(true, |geo| Some(by_region(geo).threads(4)));
+    let per_region = run(true, |geo| Some(geo.placement.by_region().threads(4)));
     assert_eq!(run_digest(&per_region), digest, "one domain per region");
 
     // priority changes when messages leave, so the run differs

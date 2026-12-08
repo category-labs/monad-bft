@@ -43,8 +43,8 @@ use monad_sim::{DEFAULT_GROUPS, Grouping};
 use monad_sim_swarm::{Network, Parallel, RegionTable, Swarm};
 
 use crate::harness::{
-    ChunkBytes, SLOT_INTERVAL, SimNode, by_region, deadline_of_slot, geo, node_config, run_digest,
-    scheme_from_env, start_swarm, testnet_table, time_of,
+    ChunkBytes, SLOT_INTERVAL, SimNode, deadline_of_slot, geo, node_config, run_digest,
+    scheme_from_env, start_swarm, time_of,
 };
 
 fn list(name: &str, default: &[u64]) -> Vec<u64> {
@@ -170,7 +170,7 @@ fn slot_cost() {
     let per_node = std::env::var("BENCH_DOMAINS").map_or(true, |d| d != "region");
     let sequential = std::env::var("BENCH_SEQUENTIAL").map_or(true, |s| s != "0");
     let tables = [
-        ("testnet", testnet_table()),
+        ("testnet", RegionTable::mcp_testnet()),
         ("public internet", RegionTable::public_internet()),
     ];
     for validators in list("BENCH_N", &[64, 190]) {
@@ -183,7 +183,7 @@ fn slot_cost() {
                             .threads(threads)
                             .grouping(Grouping::Auto { groups })
                     } else {
-                        by_region(&geo).threads(threads)
+                        geo.placement.by_region().threads(threads)
                     }
                 });
                 let nodes = nodes(SEED, validators, payload, SourceKind::Fixed);
