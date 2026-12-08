@@ -31,7 +31,8 @@ use monad_mcp_node::{
 use monad_pq_chorus::{Evidence, PqEvent, PqMessage, PqPath};
 
 use crate::{
-    cadence::{CadenceMessage, SlotLifecycle},
+    cadence::{CadenceMessage, SlotLifecycle, conductor::ConductorMessage},
+    cap_guard::CapGuard,
     common::NodeId,
     component::{
         PqCadenceInput, PqCadenceOutput, PqCadenceWireMsg, PqDAInput, PqFinalizationInput,
@@ -134,6 +135,8 @@ pub struct PqNodeRouter {
     // the first slot opened with a deadline at or after the guard; votes can
     // precede their slot's Opened (cadence flushes messages first)
     first_acting: Option<Slot>,
+    // filters peers' CapAdvance before the conductor trusts one (pq-cadence.md D13)
+    cap_guard: Option<CapGuard>,
 }
 
 impl PqNodeRouter {
@@ -153,7 +156,14 @@ impl PqNodeRouter {
             gate: ChainGate::default(),
             abstain_before: None,
             first_acting: None,
+            cap_guard: None,
         }
+    }
+
+    // a peer CapAdvance reaches the conductor only through `guard`
+    pub fn with_cap_guard(mut self, guard: CapGuard) -> Self {
+        self.cap_guard = Some(guard);
+        self
     }
 
     // abstain (no proposal, vote, path vote or Coda) from every slot whose
@@ -379,9 +389,19 @@ impl PqNodeRouter {
         let Inbound { sender, message } = inbound;
         match message {
             PqAppMessage::Cadence(payload) => {
-                let Some(message) = self.wire.decode(sender, payload, now) else {
+                let Some(mut message) = self.wire.decode(sender, payload, now) else {
                     return;
                 };
+                if let (
+                    Some(guard),
+                    CadenceMessage::Conductor(ConductorMessage::CapAdvance(advance)),
+                ) = (&mut self.cap_guard, &mut message)
+                {
+                    let Some(cap) = guard.admit(now, sender, advance.cap) else {
+                        return;
+                    };
+                    advance.cap = cap;
+                }
                 // D12 assumes authenticated links; the udp transport only
                 // binds the sender id to its configured source address
                 let input = PqCadenceInput::Message(Inbound { sender, message });

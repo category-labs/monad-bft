@@ -31,6 +31,7 @@ use monad_pq_chorus::Evidence;
 
 use crate::{
     cadence::{SlotManager, conductor::CadenceConductor},
+    cap_guard::CapGuard,
     component::{PqCadence, PqDA},
     config::{PqConfigError, PqEpoch, PqNodeConfig},
     da::{self, DAConfig, DARuntime},
@@ -74,6 +75,7 @@ impl PqNode {
         } = config.epoch()?;
         let base = &config.base;
 
+        let weak = context.quorum().weak;
         let slot_manager = SlotManager::new(config.slot_config(context), handle.clone());
         let conductor_config = base.cadence.conductor(base.genesis_deadline)?;
         let conductor = CadenceConductor::genesis(conductor_config, handle.clone(), ())?;
@@ -109,7 +111,13 @@ impl PqNode {
             config.proposal_scheme(),
             config.slot_wire(),
             config.forward_config(),
-        );
+        )
+        .with_cap_guard(CapGuard::new(
+            weak,
+            base.genesis_deadline,
+            base.cadence.slot_interval,
+            config.cap_lookahead()?,
+        ));
         let parts = Parts {
             cadence,
             da,

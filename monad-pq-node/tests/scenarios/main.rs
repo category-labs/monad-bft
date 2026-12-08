@@ -17,6 +17,7 @@
 //! pq DA (§14.4). MCP_SIM_THREADS=n runs them on the parallel engine.
 
 mod boot_guard;
+mod byzantine_cap;
 mod cap_jump;
 mod equivocation;
 mod forwarding;

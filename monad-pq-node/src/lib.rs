@@ -19,6 +19,7 @@
 //! transport is monad-mcp-node's plus a source-address check.
 
 mod async_node;
+pub mod cap_guard;
 mod clock;
 pub mod component;
 pub mod config;
@@ -108,16 +109,8 @@ async fn run(config: PqNodeConfig) -> Result<(), RunError> {
     Ok(())
 }
 
-// lookahead: early votes go out on chunks of any open window's slots, up to two
-// windows before their deadlines; 2δ is the clock-skew and transit margin
 fn boot_guard_span(config: &PqNodeConfig) -> Result<TimestampDelta, RunError> {
-    let cadence = &config.base.cadence;
-    let lookahead = cadence
-        .slot_interval
-        .checked_mul(2 * cadence.slots_per_window.get())
-        .ok_or("boot guard lookahead overflows")?;
-    let lead = config.base.proposal.propose_before_deadline;
-    Ok(lookahead + lead + cadence.delta + cadence.delta)
+    Ok(config.cap_lookahead()?)
 }
 
 // whether this node booted before on this ledger dir and genesis, marking it

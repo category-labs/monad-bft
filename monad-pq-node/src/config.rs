@@ -244,6 +244,20 @@ impl PqNodeConfig {
         }
     }
 
+    // How far before its deadline a slot can have been acted in (the boot
+    // guard) or completed (the cap guard): early votes go out on chunks of
+    // any open window's slots, up to two windows before their deadlines; 2δ
+    // is the clock-skew and transit margin.
+    pub fn cap_lookahead(&self) -> Result<TimestampDelta, PqConfigError> {
+        let cadence = &self.base.cadence;
+        let lookahead = cadence
+            .slot_interval
+            .checked_mul(2 * cadence.slots_per_window.get())
+            .ok_or_else(|| invalid("the window lookahead overflows"))?;
+        let lead = self.base.proposal.propose_before_deadline;
+        Ok(lookahead + lead + cadence.delta + cadence.delta)
+    }
+
     pub fn quantum_config(&self) -> QuantumConfig {
         let delta = self.base.cadence.delta;
         let mut config = QuantumConfig::with_delta(delta);
