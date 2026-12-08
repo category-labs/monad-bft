@@ -259,8 +259,8 @@ impl Scenario {
         }
     }
 
-    // the engine: sequential, or parallel with one domain per region (per
-    // validator on the lan)
+    // the engine: sequential, or parallel with one domain per validator
+    // (EVAL_DOMAINS=node, the default) or per region (EVAL_DOMAINS=region)
     fn parallel(&self, geo: Option<&Geo<NodeId>>) -> Option<Parallel<NodeId>> {
         let threads = match self.threads {
             Some(0) => return None,
@@ -268,8 +268,8 @@ impl Scenario {
             threads => threads,
         };
         let parallel = match geo {
-            Some(geo) => geo.by_region(),
-            None => Parallel::default(),
+            Some(geo) if !per_node_domains() => geo.by_region(),
+            _ => Parallel::default(),
         };
         Some(match threads {
             Some(threads) => parallel.threads(threads),
@@ -663,8 +663,8 @@ pub fn run(scenario: &Scenario) -> Outcome {
     let engine = match &parallel {
         None => "sequential".to_string(),
         Some(_) => match scenario.threads {
-            Some(threads) => format!("parallel-{threads}"),
-            None => "parallel".to_string(),
+            Some(threads) => format!("parallel-{threads}{}", domains_suffix()),
+            None => format!("parallel{}", domains_suffix()),
         },
     };
     let mut swarm = start_swarm(scenario.seed, network, nodes, parallel);
@@ -897,4 +897,22 @@ pub fn run_all(scenarios: Vec<Scenario>, params: &Params) -> Vec<Record> {
     }
     metrics::print_table(&records);
     records
+}
+
+// EVAL_DOMAINS: the parallel engine's domains on a geographic network. `node`
+// (default): one per validator, the lookahead is the smallest one-way delay
+// (in-region 1 ms plus the last mile); `region`: one per region, the
+// lookahead is the smallest cross-region delay. Results do not depend on
+// it; at n = 190 on 16 threads `node` is 2-3x faster (the largest regions
+// bound `region`)
+fn per_node_domains() -> bool {
+    match std::env::var("EVAL_DOMAINS").as_deref() {
+        Ok("node") | Ok("") | Err(_) => true,
+        Ok("region") => false,
+        Ok(other) => panic!("EVAL_DOMAINS={other}: node or region"),
+    }
+}
+
+fn domains_suffix() -> &'static str {
+    if per_node_domains() { "" } else { "-region" }
 }

@@ -61,7 +61,8 @@ engine (sequential or parallel, any thread count); wall times do.
 | `EVAL_CERT_RETENTION` | runtime default | `certificate_retention` (slots of Finalized certificates the repeater keeps) |
 | `EVAL_OUT` | unset | directory for the JSON records; unset: stdout only |
 | `EVAL_LABEL` | `unlabeled` | stored in every record, e.g. `baseline` |
-| `MCP_SIM_THREADS` | unset | `0`: the sequential engine; `k`: the parallel engine on `k` threads, one domain per region; unset: parallel on the default pool from n = 32 on, else sequential. Recorded as `params.engine`; compare wall times only between runs on the same engine |
+| `MCP_SIM_THREADS` | unset | `0`: the sequential engine; `k`: the parallel engine on `k` threads (domains: `EVAL_DOMAINS`); unset: parallel on the default pool from n = 32 on, else sequential. Recorded as `params.engine`; compare wall times only between runs on the same engine |
+| `EVAL_DOMAINS` | `node` | the parallel engine's domains on a geographic network: `node` (one per validator; lookahead = the smallest one-way delay) or `region` (one per region; recorded as `parallel-k-region`). Results are identical; at n = 190 (S1, 60 slots, 16 threads) `node` took 35 s (stub) / 67 s (ML-DSA) against 71 s / 213 s for `region`, which the largest regions bound to ≈ 2 cores. Recommended: `MCP_SIM_THREADS=16`, and for many small runs several processes in parallel instead |
 
 Fixed: genesis deadline 200 ms, proposals from the random source (every
 lane carries a ≤ 2 000-byte payload, so slots are non-empty unless a lane
