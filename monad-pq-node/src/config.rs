@@ -36,7 +36,7 @@ use monad_mcp_node::{
 };
 use monad_pq_chorus::{
     PqSlotConfig, QuantumConfig, QuantumContext,
-    config::ReleaseChunks,
+    config::{RETRANSMIT_BACKOFF_FACTOR, ReleaseChunks},
     sig::{
         ML_DSA_44_SIGNATURE_LEN, ML_DSA_SEED_LEN, MlDsa44PublicKey, MlDsa44Signer, MlDsa44Verifier,
         PqSigner, PqVerifier, STUB_SIGNATURE_LEN, StubPq,
@@ -105,6 +105,9 @@ pub struct QuantumSection {
     pub validators: Vec<QuantumValidator>,
     // ms; absent: cadence.delta
     pub retransmit_interval: Option<u64>,
+    // ms; the longest retransmission gap of a slot without progress;
+    // absent: 2 × the retransmit interval; equal to it: no backoff
+    pub retransmit_backoff_limit: Option<u64>,
     // ms; absent: cadence.delta / 2; at most cadence.delta / 2
     pub decode_grace: Option<u64>,
     pub coda_timeout_deltas: u32,
@@ -128,6 +131,7 @@ impl Default for QuantumSection {
             secret_key_file: None,
             validators: Vec::new(),
             retransmit_interval: None,
+            retransmit_backoff_limit: None,
             decode_grace: None,
             coda_timeout_deltas: 5,
             release_chunks: ReleaseChunksKind::Vote,
@@ -245,6 +249,11 @@ impl PqNodeConfig {
         let mut config = QuantumConfig::with_delta(delta);
         if let Some(ms) = self.quantum.retransmit_interval {
             config.retransmit_interval = TimestampDelta::from_millis(ms);
+            config.retransmit_backoff_limit =
+                config.retransmit_interval * RETRANSMIT_BACKOFF_FACTOR;
+        }
+        if let Some(ms) = self.quantum.retransmit_backoff_limit {
+            config.retransmit_backoff_limit = TimestampDelta::from_millis(ms);
         }
         if let Some(ms) = self.quantum.decode_grace {
             config.decode_grace = TimestampDelta::from_millis(ms);
@@ -669,6 +678,10 @@ mod tests {
         config.quantum.early_vote = false;
         let quantum = config.quantum_config();
         assert_eq!(quantum.retransmit_interval, TimestampDelta::from_millis(30));
+        assert_eq!(
+            quantum.retransmit_backoff_limit,
+            TimestampDelta::from_millis(60)
+        );
         assert_eq!(quantum.decode_grace, TimestampDelta::from_millis(10));
         assert_eq!(quantum.release_chunks, ReleaseChunks::Receipt);
         assert!(!quantum.early_vote);

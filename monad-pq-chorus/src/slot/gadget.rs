@@ -26,13 +26,16 @@ pub(crate) struct FinalizedTally {
 }
 
 impl FinalizedTally {
-    pub fn add(&mut self, sender: NodeId, metablock: Metablock) {
-        if self.senders.insert(sender) {
-            self.tally
-                .entry(OrdMap(metablock))
-                .or_default()
-                .insert(sender);
+    /// Whether the message is the sender's first.
+    pub fn add(&mut self, sender: NodeId, metablock: Metablock) -> bool {
+        if !self.senders.insert(sender) {
+            return false;
         }
+        self.tally
+            .entry(OrdMap(metablock))
+            .or_default()
+            .insert(sender);
+        true
     }
 
     /// A metablock `threshold` validators announced.

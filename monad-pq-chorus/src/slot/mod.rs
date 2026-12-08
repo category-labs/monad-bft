@@ -194,6 +194,7 @@ impl SlotConsensus for QuantumChorus {
         // an inert slot has no lanes
         let k = proposers.as_ref().map_or(0, ProposerSet::num_lanes);
         let q = ctx.quorum();
+        let retransmit = Retransmit::new(cfg.retransmit_interval, cfg.retransmit_backoff_limit);
         Self {
             slot,
             me: ctx.node_id,
@@ -227,7 +228,7 @@ impl SlotConsensus for QuantumChorus {
             missing_headers: Vec::new(),
             gates: Gates::default(),
             coda: Coda::new(slot, ctx.node_id, ctx.validators().clone(), q, k),
-            retransmit: Retransmit::default(),
+            retransmit,
             evidence: EvidenceLog::default(),
             outputs: VecDeque::new(),
         }
@@ -405,6 +406,7 @@ impl QuantumChorus {
         }
         let positives = self.tally.add(sender, &vote.body.entries);
         self.votes.insert(sender, vote);
+        self.progress();
         for (j, pid) in positives {
             self.request_root(j, pid);
         }
@@ -501,6 +503,7 @@ impl QuantumChorus {
         }
         self.second.add(sender, &path_vote.body.entries);
         self.path_votes.insert(sender, path_vote);
+        self.progress();
     }
 
     // ln:qv:accept: a fast entry is corroborated by f+1 matching votes; a
@@ -676,8 +679,16 @@ impl QuantumChorus {
         if self.is_validator(&sender)
             && metablock.size() == self.k
             && self.roots_only_at_occupied(metablock.as_ref().into_iter().copied())
+            && self.gadget.add(sender, metablock)
         {
-            self.gadget.add(sender, metablock);
+            self.progress();
+        }
+    }
+
+    // a new peer message: retransmit at the base interval again
+    fn progress(&mut self) {
+        if let Some((generation, gap)) = self.retransmit.progress() {
+            self.schedule(gap, PqTimer::Retransmit(generation));
         }
     }
 
@@ -754,7 +765,7 @@ impl QuantumChorus {
     }
 
     fn on_retransmit(&mut self, generation: u32) {
-        let Some((next, alive)) = self.retransmit.fire(generation) else {
+        let Some((next, gap, alive)) = self.retransmit.fire(generation) else {
             return;
         };
         let alive = alive.to_vec();
@@ -772,7 +783,7 @@ impl QuantumChorus {
         for (j, pid) in self.missing_headers.clone() {
             self.pull_header(j, pid);
         }
-        self.schedule(self.cfg.retransmit_interval, PqTimer::Retransmit(next));
+        self.schedule(gap, PqTimer::Retransmit(next));
     }
 
     // §11: evidence for a slot that missed its timely-slot bound
@@ -866,11 +877,8 @@ impl QuantumChorus {
     // a broadcast kept alive until halt or abandonment (§7)
     fn broadcast(&mut self, message: PqMessage) {
         self.send(message.clone());
-        if let Some(generation) = self.retransmit.add(message) {
-            self.schedule(
-                self.cfg.retransmit_interval,
-                PqTimer::Retransmit(generation),
-            );
+        if let Some((generation, gap)) = self.retransmit.add(message) {
+            self.schedule(gap, PqTimer::Retransmit(generation));
         }
     }
 

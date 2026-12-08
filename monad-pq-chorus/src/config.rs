@@ -41,12 +41,27 @@ pub struct QuantumConfig {
     /// with `f+1` positive votes before voting `⟨fallback, ⊥⟩` (D1).
     pub decode_grace: TimestampDelta,
     pub retransmit_interval: TimestampDelta,
+    /// The longest gap between two retransmissions of a slot that makes no
+    /// progress. A slot retransmits every `retransmit_interval` until
+    /// [`RETRANSMIT_BACKOFF_AFTER`] firings pass without progress (a new
+    /// vote, path vote or Finalized from a peer, or a new own broadcast),
+    /// then doubles the gap up to this limit; progress resets it.
+    /// `retransmit_interval` itself turns the backoff off.
+    pub retransmit_backoff_limit: TimestampDelta,
     /// The Coda view timeout, in multiples of `delta`; the paper's proofs need at least 5.
     pub coda_timeout_deltas: u32,
     pub release_chunks: ReleaseChunks,
     /// Vote before `D` once every proposer's chunk arrived (Alg. 1, step 2).
     pub early_vote: bool,
 }
+
+/// Retransmissions at the base interval before a slot without progress
+/// starts backing off.
+pub const RETRANSMIT_BACKOFF_AFTER: u32 = 3;
+
+/// The default `retransmit_backoff_limit`, in multiples of
+/// `retransmit_interval`.
+pub const RETRANSMIT_BACKOFF_FACTOR: usize = 2;
 
 /// Alg. 2's view timeout, `5Δ`.
 pub const MIN_CODA_TIMEOUT_DELTAS: u32 = 5;
@@ -55,6 +70,7 @@ pub const MIN_CODA_TIMEOUT_DELTAS: u32 = 5;
 pub enum ConfigError {
     DecodeGraceTooLong,
     ZeroRetransmitInterval,
+    BackoffLimitBelowInterval,
     ShortCodaTimeout,
     Quorum(QuorumError),
 }
@@ -64,6 +80,10 @@ impl std::fmt::Display for ConfigError {
         match self {
             Self::DecodeGraceTooLong => write!(f, "decode_grace must be at most delta / 2"),
             Self::ZeroRetransmitInterval => write!(f, "retransmit_interval must be positive"),
+            Self::BackoffLimitBelowInterval => write!(
+                f,
+                "retransmit_backoff_limit must be at least retransmit_interval"
+            ),
             Self::ShortCodaTimeout => write!(
                 f,
                 "coda_timeout_deltas must be at least {MIN_CODA_TIMEOUT_DELTAS}"
@@ -82,6 +102,7 @@ impl QuantumConfig {
             delta,
             decode_grace: TimestampDelta::from_nanos(delta.as_nanos() / 2),
             retransmit_interval: delta,
+            retransmit_backoff_limit: delta * RETRANSMIT_BACKOFF_FACTOR,
             coda_timeout_deltas: MIN_CODA_TIMEOUT_DELTAS,
             release_chunks: ReleaseChunks::Vote,
             early_vote: true,
@@ -94,6 +115,9 @@ impl QuantumConfig {
         }
         if self.retransmit_interval == TimestampDelta::ZERO {
             return Err(ConfigError::ZeroRetransmitInterval);
+        }
+        if self.retransmit_backoff_limit < self.retransmit_interval {
+            return Err(ConfigError::BackoffLimitBelowInterval);
         }
         if self.coda_timeout_deltas < MIN_CODA_TIMEOUT_DELTAS {
             return Err(ConfigError::ShortCodaTimeout);
@@ -207,6 +231,13 @@ mod tests {
         let mut config = base.clone();
         config.retransmit_interval = TimestampDelta::ZERO;
         assert_eq!(config.validate(), Err(ConfigError::ZeroRetransmitInterval));
+
+        let mut config = base.clone();
+        config.retransmit_backoff_limit = TimestampDelta::from_millis(149);
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::BackoffLimitBelowInterval)
+        );
 
         let mut config = base;
         config.coda_timeout_deltas = MIN_CODA_TIMEOUT_DELTAS - 1;

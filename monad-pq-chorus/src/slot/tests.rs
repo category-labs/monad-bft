@@ -942,3 +942,74 @@ fn a_resent_invalid_vote_is_verified_once() {
     assert_eq!(verifications(&verifier), 3);
     assert!(events(&harness.message(2, signed_vote(1, &[root(0, 1), Entry::Bot]))).is_empty());
 }
+
+// Drives every timer the slot arms, in time order, up to `until` ms past the
+// deadline; returns when (ms) the slot re-sent its Vote, and the timers left.
+fn run_timers(
+    harness: &mut Harness,
+    mut pending: Vec<(u64, PqTimer)>,
+    until: u64,
+) -> (Vec<u64>, Vec<(u64, PqTimer)>) {
+    let mut sends = Vec::new();
+    loop {
+        pending.sort_by_key(|(at, _)| *at);
+        if pending.first().is_none_or(|(at, _)| *at > until) {
+            return (sends, pending);
+        }
+        let (at, timer) = pending.remove(0);
+        let outs = harness.timer(timer);
+        if !votes(&outs).is_empty() {
+            sends.push(at);
+        }
+        pending.extend(armed(&outs, at));
+    }
+}
+
+fn armed(outs: &[Out], now: u64) -> Vec<(u64, PqTimer)> {
+    outs.iter()
+        .filter_map(|out| match out {
+            Out::Timer(delta, timer) => Some((now + delta.as_millis(), timer.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_slot_without_progress_backs_off_its_retransmissions() {
+    // a stalled slot: no peer ever answers (Δ = 100 ms)
+    let mut harness = harness();
+    let outs = harness.deadline();
+    let (sends, _) = run_timers(&mut harness, armed(&outs, 0), 2_000);
+    // Δ, 2Δ, 3Δ, 4Δ, then 2Δ (the default limit) apart; it was every Δ (20
+    // sends in 2 s) without a bound
+    assert_eq!(
+        sends,
+        vec![
+            100, 200, 300, 400, 600, 800, 1_000, 1_200, 1_400, 1_600, 1_800, 2_000
+        ]
+    );
+}
+
+#[test]
+fn a_new_peer_message_brings_retransmission_back_to_delta() {
+    let mut harness = harness();
+    let outs = harness.deadline();
+    let (_, pending) = run_timers(&mut harness, armed(&outs, 0), 1_000);
+    // backed off: the next firing is 200 ms out, at 1 200
+    // a vote from a peer that was cut off arrives at 1 050
+    let outs = harness.message(1, signed_vote(1, &[Entry::Bot, Entry::Bot]));
+    let mut pending = pending;
+    pending.extend(armed(&outs, 1_050));
+    let (sends, _) = run_timers(&mut harness, pending, 1_400);
+    assert_eq!(sends, vec![1_150, 1_250, 1_350]);
+}
+
+#[test]
+fn the_base_interval_as_backoff_limit_keeps_retransmitting_every_delta() {
+    let mut config = config();
+    config.retransmit_backoff_limit = config.retransmit_interval;
+    let mut harness = Harness::with_config(0, N, two_proposers(), config);
+    let outs = harness.deadline();
+    let (sends, _) = run_timers(&mut harness, armed(&outs, 0), 1_000);
+    assert_eq!(sends, (1..=10).map(|i| i * 100).collect::<Vec<_>>());
+}
