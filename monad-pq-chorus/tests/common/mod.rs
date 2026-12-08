@@ -311,6 +311,18 @@ impl LogHandle {
     }
 }
 
+/// A message handed straight to `to`'s runtime at `at_ms` as if it came
+/// from `claimed_from`, bypassing the network model: an off-path attacker
+/// forging the UDP source address, which the pq-node transport's
+/// source-address check cannot tell from the real sender.
+#[derive(Clone)]
+pub struct Injection {
+    pub at_ms: u64,
+    pub to: u64,
+    pub claimed_from: u64,
+    pub message: Wire,
+}
+
 pub struct Scenario {
     pub params: Params,
     pub plan: Plan,
@@ -332,6 +344,8 @@ pub struct Scenario {
     pub link_latency: HashMap<(u64, u64), u64>,
     /// proposals whose pulls never resolve: no voter serves their chunks
     pub withheld: Vec<ProposalId>,
+    /// spoofed deliveries
+    pub inject: Vec<Injection>,
     pub seed: u64,
     /// run on the parallel engine with this many threads; None: sequential
     pub threads: Option<usize>,
@@ -360,6 +374,7 @@ impl Scenario {
             drop_if: None,
             link_latency: HashMap::new(),
             withheld: Vec::new(),
+            inject: Vec::new(),
             seed: 1,
             threads: threads_from_env(),
         }
@@ -462,6 +477,18 @@ impl Scenario {
                 .schedule(handle, Time(0), StepLabel::source("init"), |node, ctx| {
                     node.init(ctx)
                 });
+        }
+        for injection in self.inject {
+            let to = NodeId::dummy(injection.to);
+            if swarm.handle(&to).is_none() {
+                continue;
+            }
+            swarm.inject(
+                Time(i128::from(injection.at_ms) * 1_000_000),
+                &to,
+                NodeId::dummy(injection.claimed_from),
+                SimMessage::Cadence(injection.message),
+            );
         }
         swarm.run_until_time(Time(i128::from(until) * 1_000_000));
         Outcome {
