@@ -26,6 +26,7 @@ use monad_mcp_cadence::spec::vote::{SigningDomain, assert_signing_prefix, signin
 use monad_mcp_common::{Slot, stub::NodeId};
 use tiny_keccak::{Hasher, Keccak};
 
+pub mod meter;
 mod ml_dsa;
 pub use ml_dsa::{
     ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN, ML_DSA_SEED_LEN, MlDsa44PublicKey,
@@ -87,7 +88,9 @@ impl StubPq {
 
 impl PqVerifier for StubPq {
     fn verify(&self, signer: NodeId, msg: &[u8], sig: &PqSignature) -> bool {
-        *sig == self.signature(signer, msg)
+        let valid = *sig == self.signature(signer, msg);
+        meter::record_verify(meter::STUB, msg, valid);
+        valid
     }
 
     fn max_sig_len(&self) -> usize {
@@ -102,6 +105,7 @@ pub struct StubPqSigner {
 
 impl PqSigner for StubPqSigner {
     fn sign(&self, msg: &[u8]) -> PqSignature {
+        meter::record(meter::STUB, meter::SigOp::Sign, msg);
         self.scheme.signature(self.id, msg)
     }
 }

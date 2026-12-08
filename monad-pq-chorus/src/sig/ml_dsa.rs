@@ -26,7 +26,7 @@ use ml_dsa::{
 use monad_mcp_common::stub::NodeId;
 use tiny_keccak::{Hasher, Keccak};
 
-use super::{PqSignature, PqSigner, PqVerifier};
+use super::{PqSignature, PqSigner, PqVerifier, meter};
 
 pub const ML_DSA_44_SIGNATURE_LEN: usize = 2420;
 pub const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1312;
@@ -64,6 +64,7 @@ impl fmt::Debug for MlDsa44Signer {
 
 impl PqSigner for MlDsa44Signer {
     fn sign(&self, msg: &[u8]) -> PqSignature {
+        meter::record(meter::ML_DSA_44, meter::SigOp::Sign, msg);
         let sig: Signature<MlDsa44> = self.key.sign(msg);
         PqSignature(Bytes::copy_from_slice(&sig.encode()))
     }
@@ -130,13 +131,12 @@ impl MlDsa44Verifier {
 
 impl PqVerifier for MlDsa44Verifier {
     fn verify(&self, signer: NodeId, msg: &[u8], sig: &PqSignature) -> bool {
-        let Some(key) = self.keys.get(&signer) else {
-            return false;
-        };
-        let Ok(sig) = Signature::<MlDsa44>::try_from(sig.0.as_ref()) else {
-            return false;
-        };
-        key.0.verify(msg, &sig).is_ok()
+        let valid = self.keys.get(&signer).is_some_and(|key| {
+            Signature::<MlDsa44>::try_from(sig.0.as_ref())
+                .is_ok_and(|sig| key.0.verify(msg, &sig).is_ok())
+        });
+        meter::record_verify(meter::ML_DSA_44, msg, valid);
+        valid
     }
 
     fn max_sig_len(&self) -> usize {
@@ -182,6 +182,29 @@ mod tests {
             Body { value },
             &MlDsa44Signer::dev(signer),
         )
+    }
+
+    // the per-operation cost behind signature CPU estimates from the
+    // metered sign / verify counts; run with --ignored --nocapture in release
+    #[test]
+    #[ignore = "measurement: ML-DSA-44 sign / verify time"]
+    fn ml_dsa_44_timing() {
+        const N: u32 = 2_000;
+        let me = NodeId::dummy(1);
+        let signer = MlDsa44Signer::dev(me);
+        let verifier = verifier();
+        let msgs: Vec<Vec<u8>> = (0..N).map(|i| i.to_le_bytes().repeat(16)).collect();
+        let start = std::time::Instant::now();
+        let sigs: Vec<PqSignature> = msgs.iter().map(|m| signer.sign(m)).collect();
+        let sign = start.elapsed() / N;
+        let start = std::time::Instant::now();
+        assert!(
+            msgs.iter()
+                .zip(&sigs)
+                .all(|(m, s)| verifier.verify(me, m, s))
+        );
+        let verify = start.elapsed() / N;
+        eprintln!("ML-DSA-44: sign {sign:?}, verify {verify:?} per operation (one core)");
     }
 
     #[test]

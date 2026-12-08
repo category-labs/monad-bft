@@ -3,6 +3,10 @@ name = "monad-pq-chorus"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# count signature operations (sig::meter); for evaluation runs
+metering = []
+
 [dependencies]
 alloy-rlp = { workspace = true, features = ["derive"] }
 bytes = { workspace = true }
