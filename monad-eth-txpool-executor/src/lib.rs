@@ -975,15 +975,10 @@ mod test {
             .unwrap_or_default()
     }
 
-    fn start_test_client_with_forwarded_ingress_config(
-        forwarded_ingress_fair_queue_config: ForwardedIngressFairQueueConfig,
-    ) -> EthTxPoolExecutorClient<
-        SignatureType,
-        SignatureCollectionType,
-        ExecutionStateReadType,
-        MockChainConfig,
-        MockChainRevision,
-    > {
+    fn test_executor(
+        executor_metrics: Arc<monad_executor::ExecutorMetrics>,
+        metrics: Arc<EthTxPoolExecutorMetrics>,
+    ) -> ExecutorType {
         const TEST_TX_EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
 
         let block_policy = EthBlockPolicy::new(GENESIS_SEQ_NUM, u64::MAX);
@@ -1000,6 +995,48 @@ mod test {
 
         let (events_tx, events) = mpsc::unbounded_channel();
 
+        let pool = EthTxPool::new(
+            EthTxPoolConfig {
+                limits: TrackedTxLimitsConfig::new(
+                    None,
+                    None,
+                    None,
+                    None,
+                    TEST_TX_EXPIRY,
+                    TEST_TX_EXPIRY,
+                ),
+            },
+            chain_config.chain_id(),
+            chain_config.get_chain_revision(round),
+            chain_config.get_execution_chain_revision(execution_timestamp_s),
+        );
+
+        ExecutorType {
+            pool,
+            tx_input_stream: Box::pin(NoopTxInputStream),
+            reset: EthTxPoolResetTrigger::default(),
+            block_policy,
+            state_read,
+            chain_config,
+            events_tx,
+            events,
+            forwarding_manager: Box::pin(EthTxPoolForwardingManager::default()),
+            preload_manager: Box::pin(EthTxPoolPreloadManager::default()),
+            metrics,
+            executor_metrics,
+            _phantom: PhantomData,
+        }
+    }
+
+    fn start_test_client_with_forwarded_ingress_config(
+        forwarded_ingress_fair_queue_config: ForwardedIngressFairQueueConfig,
+    ) -> EthTxPoolExecutorClient<
+        SignatureType,
+        SignatureCollectionType,
+        ExecutionStateReadType,
+        MockChainConfig,
+        MockChainRevision,
+    > {
         let (score_provider, score_reader) = ema::create::<
             NodeId<CertificateSignaturePubKey<SignatureType>>,
             StdClock,
@@ -1012,40 +1049,8 @@ mod test {
         EthTxPoolExecutorClient::new(
             {
                 let executor_metrics = executor_metrics.clone();
-
                 move |command_rx, forwarded_rx, event_tx| {
-                    let pool = EthTxPool::new(
-                        EthTxPoolConfig {
-                            limits: TrackedTxLimitsConfig::new(
-                                None,
-                                None,
-                                None,
-                                None,
-                                TEST_TX_EXPIRY,
-                                TEST_TX_EXPIRY,
-                            ),
-                        },
-                        chain_config.chain_id(),
-                        chain_config.get_chain_revision(round),
-                        chain_config.get_execution_chain_revision(execution_timestamp_s),
-                    );
-
-                    ExecutorType {
-                        pool,
-                        tx_input_stream: Box::pin(NoopTxInputStream),
-                        reset: EthTxPoolResetTrigger::default(),
-                        block_policy,
-                        state_read,
-                        chain_config,
-                        events_tx,
-                        events,
-                        forwarding_manager: Box::pin(EthTxPoolForwardingManager::default()),
-                        preload_manager: Box::pin(EthTxPoolPreloadManager::default()),
-                        metrics,
-                        executor_metrics,
-                        _phantom: PhantomData,
-                    }
-                    .run(command_rx, forwarded_rx, event_tx)
+                    test_executor(executor_metrics, metrics).run(command_rx, forwarded_rx, event_tx)
                 }
             },
             executor_metrics,
@@ -1063,6 +1068,53 @@ mod test {
         MockChainRevision,
     > {
         start_test_client_with_forwarded_ingress_config(ForwardedIngressFairQueueConfig::default())
+    }
+
+    #[tokio::test]
+    async fn native_forwarding_round_trips_only_canonical_bytes() {
+        use alloy_consensus::SignableTransaction;
+        use alloy_eips::Encodable2718;
+        use alloy_primitives::Signature;
+        use monad_chain_config::execution_revision::MonadExecutionRevision;
+        use monad_transaction::{TxEnvelope, TxMonad};
+
+        use crate::client::ForwardedTxs;
+
+        let (executor_metrics, metrics) = EthTxPoolExecutorMetrics::new();
+        let mut executor = test_executor(Arc::new(executor_metrics), Arc::new(metrics));
+        let native = TxMonad::default().into_signed(Signature::test_signature());
+        let submission = native.tx().encode_submission(native.signature());
+        let tx = TxEnvelope::Monad(native);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        executor
+            .forwarding_manager
+            .as_mut()
+            .project()
+            .add_egress_txs(std::iter::once(&tx));
+        let Poll::Ready(egress) = executor.forwarding_manager.as_mut().poll_egress(
+            MonadExecutionRevision::V_NEXT.execution_chain_params(),
+            &mut cx,
+        ) else {
+            panic!("expected a forwarded transaction");
+        };
+        assert_eq!(egress.len(), 1);
+        assert_eq!(egress[0].as_ref(), tx.encoded_2718());
+        let sender = node_id::<SignatureType>();
+        executor.process_forwarded_txs(vec![ForwardedTxs {
+            sender,
+            txs: vec![egress[0].clone(), submission.into()].into(),
+        }]);
+        assert_eq!(
+            executor.forwarding_manager.as_mut().poll_ingress(&mut cx),
+            Poll::Ready(vec![(sender, tx)])
+        );
+        assert_eq!(
+            metric_value(
+                &executor.metrics().into_inner(),
+                "monad.bft.txpool.reject_forwarded_invalid_bytes"
+            ),
+            1
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

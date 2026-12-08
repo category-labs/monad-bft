@@ -2428,6 +2428,131 @@ fn test_forwarded_sender_gas_contributions_remove_replaced_forwarded_tx_after_sa
 }
 
 #[test]
+fn reset_and_proposal_use_the_native_activation_timestamp() {
+    use monad_chain_config::{
+        revision::MonadChainRevision, MonadChainConfig, MONAD_DEVNET_CHAIN_ID,
+    };
+    use monad_consensus_types::block::ConsensusFullBlock;
+    use monad_execution_state_read::NopExecutionStateRead;
+    use monad_transaction::TxMonad;
+
+    type Pool = EthTxPool<
+        SignatureType,
+        SignatureCollectionType,
+        NopExecutionStateRead,
+        MonadChainConfig,
+        MonadChainRevision,
+    >;
+    const FORK: u64 = 100;
+    let mut config = MonadChainConfig::new(MONAD_DEVNET_CHAIN_ID, None).unwrap();
+    config.execution_v_next_activation = Some(FORK);
+    let mut pool = Pool::new(
+        EthTxPoolConfig {
+            limits: TrackedTxLimitsConfig::new(
+                None,
+                None,
+                None,
+                None,
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            ),
+        },
+        config.chain_id(),
+        config.get_chain_revision(GENESIS_ROUND),
+        MonadExecutionRevision::V_FOUR,
+    );
+    let policy = EthBlockPolicy::new(GENESIS_SEQ_NUM, EXECUTION_DELAY);
+    let signer = PrivateKeySigner::from_bytes(&S1).unwrap();
+    let native = TxMonad {
+        chain_id: config.chain_id(),
+        gas_limit: GAS_LIMIT,
+        max_fee_per_gas: BASE_FEE,
+        to: Address::with_last_byte(2).into(),
+        ..Default::default()
+    };
+    let sig = signer.sign_hash_sync(&native.signature_hash()).unwrap();
+    let tx = recover_tx(native.into_signed(sig).into());
+    let mut state = NopExecutionStateRead {
+        balances: BTreeMap::from([(signer.address(), U256::MAX)]),
+        ..Default::default()
+    };
+    let metrics = EthTxPoolMetrics::default();
+    let mut events = BTreeMap::new();
+    let mut tracker = EthTxPoolEventTracker::new(&metrics, &mut events);
+    let insert = |pool: &mut Pool,
+                  tracker: &mut EthTxPoolEventTracker<'_>,
+                  state: &mut NopExecutionStateRead| {
+        let mut accepted = false;
+        pool.insert_txs(
+            tracker,
+            &policy,
+            state,
+            &config,
+            vec![(tx.clone(), PoolTxKind::owned_default())],
+            |_| accepted = true,
+        );
+        accepted
+    };
+
+    for (time, admitted) in [(FORK, true), (FORK - 1, false)] {
+        let mut tip = generate_block_with_txs(
+            GENESIS_ROUND,
+            GENESIS_SEQ_NUM,
+            BASE_FEE_PER_GAS,
+            &MockChainConfig::DEFAULT,
+            vec![],
+        );
+        let mut header = tip.header().clone();
+        header.timestamp_ns = u128::from(time) * 1_000_000_000;
+        header.execution_inputs.timestamp = time;
+        tip.block = ConsensusFullBlock::new(header, tip.body().clone()).unwrap();
+        pool.reset(&mut tracker, &config, vec![tip]);
+        assert_eq!(insert(&mut pool, &mut tracker, &mut state), admitted);
+        assert_eq!(pool.num_txs(), usize::from(admitted));
+    }
+
+    let proposer = NopKeyPair::from_bytes(&mut [5; 32]).unwrap();
+    let propose = |pool: &mut Pool,
+                   tracker: &mut EthTxPoolEventTracker<'_>,
+                   state: &mut NopExecutionStateRead,
+                   time: u64| {
+        let proposal = pool
+            .create_proposal(
+                tracker,
+                Epoch(1),
+                Round(1),
+                SeqNum(1),
+                BASE_FEE_PER_GAS,
+                10,
+                PROPOSAL_GAS_LIMIT,
+                PROPOSAL_SIZE_LIMIT,
+                [0; 20],
+                u128::from(time) * 1_000_000_000 + 1,
+                dummy_node_id(),
+                RoundSignature::new(Round(1), &proposer),
+                vec![],
+                &policy,
+                state,
+                &config,
+            )
+            .unwrap();
+        proposal
+            .proposed_execution_inputs
+            .body
+            .transactions
+            .iter()
+            .any(|candidate| candidate.hash() == tx.tx_hash())
+    };
+    assert!(!propose(&mut pool, &mut tracker, &mut state, FORK));
+    assert!(insert(&mut pool, &mut tracker, &mut state));
+    assert!(propose(&mut pool, &mut tracker, &mut state, FORK));
+    assert_eq!(pool.num_txs(), 1);
+    assert!(!propose(&mut pool, &mut tracker, &mut state, FORK - 1));
+    assert_eq!(pool.num_txs(), 0);
+    assert!(!insert(&mut pool, &mut tracker, &mut state));
+}
+
+#[test]
 fn native_submission_survives_pool_proposal_and_block_validation() {
     use alloy_eips::eip2718::{Decodable2718, Encodable2718};
     use alloy_rlp::Decodable;
