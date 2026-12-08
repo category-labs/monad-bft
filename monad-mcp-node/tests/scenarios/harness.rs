@@ -119,6 +119,13 @@ pub struct SimNode {
     chunk_bytes: ChunkBytes,
     // the node's clock reads sim time + clock_offset
     clock_offset: ClockDiff,
+    // down: crashed, or not booted yet; it neither steps nor receives, and
+    // what arrives meanwhile is lost
+    down: bool,
+    // how often a fresh node took this one's place (restart, late boot)
+    incarnation: u32,
+    // messages from others that arrived while down
+    discarded: u64,
     // the one live timer step, at the node's last polled next_due
     due_alarm: Option<(Time, CancelToken)>,
     me: Option<Handle<Self>>,
@@ -151,6 +158,9 @@ impl SimNode {
             delivery_hasher: RapidStreamHasherV3::new(&DEFAULT_RAPID_SECRETS),
             chunk_bytes: ChunkBytes::default(),
             clock_offset: ClockDiff(0),
+            down: false,
+            incarnation: 0,
+            discarded: 0,
             due_alarm: None,
             me: None,
             net: None,
@@ -177,12 +187,64 @@ impl SimNode {
 
     pub fn init(&mut self, ctx: &mut Ctx) {
         let _span = self.span().entered();
+        if self.down {
+            return;
+        }
         self.process(ctx);
+    }
+
+    // a node that is down from time 0 until it is `restart`ed: a late start
+    pub fn start_down(mut self) -> Self {
+        self.down = true;
+        self
+    }
+
+    // the node crashes: it loses its state, and every message and timer
+    // until `restart`
+    pub fn crash(&mut self) {
+        self.down = true;
+        if let Some((_, token)) = self.due_alarm.take() {
+            token.cancel();
+        }
+    }
+
+    // a fresh node takes this one's place and boots now, as after a crash
+    // or for a late start. The harness keeps what it recorded of the
+    // earlier incarnations (finalized slots, paths, records, meters,
+    // delivery hash) and the clock offset
+    pub fn restart<R>(&mut self, node: Node<R, WireAppMessage>, ctx: &mut Ctx)
+    where
+        R: Router<WireAppMessage> + Send + 'static,
+    {
+        self.epoch_handle = node.epoch_handle().clone();
+        self.node = Box::new(node);
+        self.down = false;
+        self.incarnation += 1;
+        if let Some((_, token)) = self.due_alarm.take() {
+            token.cancel();
+        }
+        self.init(ctx);
+    }
+
+    pub fn is_down(&self) -> bool {
+        self.down
+    }
+
+    pub fn incarnation(&self) -> u32 {
+        self.incarnation
+    }
+
+    // messages from others that arrived while the node was down
+    pub fn discarded(&self) -> u64 {
+        self.discarded
     }
 
     fn handle_due(&mut self, ctx: &mut Ctx) {
         let _span = self.span().entered();
         self.due_alarm = None;
+        if self.down {
+            return;
+        }
         let now = self.local_now(ctx);
         self.node.handle_due(now);
         self.process(ctx);
@@ -203,6 +265,17 @@ impl SimNode {
                         })
                         .map(usize::from)
                         .collect();
+                    // a restarted node may finalize a slot again: it must
+                    // be the same pattern, and the first record stays
+                    if let Some(previous) = self.finalized.get(&finalized.slot) {
+                        assert!(self.incarnation > 0, "{:?} finalized twice", finalized.slot);
+                        assert_eq!(
+                            previous, &pattern,
+                            "{:?} finalized differently after a restart",
+                            finalized.slot
+                        );
+                        continue;
+                    }
                     if !invalid.is_empty() {
                         self.invalid.insert(finalized.slot, invalid);
                     }
@@ -351,6 +424,12 @@ impl SimClient for SimNode {
 
     fn receive(&mut self, sender: NodeId, message: SimMessage, ctx: &mut Ctx) {
         let _span = self.span().entered();
+        if self.down {
+            if sender != self.id {
+                self.discarded += 1;
+            }
+            return;
+        }
         self.record_delivery(ctx.now(), sender, &message.message);
         self.record_inbound(ctx.now(), sender, &message);
         let message = message.message;

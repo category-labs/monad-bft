@@ -25,6 +25,7 @@ mod loss;
 mod mute;
 mod priority;
 mod records;
+mod restart;
 mod spoofing;
 mod tamper;
 mod vote_facts;
