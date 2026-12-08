@@ -30,6 +30,7 @@ monad-sim = { workspace = true }
 monad-sim-swarm = { workspace = true }
 rand = { workspace = true }
 rapidhash = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [lints.clippy]

@@ -6271,6 +6271,7 @@ dependencies = [
  "rand 0.8.5",
  "rapidhash",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml",
