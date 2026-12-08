@@ -4,18 +4,18 @@ This report lists the issues of the Quantum Cadence **paper** (part A) and of th
 `mcp-dev-pq-claude` @ 849dc59f3 (part B). I-4 and I-10 also affect the fixed-schedule prototype;
 issues of that prototype alone are out of scope.
 
-Sources: a code survey of the prototype; the baseline evaluation (the suite in
-`monad-pq-node/tests/eval` on the unfixed prototype: the eval numbers quoted here are from that
-run, on a LAN and on the 8-host `mcp_test` matrix; the suite now runs on a global WAN, and the
-evaluation is being re-run there); a Lean formalization of the protocol; the paper (`quantum-cadence`
-repository @ 4e799f2). Every lead was checked against the baseline code or the paper text before
-it was listed here. Several were corrected in the process; see "Leads that did not hold" at the
-end.
+Sources: a code survey of the prototype; the baseline evaluation on a global WAN
+(`docs/pq-eval-baseline.md`: the suite in `monad-pq-node/tests/eval` on the prototype with the
+fixes listed in part B; every eval number quoted here is from that evaluation, on a
+network of ten public-internet regions with Δ = 200 ms, unless it says the 8-host `mcp_test`
+table); a Lean formalization of the protocol; the paper (`quantum-cadence` repository @ 4e799f2).
+Every lead was checked against the baseline code or the paper text before it was listed here.
+Several were corrected in the process; see "Leads that did not hold" at the end.
 
-**Eval scenarios** (from the baseline evaluation; n = 8 unless stated): S1 steady state on a LAN;
-S2 steady state on the `mcp_test` matrix (now S1 on that network); S3 1 % or 10 % message loss; S4 a stall of K slots (no quorum), then a
-heal; S5 f nodes cut off for K slots, then a heal; S6 silent proposers or mute validators; S7
-equivocation; S8 a restart and a late join; S9 scale (n = 4 to 32).
+**Eval scenarios** (n = 8 to 190; see the evaluation for the network model): S1 steady state; S3
+0.1 %, 1 % or 10 % message loss; S4 a stall of K slots (no quorum), then a heal; S5 f nodes cut
+off for K slots, then a heal; S6 silent proposers or mute validators; S7 equivocation; S8 a
+restart and a late join.
 
 **Columns.**
 - **Severity.** Critical: safety under the stated assumptions, or loss of liveness that one faulty
@@ -81,6 +81,7 @@ subject below. Each has one topic; at each of them `cargo test -p monad-pq-choru
 | I-13 | info | performance | With ML-DSA a vote is two fragments, which doubles effective loss | reproduced (eval) | – |
 | I-14 | low | doc | Wrong spoofing claim in the transport docs; stale paths in `docs/pq-cadence.md` | code-read | docs commit |
 | I-15 | **critical** | liveness | Permanent halt of every correct node after GST, with no Byzantine validator: one-shot `CapAdvance` and jumped nodes that never repeat Finalized | reproduced (sweep) | sweep commit (no fix) |
+| I-16 | medium | performance | The proposal planner's chaining gate (y = 5 slots) withholds proposals whenever a slot takes more than 310 ms to finalize; under f mute validators most proposals are lost at n = 190 | reproduced (eval) | – |
 | N-1 | info | performance / doc | A globally distributed network needs Δ ≈ 200 ms; the deployment uses 150 ms | code-read | – |
 
 ---
@@ -296,12 +297,12 @@ is not covered by the paper's proofs.
   bound again, before a window opens.
 
 **Measured.** The silent-leader scenario of the evaluation suite (S6 `coda-mute-leader`: one
-Byzantine proposer that talks to f others only, the last f − 1 validators mute, n = 8) on the
-baseline: views 2 to 4 occur when the next leaders are faulty, and a view-4 decision lands
-940 ms after the deadline at Δ = 50 ms (three 5Δ view timeouts). On the global WAN at Δ = 200 ms
-the same scenario decided up to view 4, 4.0 s after the deadline. At n = 190 the faulty
-validators did not lead consecutive views of the slots run, so views stayed ≤ 2; the worst case
-(f faulty leaders in a row) was not exercised.
+Byzantine proposer that talks to f others only, the other f − 1 faulty validators mute) on the
+global WAN at Δ = 200 ms: views 2 and up occur when the next leaders (`validators[(slot + view)
+mod n]`) are faulty, and each costs a 5Δ = 1 s view timeout. n = 8: up to view 4, decided 4.0 s
+after the deadline. n = 32: up to view 6 to 9 depending on the seed, 7.7 to 10.6 s. n = 190: the
+faulty validators did not lead consecutive views of the slots run, so views stayed ≤ 2 (2.2 s);
+the worst case (f faulty leaders in a row) was not exercised.
 
 **Options.**
 - A rotation with a small expected window: a leader order drawn per slot from shared randomness,
@@ -423,23 +424,25 @@ the `#[ignore]`d reproducers `monad-pq-chorus/tests/spoofing.rs`:
 and `forged_cap_advance_skips_slots`; see B.2 for status. The wrong doc claim is fixed by
 the docs commit (I-14).
 
-**Options (owner decision), with costs.** Measured counts are n = 8, ML-DSA-44, eval S1.
+**Options (owner decision), with costs.** Measured counts are eval S1 at n = 190 with ML-DSA-44
+on the global WAN.
 
 1. **Authenticated channels** (wireauth, or PQ key exchange with a MAC per frame).
    - Covers Finalized, Coda, CapAdvance, DA requests and any future unsigned message at once.
    - Cost: a handshake per peer pair, and about 16–32 B plus a symmetric MAC per frame.
-     Negligible against the 741 KB/slot of S1 with ML-DSA.
+     Negligible against the 1.28 MB each node sends per slot in S1 with ML-DSA.
    - Recommended. It matches the paper's model.
 2. **Sign Finalized with ML-DSA-44.**
-   - Cost per slot: +1 sign per node (16 → 24 system-wide) and +(n − 1) verifications per node,
-     one per sender, since the gadget keeps the first (128 → 184 system-wide, +44 %).
+   - Cost per slot and node: +1 sign (2.0 → 3.0) and up to +(n − 1) verifications, one per
+     sender, since the gadget keeps the first (339 → up to 528, +56 %; signature CPU 18.9 →
+     29.3 ms per slot).
    - Bytes: a Finalized grows by 2 420 B and no longer fits one 1 463-byte frame
      (`wire.rs:127`). The classic network repeater keeps one frame per slot, and the router
      refuses to repeat a fragmented certificate (`router.rs:316–324`). Post-halt repetition
      would therefore stop, and laggards would have only `CapAdvance` left.
    - Fixing that needs a change in `monad-mcp-node`'s repeater, or a pq-side post-halt
-     repeater. With today's repeater cadence (1 347 Finalized per slot, I-5), ML-DSA Finalized
-     would add about 3.3 MB per slot.
+     repeater. With today's repeater cadence (about 1 260 Finalized sent per node and slot at
+     n = 190, I-5), ML-DSA Finalized would add about 3.0 MB per node and slot (≈ 240 Mbit/s).
    - It still leaves Coda and CapAdvance forgeable, so it does not close the class.
    - **Not implemented:** it does not fit a contained change, and it does not fix the issue.
 3. **Stub signatures for Finalized:** no security. Not worth an option.
@@ -577,7 +580,8 @@ clock is below the marker's last recorded time.
 - Failed checks are remembered per slot by a keyed digest of (sender, message). The key is
   random per instance, so nobody can aim a collision at a valid message. At most 256 are kept.
 
-Result: eval S1 128 → 112 verifications per slot; S3 at 10 % loss 115 → 99.
+Result: 2 fewer verifications per node and slot (2n → 2(n − 1) in steady state; 1 % at
+n = 190) and one verification, not one per resend, of a bad signature.
 
 Tests (`monad-pq-chorus/src/slot/tests.rs`, added by the fix; fail on the baseline slot code,
 pass after):
@@ -701,6 +705,50 @@ I did not reproduce the halt at the node level.
 The first part alone would rescue node 1 in seed 1853 (a jump past 30). Whether it rescues node
 3 (below the threshold) depends on node 0 still repeating Finalized for 23 (retention 20 past cap
 30, so yes).
+
+### I-16 (medium, performance): the chaining gate withholds proposals when finalization is slow
+
+**Evidence (code).** The proposal planner (`ProposalPlanner::chained` / `drop_late`,
+`monad-mcp-cadence/src/proposing.rs`) seals the lane of slot r only once r < cap + y, i.e. once
+slot r − y is in the local contiguous completed prefix, with the observation cutoff y = 5
+(`OBSERVATION_CUTOFF`, `monad-mcp-node/src/config.rs:356`). A seal not released by
+D_r − `withhold_before_deadline` (L − 10 ms) is dropped. So a proposal is withheld whenever slot
+r − 5 has not finalized at this node within
+
+  yτ − (L − 10 ms) = 500 − 190 = **310 ms after its deadline** (τ = 100 ms, L = Δ = 200 ms).
+
+The gate is a deployment constant in slots; nothing scales it with Δ, L or the network.
+
+**Measured (eval, global WAN).** In steady state finalization is far inside the budget (S1 p99
+101 to 118 ms after the deadline at n = 64 to 190) and nothing is withheld. It is not when a
+slot needs every correct vote:
+- **f mute validators** (S6 `mute`): with n = 3f + 1 (n = 16, 64, 100, 190) the fast path needs
+  all 2f + 1 correct votes, so a slot finalizes when the farthest correct validator's votes have
+  crossed the network: p50 316 ms, p99 388 ms at n = 190. Of 374 lanes of correct proposers 298
+  were lost (withheld), 76 committed. Loss depends on where the proposer sits (the gate is local):
+  proposers in Los Angeles, central in RTT to everyone, lost none of 35.
+- At n = 32 (n = 3f + 2, one vote of slack) the loss depends on the seed, because p50 sits at
+  the 300 ms edge: 0, 183 and 505 lanes lost for seeds 1 to 3.
+- n = 64, S6 `mute`: 178 of 228 lanes lost. Unlimited uplinks: the same (it is propagation, not
+  bandwidth). Synchronized clocks: 143. Δ = 250 ms (L = Δ): all lost. L = 300 ms: all lost,
+  because a larger L shrinks the budget.
+- **After a heal** (S4, S5): the first slots after a heal finalize through Coda view 2 or later
+  and hold the prefix, so the proposals of the next slots are withheld (the "lost in the first
+  200 slots after the heal" column of the evaluation).
+- **Mute Coda leader** (S6 `coda-mute-leader`): each faulty leader holds the prefix by a 5Δ view
+  timeout, so the next proposals are withheld.
+
+Consensus is not affected: every slot still finalizes, and on time. The cost is throughput:
+withheld lanes are empty. Whether their transactions are re-proposed later depends on the
+mempool, which the suite does not model.
+
+**Not fixed. Options:**
+- Size y from the network: y ≥ ⌈(L − 10 ms + 2 δ_max + margin) / τ⌉, i.e. a vote and a path vote
+  across the longest one-way delay δ_max ≈ 190 ms. y = 6 at Δ = 200 ms; y = 7 with margin. A
+  larger y lets a proposer see older state only, which is what the cutoff trades against.
+- Gate on something earlier than local finalization of slot r − y (e.g. the own path vote),
+  which needs a new argument for what the cutoff protects.
+- Lower L: the budget is yτ − L + 10 ms, but L also bounds DA dissemination before the deadline.
 
 ---
 
