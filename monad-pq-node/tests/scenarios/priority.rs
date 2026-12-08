@@ -19,13 +19,12 @@
 use std::time::Duration;
 
 use monad_mcp_common::{Slot, WirePriority};
-use monad_mcp_node::network::WireAppMessage;
 use monad_pq_node::{PqNode, common::NodeId};
 use monad_sim_swarm::{Network, Parallel, Swarm};
 
 use crate::harness::{
-    SimMessage, SimNode, assert_consistent_progress, node_config, run_digest, run_through,
-    start_swarm,
+    SimNode, assert_consistent_progress, node_config, priority_class, run_digest, run_through,
+    sim_wire_size, start_swarm,
 };
 
 const VALIDATORS: u64 = 8;
@@ -34,20 +33,11 @@ const SEED: u64 = 0x9E1;
 const UPLINK_BPS: u64 = 100_000_000;
 
 // a frame's cost on the wire: sender id, kind and payload, plus IPv4 and UDP
-fn wire_size(message: &SimMessage) -> usize {
-    let payload = match &message.message {
-        WireAppMessage::Cadence(bytes)
-        | WireAppMessage::Chunk(bytes)
-        | WireAppMessage::ChunkRequest(bytes)
-        | WireAppMessage::Tx(bytes) => bytes.len(),
-    };
-    9 + payload + 20 + 8
-}
-
 fn run(priority: bool, parallel: Option<Parallel<NodeId>>) -> Swarm<SimNode> {
-    let mut network = Network::reliable(Duration::from_millis(10)).egress(UPLINK_BPS, wire_size);
+    let mut network =
+        Network::reliable(Duration::from_millis(10)).egress(UPLINK_BPS, sim_wire_size);
     if priority {
-        network = network.priority(|message: &SimMessage| message.priority as u8, 1);
+        network = network.priority(priority_class, 1);
     }
     let nodes = (0..VALIDATORS)
         .map(|id| {

@@ -16,7 +16,7 @@
 //! A sync `PqNode` as a monad-sim process with the real pq DA, and the
 //! checks the scenarios share.
 
-use std::{collections::BTreeMap, net::SocketAddr};
+use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
 use monad_mcp_common::{Slot, Timestamp, TimestampDelta, WirePriority, spec::KeyPair as _};
 use monad_mcp_ledger::{Tx, decode_batch};
@@ -39,8 +39,10 @@ use monad_pq_node::{
     router::PqRouter,
     wire::{self, FORWARDED_TX_MARKER, FRAGMENT_HEADER_LEN, FRAGMENT_MARKER, MAX_PAYLOAD_LEN},
 };
-use monad_sim::{CancelToken, Ctx, Handle, StepLabel, Time};
-use monad_sim_swarm::{Net, Network, Parallel, SimClient, Swarm};
+use monad_sim::{CancelToken, ClockDiff, Ctx, Handle, StepLabel, Time};
+use monad_sim_swarm::{
+    Geo, Links, Net, Network, Parallel, Placer, RegionTable, SimClient, Swarm, default_last_mile,
+};
 use rapidhash::v3::{DEFAULT_RAPID_SECRETS, RapidStreamHasherV3, rapidhash_v3};
 
 pub const DELTA: TimestampDelta = TimestampDelta::from_millis(50);
@@ -69,7 +71,8 @@ pub type Pattern = ProposalMap<Option<ProposalId>>;
 pub struct Finalized {
     pub pattern: Pattern,
     pub path: PqPath,
-    // when the slot finalized at this node
+    // when the slot finalized at this node, in sim time (the node's clock
+    // reads it shifted by its clock offset)
     pub at: Timestamp,
     // the Coda view of the decision, on the Coda path
     pub at_view: Option<u64>,
@@ -219,6 +222,8 @@ pub struct SimNode {
     incarnation: u32,
     // every message delivered to this node, with its time, in delivery order
     delivery_hasher: RapidStreamHasherV3<'static>,
+    // the node's clock reads sim time + clock_offset
+    clock_offset: ClockDiff,
     // the one live timer step, at the node's last polled next_due
     due_alarm: Option<(Time, CancelToken)>,
     me: Option<Handle<Self>>,
@@ -241,10 +246,18 @@ impl SimNode {
             down: false,
             incarnation: 0,
             delivery_hasher: RapidStreamHasherV3::new(&DEFAULT_RAPID_SECRETS),
+            clock_offset: ClockDiff(0),
             due_alarm: None,
             me: None,
             net: None,
         }
+    }
+
+    // the node's clock runs `offset` ahead of sim time (behind if negative);
+    // a restart keeps it
+    pub fn with_clock_offset(mut self, offset: ClockDiff) -> Self {
+        self.clock_offset = offset;
+        self
     }
 
     pub fn init(&mut self, ctx: &mut Ctx) {
@@ -261,7 +274,8 @@ impl SimNode {
         if self.down {
             return;
         }
-        self.node.handle_due(timestamp_of(ctx.now()));
+        let now = self.local_now(ctx);
+        self.node.handle_due(now);
         self.process(ctx);
     }
 
@@ -283,7 +297,7 @@ impl SimNode {
                     let record = Finalized {
                         pattern: finalized.pids(),
                         path: finalized.path,
-                        at: finalized.at,
+                        at: timestamp_of(self.sim_time_of(finalized.at)),
                         at_view: finalized.at_view,
                         txs,
                         unresolved: finalized.unresolved.len(),
@@ -367,7 +381,10 @@ impl SimNode {
     // one step at next_due; a due already passed fires now
     fn arm_due_alarm(&mut self, ctx: &mut Ctx) {
         let me = self.me.expect("node not wired");
-        let at = self.node.next_due().map(|due| time_of(due).max(ctx.now()));
+        let at = self
+            .node
+            .next_due()
+            .map(|due| self.sim_time_of(due).max(ctx.now()));
         if self.due_alarm.as_ref().map(|(at, _)| *at) == at {
             return;
         }
@@ -380,6 +397,19 @@ impl SimNode {
             });
             self.due_alarm = Some((at, token));
         }
+    }
+
+    // the node's clock: every time the node sees comes from local_now, and
+    // its absolute due times go back through sim_time_of. The clock reads
+    // sim time plus clock_offset; before the epoch it reads the epoch.
+    pub fn local_now(&self, ctx: &Ctx) -> Timestamp {
+        let local = ctx.now() + self.clock_offset;
+        timestamp_of(local.max(Time(0)))
+    }
+
+    // the sim time at which the node's clock reads `at`
+    pub fn sim_time_of(&self, at: Timestamp) -> Time {
+        time_of(at) - self.clock_offset
     }
 
     fn record_delivery(&mut self, at: Time, from: NodeId, message: &WireAppMessage) {
@@ -422,7 +452,8 @@ impl SimNode {
             sender: self.id,
             message,
         };
-        self.node.handle(timestamp_of(ctx.now()), inbound);
+        let now = self.local_now(ctx);
+        self.node.handle(now, inbound);
         self.process(ctx);
     }
 
@@ -500,9 +531,53 @@ impl SimClient for SimNode {
         }
         self.record_delivery(ctx.now(), sender, &message.message);
         let message = message.message;
-        self.node
-            .handle(timestamp_of(ctx.now()), WireInbound { sender, message });
+        let now = self.local_now(ctx);
+        self.node.handle(now, WireInbound { sender, message });
         self.process(ctx);
+    }
+}
+
+// what one message costs on the wire: the frame (sender id, kind, payload)
+// plus the IPv4 and UDP headers
+pub fn wire_size(message: &WireAppMessage) -> usize {
+    9 + payload_len(message) + 20 + 8
+}
+
+// what a simulated message costs on the wire: its node message's cost
+pub fn sim_wire_size(message: &SimMessage) -> usize {
+    wire_size(&message.message)
+}
+
+// the uplink class of a message: the node's own WirePriority, so its
+// high-priority messages (WirePriority::High = 0) go first
+pub fn priority_class(message: &SimMessage) -> u8 {
+    message.priority as u8
+}
+
+pub const GBIT: u64 = 1_000_000_000;
+
+// `validators` nodes placed over `table` by its weights, seeded, each with
+// a last mile of 50–250 µs (monad_sim_swarm::Geo)
+pub fn geo(table: &RegionTable, validators: u64, seed: u64) -> Geo<NodeId> {
+    let placer = Placer::new(table).last_mile(default_last_mile());
+    Geo::place(&placer, (0..validators).map(NodeId::dummy), seed)
+}
+
+// the network of `geo` for the nodes' messages: base latency, jitter, the
+// uplink with the nodes' priority classes, loss
+pub fn geo_network(geo: &Geo<NodeId>, links: &Links) -> Network<NodeId, SimMessage> {
+    geo.network(links, sim_wire_size, priority_class)
+}
+
+// the links of a geographic scenario: up to `jitter_max` jitter, a 1 Gbit/s
+// uplink with strict priority for the nodes' high-priority messages (a
+// high-priority message waits behind at most one other), no loss
+pub fn wan_links(jitter_max: Duration) -> Links {
+    Links {
+        jitter_max,
+        uplink_bps: Some(GBIT),
+        priority_depth: Some(1),
+        loss: 0.0,
     }
 }
 

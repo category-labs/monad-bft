@@ -21,12 +21,13 @@ use std::time::Duration;
 use monad_mcp_common::{Slot, TimestampDelta};
 use monad_pq_chorus::PqPath;
 use monad_pq_node::{PqNode, common::NodeId, config::PqNodeConfig};
-use monad_sim_swarm::{LatencyMatrix, Network, Swarm};
+use monad_sim::ClockDiff;
+use monad_sim_swarm::{Network, RegionTable, Swarm, normal_clock_offsets};
 use rand::distributions::Uniform;
 
 use crate::harness::{
-    SimMessage, SimNode, assert_consistent_progress, node_config, parallel_from_env, run_through,
-    start_swarm,
+    SimMessage, SimNode, assert_consistent_progress, geo, geo_network, node_config,
+    parallel_from_env, run_through, start_swarm, wan_links,
 };
 
 const VALIDATORS: u64 = 8;
@@ -35,39 +36,16 @@ const HORIZON: Slot = Slot(SLOTS - 15);
 const MIN_FAST_FRACTION: f64 = 0.95;
 const SEED: u64 = 7;
 
-// p50 RTT ms between the 8 mcp_test hosts, row = from, column = to
-// (monad-mcp-node/deploy/config/latency.toml, measured 2026-10-03)
-const RTT_MS: [[f64; 8]; 8] = [
-    [0.0, 6.71, 69.7, 162.0, 34.4, 163.0, 19.6, 88.4],
-    [6.7, 0.0, 75.2, 150.0, 27.8, 153.0, 18.8, 88.1],
-    [69.7, 75.2, 0.0, 61.6, 110.0, 207.0, 89.3, 6.97],
-    [162.0, 150.0, 61.7, 0.0, 172.0, 176.0, 162.0, 65.6],
-    [34.4, 27.8, 110.0, 172.0, 0.0, 195.0, 13.0, 114.0],
-    [163.0, 153.0, 207.0, 176.0, 195.0, 0.0, 182.0, 238.0],
-    [19.6, 18.8, 89.2, 162.0, 13.0, 182.0, 0.0, 116.0],
-    [88.4, 88.1, 6.97, 65.5, 114.0, 238.0, 116.0, 0.0],
-];
 const JITTER: Duration = Duration::from_millis(3);
 
-// one-way delay RTT / 2 plus up to JITTER, each message lost with
-// probability `loss`; node i sits at site i
+// the 8 mcp_test hosts (RegionTable::mcp_testnet), node i on host i
 fn wan(loss: f64) -> Network<NodeId, SimMessage> {
-    let one_way = RTT_MS
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|&rtt| Duration::from_secs_f64(rtt / 2.0 / 1_000.0))
-                .collect()
-        })
-        .collect();
-    let matrix = (0..VALIDATORS).fold(LatencyMatrix::new(one_way), |matrix, id| {
+    let matrix = (0..VALIDATORS).fold(RegionTable::mcp_testnet().matrix(), |matrix, id| {
         matrix.place(NodeId::dummy(id), id as usize)
     });
     Network::with_matrix(matrix, Uniform::new(Duration::ZERO, JITTER)).loss(loss)
 }
 
-// the mcp_test values: Δ 150, 100 ms slots, propose 150 ms ahead and
-// withhold under 140, decode grace Δ/2 = 75, repeater every 500 ms
 fn mcp_test_config(id: u64) -> PqNodeConfig {
     let mut config = node_config(SEED, id, VALIDATORS);
     config.base.cadence.delta = TimestampDelta::from_millis(150);
@@ -118,4 +96,49 @@ fn eight_nodes_stay_on_the_fast_path_over_mcp_test_latencies() {
 fn seven_of_eight_finalize_every_slot_over_lossy_mcp_test_latencies() {
     let (swarm, live) = run_wan(0.02, VALIDATORS - 1);
     assert_consistent_progress(&swarm, &live, HORIZON);
+}
+
+// 16 validators over the public-internet regions (EU/NA heavy), with a
+// last mile, up to 3 ms jitter, a 1 Gbit/s uplink with the nodes' priority
+// classes and clocks off by normal(0, 4 ms): Δ = 200 ms covers the longest
+// one-way delay, so every slot finalizes, mostly fast
+#[test]
+fn sixteen_nodes_finalize_on_the_global_wan_with_skewed_clocks() {
+    const N: u64 = 16;
+    const SLOTS: u64 = 100;
+    let table = RegionTable::public_internet_eu_na_heavy();
+    let geo = geo(&table, N, SEED);
+    assert!(geo.max_one_way() < Duration::from_millis(190));
+    let offsets = normal_clock_offsets(SEED, N as usize, Duration::from_millis(4));
+    assert!(offsets.iter().any(|offset| *offset != ClockDiff(0)));
+    let ids: Vec<NodeId> = (0..N).map(NodeId::dummy).collect();
+    let nodes = ids
+        .iter()
+        .zip(&offsets)
+        .map(|(&id, &offset)| {
+            let mut config = node_config(SEED, u64::from(id), N);
+            config.base.cadence.delta = TimestampDelta::from_millis(200);
+            config.base.proposal.propose_before_deadline = TimestampDelta::from_millis(200);
+            config.base.proposal.withhold_before_deadline = TimestampDelta::from_millis(190);
+            config.base.repeater.as_mut().expect("set").interval = TimestampDelta::from_millis(800);
+            let node = PqNode::new(&config).expect("config builds");
+            (id, SimNode::new(id, node).with_clock_offset(offset))
+        })
+        .collect();
+    let network = geo_network(&geo, &wan_links(JITTER));
+    let mut swarm = start_swarm(SEED, network, nodes, Some(geo.by_region()));
+    run_through(&mut swarm, SLOTS);
+    assert_consistent_progress(&swarm, &ids, Slot(SLOTS - 10));
+    let (mut fast, mut total) = (0, 0);
+    for id in &ids {
+        swarm.with_node(id, |node| {
+            total += node.finalized().len();
+            fast += node
+                .finalized()
+                .values()
+                .filter(|record| record.path == PqPath::Fast)
+                .count();
+        });
+    }
+    assert!(fast * 10 >= total * 9, "{fast} of {total} fast");
 }
