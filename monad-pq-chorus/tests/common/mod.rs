@@ -20,6 +20,7 @@
 // each test binary uses a different subset
 #![allow(dead_code)]
 
+pub mod byzantine;
 pub mod faulty;
 pub mod network;
 pub mod node;
@@ -33,6 +34,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use byzantine::{Byzantine, Mangle};
 use faulty::{Faulty, FaultyConfig, Rewrite};
 use monad_mcp_cadence::{
     spec::ProposalHeader as _,
@@ -234,6 +236,39 @@ pub struct NodeLog {
     pub speculative: BTreeMap<Slot, Vec<Metablock>>,
     pub evidence: Vec<(Slot, Evidence)>,
     pub halts: BTreeMap<Slot, Vec<(Timestamp, PqHalt)>>,
+    /// every cap the runtime closed slots up to, in order
+    pub caps: Vec<(Timestamp, Slot)>,
+}
+
+impl NodeLog {
+    /// The local finalization cap: every slot below it is closed.
+    pub fn cap(&self) -> u64 {
+        self.caps.last().map_or(0, |(_, cap)| cap.get())
+    }
+
+    /// Slots below `until` the node closed without finalizing them: the
+    /// cap passed them in a jump.
+    pub fn skipped(&self, until: u64) -> Vec<u64> {
+        (0..until.min(self.cap()))
+            .filter(|slot| !self.finals.contains_key(&Slot(*slot)))
+            .collect()
+    }
+
+    /// The cap jumps: (at, from, to) where the cap passed a slot the node
+    /// had not halted (completion is the halt; only a peer's CapAdvance
+    /// moves the cap past anything else).
+    pub fn jumps(&self) -> Vec<(Timestamp, u64, u64)> {
+        let mut from = 0;
+        let mut jumps = Vec::new();
+        for (at, cap) in &self.caps {
+            let to = cap.get();
+            if (from..to).any(|slot| !self.halts.contains_key(&Slot(slot))) {
+                jumps.push((*at, from, to));
+            }
+            from = to;
+        }
+        jumps
+    }
 }
 
 #[derive(Clone, Default)]
@@ -266,6 +301,10 @@ impl LogHandle {
         }
     }
 
+    pub fn cap(&mut self, now: Timestamp, cap: Slot) {
+        self.0.lock().unwrap().caps.push((now, cap));
+    }
+
     pub fn halt(&mut self, now: Timestamp, slot: Slot, halt: &PqHalt) {
         let mut log = self.0.lock().unwrap();
         log.halts.entry(slot).or_default().push((now, halt.clone()));
@@ -279,6 +318,10 @@ pub struct Scenario {
     /// validators that never run
     pub silent: BTreeSet<u64>,
     pub faulty: BTreeMap<u64, Rewrite>,
+    /// Byzantine validators: a correct runtime whose outbound messages,
+    /// slot and conductor, the mangle replaces. Their logs are excluded
+    /// from the safety check.
+    pub byzantine: BTreeMap<u64, Mangle>,
     /// per-node clock offsets (positive: ahead of sim time). A node's
     /// runtime, its DA script and its logged times are on its local clock.
     pub clock_offsets: BTreeMap<u64, ClockDiff>,
@@ -298,6 +341,8 @@ pub struct Outcome {
     pub swarm: Swarm,
     pub logs: BTreeMap<u64, LogHandle>,
     pub params: Params,
+    /// the Byzantine validators (`Scenario::byzantine`)
+    pub byzantine: BTreeSet<u64>,
 }
 
 impl Scenario {
@@ -308,6 +353,7 @@ impl Scenario {
             params,
             silent: BTreeSet::new(),
             faulty: BTreeMap::new(),
+            byzantine: BTreeMap::new(),
             clock_offsets: BTreeMap::new(),
             loss: 0.0,
             partitions: Vec::new(),
@@ -394,6 +440,10 @@ impl Scenario {
                     ))
                 }
             };
+            let runtime: NodeRuntime = match self.byzantine.get(&i) {
+                None => runtime,
+                Some(mangle) => Box::new(Byzantine::new(runtime, id, mangle.clone())),
+            };
             let offset = self.clock_offsets.get(&i).copied().unwrap_or_default();
             let node = SimNode::new(runtime, validators.clone()).with_clock_offset(offset);
             nodes.push((id, node));
@@ -418,6 +468,7 @@ impl Scenario {
             swarm,
             logs,
             params: p,
+            byzantine: self.byzantine.keys().copied().collect(),
         }
     }
 }
@@ -443,10 +494,22 @@ impl Outcome {
             .collect()
     }
 
-    /// agreement, Final and halt at most once, halt matching the Final
+    /// the nodes that run, Byzantine ones excluded
+    pub fn correct(&self) -> impl Iterator<Item = u64> + '_ {
+        self.logs
+            .keys()
+            .copied()
+            .filter(|node| !self.byzantine.contains(node))
+    }
+
+    /// agreement, Final and halt at most once, halt matching the Final,
+    /// over the correct nodes
     pub fn assert_safety(&self) {
         let mut decided: BTreeMap<Slot, (u64, Metablock)> = BTreeMap::new();
         for (node, log) in &self.logs {
+            if self.byzantine.contains(node) {
+                continue;
+            }
             let log = log.0.lock().unwrap();
             for (slot, finals) in &log.finals {
                 assert_eq!(finals.len(), 1, "node {node} finalized slot {slot:?} twice");

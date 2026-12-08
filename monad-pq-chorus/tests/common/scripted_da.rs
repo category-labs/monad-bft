@@ -191,6 +191,7 @@ where
                     self.repeater.record(slot, &halt);
                 }
                 CadenceOutput::Lifecycle(SlotLifecycle::CapAdvance { cap }) => {
+                    self.log.cap(now, cap);
                     self.repeater.cap_advance(cap);
                 }
                 CadenceOutput::Lifecycle(_) | CadenceOutput::CommitOptimistic(_) => {}
