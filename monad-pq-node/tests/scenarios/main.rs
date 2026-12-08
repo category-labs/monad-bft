@@ -27,5 +27,6 @@ mod ml_dsa;
 mod mute;
 mod partition;
 mod priority;
+mod reproducers;
 mod tamper;
 mod wan;
