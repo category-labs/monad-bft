@@ -139,9 +139,11 @@ table, since the node requires `mempool` when one is present.
   metablock. The pq udp transport (`src/transport.rs`, monad-mcp-node's plus one check) drops a
   validator frame whose source `ip:port` is not the configured `address` of the node id it
   claims, logged at debug with a running count. Client tx frames (rpc, `mcp-tx`) are exempt:
-  they come from ephemeral ports under a validator's id. This stops off-path spoofing only; an
-  on-path attacker can still forge or replay frames, and it is **not** cryptographic
-  authentication. A production deployment needs authenticated channels (e.g. wireauth). Every
+  they come from ephemeral ports under a validator's id. This does **not** stop spoofing: UDP
+  has no handshake, so an attacker who can send packets with a forged source address (off-path
+  too, the attack needs no reply) passes the check as any validator; only ingress filtering of
+  forged sources (BCP 38) on every path narrows that to on-path attackers, who can also replay.
+  It is not cryptographic authentication. A production deployment needs authenticated channels (e.g. wireauth). Every
   validator must also send from its configured `address`: a NAT that rewrites the source port
   makes its peers drop all of its traffic.
 - **Priorities are advisory.** The router marks votes (Coda's too) and Finalized High, but

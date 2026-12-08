@@ -21,10 +21,14 @@
 //!
 //! The receiver also drops a validator frame (everything but a client tx)
 //! whose source address is not the configured address of the id it claims.
-//! Finalized and Coda messages are unsigned and the paper assumes
-//! authenticated links; this check stops off-path spoofing of a sender id,
-//! not an on-path attacker, so it is no substitute for authenticated
-//! channels (see deploy/README.md).
+//! Finalized, Coda and CapAdvance messages are unsigned and the paper
+//! assumes authenticated links. This check is not authentication: UDP has
+//! no handshake, so anyone who can send IP packets with a forged source
+//! address (off-path too: the attack needs no reply) passes it as any
+//! validator. It only catches senders that do not forge, such as a
+//! misconfigured peer or a NAT that rewrites ports; networks that filter
+//! forged sources at ingress (BCP 38) narrow the attackers to on-path ones.
+//! It is no substitute for authenticated channels (see deploy/README.md).
 
 use std::{
     collections::{HashMap, HashSet},
