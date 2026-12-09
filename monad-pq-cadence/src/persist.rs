@@ -1,0 +1,314 @@
+// Copyright (C) 2025 Category Labs, Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+//! What Cadence writes to its store. deviation(F-persist-key): the page's
+//! default key is `Slot`; the conductor's agreed cap needs a key of its own
+//! that `Forget { below: Slot(cap) }` never drops, so it sorts last.
+//! deviation(P-persist-received): received messages are not persisted (Alg. 1
+//! persists them); peers' repeats, alive until CapAgreed, deliver them again.
+
+use alloy_rlp::{Decodable, EMPTY_LIST_CODE, Encodable, Header};
+use bytes::BufMut;
+use monad_pq_api::{CommitPath, Lanes, Metablock, Slot};
+use monad_pq_coda::CodaPersist;
+
+use super::message::{PathEntry, encode_fields, fields_length};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum PersistKey {
+    Slot(Slot),
+    Conductor,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PersistValue {
+    Slot(SlotPersist),
+    Conductor(ConductorPersist),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ConductorPersist {
+    pub agreed_cap: Slot,
+}
+
+// One slot's record, rewritten whole on every change, so a handler's effects
+// are persisted atomically. Holds the exact messages this validator sent.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct SlotPersist {
+    pub vote: Option<Metablock>,
+    pub path_vote: Option<Lanes<PathEntry>>,
+    // the metablock input to Coda (Step 5)
+    pub adopted: Option<Metablock>,
+    // finalized (and Finalized broadcast) with this metablock and path
+    pub finalized: Option<(Metablock, CommitPath)>,
+    pub halted: bool,
+    pub coda: Option<CodaPersist>,
+}
+
+fn encode_opt(value: Option<&dyn Encodable>, out: &mut dyn BufMut) {
+    match value {
+        Some(value) => value.encode(out),
+        None => out.put_u8(EMPTY_LIST_CODE),
+    }
+}
+
+fn opt_length(value: Option<&dyn Encodable>) -> usize {
+    value.map_or(1, |value| value.length())
+}
+
+// None is the empty list, which no persisted value encodes to
+fn decode_opt<T: Decodable>(buf: &mut &[u8]) -> alloy_rlp::Result<Option<T>> {
+    if buf.first() == Some(&EMPTY_LIST_CODE) {
+        *buf = &buf[1..];
+        return Ok(None);
+    }
+    T::decode(buf).map(Some)
+}
+
+struct Opt<'a>(Option<&'a dyn Encodable>);
+
+impl Encodable for Opt<'_> {
+    fn encode(&self, out: &mut dyn BufMut) {
+        encode_opt(self.0, out)
+    }
+
+    fn length(&self) -> usize {
+        opt_length(self.0)
+    }
+}
+
+fn path_code(path: CommitPath) -> u8 {
+    match path {
+        CommitPath::Fast => 0,
+        CommitPath::Coda => 1,
+        CommitPath::HaltingGadget => 2,
+        CommitPath::ChainSync => 3,
+    }
+}
+
+fn path_from_code(code: u8) -> alloy_rlp::Result<CommitPath> {
+    match code {
+        0 => Ok(CommitPath::Fast),
+        1 => Ok(CommitPath::Coda),
+        2 => Ok(CommitPath::HaltingGadget),
+        3 => Ok(CommitPath::ChainSync),
+        _ => Err(alloy_rlp::Error::Custom("unknown commit path")),
+    }
+}
+
+struct Finalized(Metablock, u8);
+
+impl Encodable for Finalized {
+    fn encode(&self, out: &mut dyn BufMut) {
+        encode_fields(&[&self.0, &self.1], out);
+    }
+
+    fn length(&self) -> usize {
+        fields_length(&[&self.0, &self.1])
+    }
+}
+
+impl Decodable for Finalized {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let mut payload = Header::decode_bytes(buf, true)?;
+        let finalized = Self(Lanes::decode(&mut payload)?, u8::decode(&mut payload)?);
+        if !payload.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength);
+        }
+        Ok(finalized)
+    }
+}
+
+impl SlotPersist {
+    fn with_fields<R>(&self, f: impl FnOnce(&[&dyn Encodable]) -> R) -> R {
+        let finalized = self
+            .finalized
+            .as_ref()
+            .map(|(metablock, path)| Finalized(metablock.clone(), path_code(*path)));
+        f(&[
+            &Opt(self.vote.as_ref().map(|v| v as &dyn Encodable)),
+            &Opt(self.path_vote.as_ref().map(|v| v as &dyn Encodable)),
+            &Opt(self.adopted.as_ref().map(|v| v as &dyn Encodable)),
+            &Opt(finalized.as_ref().map(|v| v as &dyn Encodable)),
+            &self.halted,
+            &Opt(self.coda.as_ref().map(|v| v as &dyn Encodable)),
+        ])
+    }
+}
+
+impl Encodable for SlotPersist {
+    fn encode(&self, out: &mut dyn BufMut) {
+        self.with_fields(|fields| encode_fields(fields, out));
+    }
+
+    fn length(&self) -> usize {
+        self.with_fields(|fields| fields_length(fields))
+    }
+}
+
+impl Decodable for SlotPersist {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let mut payload = Header::decode_bytes(buf, true)?;
+        let vote = decode_opt(&mut payload)?;
+        let path_vote = decode_opt(&mut payload)?;
+        let adopted = decode_opt(&mut payload)?;
+        let finalized = match decode_opt::<Finalized>(&mut payload)? {
+            Some(Finalized(metablock, code)) => Some((metablock, path_from_code(code)?)),
+            None => None,
+        };
+        let halted = bool::decode(&mut payload)?;
+        let coda = decode_opt(&mut payload)?;
+        if !payload.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength);
+        }
+        Ok(Self {
+            vote,
+            path_vote,
+            adopted,
+            finalized,
+            halted,
+            coda,
+        })
+    }
+}
+
+const KEY_SLOT: u8 = 0;
+const KEY_CONDUCTOR: u8 = 1;
+
+impl Encodable for PersistKey {
+    fn encode(&self, out: &mut dyn BufMut) {
+        match self {
+            Self::Slot(slot) => encode_fields(&[&KEY_SLOT, slot], out),
+            Self::Conductor => encode_fields(&[&KEY_CONDUCTOR], out),
+        }
+    }
+
+    fn length(&self) -> usize {
+        match self {
+            Self::Slot(slot) => fields_length(&[&KEY_SLOT, slot]),
+            Self::Conductor => fields_length(&[&KEY_CONDUCTOR]),
+        }
+    }
+}
+
+impl Decodable for PersistKey {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let mut payload = Header::decode_bytes(buf, true)?;
+        let key = match u8::decode(&mut payload)? {
+            KEY_SLOT => Self::Slot(Slot::decode(&mut payload)?),
+            KEY_CONDUCTOR => Self::Conductor,
+            _ => return Err(alloy_rlp::Error::Custom("unknown persist key")),
+        };
+        if !payload.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength);
+        }
+        Ok(key)
+    }
+}
+
+impl Encodable for PersistValue {
+    fn encode(&self, out: &mut dyn BufMut) {
+        match self {
+            Self::Slot(record) => encode_fields(&[&KEY_SLOT, record], out),
+            Self::Conductor(ConductorPersist { agreed_cap }) => {
+                encode_fields(&[&KEY_CONDUCTOR, agreed_cap], out)
+            }
+        }
+    }
+
+    fn length(&self) -> usize {
+        match self {
+            Self::Slot(record) => fields_length(&[&KEY_SLOT, record]),
+            Self::Conductor(ConductorPersist { agreed_cap }) => {
+                fields_length(&[&KEY_CONDUCTOR, agreed_cap])
+            }
+        }
+    }
+}
+
+impl Decodable for PersistValue {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let mut payload = Header::decode_bytes(buf, true)?;
+        let value = match u8::decode(&mut payload)? {
+            KEY_SLOT => Self::Slot(SlotPersist::decode(&mut payload)?),
+            KEY_CONDUCTOR => Self::Conductor(ConductorPersist {
+                agreed_cap: Slot::decode(&mut payload)?,
+            }),
+            _ => return Err(alloy_rlp::Error::Custom("unknown persist value")),
+        };
+        if !payload.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength);
+        }
+        Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use monad_pq_api::{Entry, Timestamp};
+    use monad_pq_coda::{CodaValue, CodaViewPersist};
+
+    use super::*;
+    use crate::message::tests::{assert_roundtrip, included};
+
+    fn lanes<T>(values: Vec<T>) -> Lanes<T> {
+        Lanes::from_vec(values).unwrap()
+    }
+
+    #[test]
+    fn keys_order_the_conductor_after_every_slot() {
+        assert!(PersistKey::Slot(Slot::MAX) < PersistKey::Conductor);
+        assert_roundtrip(&PersistKey::Slot(Slot(7)));
+        assert_roundtrip(&PersistKey::Conductor);
+    }
+
+    #[test]
+    fn records_round_trip() {
+        let metablock = lanes(vec![included(1), Entry::Excluded, included(3)]);
+        let coda_block = metablock.clone().map(|entry| CodaValue::Value(entry.pid()));
+        let coda = CodaPersist {
+            view: 2,
+            entered_at: Timestamp::from_millis(1234),
+            decided: None,
+            views: vec![CodaViewPersist {
+                view: 2,
+                guard: Some(coda_block.clone()),
+                lock: None,
+                vote1: Some(coda_block.clone()),
+                vote2: Some((None, coda_block)),
+                echoes: vec![(monad_pq_api::Lane::new_unchecked(1), CodaValue::Empty)],
+            }],
+        };
+        let full = SlotPersist {
+            vote: Some(metablock.clone()),
+            path_vote: Some(lanes(vec![
+                PathEntry::Fast(included(1)),
+                PathEntry::Fallback(Entry::Excluded),
+                PathEntry::Fallback(included(3)),
+            ])),
+            adopted: Some(metablock.clone()),
+            finalized: Some((metablock, CommitPath::HaltingGadget)),
+            halted: true,
+            coda: Some(coda),
+        };
+        for record in [SlotPersist::default(), full] {
+            assert_roundtrip(&record);
+            assert_roundtrip(&PersistValue::Slot(record));
+        }
+        assert_roundtrip(&PersistValue::Conductor(ConductorPersist {
+            agreed_cap: Slot(42),
+        }));
+    }
+}
