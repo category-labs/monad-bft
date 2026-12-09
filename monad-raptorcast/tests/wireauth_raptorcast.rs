@@ -184,6 +184,7 @@ fn create_raptorcast_config(
         mtu: monad_dataplane::udp::DEFAULT_MTU,
         udp_message_max_age_ms: u64::MAX,
         sig_verification_rate_limit,
+        enable_direct_udp: true,
         primary_instance: Default::default(),
         secondary_instance: monad_node_config::FullNodeRaptorCastConfig {
             enable_publisher: false,
