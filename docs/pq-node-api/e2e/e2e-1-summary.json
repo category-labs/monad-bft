@@ -1,0 +1,263 @@
+{
+  "nodes": 1,
+  "params": {
+    "delta_ms": 50,
+    "slot_interval_ms": 100,
+    "propose_before_deadline_ms": 200,
+    "repeater_interval_ms": 100,
+    "num_lanes": 5
+  },
+  "txs": {
+    "paths": {
+      "explorer": {
+        "sent": 20,
+        "landed": 20,
+        "missing": 0,
+        "duplicates": 0,
+        "latency_node0": {
+          "count": 20,
+          "p50_ms": 106.1,
+          "p95_ms": 527.1,
+          "max_ms": 532.5
+        },
+        "latency_worst_node": {
+          "count": 20,
+          "p50_ms": 106.1,
+          "p95_ms": 527.1,
+          "max_ms": 532.5
+        },
+        "latency_script_clock_node0": {
+          "count": 20,
+          "p50_ms": 106.1,
+          "p95_ms": 527.1,
+          "max_ms": 532.5
+        },
+        "breakdown_node0": {
+          "sent_to_admitted": {
+            "count": 20,
+            "p50_ms": 0.9,
+            "p95_ms": 3.2,
+            "max_ms": 11.9
+          },
+          "sent_to_sealed": {
+            "count": 20,
+            "p50_ms": 106.1,
+            "p95_ms": 527.1,
+            "max_ms": 532.5
+          },
+          "sealed_to_finalized": {
+            "count": 20,
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "max_ms": 0.0
+          }
+        },
+        "bound_ms": 1000
+      },
+      "rpc": {
+        "sent": 20,
+        "landed": 20,
+        "missing": 0,
+        "duplicates": 0,
+        "latency_node0": {
+          "count": 20,
+          "p50_ms": 143.8,
+          "p95_ms": 494.2,
+          "max_ms": 570.4
+        },
+        "latency_worst_node": {
+          "count": 20,
+          "p50_ms": 143.8,
+          "p95_ms": 494.2,
+          "max_ms": 570.4
+        },
+        "latency_script_clock_node0": {
+          "count": 20,
+          "p50_ms": 143.8,
+          "p95_ms": 494.2,
+          "max_ms": 570.4
+        },
+        "breakdown_node0": {
+          "sent_to_admitted": {
+            "count": 20,
+            "p50_ms": 0.6,
+            "p95_ms": 0.7,
+            "max_ms": 0.7
+          },
+          "sent_to_sealed": {
+            "count": 20,
+            "p50_ms": 143.8,
+            "p95_ms": 494.2,
+            "max_ms": 570.4
+          },
+          "sealed_to_finalized": {
+            "count": 20,
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "max_ms": 0.0
+          }
+        },
+        "bound_ms": 1000
+      },
+      "udp_self": {
+        "sent": 6,
+        "landed": 6,
+        "missing": 0,
+        "duplicates": 0,
+        "latency_node0": {
+          "count": 6,
+          "p50_ms": 108.7,
+          "p95_ms": 564.7,
+          "max_ms": 564.7
+        },
+        "latency_worst_node": {
+          "count": 6,
+          "p50_ms": 108.7,
+          "p95_ms": 564.7,
+          "max_ms": 564.7
+        },
+        "latency_script_clock_node0": {
+          "count": 6,
+          "p50_ms": 111.0,
+          "p95_ms": 567.1,
+          "max_ms": 567.1
+        },
+        "breakdown_node0": {
+          "sent_to_admitted": {
+            "count": 6,
+            "p50_ms": 0.1,
+            "p95_ms": 5.8,
+            "max_ms": 5.8
+          },
+          "sent_to_sealed": {
+            "count": 6,
+            "p50_ms": 108.7,
+            "p95_ms": 564.7,
+            "max_ms": 564.7
+          },
+          "sealed_to_finalized": {
+            "count": 6,
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "max_ms": 0.0
+          }
+        },
+        "bound_ms": 1000
+      }
+    },
+    "slowest": [
+      {
+        "latency_ms": 570.4,
+        "hash": "0x47af09fc181eb92f28def69d30b819659b30ec431fea62be7541382217267590",
+        "path": "rpc",
+        "target": "leader 0 slot 21 lane 0",
+        "slot": 21,
+        "lane": 0
+      },
+      {
+        "latency_ms": 564.7,
+        "hash": "0x528e959cf1d81dab42b45428b8de5f7a47fc1af4f48bffcc2d8fb4c32bf0c76c",
+        "path": "udp_self",
+        "target": "node 0 as 0",
+        "slot": 29,
+        "lane": 0
+      },
+      {
+        "latency_ms": 532.5,
+        "hash": "0xf7bfee1011b0ab8173c3c5c046bc85cc703cf3f534afe512f0e70cba54783217",
+        "path": "explorer",
+        "target": "leader 0 slot 21 lane 0",
+        "slot": 21,
+        "lane": 0
+      },
+      {
+        "latency_ms": 527.1,
+        "hash": "0x2adb181d9e2a362944bc9b6468883df650f52d5d7f05226261c056858a9b49fd",
+        "path": "explorer",
+        "target": "leader 0 slot 29 lane 0",
+        "slot": 29,
+        "lane": 0
+      },
+      {
+        "latency_ms": 494.2,
+        "hash": "0x0a744e97c35fc1249a097eae4479692c7b5718210e36a025367dd419e9d606e1",
+        "path": "rpc",
+        "target": "leader 0 slot 21 lane 0",
+        "slot": 21,
+        "lane": 0
+      },
+      {
+        "latency_ms": 488.7,
+        "hash": "0xe491eabdaa3d2097ed47c32265be2fba177d30d3ce1e4f9fb447d095f0dca4e1",
+        "path": "rpc",
+        "target": "leader 0 slot 29 lane 0",
+        "slot": 29,
+        "lane": 0
+      },
+      {
+        "latency_ms": 456.6,
+        "hash": "0x23a0c431f2b223b28afec6b8d5f1450676b2d0cbb3be129be64f421c20e28c1f",
+        "path": "explorer",
+        "target": "leader 0 slot 21 lane 0",
+        "slot": 21,
+        "lane": 0
+      },
+      {
+        "latency_ms": 450.4,
+        "hash": "0x2bb2d9b08a8110cf664e523d024c42c97cab98a7b0b0c8632a88c496896696ea",
+        "path": "explorer",
+        "target": "leader 0 slot 29 lane 0",
+        "slot": 29,
+        "lane": 0
+      },
+      {
+        "latency_ms": 418.3,
+        "hash": "0xee97b6f731a61545c3ecd6dec20467d171712f3ce2033912708f532a925751d7",
+        "path": "rpc",
+        "target": "leader 0 slot 21 lane 0",
+        "slot": 21,
+        "lane": 0
+      },
+      {
+        "latency_ms": 412.1,
+        "hash": "0xd4314dcebc8890b26645f106125be09d6ad3df21763ca3d231a637d844f13995",
+        "path": "rpc",
+        "target": "leader 0 slot 29 lane 0",
+        "slot": 29,
+        "lane": 0
+      }
+    ],
+    "explorer_bad": []
+  },
+  "agreement": {
+    "nodes": [
+      {
+        "node": 0,
+        "blocks": 32,
+        "first": 0,
+        "last": 31,
+        "gaps": []
+      }
+    ],
+    "common_slots": 32,
+    "common_range": [
+      0,
+      31
+    ],
+    "pid_mismatches": [],
+    "ledger_paths": {
+      "fast": 32
+    },
+    "agree": true
+  },
+  "logs": {
+    "logged_slots": [
+      32
+    ],
+    "common_logged_slots": 32,
+    "log_mismatches": [],
+    "panics": []
+  },
+  "failures": [],
+  "ok": true
+}

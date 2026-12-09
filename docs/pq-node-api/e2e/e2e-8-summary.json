@@ -1,0 +1,364 @@
+{
+  "nodes": 8,
+  "params": {
+    "delta_ms": 50,
+    "slot_interval_ms": 100,
+    "propose_before_deadline_ms": 200,
+    "repeater_interval_ms": 100,
+    "num_lanes": 5
+  },
+  "txs": {
+    "paths": {
+      "udp_self": {
+        "sent": 24,
+        "landed": 24,
+        "missing": 0,
+        "duplicates": 0,
+        "latency_node0": {
+          "count": 24,
+          "p50_ms": 64.8,
+          "p95_ms": 110.4,
+          "max_ms": 294.0
+        },
+        "latency_worst_node": {
+          "count": 24,
+          "p50_ms": 68.4,
+          "p95_ms": 110.5,
+          "max_ms": 294.0
+        },
+        "latency_script_clock_node0": {
+          "count": 24,
+          "p50_ms": 66.6,
+          "p95_ms": 112.8,
+          "max_ms": 296.2
+        },
+        "breakdown_node0": {
+          "sent_to_admitted": {
+            "count": 24,
+            "p50_ms": 0.2,
+            "p95_ms": 19.6,
+            "max_ms": 20.7
+          },
+          "sent_to_sealed": {
+            "count": 24,
+            "p50_ms": 51.6,
+            "p95_ms": 90.0,
+            "max_ms": 277.5
+          },
+          "sealed_to_finalized": {
+            "count": 24,
+            "p50_ms": 15.5,
+            "p95_ms": 23.6,
+            "max_ms": 34.2
+          }
+        },
+        "bound_ms": 1000
+      },
+      "udp_other": {
+        "sent": 24,
+        "landed": 24,
+        "missing": 0,
+        "duplicates": 0,
+        "latency_node0": {
+          "count": 24,
+          "p50_ms": 62.8,
+          "p95_ms": 208.5,
+          "max_ms": 385.1
+        },
+        "latency_worst_node": {
+          "count": 24,
+          "p50_ms": 62.8,
+          "p95_ms": 208.5,
+          "max_ms": 385.1
+        },
+        "latency_script_clock_node0": {
+          "count": 24,
+          "p50_ms": 64.8,
+          "p95_ms": 210.6,
+          "max_ms": 387.4
+        },
+        "breakdown_node0": {
+          "sent_to_admitted": {
+            "count": 24,
+            "p50_ms": 0.6,
+            "p95_ms": 13.3,
+            "max_ms": 51.3
+          },
+          "sent_to_sealed": {
+            "count": 24,
+            "p50_ms": 45.5,
+            "p95_ms": 190.0,
+            "max_ms": 368.5
+          },
+          "sealed_to_finalized": {
+            "count": 24,
+            "p50_ms": 15.8,
+            "p95_ms": 18.9,
+            "max_ms": 23.7
+          }
+        },
+        "bound_ms": 1000
+      },
+      "explorer": {
+        "sent": 20,
+        "landed": 20,
+        "missing": 0,
+        "duplicates": 0,
+        "latency_node0": {
+          "count": 20,
+          "p50_ms": 75.5,
+          "p95_ms": 212.0,
+          "max_ms": 232.3
+        },
+        "latency_worst_node": {
+          "count": 20,
+          "p50_ms": 75.5,
+          "p95_ms": 212.1,
+          "max_ms": 236.0
+        },
+        "latency_script_clock_node0": {
+          "count": 20,
+          "p50_ms": 75.5,
+          "p95_ms": 212.0,
+          "max_ms": 232.3
+        },
+        "breakdown_node0": {
+          "sent_to_admitted": {
+            "count": 20,
+            "p50_ms": 0.7,
+            "p95_ms": 8.0,
+            "max_ms": 19.1
+          },
+          "sent_to_sealed": {
+            "count": 20,
+            "p50_ms": 57.1,
+            "p95_ms": 191.7,
+            "max_ms": 198.2
+          },
+          "sealed_to_finalized": {
+            "count": 20,
+            "p50_ms": 16.6,
+            "p95_ms": 21.4,
+            "max_ms": 34.2
+          }
+        },
+        "bound_ms": 1000
+      },
+      "rpc": {
+        "sent": 20,
+        "landed": 20,
+        "missing": 0,
+        "duplicates": 0,
+        "latency_node0": {
+          "count": 20,
+          "p50_ms": 71.7,
+          "p95_ms": 144.0,
+          "max_ms": 209.3
+        },
+        "latency_worst_node": {
+          "count": 20,
+          "p50_ms": 75.2,
+          "p95_ms": 147.6,
+          "max_ms": 209.3
+        },
+        "latency_script_clock_node0": {
+          "count": 20,
+          "p50_ms": 71.7,
+          "p95_ms": 144.0,
+          "max_ms": 209.3
+        },
+        "breakdown_node0": {
+          "sent_to_admitted": {
+            "count": 20,
+            "p50_ms": 0.7,
+            "p95_ms": 8.7,
+            "max_ms": 13.2
+          },
+          "sent_to_sealed": {
+            "count": 20,
+            "p50_ms": 58.7,
+            "p95_ms": 109.8,
+            "max_ms": 192.7
+          },
+          "sealed_to_finalized": {
+            "count": 20,
+            "p50_ms": 15.9,
+            "p95_ms": 21.4,
+            "max_ms": 34.2
+          }
+        },
+        "bound_ms": 1000
+      }
+    },
+    "slowest": [
+      {
+        "latency_ms": 385.1,
+        "hash": "0x09c4d327e9dce8bdab9b6cfd4e6a9c4e41da060172f11104cef3db3d7fdbb15c",
+        "path": "udp_other",
+        "target": "node 6 as 7",
+        "slot": 117,
+        "lane": 4
+      },
+      {
+        "latency_ms": 294.0,
+        "hash": "0x9e7af89e8750657f2d074da9d0ec19f5a7d1fa665eaa68e3475838e1c11b06bd",
+        "path": "udp_self",
+        "target": "node 0 as 0",
+        "slot": 69,
+        "lane": 3
+      },
+      {
+        "latency_ms": 236.0,
+        "hash": "0xf3bde3f0efde58e44db3903010228888c1441331db04e82561b4984975459b4e",
+        "path": "explorer",
+        "target": "leader 3 slot 93 lane 1",
+        "slot": 93,
+        "lane": 1
+      },
+      {
+        "latency_ms": 212.1,
+        "hash": "0x3481a90141ec05e6e1467159153ed7f144ddf6f6359c37265e63c7ec04d8c5f4",
+        "path": "explorer",
+        "target": "leader 1 slot 77 lane 4",
+        "slot": 77,
+        "lane": 4
+      },
+      {
+        "latency_ms": 209.3,
+        "hash": "0x2334132682f44af672ea2d94ca46ce029ee2a035c10d32a4e7efff65cb1988c9",
+        "path": "rpc",
+        "target": "leader 6 slot 117 lane 4",
+        "slot": 117,
+        "lane": 4
+      },
+      {
+        "latency_ms": 208.5,
+        "hash": "0xd4e87aab754262b453e585eadac6f0bc53dc9646f8904b9e940d97cd470b52b2",
+        "path": "udp_other",
+        "target": "node 5 as 6",
+        "slot": 85,
+        "lane": 0
+      },
+      {
+        "latency_ms": 207.1,
+        "hash": "0x5ce0399fc19c1cb068acef9c30f5e367a26ba25bdd97bc2e385571e34c86136b",
+        "path": "explorer",
+        "target": "leader 5 slot 109 lane 3",
+        "slot": 109,
+        "lane": 3
+      },
+      {
+        "latency_ms": 205.0,
+        "hash": "0xcb2ea669b12cd2df3b851a94def5f6363e19ff06891115d9cb0bce61c5a2719c",
+        "path": "udp_other",
+        "target": "node 0 as 1",
+        "slot": 69,
+        "lane": 3
+      },
+      {
+        "latency_ms": 147.6,
+        "hash": "0xd927757754544467455b0993126c7bbeb04286cad2c4d03bd5ea9feb0de43fd8",
+        "path": "rpc",
+        "target": "leader 3 slot 94 lane 1",
+        "slot": 93,
+        "lane": 1
+      },
+      {
+        "latency_ms": 123.9,
+        "hash": "0xdb9d886166d457c4a2d7d43c1be656e2b2addd9791a6d5bfb099727add83ee3a",
+        "path": "rpc",
+        "target": "leader 1 slot 78 lane 4",
+        "slot": 77,
+        "lane": 4
+      }
+    ],
+    "explorer_bad": []
+  },
+  "agreement": {
+    "nodes": [
+      {
+        "node": 0,
+        "blocks": 122,
+        "first": 0,
+        "last": 121,
+        "gaps": []
+      },
+      {
+        "node": 1,
+        "blocks": 122,
+        "first": 0,
+        "last": 121,
+        "gaps": []
+      },
+      {
+        "node": 2,
+        "blocks": 122,
+        "first": 0,
+        "last": 121,
+        "gaps": []
+      },
+      {
+        "node": 3,
+        "blocks": 122,
+        "first": 0,
+        "last": 121,
+        "gaps": []
+      },
+      {
+        "node": 4,
+        "blocks": 122,
+        "first": 0,
+        "last": 121,
+        "gaps": []
+      },
+      {
+        "node": 5,
+        "blocks": 122,
+        "first": 0,
+        "last": 121,
+        "gaps": []
+      },
+      {
+        "node": 6,
+        "blocks": 122,
+        "first": 0,
+        "last": 121,
+        "gaps": []
+      },
+      {
+        "node": 7,
+        "blocks": 122,
+        "first": 0,
+        "last": 121,
+        "gaps": []
+      }
+    ],
+    "common_slots": 122,
+    "common_range": [
+      0,
+      121
+    ],
+    "pid_mismatches": [],
+    "ledger_paths": {
+      "fast": 976
+    },
+    "agree": true
+  },
+  "logs": {
+    "logged_slots": [
+      122,
+      122,
+      122,
+      122,
+      122,
+      122,
+      122,
+      122
+    ],
+    "common_logged_slots": 122,
+    "log_mismatches": [],
+    "panics": []
+  },
+  "failures": [],
+  "ok": true
+}

@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 730" width="1000" height="730" role="img" aria-label="component diagram">
+  <style>text { font: 13px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328; }</style>
+  <defs>
+    <marker id="a" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0,0 L9,3.5 L0,7 z" fill="#57606a"/></marker>
+    <marker id="b" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0,0 L9,3.5 L0,7 z" fill="#0969da"/></marker>
+  </defs>
+  <rect x="0" y="0" width="1000" height="730" fill="#ffffff"/>
+  <g fill="#fff" stroke-width="2">
+    <rect x="40"  y="14"  width="180" height="40" rx="6" stroke="#0969da"/>
+    <rect x="300" y="14"  width="480" height="40" rx="6" stroke="#bf8700"/>
+    <rect x="300" y="84"  width="480" height="40" rx="6" stroke="#bf8700"/>
+    <rect x="40"  y="180" width="180" height="56" rx="6" stroke="#bf8700"/>
+    <rect x="300" y="180" width="190" height="56" rx="6" stroke="#bf8700"/>
+    <rect x="580" y="180" width="190" height="56" rx="6" stroke="#bf8700"/>
+    <rect x="830" y="180" width="150" height="56" rx="6" stroke="#bf8700"/>
+    <rect x="40"  y="320" width="180" height="56" rx="6" stroke="#57606a" stroke-dasharray="6 4"/>
+    <rect x="300" y="330" width="470" height="46" rx="6" stroke="#bf8700"/>
+    <rect x="300" y="430" width="470" height="46" rx="6" stroke="#0969da"/>
+    <rect x="300" y="530" width="200" height="56" rx="6" stroke="#bf8700"/>
+    <rect x="570" y="530" width="200" height="56" rx="6" stroke="#0969da"/>
+  </g>
+  <g text-anchor="middle" font-weight="600">
+    <text x="130" y="39">Peer Discovery</text>
+    <text x="540" y="39">Transport</text>
+    <text x="540" y="109">Network</text>
+    <text x="130" y="204">Proposing</text><text x="130" y="222" font-weight="400">txpool, proposal bytes</text>
+    <text x="395" y="204">Cadence</text><text x="395" y="222" font-weight="400">metablocks, lifecycle</text>
+    <text x="675" y="204">DA</text><text x="675" y="222" font-weight="400">chunks, decode</text>
+    <text x="905" y="204">Epoch</text><text x="905" y="222" font-weight="400">valset, proposers</text>
+    <text x="130" y="344">RPC</text><text x="130" y="362" font-weight="400">not part of the node</text>
+    <text x="535" y="358">ChainSync (finalization log)</text>
+    <text x="535" y="458">Translation</text>
+    <text x="400" y="554">Ledger/Execution</text><text x="400" y="572" font-weight="400">interface with execution</text>
+    <text x="670" y="554">State Sync</text><text x="670" y="572" font-weight="400">state votes, state copy</text>
+  </g>
+  <g stroke="#57606a" stroke-width="1.6" fill="none" marker-end="url(#a)">
+    <path d="M500,54 L500,82"/>
+    <path d="M580,84 L580,56"/>
+    <path d="M222,34 L298,34"/>
+    <path d="M395,124 L395,178"/>
+    <path d="M675,124 L675,178"/>
+    <path d="M300,112 L160,178"/>
+    <path d="M200,180 C230,140 520,146 590,178"/>
+    <path d="M492,198 L578,198"/>
+    <path d="M578,220 L492,220"/>
+    <path d="M298,200 L222,200"/>
+    <path d="M430,236 L430,328"/>
+    <path d="M675,236 L675,328"/>
+    <path d="M535,376 L535,428"/>
+    <path d="M400,476 L400,528"/>
+    <path d="M502,548 L568,548"/>
+    <path d="M568,570 L502,570"/>
+    <path d="M300,570 L130,570 L130,378"/>
+    <path d="M130,318 L130,238"/>
+  </g>
+  <g>
+    <text x="240" y="28" style="fill:#57606a">Peers</text>
+    <text x="494" y="73" text-anchor="end" style="fill:#57606a">FromWire</text>
+    <text x="588" y="73" style="fill:#57606a">ToWire</text>
+    <text x="205" y="128" style="fill:#57606a">Tx</text>
+    <text x="318" y="140" style="fill:#57606a">Propose</text>
+    <text x="535" y="192" text-anchor="middle" style="fill:#57606a">DACommand</text>
+    <text x="535" y="235" text-anchor="middle" style="fill:#57606a">DAEvent</text>
+    <text x="260" y="194" text-anchor="middle" style="fill:#57606a">Finalized</text>
+    <text x="436" y="300" style="fill:#57606a">Commit</text>
+    <text x="683" y="300" style="fill:#57606a">Resolved</text>
+    <text x="543" y="408" style="fill:#57606a">BlockEntry</text>
+    <text x="408" y="508" style="fill:#57606a">Block</text>
+    <text x="535" y="541" text-anchor="middle" style="fill:#57606a">Executed</text>
+    <text x="535" y="604" text-anchor="middle" style="fill:#57606a">ApplyState</text>
+    <text x="138" y="480" style="fill:#57606a">exec state</text>
+    <text x="138" y="285" style="fill:#57606a">Tx</text>
+  </g>
+  <g stroke="#0969da" stroke-width="2" fill="none" marker-end="url(#b)">
+    <path d="M370,328 L370,238"/>
+    <path d="M770,558 L800,558 L800,270 L478,270 L478,238"/>
+    <path d="M300,545 L250,545 L250,222 L222,222"/>
+    <path d="M450,586 L450,630 L905,630 L905,238"/>
+  </g>
+  <g>
+    <text x="364" y="300" text-anchor="end" style="fill:#0969da">ChainCert</text>
+    <text x="808" y="420" style="fill:#0969da">StateCert</text>
+    <text x="244" y="440" text-anchor="end" style="fill:#0969da">ProposingTicket</text>
+    <text x="913" y="440" style="fill:#0969da">Executed</text>
+  </g>
+  <g>
+    <text x="20" y="668" style="fill:#57606a">Blue: edges that go back up the pipeline. Components with Received and Send talk to Network: Cadence, DA, Proposing, ChainSync, State Sync.</text>
+    <text x="20" y="688" style="fill:#57606a">Not drawn: Lifecycle from Cadence to Network, DA, Proposing, ChainSync, Ledger/Execution, State Sync and Epoch.</text>
+    <text x="20" y="708" style="fill:#57606a">Not drawn: EpochHandle from Epoch to Network, Transport, Peer Discovery, Cadence, ChainSync and State Sync. LinkLatency. The messages of Peer Discovery.</text>
+  </g>
+</svg>
