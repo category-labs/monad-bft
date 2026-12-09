@@ -1,0 +1,21 @@
+[package]
+name = "monad-pq-sync"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alloy-rlp = { workspace = true, features = ["derive"] }
+bytes = { workspace = true }
+tracing = { workspace = true }
+
+monad-mcp-cadence = { workspace = true, features = ["enable_stub"] }
+monad-mcp-common = { workspace = true }
+monad-mcp-ledger = { workspace = true }
+monad-pq-api = { path = "../monad-pq-api" }
+monad-pq-da = { path = "../monad-pq-da" }
+
+[dev-dependencies]
+monad-pq-test-util = { path = "../monad-pq-test-util" }
+
+[lints.clippy]
+iter_over_hash_type = "deny"
