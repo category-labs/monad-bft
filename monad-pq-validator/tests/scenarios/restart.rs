@@ -1,0 +1,260 @@
+// Copyright (C) 2025 Category Labs, Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+//! Crash, restart and late start: a validator recovers from its kept
+//! stores (or starts from none) and emits the same chain. A crash right
+//! after a vote (before the next one) or in the middle of Coda must not
+//! make the recovered validator send a different vote for the same slot
+//! and view: the wire records of all its incarnations are compared.
+
+use std::time::Duration;
+
+use monad_pq_api::{CommitPath, NodeId, Slot};
+use monad_pq_cadence::CadenceWireMsg;
+use monad_pq_coda::CodaMessage;
+use monad_pq_net::wire::WireMessage;
+use monad_sim_swarm::{Parallel, Swarm};
+
+use crate::harness::{
+    DropRule, SimNode, assert_blocks_agree, assert_no_equivocation, assert_parallel_matches,
+    at_deadline, cadence_of, coda_of, crash_at, drop_any, end_of, reliable, restart_at, run_digest,
+    start_swarm, summarize, validator,
+};
+
+const VALIDATORS: u64 = 4;
+const SLOTS: u64 = 60;
+const SEED: u64 = 0x2E57;
+const NODE: u64 = 3;
+
+fn swarm(late: bool, parallel: Option<Parallel<NodeId>>) -> Swarm<SimNode> {
+    let nodes = (0..VALIDATORS)
+        .map(|id| {
+            let node = validator(SEED, id, VALIDATORS);
+            if late && id == NODE {
+                node.start_down()
+            } else {
+                node
+            }
+        })
+        .collect();
+    start_swarm(SEED, reliable(), nodes, parallel)
+}
+
+fn last_block(swarm: &Swarm<SimNode>, id: u64) -> Option<Slot> {
+    let id = NodeId::dummy(id);
+    swarm.with_node(&id, |node| node.blocks().keys().next_back().copied())
+}
+
+fn crashed(parallel: Option<Parallel<NodeId>>) -> u64 {
+    let mut swarm = swarm(false, parallel);
+    let down = NodeId::dummy(NODE);
+    crash_at(&mut swarm, down, at_deadline(10));
+    restart_at(&mut swarm, down, at_deadline(20));
+
+    // slots commit a few slots ahead of their deadlines (early votes),
+    // deviation(F-early-commit)
+    swarm.run_until_time(at_deadline(10));
+    let at_crash = last_block(&swarm, NODE).expect("blocks before the crash");
+    swarm.run_until_time(at_deadline(19));
+    assert!(swarm.with_node(&down, |node| node.is_down()));
+    assert_eq!(last_block(&swarm, NODE), Some(at_crash));
+    // the other three are a quorum and carry on without it
+    for id in 0..NODE {
+        let last = last_block(&swarm, id).expect("blocks");
+        assert!(last.0 >= at_crash.0 + 5, "node {id} at {last:?}");
+    }
+
+    // at boot, before any message can arrive (LATENCY), the fresh node
+    // re-emits its blocks from the kept Chain Sync store
+    swarm.run_until_time(at_deadline(20) + Duration::from_millis(1));
+    let reemitted = swarm.with_node(&down, |node| node.reemitted());
+    assert_eq!(reemitted, at_crash.0 + 1, "recovered from the stores");
+    // and the Ledger's first Executed is its pre-crash state (cap and root),
+    // recovered from its own store before any replayed block re-executes
+    swarm.with_node(&down, |node| {
+        let before = node.executed_at_crash().expect("executed before the crash");
+        assert!(before.cap > Slot(0));
+        assert_eq!(node.executed_at_boot(), Some(before), "ledger recovered");
+    });
+
+    swarm.run_until_time(end_of(SLOTS));
+    assert_blocks_agree(&swarm, Slot(SLOTS));
+    assert_no_equivocation(&swarm);
+    swarm.with_node(&down, |node| {
+        assert_eq!(node.incarnation(), 1);
+        assert!(node.discarded() > 0);
+    });
+    run_digest(&swarm)
+}
+
+#[test]
+fn a_crashed_validator_recovers_from_its_stores() {
+    assert_parallel_matches(crashed);
+}
+
+#[test]
+fn a_late_validator_catches_up() {
+    assert_parallel_matches(|parallel| {
+        let mut swarm = swarm(true, parallel);
+        let late = NodeId::dummy(NODE);
+        restart_at(&mut swarm, late, at_deadline(15));
+
+        swarm.run_until_time(at_deadline(14));
+        assert_eq!(last_block(&swarm, NODE), None);
+
+        swarm.run_until_time(end_of(SLOTS));
+        assert_blocks_agree(&swarm, Slot(SLOTS));
+        swarm.with_node(&late, |node| assert_eq!(node.incarnation(), 1));
+        run_digest(&swarm)
+    });
+}
+
+const VOTED_SLOT: Slot = Slot(12);
+
+fn crash_after_vote(parallel: Option<Parallel<NodeId>>) -> u64 {
+    let nodes = (0..VALIDATORS)
+        .map(|id| {
+            let node = validator(SEED, id, VALIDATORS);
+            if id != NODE {
+                return node;
+            }
+            let vote = |message: &WireMessage| {
+                matches!(
+                    cadence_of(message),
+                    Some(CadenceWireMsg::Vote { slot, .. }) if slot == VOTED_SLOT
+                )
+            };
+            node.crash_on_send(vote, Duration::from_millis(150))
+        })
+        .collect();
+    // validator 2 is mute in Cadence, so every quorum needs validator 3:
+    // the slot waits for its recovery and its path vote,
+    // deviation(F-halted-without-pathvote)
+    let mute: DropRule = Box::new(|link, message| {
+        link.from == NodeId::dummy(2) && matches!(message.message, WireMessage::Cadence(_))
+    });
+    let network = drop_any(reliable(), vec![mute]);
+    let mut swarm = start_swarm(SEED, network, nodes, parallel);
+    swarm.run_until_time(end_of(SLOTS));
+    let summary = summarize("restart after vote", &swarm);
+
+    assert_blocks_agree(&swarm, Slot(SLOTS));
+    assert_no_equivocation(&swarm);
+    swarm.with_node(&NodeId::dummy(NODE), |node| {
+        assert_eq!(node.incarnation(), 1, "the crash fired\n{summary}");
+        let sent = |kind| {
+            node.own_votes()
+                .get(&(VOTED_SLOT, kind, 0))
+                .map(|v| v.len())
+        };
+        // the vote went out once before the crash; the recovered node
+        // repeats that same vote and goes on to its path vote
+        assert_eq!(sent("vote"), Some(1), "{summary}");
+        assert_eq!(sent("path-vote"), Some(1), "{summary}");
+        // commits resume after the restart
+        let later = node.commits().range(Slot(VOTED_SLOT.0 + 10)..).count();
+        assert!(later >= 20, "{summary}");
+    });
+    run_digest(&swarm)
+}
+
+#[test]
+fn a_crash_between_vote_and_path_vote_does_not_change_the_votes() {
+    assert_parallel_matches(crash_after_vote);
+}
+
+// a Coda run (see coda.rs): validator 0's chunks never reach 2 and 3 in a
+// window, and, if `mute`, every view-1 VOTE-1 is dropped so Coda reaches
+// view 2; validator 3 crashes right after its first Coda message of `kind`
+fn crash_mid_coda(
+    kind: &'static str,
+    mute: bool,
+    parallel: Option<Parallel<NodeId>>,
+) -> Swarm<SimNode> {
+    let (start, end) = (at_deadline(10), at_deadline(20));
+    let starved = [NodeId::dummy(2), NodeId::dummy(3)];
+    let mut rules: Vec<DropRule> = vec![Box::new(move |link, message| {
+        matches!(message.message, WireMessage::Chunk(_))
+            && link.from == NodeId::dummy(0)
+            && starved.contains(&link.to)
+            && (start..end).contains(&link.now)
+    })];
+    if mute {
+        rules.push(Box::new(|_, message| {
+            matches!(
+                coda_of(&message.message),
+                Some((_, CodaMessage::Vote1 { view: 1, .. }))
+            )
+        }));
+    }
+    let nodes = (0..VALIDATORS)
+        .map(|id| {
+            let node = validator(SEED, id, VALIDATORS);
+            if id != NODE {
+                return node;
+            }
+            let coda = move |message: &WireMessage| {
+                coda_of(message).is_some_and(|(_, message)| {
+                    let name = match message {
+                        CodaMessage::Prepare { .. } => "coda-prepare",
+                        CodaMessage::Vote1 { .. } => "coda-vote1",
+                        CodaMessage::Vote2 { .. } => "coda-vote2",
+                        CodaMessage::Echo { .. } => "coda-echo",
+                    };
+                    name == kind
+                })
+            };
+            node.crash_on_send(coda, Duration::from_millis(150))
+        })
+        .collect();
+    let mut swarm = start_swarm(SEED, drop_any(reliable(), rules), nodes, parallel);
+    swarm.run_until_time(end_of(SLOTS));
+    swarm
+}
+
+fn check_mid_coda(kind: &'static str, mute: bool, parallel: Option<Parallel<NodeId>>) -> u64 {
+    let swarm = crash_mid_coda(kind, mute, parallel);
+    let summary = summarize(&format!("restart mid-coda {kind} {mute}"), &swarm);
+    assert_blocks_agree(&swarm, Slot(SLOTS));
+    assert_no_equivocation(&swarm);
+    swarm.with_node(&NodeId::dummy(NODE), |node| {
+        assert_eq!(node.incarnation(), 1, "the crash fired\n{summary}");
+        // it took part in Coda before and after the crash
+        let coda: Vec<_> = node
+            .own_votes()
+            .iter()
+            .filter(|((_, name, _), _)| name.starts_with("coda-vote"))
+            .collect();
+        assert!(coda.len() >= 2, "{summary}");
+        assert!(coda.iter().all(|(_, sent)| sent.len() == 1));
+        assert!(!node.committed_on(CommitPath::Coda).is_empty(), "{summary}");
+        if mute {
+            assert!(node.max_coda_view() >= Some(2), "{summary}");
+        }
+        let later = node.commits().range(Slot(30)..).count();
+        assert!(later >= 20, "{summary}");
+    });
+    run_digest(&swarm)
+}
+
+#[test]
+fn a_crash_after_a_coda_vote1_does_not_change_the_votes() {
+    assert_parallel_matches(|parallel| check_mid_coda("coda-vote1", false, parallel));
+}
+
+#[test]
+fn a_crash_after_a_coda_vote2_before_a_view_change() {
+    assert_parallel_matches(|parallel| check_mid_coda("coda-vote2", true, parallel));
+}

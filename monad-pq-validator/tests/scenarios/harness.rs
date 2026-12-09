@@ -1,0 +1,1093 @@
+// Copyright (C) 2025 Category Labs, Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+//! A sync validator `Node` as a monad-sim process over the bytes wire form
+//! (so every codec runs), and the checks the scenarios share.
+//!
+//! A `SimNode` is built from a factory (config + stores -> node), so a crash
+//! drops the node and keeps its `NodeStores`, and a restart builds a fresh
+//! node from them inside the restart step.
+
+#![allow(dead_code)]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    ops::Range,
+    time::Duration,
+};
+
+use alloy_rlp::Decodable as _;
+use monad_mcp_cadence::spec::ProposalHeader as _;
+use monad_mcp_common::spec::KeyPair as _;
+use monad_mcp_node::{
+    common::ProposalKeyPair,
+    config::{
+        CadenceConfig, DAConfig, LedgerConfig, NetworkConfig, NodeConfig, ProposalConfig,
+        ValidatorConfig,
+    },
+    da::{self, ProposalScheme},
+};
+use monad_pq_api::{
+    CommitPath, Component, Entry, EpochHandle, Metablock, NodeId, Slot, SlotLifecycle, Timestamp,
+    TimestampDelta, WirePriority,
+    chain_sync::{BlockEntry, ChainSyncMessage},
+    ledger::ExecState,
+    network::{WireInbound, WireOutbound},
+    state_sync::StateSyncMessage,
+};
+use monad_pq_cadence::CadenceWireMsg;
+use monad_pq_coda::{CodaMessage, View};
+use monad_pq_net::{network::node_ids, wire::WireMessage};
+use monad_pq_validator::{
+    Node, NodeOutput, NodeStores,
+    config::Config,
+    ledger_sink::LedgerRecord,
+    router::{Observation, Router},
+};
+use monad_sim::{CancelToken, ClockDiff, Ctx, Handle, StepLabel, Time};
+use monad_sim_swarm::{Link, Net, Network, Parallel, SimClient, Swarm};
+use rapidhash::v3::{DEFAULT_RAPID_SECRETS, RapidStreamHasherV3, rapidhash_v3};
+
+pub const SLOT_INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
+pub const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(200);
+pub const LATENCY: Duration = Duration::from_millis(10);
+// small proposals keep the runs fast; d33 chunks them as any other
+pub const MAX_PROPOSAL_LEN: usize = 4 << 10;
+
+pub fn time_of(at: Timestamp) -> Time {
+    Time(i128::try_from(at.as_nanos()).expect("timestamp fits the sim clock"))
+}
+
+pub fn timestamp_of(time: Time) -> Timestamp {
+    Timestamp::from_nanos(u128::try_from(time.0).expect("the sim clock is past genesis"))
+}
+
+pub fn deadline_of_slot(slot: u64) -> Timestamp {
+    GENESIS_DEADLINE
+        .checked_add_deltas(SLOT_INTERVAL, slot)
+        .expect("in range")
+}
+
+pub fn at_deadline(slot: u64) -> Time {
+    time_of(deadline_of_slot(slot))
+}
+
+// a run long enough for the slots below `slots` to finish everywhere
+pub fn end_of(slots: u64) -> Time {
+    let margin = SLOT_INTERVAL.checked_mul(10).expect("in range");
+    time_of(deadline_of_slot(slots) + margin)
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Traffic {
+    pub messages: u64,
+    pub bytes: u64,
+}
+
+impl Traffic {
+    fn add(&mut self, message: &WireMessage) {
+        self.messages += 1;
+        self.bytes += message.payload().len() as u64;
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct KindTraffic {
+    pub sent: Traffic,
+    // received from the network and handed to the node
+    pub delivered: Traffic,
+    // received while the node was down
+    pub discarded: Traffic,
+}
+
+// the Cadence message of a wire message, if it is one
+pub fn cadence_of(message: &WireMessage) -> Option<CadenceWireMsg> {
+    match message {
+        WireMessage::Cadence(bytes) => CadenceWireMsg::decode(&mut &bytes[..]).ok(),
+        _ => None,
+    }
+}
+
+pub fn cadence_slot(message: &CadenceWireMsg) -> Slot {
+    match message {
+        CadenceWireMsg::Vote { slot, .. }
+        | CadenceWireMsg::PathVote { slot, .. }
+        | CadenceWireMsg::Finalized { slot, .. }
+        | CadenceWireMsg::Coda { slot, .. } => *slot,
+    }
+}
+
+// the slot and view of a Coda message
+pub fn coda_of(message: &WireMessage) -> Option<(Slot, CodaMessage)> {
+    match cadence_of(message)? {
+        CadenceWireMsg::Coda { slot, message } => Some((slot, message)),
+        _ => None,
+    }
+}
+
+// A vote a validator may send once: (slot, kind, Coda view or 0). Sending
+// two different ones under one key is equivocation.
+pub type VoteKey = (Slot, &'static str, View);
+
+fn vote_key(message: &WireMessage) -> Option<VoteKey> {
+    let key = match cadence_of(message)? {
+        CadenceWireMsg::Vote { slot, .. } => (slot, "vote", 0),
+        CadenceWireMsg::PathVote { slot, .. } => (slot, "path-vote", 0),
+        CadenceWireMsg::Finalized { slot, .. } => (slot, "finalized", 0),
+        CadenceWireMsg::Coda { slot, message } => match message {
+            CodaMessage::Prepare { view, .. } => (slot, "coda-prepare", view),
+            CodaMessage::Vote1 { view, .. } => (slot, "coda-vote1", view),
+            CodaMessage::Vote2 { view, .. } => (slot, "coda-vote2", view),
+            // a validator may echo several values per lane and view
+            CodaMessage::Echo { .. } => return None,
+        },
+    };
+    Some(key)
+}
+
+// a name per message kind, for meters and drop rules
+pub fn wire_kind(message: &WireMessage) -> &'static str {
+    match message {
+        WireMessage::Cadence(bytes) => match CadenceWireMsg::decode(&mut &bytes[..]) {
+            Ok(CadenceWireMsg::Vote { .. }) => "vote",
+            Ok(CadenceWireMsg::PathVote { .. }) => "path-vote",
+            Ok(CadenceWireMsg::Finalized { .. }) => "finalized",
+            Ok(CadenceWireMsg::Coda { message, .. }) => match message {
+                CodaMessage::Prepare { .. } => "coda-prepare",
+                CodaMessage::Vote1 { .. } => "coda-vote1",
+                CodaMessage::Vote2 { .. } => "coda-vote2",
+                CodaMessage::Echo { .. } => "coda-echo",
+            },
+            Err(_) => "cadence-malformed",
+        },
+        WireMessage::Chunk(_) => "da-chunk",
+        WireMessage::ChunkPull(_) => "da-chunk-pull",
+        WireMessage::Tx(_) => "tx",
+        WireMessage::ChainSync(bytes) => match ChainSyncMessage::decode(&mut &bytes[..]) {
+            Ok(ChainSyncMessage::ChainVote(_)) => "chain-vote",
+            Ok(ChainSyncMessage::ProposalReq { .. }) => "proposal-req",
+            Ok(ChainSyncMessage::ProposalResp { .. }) => "proposal-resp",
+            Ok(ChainSyncMessage::MetablockReq { .. }) => "metablock-req",
+            Ok(ChainSyncMessage::MetablockResp { .. }) => "metablock-resp",
+            Err(_) => "chain-sync-malformed",
+        },
+        WireMessage::StateSync(bytes) => match StateSyncMessage::decode(&mut &bytes[..]) {
+            Ok(StateSyncMessage::StateVote(_)) => "state-vote",
+            Ok(StateSyncMessage::StateReq(_)) => "state-req",
+            Ok(StateSyncMessage::StateResp(_)) => "state-resp",
+            Err(_) => "state-sync-malformed",
+        },
+    }
+}
+
+#[derive(Clone)]
+pub struct SimMessage {
+    pub message: WireMessage,
+    pub priority: WirePriority,
+    pub kind: &'static str,
+    // a Cadence message its sender already sent to this recipient (a repeat)
+    pub resend: bool,
+}
+
+impl SimMessage {
+    pub fn new(message: WireMessage, priority: WirePriority) -> Self {
+        let kind = wire_kind(&message);
+        Self {
+            message,
+            priority,
+            kind,
+            resend: false,
+        }
+    }
+}
+
+// what wire size a message has on the network: frame header, IPv4 and UDP
+// headers; a hollow chunk costs its d33 chunk
+pub fn sim_wire_size(message: &SimMessage) -> usize {
+    let payload = match &message.message {
+        WireMessage::Chunk(bytes) => da::nominal_len(bytes),
+        message => message.payload().len(),
+    };
+    9 + payload + 20 + 8
+}
+
+pub type SimInbound = WireInbound<WireMessage>;
+pub type SimOutput = NodeOutput<WireMessage>;
+
+// A running validator, whatever its router; a crash gives its stores back.
+pub trait Validator:
+    Component<Input = SimInbound, Output = SimOutput, PersistK = (), PersistV = ()> + Send
+{
+    fn epoch_handle(&self) -> &EpochHandle;
+
+    fn into_stores(self: Box<Self>) -> NodeStores;
+}
+
+impl<R: Router<WireMessage> + Send + 'static> Validator for Node<R, WireMessage> {
+    fn epoch_handle(&self) -> &EpochHandle {
+        Node::epoch_handle(self)
+    }
+
+    fn into_stores(self: Box<Self>) -> NodeStores {
+        Node::into_stores(*self)
+    }
+}
+
+pub struct CrashTrigger {
+    trigger: Box<dyn Fn(&WireMessage) -> bool + Send>,
+    down_for: Duration,
+}
+
+// builds a node over the given stores: at boot and at every restart
+pub type Factory = Box<dyn FnMut(NodeStores) -> Box<dyn Validator> + Send>;
+
+// the factory of a plain validator of this config
+pub fn factory(config: impl Fn() -> Config + Send + 'static) -> Factory {
+    Box::new(move |stores| {
+        let node: Node = Node::new(&config(), stores).expect("config builds");
+        Box::new(node)
+    })
+}
+
+pub struct SimNode {
+    id: NodeId,
+    factory: Factory,
+    // None while down after a crash; its stores are kept in `stores`
+    node: Option<Box<dyn Validator>>,
+    stores: Option<NodeStores>,
+    // the table of a slot names the recipients of a wire message
+    epoch_handle: EpochHandle,
+
+    // per slot, the first Commit of each incarnation must agree
+    commits: BTreeMap<Slot, (Metablock, CommitPath)>,
+    speculated: BTreeMap<Slot, Metablock>,
+    // the BlockEntries, in emission order (a restart may emit a slot again)
+    blocks: BTreeMap<Slot, LedgerRecord>,
+    // BlockEntries emitted again, the same: Chain Sync's recovered log
+    reemitted: u64,
+    agreed_cap: Slot,
+    exec_cap: Slot,
+    // the Ledger's latest Executed, the one at the last crash, and the first
+    // one each boot emitted (the recovered state)
+    executed: Option<ExecState>,
+    executed_at_crash: Option<ExecState>,
+    executed_at_boot: Option<ExecState>,
+    // sends whose recipients the epoch could not resolve
+    unroutable: u64,
+    // Cadence messages received, by (sender, bytes) hash
+    received_cadence: BTreeSet<u64>,
+    // slots a repeat carried here: the first copy of a message to arrive was
+    // a resend, before this node committed the slot
+    carried: BTreeSet<Slot>,
+    // per (slot, lane), the pids of the envelopes whose chunks arrived here
+    chunk_pids: BTreeMap<(Slot, usize), BTreeSet<[u8; 32]>>,
+
+    // hashes every message delivered to this node, with its time
+    delivery_hasher: RapidStreamHasherV3<'static>,
+    traffic: BTreeMap<&'static str, KindTraffic>,
+    // every distinct own vote sent, over all incarnations
+    own_votes: BTreeMap<VoteKey, BTreeSet<Vec<u8>>>,
+    // Cadence messages sent again to the same recipient (the repeater)
+    sent_cadence: BTreeSet<u64>,
+    resent: u64,
+    // crash right after sending a matching message, restart after a delay
+    crash_on: Option<CrashTrigger>,
+    crash_now: Option<Duration>,
+    // the node's clock reads sim time + clock_offset
+    clock_offset: ClockDiff,
+    // down: crashed, or not booted yet; it neither steps nor receives
+    down: bool,
+    incarnation: u32,
+    due_alarm: Option<(Time, CancelToken)>,
+    me: Option<Handle<Self>>,
+    net: Option<Handle<Net<NodeId, SimMessage>>>,
+}
+
+impl SimNode {
+    pub fn new(id: NodeId, mut factory: Factory) -> Self {
+        let node = factory(NodeStores::in_memory());
+        let epoch_handle = node.epoch_handle().clone();
+        Self {
+            id,
+            factory,
+            node: Some(node),
+            stores: None,
+            epoch_handle,
+            commits: BTreeMap::new(),
+            speculated: BTreeMap::new(),
+            blocks: BTreeMap::new(),
+            reemitted: 0,
+            executed: None,
+            executed_at_crash: None,
+            executed_at_boot: None,
+            unroutable: 0,
+            received_cadence: BTreeSet::new(),
+            carried: BTreeSet::new(),
+            chunk_pids: BTreeMap::new(),
+            agreed_cap: Slot::FIRST,
+            exec_cap: Slot::FIRST,
+            delivery_hasher: RapidStreamHasherV3::new(&DEFAULT_RAPID_SECRETS),
+            traffic: BTreeMap::new(),
+            own_votes: BTreeMap::new(),
+            sent_cadence: BTreeSet::new(),
+            resent: 0,
+            crash_on: None,
+            crash_now: None,
+            clock_offset: ClockDiff(0),
+            down: false,
+            incarnation: 0,
+            due_alarm: None,
+            me: None,
+            net: None,
+        }
+    }
+
+    // the node's clock runs `offset` ahead of sim time (behind if negative)
+    pub fn with_clock_offset(mut self, offset: ClockDiff) -> Self {
+        self.clock_offset = offset;
+        self
+    }
+
+    // down from time 0 until `restart`: a late start
+    pub fn start_down(mut self) -> Self {
+        self.down = true;
+        self
+    }
+
+    // boots the node: recovery from its stores, then the first step
+    pub fn init(&mut self, ctx: &mut Ctx) {
+        let _span = self.span().entered();
+        if self.down {
+            return;
+        }
+        let now = self.local_now(ctx);
+        self.node_mut().recovered(now);
+        self.process(ctx);
+    }
+
+    // the node loses its state, its messages and timers; its stores stay
+    pub fn crash(&mut self) {
+        self.down = true;
+        self.executed_at_crash = self.executed;
+        if let Some((_, token)) = self.due_alarm.take() {
+            token.cancel();
+        }
+        if let Some(node) = self.node.take() {
+            self.stores = Some(node.into_stores());
+        }
+    }
+
+    // a fresh node over the kept stores boots now (after a crash, or a
+    // late start). What the harness recorded of earlier incarnations stays.
+    pub fn restart(&mut self, ctx: &mut Ctx) {
+        if let Some(node) = self.node.take() {
+            self.stores = Some(node.into_stores());
+        }
+        let stores = self.stores.take().unwrap_or_else(NodeStores::in_memory);
+        let node = (self.factory)(stores);
+        self.epoch_handle = node.epoch_handle().clone();
+        self.node = Some(node);
+        self.down = false;
+        self.incarnation += 1;
+        self.executed_at_boot = None;
+        if let Some((_, token)) = self.due_alarm.take() {
+            token.cancel();
+        }
+        self.init(ctx);
+    }
+
+    pub fn is_down(&self) -> bool {
+        self.down
+    }
+
+    pub fn incarnation(&self) -> u32 {
+        self.incarnation
+    }
+
+    pub fn commits(&self) -> &BTreeMap<Slot, (Metablock, CommitPath)> {
+        &self.commits
+    }
+
+    pub fn speculated(&self) -> &BTreeMap<Slot, Metablock> {
+        &self.speculated
+    }
+
+    pub fn blocks(&self) -> &BTreeMap<Slot, LedgerRecord> {
+        &self.blocks
+    }
+
+    // the BlockEntries emitted again, identical, after a restart
+    pub fn reemitted(&self) -> u64 {
+        self.reemitted
+    }
+
+    // the Ledger's state at the last crash, and the first state the last
+    // boot reported (the recovered one, before any block is re-executed)
+    pub fn executed_at_crash(&self) -> Option<ExecState> {
+        self.executed_at_crash
+    }
+
+    pub fn executed_at_boot(&self) -> Option<ExecState> {
+        self.executed_at_boot
+    }
+
+    // sends dropped because their recipients did not resolve
+    pub fn unroutable(&self) -> u64 {
+        self.unroutable
+    }
+
+    // the highest CapAgreed (from a chain cert) this node saw
+    pub fn agreed_cap(&self) -> Slot {
+        self.agreed_cap
+    }
+
+    // the highest ExecAgreed (from a state cert) this node saw
+    pub fn exec_cap(&self) -> Slot {
+        self.exec_cap
+    }
+
+    pub fn traffic(&self) -> &BTreeMap<&'static str, KindTraffic> {
+        &self.traffic
+    }
+
+    pub fn discarded(&self) -> u64 {
+        self.traffic.values().map(|t| t.discarded.messages).sum()
+    }
+
+    fn node_mut(&mut self) -> &mut Box<dyn Validator> {
+        self.node.as_mut().expect("a node while up")
+    }
+
+    fn handle_due(&mut self, ctx: &mut Ctx) {
+        let _span = self.span().entered();
+        self.due_alarm = None;
+        if self.down {
+            return;
+        }
+        let now = self.local_now(ctx);
+        self.node_mut().handle_due(now);
+        self.process(ctx);
+    }
+
+    // turn every pending node output into a sim step or a record, then
+    // re-arm the timer
+    fn process(&mut self, ctx: &mut Ctx) {
+        while let Some(output) = self.node_mut().poll() {
+            match output {
+                NodeOutput::Transport(outbound) => self.transmit(outbound, ctx),
+                // the sim network routes by node id; no whitelist
+                NodeOutput::Peers(_) => {}
+                NodeOutput::Epoch(epoch_handle) => self.epoch_handle = epoch_handle,
+                NodeOutput::Block(record) => self.record_block(record),
+                NodeOutput::Observed(observation) => self.observe(observation),
+            }
+            // the rest of this step's outputs are lost with the node
+            if let Some(down_for) = self.crash_now.take() {
+                self.crash();
+                let me = self.me.expect("node not wired");
+                let label = StepLabel::source("restart");
+                ctx.schedule(me, ctx.now() + down_for, label, |node, ctx| {
+                    node.restart(ctx)
+                });
+                return;
+            }
+        }
+        self.arm_due_alarm(ctx);
+    }
+
+    // crash right after the first sent message `trigger` matches, and boot
+    // again from the kept stores `down_for` later
+    pub fn crash_on_send(
+        mut self,
+        trigger: impl Fn(&WireMessage) -> bool + Send + 'static,
+        down_for: Duration,
+    ) -> Self {
+        self.crash_on = Some(CrashTrigger {
+            trigger: Box::new(trigger),
+            down_for,
+        });
+        self
+    }
+
+    // every key under which this node sent two different votes, over all
+    // its incarnations
+    pub fn equivocations(&self) -> Vec<VoteKey> {
+        self.own_votes
+            .iter()
+            .filter(|(_, sent)| sent.len() > 1)
+            .map(|(key, _)| *key)
+            .collect()
+    }
+
+    pub fn own_votes(&self) -> &BTreeMap<VoteKey, BTreeSet<Vec<u8>>> {
+        &self.own_votes
+    }
+
+    // the highest Coda view this node sent a message of, if any
+    pub fn max_coda_view(&self) -> Option<View> {
+        self.own_votes
+            .keys()
+            .filter(|(_, kind, _)| kind.starts_with("coda"))
+            .map(|(_, _, view)| *view)
+            .max()
+    }
+
+    // Cadence messages sent again to a recipient that got them before
+    pub fn resent(&self) -> u64 {
+        self.resent
+    }
+
+    // the slots Cadence committed here on `path`
+    pub fn committed_on(&self, path: CommitPath) -> Vec<Slot> {
+        self.commits
+            .iter()
+            .filter(|(_, (_, on))| *on == path)
+            .map(|(slot, _)| *slot)
+            .collect()
+    }
+
+    // the slots whose block the ledger records with `path`
+    pub fn blocks_on(&self, path: CommitPath) -> Vec<Slot> {
+        self.blocks
+            .iter()
+            .filter(|(_, record)| record.path == path)
+            .map(|(slot, _)| *slot)
+            .collect()
+    }
+
+    pub fn sent(&self, kind: &str) -> u64 {
+        self.traffic.get(kind).map_or(0, |t| t.sent.messages)
+    }
+
+    pub fn delivered(&self, kind: &str) -> u64 {
+        self.traffic.get(kind).map_or(0, |t| t.delivered.messages)
+    }
+
+    fn record_block(&mut self, record: LedgerRecord) {
+        let slot = record.entry.slot;
+        if let Some(previous) = self.blocks.get(&slot) {
+            // Chain Sync re-emits its retained entries on recovery
+            assert_eq!(
+                previous.entry, record.entry,
+                "node {:?} emitted {slot:?} differently",
+                self.id
+            );
+            self.reemitted += 1;
+            return;
+        }
+        if let Some((last, _)) = self.blocks.last_key_value() {
+            assert!(
+                *last < slot,
+                "node {:?} emitted {slot:?} after {last:?}",
+                self.id
+            );
+        }
+        self.blocks.insert(slot, record);
+    }
+
+    fn observe(&mut self, observation: Observation) {
+        match observation {
+            Observation::Commit(slot, metablock, path) => {
+                if let Some((previous, _)) = self.commits.get(&slot) {
+                    assert_eq!(
+                        previous, &metablock,
+                        "node {:?} committed {slot:?} twice, differently",
+                        self.id
+                    );
+                    return;
+                }
+                self.commits.insert(slot, (metablock, path));
+            }
+            Observation::SpeculativeCommit(slot, metablock) => {
+                self.speculated.entry(slot).or_insert(metablock);
+            }
+            Observation::Lifecycle(SlotLifecycle::CapAgreed { cap }) => {
+                self.agreed_cap = self.agreed_cap.max(cap);
+            }
+            Observation::Lifecycle(SlotLifecycle::ExecAgreed { cap }) => {
+                self.exec_cap = self.exec_cap.max(cap);
+            }
+            Observation::Executed(state) => {
+                self.executed = Some(state);
+                self.executed_at_boot.get_or_insert(state);
+            }
+            Observation::Lifecycle(_) | Observation::BlockEntry(_) => {}
+        }
+    }
+
+    // every message the node sends goes out through its network stack
+    fn transmit(&mut self, outbound: WireOutbound<WireMessage>, ctx: &mut Ctx) {
+        let net = self.net.expect("node not wired");
+        let WireOutbound { to, message, qos } = outbound;
+        let Some(to) = node_ids(&to, &self.epoch_handle) else {
+            self.unroutable += 1;
+            return;
+        };
+        let message = SimMessage::new(message, qos);
+        let sent = &mut self.traffic.entry(message.kind).or_default().sent;
+        for _ in &to {
+            sent.add(&message.message);
+        }
+        if let Some(key) = vote_key(&message.message) {
+            let bytes = message.message.payload().to_vec();
+            self.own_votes.entry(key).or_default().insert(bytes);
+        }
+        let mut deliveries = Vec::with_capacity(to.len());
+        for node in to {
+            let mut copy = message.clone();
+            if let WireMessage::Cadence(bytes) = &message.message {
+                let mut key = u64::from(node).to_le_bytes().to_vec();
+                key.extend_from_slice(bytes);
+                if !self.sent_cadence.insert(rapidhash_v3(&key)) {
+                    self.resent += 1;
+                    copy.resend = true;
+                }
+            }
+            deliveries.push((node, copy));
+        }
+        if let Some(crash) = &self.crash_on
+            && (crash.trigger)(&message.message)
+        {
+            self.crash_now = Some(crash.down_for);
+            self.crash_on = None;
+        }
+        ctx.schedule(
+            net,
+            ctx.now(),
+            StepLabel::source("send"),
+            move |net, ctx| {
+                for (node, message) in deliveries {
+                    net.send(ctx, node, message);
+                }
+            },
+        );
+    }
+
+    // one step at next_due; a due already passed fires now
+    fn arm_due_alarm(&mut self, ctx: &mut Ctx) {
+        let me = self.me.expect("node not wired");
+        let at = self
+            .node_mut()
+            .next_due()
+            .map(|due| (time_of(due) - self.clock_offset).max(ctx.now()));
+        if self.due_alarm.as_ref().map(|(at, _)| *at) == at {
+            return;
+        }
+        if let Some((_, token)) = self.due_alarm.take() {
+            token.cancel();
+        }
+        if let Some(at) = at {
+            let token = ctx.schedule(me, at, StepLabel::source("due"), |node, ctx| {
+                node.handle_due(ctx)
+            });
+            self.due_alarm = Some((at, token));
+        }
+    }
+
+    // the clock reads sim time plus clock_offset; before the epoch, the epoch
+    fn local_now(&self, ctx: &Ctx) -> Timestamp {
+        let local = ctx.now() + self.clock_offset;
+        timestamp_of(local.max(Time(0)))
+    }
+
+    fn record_received(&mut self, from: NodeId, message: &SimMessage) {
+        match &message.message {
+            WireMessage::Cadence(bytes) => {
+                let mut key = u64::from(from).to_le_bytes().to_vec();
+                key.extend_from_slice(bytes);
+                let first = self.received_cadence.insert(rapidhash_v3(&key));
+                let Some(slot) = cadence_of(&message.message).map(|m| cadence_slot(&m)) else {
+                    return;
+                };
+                if first && message.resend && !self.commits.contains_key(&slot) {
+                    self.carried.insert(slot);
+                }
+            }
+            WireMessage::Chunk(bytes) => {
+                let Ok(envelope) = da::read_envelope(bytes.clone()) else {
+                    return;
+                };
+                let header = envelope.header();
+                let scope = header.scope();
+                let pid = *header.pid().as_bytes();
+                let key = (scope.slot, usize::from(scope.lane));
+                self.chunk_pids.entry(key).or_default().insert(pid);
+            }
+            _ => {}
+        }
+    }
+
+    // slots a repeat carried to this node (see `carried`)
+    pub fn carried(&self) -> &BTreeSet<Slot> {
+        &self.carried
+    }
+
+    // the pids whose envelope chunks reached this node, per (slot, lane)
+    pub fn chunk_pids(&self) -> &BTreeMap<(Slot, usize), BTreeSet<[u8; 32]>> {
+        &self.chunk_pids
+    }
+
+    fn record_delivery(&mut self, at: Time, from: NodeId, message: &WireMessage) {
+        let hasher = &mut self.delivery_hasher;
+        hasher.write(&at.0.to_le_bytes());
+        hasher.write(&u64::from(from).to_le_bytes());
+        hasher.write(&[message.kind()]);
+        let bytes = message.payload();
+        hasher.write(&(bytes.len() as u64).to_le_bytes());
+        hasher.write(bytes);
+    }
+
+    fn span(&self) -> tracing::Span {
+        tracing::info_span!("node", id = u64::from(self.id))
+    }
+}
+
+impl SimClient for SimNode {
+    type Addr = NodeId;
+    type Message = SimMessage;
+
+    fn wire(&mut self, me: Handle<Self>, net: Handle<Net<NodeId, SimMessage>>) {
+        self.me = Some(me);
+        self.net = Some(net);
+    }
+
+    fn receive(&mut self, sender: NodeId, message: SimMessage, ctx: &mut Ctx) {
+        let _span = self.span().entered();
+        let traffic = self.traffic.entry(message.kind).or_default();
+        if self.down {
+            traffic.discarded.add(&message.message);
+            return;
+        }
+        traffic.delivered.add(&message.message);
+        self.record_delivery(ctx.now(), sender, &message.message);
+        self.record_received(sender, &message);
+        let inbound = WireInbound {
+            sender,
+            message: message.message,
+        };
+        let now = self.local_now(ctx);
+        self.node_mut().handle(now, inbound);
+        self.process(ctx);
+    }
+}
+
+// a node's seed: a function of the simulation seed and the node id
+pub fn node_seed(seed: u64, id: u64) -> u64 {
+    rapidhash_v3(&[seed.to_le_bytes(), id.to_le_bytes()].concat())
+}
+
+// validator `id` of `validators`, seeded from the simulation seed, with the
+// mcp harness's timing (100 ms slots, the default delta)
+pub fn node_config(seed: u64, id: u64, validators: u64) -> Config {
+    let node_id = NodeId::dummy(id);
+    let address: SocketAddr = "127.0.0.1:0".parse().expect("valid");
+    let validators = (0..validators)
+        .map(|id| ValidatorConfig {
+            node_id: NodeId::dummy(id),
+            stake: 1,
+            chorus_pubkey: NodeId::dummy(id).keypair().pubkey(),
+            address,
+        })
+        .collect();
+    let node = NodeConfig {
+        node_id,
+        proposal_key_pair: ProposalKeyPair::dummy(node_id),
+        cadence_key_pair: node_id.keypair(),
+        validators,
+        genesis_deadline: GENESIS_DEADLINE,
+        network: NetworkConfig { port: 0 },
+        cadence: CadenceConfig {
+            slot_interval: SLOT_INTERVAL,
+            ..CadenceConfig::default()
+        },
+        da: DAConfig::default(),
+        proposal: ProposalConfig {
+            max_payload_bytes: Some(MAX_PROPOSAL_LEN),
+            encoding_scheme: scheme_from_env("PQ_SIM_SCHEME"),
+            ..ProposalConfig::default()
+        },
+        leader_election: Default::default(),
+        // unused: the [pq] repeater interval applies (twice the delta)
+        repeater: None,
+        mempool: Default::default(),
+        ledger: LedgerConfig {
+            dir: "unused-ledger".into(),
+        },
+        seed: Some(node_seed(seed, id)),
+    };
+    Config::new(node)
+}
+
+// a plain validator of the default config
+pub fn validator(seed: u64, id: u64, validators: u64) -> SimNode {
+    SimNode::new(
+        NodeId::dummy(id),
+        factory(move || node_config(seed, id, validators)),
+    )
+}
+
+// the chunk data from the environment variable `var`: `d33` (default) or
+// `d33_hollow` (the same messages and sizes without the data)
+pub fn scheme_from_env(var: &str) -> ProposalScheme {
+    match std::env::var(var).as_deref() {
+        Err(_) | Ok("d33") => ProposalScheme::D33,
+        Ok("d33_hollow") => ProposalScheme::D33Hollow,
+        Ok(other) => panic!("{var} is d33 or d33_hollow, not {other}"),
+    }
+}
+
+// PQ_SIM_THREADS=n runs a swarm in parallel on n threads, one domain per
+// node; unset, sequentially. The results are the same either way.
+pub fn parallel_from_env() -> Option<Parallel<NodeId>> {
+    let threads = std::env::var("PQ_SIM_THREADS").ok()?;
+    let threads = threads.parse().expect("PQ_SIM_THREADS is a thread count");
+    Some(Parallel::default().threads(threads))
+}
+
+pub fn reliable() -> Network<NodeId, SimMessage> {
+    Network::reliable(LATENCY)
+}
+
+// drops every message of `kind` (see `wire_kind`) from `from`. A network
+// holds one drop_if predicate: a second call replaces the first
+pub fn drop_kind(
+    network: Network<NodeId, SimMessage>,
+    from: NodeId,
+    kind: &'static str,
+) -> Network<NodeId, SimMessage> {
+    network.drop_if(move |link, message: &SimMessage| link.from == from && message.kind == kind)
+}
+
+pub type DropRule = Box<dyn Fn(&Link<NodeId>, &SimMessage) -> bool + Send + Sync>;
+
+// drops a message when any rule holds; the network's one drop_if slot
+pub fn drop_any(
+    network: Network<NodeId, SimMessage>,
+    rules: Vec<DropRule>,
+) -> Network<NodeId, SimMessage> {
+    network.drop_if(move |link, message| rules.iter().any(|rule| rule(link, message)))
+}
+
+// cuts `node` off from everyone during `window`
+pub fn isolate(
+    network: Network<NodeId, SimMessage>,
+    node: NodeId,
+    others: impl IntoIterator<Item = NodeId>,
+    window: Range<Time>,
+) -> Network<NodeId, SimMessage> {
+    let others: Vec<NodeId> = others.into_iter().filter(|other| *other != node).collect();
+    network.partition(window, [vec![node], others])
+}
+
+// build a swarm, sequential or parallel, and boot every node at time 0
+pub fn start_swarm(
+    seed: u64,
+    network: Network<NodeId, SimMessage>,
+    nodes: Vec<SimNode>,
+    parallel: Option<Parallel<NodeId>>,
+) -> Swarm<SimNode> {
+    let nodes: Vec<(NodeId, SimNode)> = nodes.into_iter().map(|node| (node.id, node)).collect();
+    let mut swarm = match parallel {
+        None => Swarm::build(seed, network, nodes),
+        Some(parallel) => Swarm::build_parallel(seed, network, nodes, parallel),
+    };
+    for id in swarm.node_ids() {
+        let handle = swarm.handle(&id).expect("node just built");
+        swarm
+            .sim()
+            .schedule(handle, Time(0), "init", |node, ctx| node.init(ctx));
+    }
+    swarm
+}
+
+pub fn crash_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Time) {
+    let handle = swarm.handle(&id).expect("a node");
+    swarm
+        .sim()
+        .schedule(handle, at, "crash", |node: &mut SimNode, _| node.crash());
+}
+
+pub fn restart_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Time) {
+    let handle = swarm.handle(&id).expect("a node");
+    swarm
+        .sim()
+        .schedule(handle, at, "restart", |node: &mut SimNode, ctx| {
+            node.restart(ctx)
+        });
+}
+
+// a digest of the run: per node, the emitted BlockEntries and every
+// delivered message with its time, hashed over explicit bytes
+fn path_code(path: CommitPath) -> u8 {
+    match path {
+        CommitPath::Fast => 0,
+        CommitPath::Coda => 1,
+        CommitPath::HaltingGadget => 2,
+        CommitPath::ChainSync => 3,
+    }
+}
+
+pub fn run_digest(swarm: &Swarm<SimNode>) -> u64 {
+    let mut hasher = RapidStreamHasherV3::new(&DEFAULT_RAPID_SECRETS);
+    for id in swarm.node_ids() {
+        swarm.with_node(&id, |node| {
+            hasher.write(&u64::from(id).to_le_bytes());
+            for (slot, record) in &node.blocks {
+                hasher.write(&slot.0.to_le_bytes());
+                hasher.write(&record.entry.chain_hash.0);
+                for entry in record.entry.entries.iter() {
+                    match entry {
+                        Entry::Included(pid) => {
+                            hasher.write(&[1]);
+                            hasher.write(pid.as_bytes());
+                        }
+                        Entry::Excluded => hasher.write(&[0]),
+                    }
+                }
+                // the ledger dir's metadata of the block
+                hasher.write(&[path_code(record.path)]);
+                hasher.write(&record.deadline.as_nanos().to_le_bytes());
+                hasher.write(&record.finalized_at.as_nanos().to_le_bytes());
+                let fast = record.fast_block_at.map_or(0, Timestamp::as_nanos);
+                hasher.write(&fast.to_le_bytes());
+                for proposer in &record.proposers {
+                    let proposer = proposer.map_or(u64::MAX, u64::from);
+                    hasher.write(&proposer.to_le_bytes());
+                }
+            }
+            for (slot, (_, path)) in &node.commits {
+                hasher.write(&slot.0.to_le_bytes());
+                hasher.write(&[path_code(*path)]);
+            }
+            hasher.write(&node.agreed_cap.0.to_le_bytes());
+            hasher.write(&node.exec_cap.0.to_le_bytes());
+            if let Some(state) = node.executed {
+                hasher.write(&state.cap.0.to_le_bytes());
+                hasher.write(&state.state_root.0);
+            }
+            hasher.write(&node.unroutable.to_le_bytes());
+            hasher.write(&node.delivery_hasher.finish().to_le_bytes());
+        });
+    }
+    hasher.finish()
+}
+
+// every node emitted every slot below `horizon`, all with the same entry
+pub fn assert_blocks_agree(swarm: &Swarm<SimNode>, horizon: Slot) -> BTreeMap<Slot, BlockEntry> {
+    let mut seen: BTreeMap<Slot, BlockEntry> = BTreeMap::new();
+    for id in swarm.node_ids() {
+        swarm.with_node(&id, |node| {
+            // every send resolved to recipients (none silently dropped)
+            assert_eq!(node.unroutable, 0, "node {id:?} dropped unroutable sends");
+            for slot in (0..horizon.0).map(Slot) {
+                let record = node
+                    .blocks
+                    .get(&slot)
+                    .unwrap_or_else(|| panic!("node {id:?} has no block for {slot:?}"));
+                let first = seen.entry(slot).or_insert_with(|| record.entry.clone());
+                assert_eq!(first, &record.entry, "node {id:?} disagrees on {slot:?}");
+            }
+        });
+    }
+    seen
+}
+
+// every node committed every slot below `horizon` through Cadence on `path`
+pub fn assert_committed_on(swarm: &Swarm<SimNode>, horizon: Slot, path: CommitPath) {
+    for id in swarm.node_ids() {
+        swarm.with_node(&id, |node| {
+            for slot in (0..horizon.0).map(Slot) {
+                let committed = node.commits.get(&slot).map(|(_, path)| *path);
+                assert_eq!(committed, Some(path), "node {id:?} at {slot:?}");
+            }
+        });
+    }
+}
+
+// every slot that more than one node committed through Cadence has the same
+// metablock at all of them
+pub fn assert_commits_agree(swarm: &Swarm<SimNode>) {
+    let mut seen: BTreeMap<Slot, (NodeId, Metablock)> = BTreeMap::new();
+    for id in swarm.node_ids() {
+        swarm.with_node(&id, |node| {
+            for (slot, (metablock, _)) in &node.commits {
+                let (first, agreed) = seen.entry(*slot).or_insert((id, metablock.clone()));
+                assert_eq!(agreed, metablock, "{id:?} and {first:?} committed {slot:?}");
+            }
+        });
+    }
+}
+
+// no node sent two different votes under one key, over all incarnations
+pub fn assert_no_equivocation(swarm: &Swarm<SimNode>) {
+    for id in swarm.node_ids() {
+        let equivocations = swarm.with_node(&id, |node| node.equivocations());
+        assert!(
+            equivocations.is_empty(),
+            "node {id:?} equivocated on {equivocations:?}"
+        );
+    }
+}
+
+// a scenario's run is the same sequential and on 1 and 4 threads
+pub fn assert_parallel_matches(run: impl Fn(Option<Parallel<NodeId>>) -> u64) -> u64 {
+    let sequential = run(None);
+    for threads in [1, 4] {
+        let parallel = Parallel::default().threads(threads);
+        assert_eq!(run(Some(parallel)), sequential, "{threads} threads");
+    }
+    sequential
+}
+
+// prints `describe` when PQ_SIM_VERBOSE is set, and returns it
+pub fn summarize(name: &str, swarm: &Swarm<SimNode>) -> String {
+    let summary = describe(swarm);
+    if std::env::var_os("PQ_SIM_VERBOSE").is_some() {
+        eprintln!("== {name}\n{summary}");
+    }
+    summary
+}
+
+// a summary line of each node, for failing scenarios
+pub fn describe(swarm: &Swarm<SimNode>) -> String {
+    let mut lines = Vec::new();
+    for id in swarm.node_ids() {
+        swarm.with_node(&id, |node| {
+            let paths: Vec<String> = [
+                CommitPath::Fast,
+                CommitPath::Coda,
+                CommitPath::HaltingGadget,
+                CommitPath::ChainSync,
+            ]
+            .into_iter()
+            .map(|path| format!("{path:?}={}", node.committed_on(path).len()))
+            .collect();
+            lines.push(format!(
+                "{id:?}: commits {} ({}) blocks {} last {:?} cap {:?} coda-view {:?} resent {} \
+                 incarnation {}",
+                node.commits.len(),
+                paths.join(" "),
+                node.blocks.len(),
+                node.blocks.keys().next_back(),
+                node.agreed_cap,
+                node.max_coda_view(),
+                node.resent,
+                node.incarnation,
+            ));
+        });
+    }
+    lines.join("\n")
+}
