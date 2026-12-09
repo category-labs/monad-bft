@@ -1,0 +1,15 @@
+[package]
+name = "monad-pq-translation"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+monad-pq-api = { path = "../monad-pq-api" }
+
+[dev-dependencies]
+bytes = { workspace = true }
+
+monad-pq-test-util = { path = "../monad-pq-test-util" }
+
+[lints.clippy]
+iter_over_hash_type = "deny"
