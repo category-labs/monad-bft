@@ -360,7 +360,7 @@ impl<'a> DataPacket<'a> {
         Self { header, plaintext }
     }
 
-    pub fn header(&self) -> &DataPacketHeader {
+    pub fn header(&self) -> &'a DataPacketHeader {
         self.header
     }
 

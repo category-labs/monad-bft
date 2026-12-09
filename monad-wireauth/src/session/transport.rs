@@ -114,17 +114,15 @@ impl TransportState {
     ) -> Result<(RenewedTimer, Plaintext<'a>), SessionError> {
         use crate::protocol::crypto;
 
-        self.replay_filter.check(data_packet.header().nonce.get())?;
-
-        let counter = data_packet.header().nonce.get();
-        let tag = data_packet.header().tag;
-        let header = data_packet.header().clone();
+        let header = data_packet.header();
+        let counter = header.nonce.get();
+        self.replay_filter.check(counter)?;
 
         crypto::decrypt_in_place(
             &self.recv_key,
             &counter.into(),
             data_packet.data_mut(),
-            &tag,
+            &header.tag,
             header.associated_data(),
         )
         .map_err(SessionError::InvalidMac)?;
