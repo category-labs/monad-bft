@@ -1,0 +1,3 @@
+{"run":"e2e-1","udp":{"udp_self": {"n": 6, "forwarded": 0, "disk_max_ms": 676.947578}}}
+{"run":"e2e-4","udp":{"udp_self": {"n": 12, "forwarded": 1, "disk_max_ms": 385.112288}, "udp_other": {"n": 12, "forwarded": 0, "disk_max_ms": 379.8225}}}
+{"run":"e2e-8","udp":{"udp_self": {"n": 24, "forwarded": 8, "disk_max_ms": 309.3639}, "udp_other": {"n": 24, "forwarded": 8, "disk_max_ms": 404.972974}}}
