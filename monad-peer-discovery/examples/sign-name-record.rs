@@ -68,7 +68,8 @@ struct Args {
 
     #[arg(
         long,
-        help = "Advertise direct UDP support; read from --node-config when supplied"
+        conflicts_with = "node_config",
+        help = "Advertise direct UDP support when signing without --node-config"
     )]
     enable_direct_udp: bool,
 
@@ -142,12 +143,9 @@ impl WriteArgs {
             )
         })?;
         let config: MonadNodeConfig = toml::from_str(&std::fs::read_to_string(self.node_config)?)?;
-        let peer_discovery = &config.peer_discovery;
-        let record = name_record::from_config(&config)?;
-        name_record::load_or_create(
+        name_record::load_or_create_from_config(
             &self.output,
-            record,
-            peer_discovery.self_name_record_sig,
+            &config,
             &keypair,
             name_record::Mode::ReadWrite,
         )?;
@@ -340,6 +338,19 @@ mod tests {
             "0",
         ]);
         Args::try_parse_from(arguments)
+    }
+
+    #[test]
+    fn direct_udp_flag_conflicts_with_node_config() {
+        let error = parse(&[
+            "--address",
+            "192.0.2.1:8000",
+            "--node-config",
+            "node.toml",
+            "--enable-direct-udp",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
     }
 
     #[test]
