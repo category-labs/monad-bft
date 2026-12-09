@@ -68,7 +68,8 @@ struct Args {
 
     #[arg(
         long,
-        help = "Advertise direct UDP support; read from --node-config when supplied"
+        conflicts_with = "node_config",
+        help = "Advertise direct UDP support when signing without --node-config"
     )]
     enable_direct_udp: bool,
 
@@ -340,6 +341,19 @@ mod tests {
             "0",
         ]);
         Args::try_parse_from(arguments)
+    }
+
+    #[test]
+    fn direct_udp_flag_conflicts_with_node_config() {
+        let error = parse(&[
+            "--address",
+            "192.0.2.1:8000",
+            "--node-config",
+            "node.toml",
+            "--enable-direct-udp",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
     }
 
     #[test]
