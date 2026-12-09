@@ -1212,6 +1212,45 @@ mod tests {
         assert_eq!(recovered_from_decoded, expected_node_id);
     }
 
+    #[test]
+    fn test_signed_name_record_with_legacy_direct_udp_port_roundtrip() {
+        // The signed bytes include legacy port tag 3 before encrypted TCP port tag 4.
+        let legacy =
+            hex::decode("e1840a00002bd9c48082238cc40182238dc40282238ec40382238fc4048223908065")
+                .unwrap();
+        let record = NameRecord::decode(&mut legacy.as_slice()).unwrap();
+        let mut reencoded = Vec::new();
+        record.encode(&mut reencoded);
+        assert_eq!(reencoded, legacy);
+
+        let keypair = KeyPair::from_ikm(b"test legacy direct UDP port").unwrap();
+        let signed = MonadNameRecord::<SecpSignature>::new(record, &keypair);
+        let mut encoded = Vec::new();
+        signed.encode(&mut encoded);
+
+        let decoded = MonadNameRecord::<SecpSignature>::decode(&mut encoded.as_slice()).unwrap();
+        assert_eq!(decoded, signed);
+        assert_eq!(
+            decoded.name_record.legacy_direct_udp_port(),
+            NonZeroU16::new(9103)
+        );
+        assert_eq!(
+            decoded.recover_pubkey().unwrap(),
+            NodeId::new(keypair.pubkey())
+        );
+        let ip = Ipv4Addr::new(10, 0, 0, 43);
+        assert_eq!(
+            decoded.all_udp_sockets().collect::<Vec<_>>(),
+            [SocketAddrV4::new(ip, 9101), SocketAddrV4::new(ip, 9102)]
+        );
+        let peer = PeerEntry::from(decoded.with_pubkey(keypair.pubkey()));
+        assert_eq!(MonadNameRecord::try_from(&peer).unwrap(), decoded);
+
+        let mut reencoded = Vec::new();
+        decoded.encode(&mut reencoded);
+        assert_eq!(encoded, reencoded);
+    }
+
     #[rstest]
     #[case::auth_only(
         NameRecord::new(
