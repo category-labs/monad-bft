@@ -143,12 +143,9 @@ impl WriteArgs {
             )
         })?;
         let config: MonadNodeConfig = toml::from_str(&std::fs::read_to_string(self.node_config)?)?;
-        let peer_discovery = &config.peer_discovery;
-        let record = name_record::from_config(&config)?;
-        name_record::load_or_create(
+        name_record::load_or_create_from_config(
             &self.output,
-            record,
-            peer_discovery.self_name_record_sig,
+            &config,
             &keypair,
             name_record::Mode::ReadWrite,
         )?;

@@ -138,12 +138,15 @@ impl NodeState {
         let secp_key = load_secp256k1_keypair(&secp_identity, keystore_password)?;
         let node_config: MonadNodeConfig =
             toml::from_str(&std::fs::read_to_string(&node_config_path)?)?;
-        let config = &node_config.peer_discovery;
-        let configured_record = name_record::from_config(&node_config)?;
-        let name_record = name_record::load_or_create(
+        if node_config.network.direct_udp_bind_address_port.is_some() {
+            warn!("network.direct_udp_bind_address_port is deprecated; Direct UDP uses the authenticated UDP port");
+        }
+        if node_config.peer_discovery.self_direct_udp_port.is_some() {
+            warn!("peer_discovery.self_direct_udp_port is deprecated; it is only used to verify legacy signatures");
+        }
+        let name_record = name_record::load_or_create_from_config(
             &directory.join(NAME_RECORD_FILE),
-            configured_record,
-            config.self_name_record_sig,
+            &node_config,
             &secp_key,
             if read_only_name_record {
                 Mode::ReadOnly
