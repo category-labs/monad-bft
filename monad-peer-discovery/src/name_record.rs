@@ -25,11 +25,11 @@ use std::{
 use monad_crypto::certificate_signature::{
     CertificateKeyPair, CertificateSignaturePubKey, CertificateSignatureRecoverable,
 };
-use monad_node_config::{NodeBootstrapConfig, PeerDiscoveryConfig};
+use monad_node_config::{NodeBootstrapConfig, NodeConfig};
 use tempfile::NamedTempFile;
 use tracing::info;
 
-use crate::{MonadNameRecord, NameRecord};
+use crate::{Capability, MonadNameRecord, NameRecord};
 
 pub const NAME_RECORD_FILE: &str = "self.toml";
 
@@ -72,15 +72,16 @@ pub enum Error {
     #[error("read-only name record is missing. Create it with sign-name-record write")]
     MissingReadOnlyRecord,
     #[error(
-        "read-only name record does not match the configured address, ports, sequence, or signature. Update it with sign-name-record write"
+        "read-only name record does not match the configured address, ports, capabilities, sequence, or signature. Update it with sign-name-record write"
     )]
     ReadOnlyUpdateRequired,
 }
 
 /// Resolve the local IPv4 endpoint and build the record described by the node config.
 pub fn from_config<ST: CertificateSignatureRecoverable>(
-    config: &PeerDiscoveryConfig<ST>,
+    node_config: &NodeConfig<ST>,
 ) -> Result<NameRecord, Error> {
+    let config = &node_config.peer_discovery;
     let tcp_port = config.tcp_port().get();
     let address = (config.self_address.as_str(), tcp_port)
         .to_socket_addrs()
@@ -96,15 +97,18 @@ pub fn from_config<ST: CertificateSignatureRecoverable>(
             address: config.self_address.clone(),
             source,
         })?;
-    Ok(NameRecord::new_with_ports(
+    let mut record = NameRecord::new_with_ports(
         *address.ip(),
         tcp_port,
         config.udp_port().map(NonZeroU16::get),
         config.self_auth_port.get(),
-        config.self_direct_udp_port.map(NonZeroU16::get),
         config.self_encrypted_tcp_port.map(NonZeroU16::get),
         config.self_record_seq_num,
-    ))
+    );
+    if node_config.network.enable_direct_udp {
+        record.set_capability(Capability::DirectUdp);
+    }
+    Ok(record)
 }
 
 fn parse<ST: CertificateSignatureRecoverable>(

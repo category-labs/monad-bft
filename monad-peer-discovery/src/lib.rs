@@ -50,12 +50,13 @@ pub struct PeerSource<PK: monad_crypto::certificate_signature::PubKey> {
     pub addr: SocketAddr,
 }
 
+const LEGACY_DIRECT_UDP_PORT_TAG: u8 = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PortTag {
     TCP = 0,
     UDP = 1,
     AuthenticatedUDP = 2,
-    DirectUDP = 3,
     EncryptedTCP = 4,
 }
 
@@ -78,7 +79,6 @@ impl Port {
             0 => Some(PortTag::TCP),
             1 => Some(PortTag::UDP),
             2 => Some(PortTag::AuthenticatedUDP),
-            3 => Some(PortTag::DirectUDP),
             4 => Some(PortTag::EncryptedTCP),
             _ => None,
         }
@@ -181,10 +181,6 @@ impl<const N: usize> PortList<N> {
         self.port_by_tag(PortTag::AuthenticatedUDP)
     }
 
-    fn direct_udp_port(&self) -> Option<NonZeroU16> {
-        self.port_by_tag(PortTag::DirectUDP)
-    }
-
     fn encrypted_tcp_port(&self) -> Option<NonZeroU16> {
         self.port_by_tag(PortTag::EncryptedTCP)
     }
@@ -266,16 +262,8 @@ impl NameRecord {
         capabilities: u64,
         seq: u64,
     ) -> Self {
-        Self::new_with_ports(
-            ip,
-            tcp_port,
-            udp_port,
-            authenticated_udp_port,
-            None,
-            None,
-            seq,
-        )
-        .with_capabilities(capabilities)
+        Self::new_with_ports(ip, tcp_port, udp_port, authenticated_udp_port, None, seq)
+            .with_capabilities(capabilities)
     }
 
     pub fn new_with_ports(
@@ -283,7 +271,6 @@ impl NameRecord {
         tcp_port: u16,
         udp_port: Option<u16>,
         authenticated_udp_port: u16,
-        direct_udp_port: Option<u16>,
         encrypted_tcp_port: Option<u16>,
         seq: u64,
     ) -> Self {
@@ -293,9 +280,6 @@ impl NameRecord {
             ports_vec.push(Port::new(PortTag::UDP, udp_port));
         }
         ports_vec.push(Port::new(PortTag::AuthenticatedUDP, authenticated_udp_port));
-        if let Some(direct_udp_port) = direct_udp_port {
-            ports_vec.push(Port::new(PortTag::DirectUDP, direct_udp_port));
-        }
         if let Some(encrypted_tcp_port) = encrypted_tcp_port {
             ports_vec.push(Port::new(PortTag::EncryptedTCP, encrypted_tcp_port));
         }
@@ -378,13 +362,30 @@ impl NameRecord {
         SocketAddrV4::new(self.ip(), self.authenticated_udp_port())
     }
 
-    pub fn direct_udp_port(&self) -> Option<u16> {
-        self.common().ports.direct_udp_port().map(NonZeroU16::get)
+    fn legacy_direct_udp_port(&self) -> Option<NonZeroU16> {
+        self.common()
+            .ports
+            .iter()
+            .find(|port| port.tag == LEGACY_DIRECT_UDP_PORT_TAG)
+            .map(|port| port.port)
     }
 
-    pub fn direct_udp_socket(&self) -> Option<SocketAddrV4> {
-        self.direct_udp_port()
-            .map(|port| SocketAddrV4::new(self.ip(), port))
+    fn restore_legacy_direct_udp_port(&mut self, port: Option<NonZeroU16>) {
+        if let Some(port) = port {
+            let ports = &mut self.common_mut().ports;
+            // Older signed records encoded the Direct UDP port before encrypted TCP.
+            let index = ports
+                .iter()
+                .position(|port| port.tag_enum() == Some(PortTag::EncryptedTCP))
+                .unwrap_or(ports.len());
+            ports.insert(
+                index,
+                Port {
+                    tag: LEGACY_DIRECT_UDP_PORT_TAG,
+                    port,
+                },
+            );
+        }
     }
 
     pub fn encrypted_tcp_port(&self) -> Option<u16> {
@@ -514,22 +515,14 @@ impl<ST: CertificateSignatureRecoverable> MonadNameRecord<ST> {
         self.name_record.authenticated_udp_socket()
     }
 
-    pub fn direct_udp_address(&self) -> Option<SocketAddrV4> {
-        self.name_record.direct_udp_socket()
-    }
-
     pub fn encrypted_tcp_address(&self) -> Option<SocketAddrV4> {
         self.name_record.encrypted_tcp_socket()
     }
 
     pub fn all_udp_sockets(&self) -> impl Iterator<Item = SocketAddrV4> + '_ {
-        [
-            self.udp_address(),
-            Some(self.authenticated_udp_address()),
-            self.direct_udp_address(),
-        ]
-        .into_iter()
-        .flatten()
+        [self.udp_address(), Some(self.authenticated_udp_address())]
+            .into_iter()
+            .flatten()
     }
 
     pub fn seq(&self) -> u64 {
@@ -556,17 +549,17 @@ impl<ST: CertificateSignatureRecoverable> TryFrom<&PeerEntry<ST>> for MonadNameR
     type Error = <ST as CertificateSignature>::Error;
 
     fn try_from(peer: &PeerEntry<ST>) -> Result<Self, Self::Error> {
-        let name_record = NameRecord::new_with_ports(
+        let mut name_record = NameRecord::new_with_ports(
             peer.ip(),
             peer.tcp_port().get(),
             peer.udp_port().map(NonZeroU16::get),
             peer.auth_port.get(),
-            peer.direct_udp_port.map(NonZeroU16::get),
             peer.encrypted_tcp_port.map(NonZeroU16::get),
             peer.record_seq_num,
         )
         .with_capabilities(peer.capabilities)
         .with_revision(peer.record_revision);
+        name_record.restore_legacy_direct_udp_port(peer.direct_udp_port);
 
         let mut encoded = Vec::new();
         name_record.encode(&mut encoded);
@@ -602,9 +595,7 @@ impl<ST: CertificateSignatureRecoverable> TryFrom<&MonadNameRecord<ST>> for Peer
             record_revision: record.name_record.revision(),
             auth_port: NonZeroU16::new(record.name_record.authenticated_udp_port())
                 .expect("name record authenticated UDP port must be non-zero"),
-            direct_udp_port: record.name_record.direct_udp_port().map(|port| {
-                NonZeroU16::new(port).expect("name record direct UDP port must be non-zero")
-            }),
+            direct_udp_port: record.name_record.legacy_direct_udp_port(),
             encrypted_tcp_port: record.name_record.encrypted_tcp_port().map(|port| {
                 NonZeroU16::new(port).expect("name record encrypted TCP port must be non-zero")
             }),
@@ -657,17 +648,17 @@ impl<ST: CertificateSignatureRecoverable> TryFrom<&NodeBootstrapPeerConfig<ST>>
                 peer_config.tcp_port()
             ))
         };
-        let name_record = NameRecord::new_with_ports(
+        let mut name_record = NameRecord::new_with_ports(
             peer_config.ip().ok_or_else(invalid_address)?,
             peer_config.tcp_port().get(),
             peer_config.udp_port().map(NonZeroU16::get),
             peer_config.auth_port.get(),
-            peer_config.direct_udp_port.map(NonZeroU16::get),
             peer_config.encrypted_tcp_port.map(NonZeroU16::get),
             peer_config.record_seq_num,
         )
         .with_capabilities(peer_config.capabilities)
         .with_revision(peer_config.record_revision);
+        name_record.restore_legacy_direct_udp_port(peer_config.direct_udp_port);
 
         let mut encoded = Vec::new();
         name_record.encode(&mut encoded);
@@ -720,10 +711,7 @@ impl<ST: CertificateSignatureRecoverable> From<MonadNameRecordWithPubkey<'_, ST>
             direct_udp_port: record_with_pubkey
                 .record
                 .name_record
-                .direct_udp_port()
-                .map(|port| {
-                    NonZeroU16::new(port).expect("name record direct UDP port must be non-zero")
-                }),
+                .legacy_direct_udp_port(),
             encrypted_tcp_port: record_with_pubkey
                 .record
                 .name_record
@@ -1224,69 +1212,7 @@ mod tests {
         assert_eq!(recovered_from_decoded, expected_node_id);
     }
 
-    #[test]
-    fn test_name_record_with_direct_udp_roundtrip() {
-        let ip = Ipv4Addr::from_str("10.0.0.43").unwrap();
-        let tcp_port = 9100u16;
-        let udp_port = 9101u16;
-        let authenticated_udp_port = 9102u16;
-        let direct_udp_port = 9103u16;
-        let seq = 101u64;
-
-        let record = NameRecord::new_with_ports(
-            ip,
-            tcp_port,
-            Some(udp_port),
-            authenticated_udp_port,
-            Some(direct_udp_port),
-            None,
-            seq,
-        );
-
-        assert_eq!(record.ip(), ip);
-        assert_eq!(record.tcp_port(), tcp_port);
-        assert_eq!(record.udp_port(), Some(udp_port));
-        assert_eq!(record.authenticated_udp_port(), authenticated_udp_port);
-        assert_eq!(record.direct_udp_port(), Some(direct_udp_port));
-        assert_eq!(
-            record.direct_udp_socket(),
-            Some(SocketAddrV4::from_str("10.0.0.43:9103").unwrap())
-        );
-        assert_eq!(record.seq(), seq);
-
-        let mut encoded = Vec::new();
-        record.encode(&mut encoded);
-
-        let decoded = NameRecord::decode(&mut encoded.as_slice()).unwrap();
-        assert_eq!(decoded.ip(), ip);
-        assert_eq!(decoded.tcp_port(), tcp_port);
-        assert_eq!(decoded.udp_port(), Some(udp_port));
-        assert_eq!(decoded.authenticated_udp_port(), authenticated_udp_port);
-        assert_eq!(decoded.direct_udp_port(), Some(direct_udp_port));
-        assert_eq!(decoded.seq(), seq);
-
-        let mut reencoded = Vec::new();
-        decoded.encode(&mut reencoded);
-        assert_eq!(encoded, reencoded);
-    }
-
     #[rstest]
-    #[case::auth_and_direct(
-        NameRecord::new_with_ports(
-            Ipv4Addr::new(10, 0, 0, 44),
-            9200,
-            Some(9201),
-            9202,
-            Some(9203),
-            None,
-            102,
-        ),
-        vec![
-            SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 44), 9201),
-            SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 44), 9202),
-            SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 44), 9203),
-        ],
-    )]
     #[case::auth_only(
         NameRecord::new(
             Ipv4Addr::new(10, 0, 0, 46),
@@ -1321,7 +1247,6 @@ mod tests {
             9600,
             Some(9601),
             9602,
-            None,
             Some(9603),
             106,
         ),
@@ -1436,55 +1361,6 @@ mod tests {
     }
 
     #[test]
-    fn test_peer_entry_monad_name_record_roundtrip_with_direct_udp() {
-        let ip = Ipv4Addr::from_str("172.31.0.101").unwrap();
-        let port = 8890u16;
-        let auth_port = 8891u16;
-        let direct_udp_port = 8892u16;
-        let seq = 100u64;
-
-        let keypair = KeyPair::from_ikm(b"test roundtrip direct udp").unwrap();
-        let name_record = NameRecord::new_with_ports(
-            ip,
-            port,
-            Some(port),
-            auth_port,
-            Some(direct_udp_port),
-            None,
-            seq,
-        );
-        let original_monad_record = MonadNameRecord::<SecpSignature>::new(name_record, &keypair);
-
-        let pubkey = original_monad_record.recover_pubkey().unwrap().pubkey();
-        let peer_entry = PeerEntry::from(original_monad_record.with_pubkey(pubkey));
-        assert_eq!(peer_entry.auth_port.get(), auth_port);
-        assert_eq!(
-            peer_entry.direct_udp_port.map(NonZeroU16::get),
-            Some(direct_udp_port)
-        );
-
-        let converted_monad_record =
-            MonadNameRecord::<SecpSignature>::try_from(&peer_entry).unwrap();
-
-        assert_eq!(
-            converted_monad_record.name_record,
-            original_monad_record.name_record
-        );
-        assert_eq!(
-            converted_monad_record.signature,
-            original_monad_record.signature
-        );
-        assert_eq!(
-            converted_monad_record.name_record.authenticated_udp_port(),
-            auth_port
-        );
-        assert_eq!(
-            converted_monad_record.name_record.direct_udp_port(),
-            Some(direct_udp_port)
-        );
-    }
-
-    #[test]
     fn test_bootstrap_peer_config_rejects_zero_auth_port() {
         let ip = Ipv4Addr::from_str("172.31.0.102").unwrap();
         let port = 8893u16;
@@ -1554,7 +1430,6 @@ mod tests {
             port,
             Some(port),
             auth_port,
-            None,
             Some(encrypted_tcp_port),
             seq,
         );

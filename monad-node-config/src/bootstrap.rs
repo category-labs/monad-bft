@@ -66,6 +66,7 @@ pub struct NodeBootstrapPeerConfig<ST: CertificateSignatureRecoverable> {
 
     pub auth_port: NonZeroU16,
 
+    /// Retained to reconstruct the signed bytes of legacy name records.
     #[serde(
         alias = "direct_udp_auth_port",
         skip_serializing_if = "Option::is_none"

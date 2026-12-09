@@ -332,6 +332,7 @@ fn create_raptorcast_config(keypair: Arc<KeyPair>) -> RaptorCastConfig<Signature
             invite_future_dist_max: monad_types::Round(5),
             invite_accept_heartbeat_ms: 100,
         },
+        enable_direct_udp: false,
     }
 }
 
@@ -698,7 +699,7 @@ fn setup_node(
         SecondaryRaptorCastModeConfig::None,
         tcp_socket,
         (authenticated_socket, auth_protocol),
-        None,
+        NopScore::new(),
         dataplane_control,
         Arc::new(std::sync::Mutex::new(pd)),
         Epoch(0),

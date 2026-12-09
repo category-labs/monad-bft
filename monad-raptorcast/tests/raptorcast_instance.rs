@@ -295,7 +295,7 @@ pub fn set_up_test(
     };
     let rx_nodeid = NodeId::new(rx_keypair.pubkey());
 
-    let dataplane = create_dataplane_for_tests(false);
+    let dataplane = create_dataplane_for_tests();
     let rx_addr_v4 = dataplane.auth_addr;
     let rx_addr = SocketAddr::V4(rx_addr_v4);
 
@@ -398,8 +398,7 @@ fn socket_addr_v4(addr: SocketAddr) -> SocketAddrV4 {
 }
 
 fn test_name_record(keypair: &KeyPair, addr: SocketAddrV4) -> MonadNameRecord<SignatureType> {
-    let name_record =
-        NameRecord::new_with_ports(*addr.ip(), addr.port(), None, addr.port(), None, None, 1);
+    let name_record = NameRecord::new(*addr.ip(), addr.port(), None, addr.port(), 0, 1);
     MonadNameRecord::new(name_record, keypair)
 }
 
@@ -550,7 +549,7 @@ async fn raptorcast_forwards_fullnodes_group_invite_at_cold_start() {
 
     // Only the fullnode is a real RaptorCast instance; the validator side just
     // constructs and sends a packet manually, so it needs no dataplane.
-    let fullnode_dp = create_dataplane_for_tests(false);
+    let fullnode_dp = create_dataplane_for_tests();
     let fullnode_addr = fullnode_dp.auth_addr;
 
     let known_addresses: HashMap<NodeId<PubKeyType>, SocketAddrV4> =
@@ -684,9 +683,9 @@ async fn publish_to_full_nodes() {
     let validator_set = vec![(validator_nodeid, Stake::ONE)];
 
     // 2. Create dataplanes first to get bound addresses
-    let validator_dp = create_dataplane_for_tests(false);
-    let full_node1_dp = create_dataplane_for_tests(false);
-    let full_node2_dp = create_dataplane_for_tests(false);
+    let validator_dp = create_dataplane_for_tests();
+    let full_node1_dp = create_dataplane_for_tests();
+    let full_node2_dp = create_dataplane_for_tests();
 
     let (known_addresses, name_records) = test_peer_maps([
         (validator_nodeid, &validator_keypair, validator_dp.auth_addr),
@@ -799,7 +798,7 @@ async fn primary_raptorcast_builds_once_per_round() {
         panic!("expected ipv4 addr");
     };
 
-    let validator1_dp = create_dataplane_for_tests(false);
+    let validator1_dp = create_dataplane_for_tests();
     let (known_addresses, name_records) = test_peer_maps([
         (
             validator1_nodeid,
@@ -877,7 +876,7 @@ async fn secondary_raptorcast_builds_once_per_round() {
         panic!("expected ipv4 addr");
     };
 
-    let validator_dp = create_dataplane_for_tests(false);
+    let validator_dp = create_dataplane_for_tests();
     let (known_addresses, name_records) = test_peer_maps([
         (validator_nodeid, &validator_keypair, validator_dp.auth_addr),
         (full_node_id, &full_node_keypair, full_node_addr),
@@ -973,7 +972,7 @@ async fn delete_expired_groups() {
     let node_keypair = keypair(1);
     let node_id = NodeId::new(node_keypair.pubkey());
 
-    let dataplane = create_dataplane_for_tests(false);
+    let dataplane = create_dataplane_for_tests();
     let mut raptorcast =
         setup_raptorcast_service(node_keypair, dataplane, HashMap::new(), HashMap::new());
     raptorcast.exec(vec![RouterCommand::UpdateCurrentRound(Epoch(1), Round(1))]);
@@ -1033,8 +1032,8 @@ async fn test_priority_messages() {
     let tx_nodeid = NodeId::new(tx_key.pubkey());
     let rx_nodeid = NodeId::new(rx_key.pubkey());
 
-    let tx_dataplane = create_dataplane_for_tests(false);
-    let rx_dataplane = create_dataplane_for_tests(false);
+    let tx_dataplane = create_dataplane_for_tests();
+    let rx_dataplane = create_dataplane_for_tests();
 
     let known_addresses: HashMap<NodeId<PubKeyType>, SocketAddrV4> = [
         (tx_nodeid, tx_dataplane.auth_addr),
@@ -1164,9 +1163,9 @@ async fn test_raptorcast_forwarding_priority() {
     let validator2_nodeid = NodeId::new(validator2_key.pubkey());
     let validator_fullnode_nodeid = NodeId::new(validator_fullnode_key.pubkey());
 
-    let validator1_dataplane = create_dataplane_for_tests(false);
-    let validator2_dataplane = create_dataplane_for_tests(false);
-    let validator_fullnode_dataplane = create_dataplane_for_tests(false);
+    let validator1_dataplane = create_dataplane_for_tests();
+    let validator2_dataplane = create_dataplane_for_tests();
+    let validator_fullnode_dataplane = create_dataplane_for_tests();
 
     let (known_addresses, name_records) = test_peer_maps([
         (

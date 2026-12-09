@@ -25,7 +25,6 @@ pub struct NodeNetworkConfig {
     pub bind_address_port: Option<u16>,
     pub bind_address_tcp_port: Option<u16>,
     pub authenticated_bind_address_port: u16,
-    pub direct_udp_bind_address_port: Option<u16>,
 
     /// Enable Direct UDP sending and advertise support in the signed name record.
     /// Receive support remains available when false.

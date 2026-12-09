@@ -24,26 +24,19 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use monad_crypto::certificate_signature::PubKey;
 use monad_dataplane::{UdpSocketHandle, UnicastMsg};
-use monad_executor::{ExecutorMetrics, ExecutorMetricsChain, MetricDef};
-use monad_peer_score::IdentityScore;
+use monad_executor::{ExecutorMetrics, ExecutorMetricsChain};
 use monad_types::{NodeId, UdpPriority};
-use thiserror::Error;
 use tokio::time::Sleep;
 use tracing::{debug, trace, warn};
 use zerocopy::IntoBytes;
 
 use super::{
-    framing::{AuthPacketFramer, LeanUdpFramer},
     metrics::{
-        init_direct_udp_executor_metrics, init_socket_executor_metrics,
-        COUNTER_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BUFFER_FAILURES,
-        COUNTER_RAPTORCAST_AUTH_DIRECT_UDP_BUFFER_FAILURES,
+        init_socket_executor_metrics, COUNTER_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BUFFER_FAILURES,
         GAUGE_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BYTES_READ,
         GAUGE_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BYTES_WRITTEN,
-        GAUGE_RAPTORCAST_AUTH_DIRECT_UDP_BYTES_READ,
-        GAUGE_RAPTORCAST_AUTH_DIRECT_UDP_BYTES_WRITTEN,
     },
-    protocol::AuthenticationProtocol,
+    protocol::{AuthenticationProtocol, Protocol},
 };
 
 // Allow two retries so a cookie-challenged handshake can resend its initiation.
@@ -51,6 +44,7 @@ pub(crate) const AUTH_SESSION_CONNECT_RETRY_ATTEMPTS: u64 = 2;
 
 #[derive(Clone)]
 pub struct AuthRecvMsg<P: PubKey> {
+    pub protocol: u8,
     pub src_addr: SocketAddr,
     pub payload: Bytes,
     pub stride: u16,
@@ -77,9 +71,6 @@ where
     auth_protocol: AP,
     auth_timer: Option<(Pin<Box<Sleep>>, Instant)>,
     metrics: ExecutorMetrics,
-    bytes_written_metric: &'static MetricDef,
-    bytes_read_metric: &'static MetricDef,
-    buffer_failures_metric: &'static MetricDef,
 }
 
 impl<AP> AuthenticatedSocketHandle<AP>
@@ -92,18 +83,7 @@ where
             auth_protocol,
             auth_timer: None,
             metrics: init_socket_executor_metrics(),
-            bytes_written_metric: GAUGE_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BYTES_WRITTEN,
-            bytes_read_metric: GAUGE_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BYTES_READ,
-            buffer_failures_metric: COUNTER_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BUFFER_FAILURES,
         }
-    }
-
-    fn with_direct_metrics(mut self) -> Self {
-        self.metrics = init_direct_udp_executor_metrics();
-        self.bytes_written_metric = GAUGE_RAPTORCAST_AUTH_DIRECT_UDP_BYTES_WRITTEN;
-        self.bytes_read_metric = GAUGE_RAPTORCAST_AUTH_DIRECT_UDP_BYTES_READ;
-        self.buffer_failures_metric = COUNTER_RAPTORCAST_AUTH_DIRECT_UDP_BUFFER_FAILURES;
-        self
     }
 
     /// An address targets that socket; `None` uses an existing session for the key.
@@ -179,9 +159,12 @@ where
                 message = self.socket.recv() => {
                     let mut packet_buf = message.payload.to_vec();
                     match self.auth_protocol.dispatch(&mut packet_buf, message.src_addr) {
-                        Ok(Some((plaintext, auth_public_key))) => {
-                            self.metrics.gauge(self.bytes_read_metric).add(plaintext.len() as u64);
+                        Ok(Some((plaintext, auth_public_key, protocol))) => {
+                            self.metrics
+                                .gauge(GAUGE_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BYTES_READ)
+                                .add(plaintext.len() as u64);
                             return Ok(AuthRecvMsg {
+                                protocol,
                                 src_addr: message.src_addr,
                                 payload: plaintext,
                                 stride: message.stride,
@@ -215,8 +198,27 @@ where
         self.auth_protocol.get_socket_by_public_key(public_key)
     }
 
-    pub fn has_any_session_by_public_key(&self, public_key: &AP::PublicKey) -> bool {
-        self.auth_protocol.has_any_session_by_public_key(public_key)
+    pub(crate) fn has_initiator_session_by_socket_and_public_key(
+        &self,
+        addr: &SocketAddr,
+        public_key: &AP::PublicKey,
+    ) -> bool {
+        self.auth_protocol
+            .has_initiator_session_by_socket_and_public_key(addr, public_key)
+    }
+
+    pub(crate) fn write_with_protocol(
+        &mut self,
+        public_key: &AP::PublicKey,
+        protocol: impl Into<u8>,
+        packet: Bytes,
+        priority: UdpPriority,
+    ) -> Result<(), ()> {
+        let Some(addr) = self.get_socket_by_public_key(public_key) else {
+            return Err(());
+        };
+        let target = SendTarget::Peer { addr, public_key };
+        self.write_encrypted_piece(target, protocol.into(), packet, priority)
     }
 
     pub fn connect(
@@ -253,18 +255,23 @@ where
         plaintext: Bytes,
         priority: UdpPriority,
     ) -> Result<(), ()> {
+        let protocol = Protocol::RaptorCast.into();
         match route {
-            WriteRoute::Send(target) => self.write_encrypted_piece(target, plaintext, priority),
+            WriteRoute::Send(target) => {
+                self.write_encrypted_piece(target, protocol, plaintext, priority)
+            }
             WriteRoute::Buffer(public_key) => {
                 let len = plaintext.len();
                 self.auth_protocol
                     .buffer_message(public_key, plaintext)
                     .map_err(|err| {
-                        self.metrics.gauge(self.buffer_failures_metric).inc();
+                        self.metrics
+                            .gauge(COUNTER_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BUFFER_FAILURES)
+                            .inc();
                         debug!(?public_key, error=?err, "failed to buffer message");
                     })?;
                 self.metrics
-                    .gauge(self.bytes_written_metric)
+                    .gauge(GAUGE_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BYTES_WRITTEN)
                     .add(len as u64);
                 Ok(())
             }
@@ -275,6 +282,7 @@ where
     fn write_encrypted_piece(
         &mut self,
         target: SendTarget<'_, AP::PublicKey>,
+        protocol: u8,
         plaintext: Bytes,
         priority: UdpPriority,
     ) -> Result<(), ()> {
@@ -287,12 +295,15 @@ where
             SendTarget::Address(addr) => (
                 addr,
                 self.auth_protocol
-                    .encrypt_by_socket(&addr, &mut packet[header_size..]),
+                    .encrypt_by_socket(&addr, protocol, &mut packet[header_size..]),
             ),
             SendTarget::Peer { addr, public_key } => (
                 addr,
-                self.auth_protocol
-                    .encrypt_by_public_key(public_key, &mut packet[header_size..]),
+                self.auth_protocol.encrypt_by_public_key(
+                    public_key,
+                    protocol,
+                    &mut packet[header_size..],
+                ),
             ),
         };
         let header = header.map_err(|err| {
@@ -301,7 +312,7 @@ where
         packet[..header_size].copy_from_slice(header.as_bytes());
         self.enqueue_packet(addr, packet.freeze(), priority);
         self.metrics
-            .gauge(self.bytes_written_metric)
+            .gauge(GAUGE_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BYTES_WRITTEN)
             .add(plaintext_len as u64);
         Ok(())
     }
@@ -317,147 +328,6 @@ where
             },
             priority,
         );
-    }
-}
-
-pub struct FramedAuthenticatedSocketHandle<AP, F>
-where
-    AP: AuthenticationProtocol,
-    F: AuthPacketFramer<AP::PublicKey, Decoded = Bytes>,
-{
-    socket: AuthenticatedSocketHandle<AP>,
-    framer: F,
-}
-
-#[derive(Debug, Error)]
-pub enum FramedRecvError<E: std::fmt::Debug> {
-    #[error("authenticated socket error: {0:?}")]
-    Auth(E),
-    #[error("received unauthenticated message on framed socket")]
-    MissingAuthPublicKey,
-}
-
-impl<AP, F> FramedAuthenticatedSocketHandle<AP, F>
-where
-    AP: AuthenticationProtocol,
-    F: AuthPacketFramer<AP::PublicKey, Decoded = Bytes>,
-{
-    pub fn new(socket: AuthenticatedSocketHandle<AP>, framer: F) -> Self {
-        Self {
-            socket: socket.with_direct_metrics(),
-            framer,
-        }
-    }
-
-    pub async fn recv(&mut self) -> Result<AuthRecvMsg<AP::PublicKey>, FramedRecvError<AP::Error>> {
-        loop {
-            let msg = self.socket.recv().await.map_err(FramedRecvError::Auth)?;
-            let Some(sender) = msg.sender else {
-                return Err(FramedRecvError::MissingAuthPublicKey);
-            };
-
-            match self.framer.deframe(sender.pubkey(), msg.payload) {
-                Ok(Some(payload)) => {
-                    return Ok(AuthRecvMsg {
-                        src_addr: msg.src_addr,
-                        payload,
-                        sender: Some(sender),
-                        stride: msg.stride,
-                    });
-                }
-                Ok(None) => continue,
-                Err(err) => {
-                    debug!(addr=?msg.src_addr, error=?err, "failed to decode authenticated packet");
-                    continue;
-                }
-            }
-        }
-    }
-
-    /// Returns `Err(())` if the message was not written or buffered.
-    #[allow(clippy::result_unit_err)]
-    pub fn write_buffered(
-        &mut self,
-        public_key: &AP::PublicKey,
-        plaintext: Bytes,
-        priority: UdpPriority,
-    ) -> Result<(), ()> {
-        let packets = match self.framer.frame(plaintext) {
-            Ok(packets) => packets,
-            Err(err) => {
-                warn!(error=?err, "failed to encode message");
-                return Err(());
-            }
-        };
-
-        let connected = self
-            .socket
-            .auth_protocol
-            .is_connected_public_key(public_key);
-        if !connected
-            && !self
-                .socket
-                .auth_protocol
-                .has_initiator_session_by_public_key(public_key)
-        {
-            return Err(());
-        }
-        let route = if connected {
-            let Some(addr) = self.socket.get_socket_by_public_key(public_key) else {
-                warn!(
-                    ?public_key,
-                    "failed to find socket for connected public key"
-                );
-                return Err(());
-            };
-            WriteRoute::Send(SendTarget::Peer { addr, public_key })
-        } else {
-            WriteRoute::Buffer(public_key)
-        };
-
-        for packet in packets {
-            if packet.is_empty() {
-                continue;
-            }
-            self.socket.write_piece(route, packet, priority)?;
-        }
-
-        Ok(())
-    }
-
-    pub fn connect(
-        &mut self,
-        remote_public_key: &AP::PublicKey,
-        remote_addr: SocketAddr,
-        retry_attempts: u64,
-    ) -> Result<(), AP::Error> {
-        self.socket
-            .connect(remote_public_key, remote_addr, retry_attempts)
-    }
-
-    pub fn flush(&mut self) {
-        self.socket.flush();
-    }
-
-    pub fn has_any_session_by_public_key(&self, public_key: &AP::PublicKey) -> bool {
-        self.socket.has_any_session_by_public_key(public_key)
-    }
-
-    pub fn metrics(&self) -> ExecutorMetricsChain<'_> {
-        self.socket.metrics().chain(self.framer.metrics())
-    }
-}
-
-impl<AP, S> FramedAuthenticatedSocketHandle<AP, LeanUdpFramer<NodeId<AP::PublicKey>, S>>
-where
-    AP: AuthenticationProtocol,
-    S: IdentityScore<Identity = NodeId<AP::PublicKey>>,
-{
-    pub fn set_dedicated_identities(
-        &mut self,
-        identities: impl IntoIterator<Item = NodeId<AP::PublicKey>>,
-    ) {
-        self.framer.set_dedicated_identities(identities);
     }
 }
 
@@ -515,7 +385,6 @@ impl<AP: AuthenticationProtocol> Future for AuthenticatedTimerFuture<'_, AP> {
 #[cfg(test)]
 mod tests {
     use std::{
-        convert::Infallible,
         net::{Ipv4Addr, SocketAddr, SocketAddrV4},
         pin::pin,
         sync::Arc,
@@ -525,38 +394,17 @@ mod tests {
 
     use bytes::Bytes;
     use futures::poll;
-    use monad_dataplane::{DataplaneBuilder, UnicastMsg};
+    use monad_dataplane::DataplaneBuilder;
     use monad_peer_discovery::NameRecord;
     use monad_secp::KeyPair;
     use monad_types::UdpPriority;
     use monad_wireauth::{Config, DEFAULT_RETRY_ATTEMPTS};
     use tracing_subscriber::EnvFilter;
 
-    use super::{AuthenticatedSocketHandle, FramedAuthenticatedSocketHandle, FramedRecvError};
+    use super::AuthenticatedSocketHandle;
     use crate::auth::{
-        framing::AuthPacketFramer,
-        metrics::GAUGE_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BYTES_WRITTEN,
-        protocol::{NoopAuthProtocol, WireAuthProtocol},
+        metrics::GAUGE_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BYTES_WRITTEN, protocol::WireAuthProtocol,
     };
-
-    struct PanicFramer;
-
-    impl AuthPacketFramer<monad_secp::PubKey> for PanicFramer {
-        type Decoded = Bytes;
-        type Error = Infallible;
-
-        fn frame(&mut self, _payload: Bytes) -> Result<impl Iterator<Item = Bytes>, Self::Error> {
-            Ok(std::iter::empty())
-        }
-
-        fn deframe(
-            &mut self,
-            _public_key: monad_secp::PubKey,
-            _packet: Bytes,
-        ) -> Result<Option<Self::Decoded>, Self::Error> {
-            unreachable!("framer should not be called for unauthenticated messages");
-        }
-    }
 
     fn init_tracing() {
         let _ = tracing_subscriber::fmt()
@@ -734,13 +582,12 @@ mod tests {
         let SocketAddr::V4(bob_auth_addr) = bob.auth_addr else {
             panic!("test uses IPv4 addresses");
         };
-        let bob_name_record = NameRecord::new_with_ports(
+        let bob_name_record = NameRecord::new(
             *bob_auth_addr.ip(),
             bob_auth_addr.port(),
             None,
             bob_auth_addr.port(),
-            None,
-            None,
+            0,
             1,
         );
         let payload = Bytes::from_static(b"authenticated path");
@@ -775,13 +622,12 @@ mod tests {
         let SocketAddr::V4(auth_addr) = bob.auth_addr else {
             panic!("test uses IPv4");
         };
-        let record = NameRecord::new_with_ports(
+        let record = NameRecord::new(
             *auth_addr.ip(),
             auth_addr.port(),
             Some(legacy.local_addr().unwrap().port()),
             auth_addr.port(),
-            None,
-            None,
+            0,
             1,
         );
         alice.socket.write(
@@ -834,13 +680,12 @@ mod tests {
         let SocketAddr::V4(bob_auth_addr) = bob.auth_addr else {
             panic!("test uses IPv4 addresses");
         };
-        let bob_name_record = NameRecord::new_with_ports(
+        let bob_name_record = NameRecord::new(
             *bob_auth_addr.ip(),
             bob_auth_addr.port(),
             None,
             bob_auth_addr.port(),
-            None,
-            None,
+            0,
             1,
         );
 
@@ -913,51 +758,5 @@ mod tests {
             .expect("connect failed");
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert_eq!(poll!(pin!(handle.timer())), Poll::Ready(()));
-    }
-
-    #[tokio::test]
-    async fn test_framed_socket_rejects_unauthenticated_messages() {
-        init_tracing();
-
-        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-
-        let mut recv_dp = DataplaneBuilder::new(1000)
-            .with_udp_sockets([(
-                monad_dataplane::UdpSocketId::AuthenticatedRaptorcast,
-                bind_addr,
-            )])
-            .build();
-        let recv_socket = recv_dp
-            .udp_sockets
-            .take(monad_dataplane::UdpSocketId::AuthenticatedRaptorcast)
-            .expect("recv socket");
-        let recv_addr = recv_socket.local_addr();
-
-        let mut send_dp = DataplaneBuilder::new(1000)
-            .with_udp_sockets([(monad_dataplane::UdpSocketId::Raptorcast, bind_addr)])
-            .build();
-        let send_socket = send_dp
-            .udp_sockets
-            .take(monad_dataplane::UdpSocketId::Raptorcast)
-            .expect("send socket");
-
-        let auth_socket = AuthenticatedSocketHandle::new(
-            recv_socket,
-            NoopAuthProtocol::<monad_secp::PubKey>::new(),
-        );
-        let mut framed_socket = FramedAuthenticatedSocketHandle::new(auth_socket, PanicFramer);
-
-        send_socket.write_unicast_with_priority(
-            UnicastMsg {
-                msgs: vec![(recv_addr, Bytes::from_static(b"hello"))],
-                stride: 5,
-            },
-            UdpPriority::Regular,
-        );
-
-        let result = tokio::time::timeout(Duration::from_secs(2), framed_socket.recv())
-            .await
-            .expect("timeout waiting for framed recv");
-        assert!(matches!(result, Err(FramedRecvError::MissingAuthPublicKey)));
     }
 }

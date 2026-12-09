@@ -42,7 +42,7 @@ monad_executor::metric_consts! {
     }
     pub COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_FAILED {
         name: "monad.raptorcast.direct_udp.forward_failed",
-        help: "Direct UDP forwards that could not be written or buffered",
+        help: "Direct UDP forwards that could not be written",
     }
     pub COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_FALLBACK {
         name: "monad.raptorcast.direct_udp.forward_fallback",
@@ -51,6 +51,14 @@ monad_executor::metric_consts! {
     pub COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_OVERSIZE {
         name: "monad.raptorcast.direct_udp.forward_oversize",
         help: "Direct UDP forwards rejected due to oversize payload",
+    }
+    pub COUNTER_RAPTORCAST_MULTIPLEX_DIRECT_UDP_RECEIVED {
+        name: "monad.raptorcast.multiplex.direct_udp_received",
+        help: "Direct UDP messages reassembled on the authenticated RaptorCast port",
+    }
+    pub COUNTER_RAPTORCAST_MULTIPLEX_UNKNOWN_PROTOCOL {
+        name: "monad.raptorcast.multiplex.unknown_protocol",
+        help: "Authenticated UDP packets dropped due to unknown protocol tags",
     }
     pub COUNTER_RAPTORCAST_V1_PRIMARY_CHUNKS_ACCEPTED {
         name: "monad.raptorcast.v1_primary_chunks_accepted",
@@ -89,6 +97,8 @@ pub(crate) fn init_router_executor_metrics() -> ExecutorMetrics {
         COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_FAILED,
         COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_FALLBACK,
         COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_OVERSIZE,
+        COUNTER_RAPTORCAST_MULTIPLEX_DIRECT_UDP_RECEIVED,
+        COUNTER_RAPTORCAST_MULTIPLEX_UNKNOWN_PROTOCOL,
     ])
 }
 

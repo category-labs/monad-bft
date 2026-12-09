@@ -54,7 +54,7 @@ use monad_peer_discovery::{
 use monad_peer_score::{ema, IdentityScore, StdClock};
 use monad_pprof::start_pprof_server;
 use monad_raptorcast::{
-    auth::WireAuthProtocol,
+    auth::{metrics::UDP_METRICS, WireAuthProtocol},
     config::{RaptorCastConfig, RaptorCastConfigPrimary},
 };
 use monad_router_multi::MultiRouter;
@@ -74,6 +74,7 @@ use monad_validator::{
     weighted_round_robin::WeightedRoundRobin,
 };
 use monad_wal::wal::{WALLog, WALoggerConfig};
+use monad_wireauth::Config as WireAuthConfig;
 use opentelemetry::metrics::{Gauge, Meter, MeterProvider};
 use opentelemetry_otlp::{MetricExporter, WithExportConfig};
 use rand_chacha::{rand_core::SeedableRng, ChaCha8Rng};
@@ -725,14 +726,10 @@ where
         IpAddr::V4(network_config.bind_address_host),
         network_config.authenticated_bind_address_port,
     );
-    let direct_udp_bind_address = network_config
-        .direct_udp_bind_address_port
-        .map(|port| SocketAddr::new(IpAddr::V4(network_config.bind_address_host), port));
     let self_id = NodeId::new(identity.pubkey());
     tracing::debug!(
         ?tcp_bind_address,
         ?authenticated_bind_address,
-        ?direct_udp_bind_address,
         "Monad-node starting, pid: {}",
         process::id()
     );
@@ -754,21 +751,13 @@ where
             network_config.tcp_rate_limit_burst,
         );
 
-    let mut udp_sockets: Vec<(UdpSocketId, SocketAddr)> = vec![(
-        UdpSocketId::AuthenticatedRaptorcast,
-        authenticated_bind_address,
-    )];
-    if let Some(direct_addr) = direct_udp_bind_address {
-        udp_sockets.push((UdpSocketId::DirectUdp, direct_addr));
-    }
     dp_builder = dp_builder
-        .with_udp_sockets(udp_sockets)
+        .with_udp_sockets([(
+            UdpSocketId::AuthenticatedRaptorcast,
+            authenticated_bind_address,
+        )])
         .with_tcp_sockets([(TcpSocketId::Raptorcast, tcp_bind_address)]);
 
-    assert_eq!(
-        peer_discovery_config.self_direct_udp_port.is_some(),
-        network_config.direct_udp_bind_address_port.is_some()
-    );
     assert_eq!(
         peer_discovery_config.self_encrypted_tcp_port.is_some(),
         network_config.encrypted_tcp_bind_address_port.is_some()
@@ -849,19 +838,8 @@ where
     };
 
     let shared_key = Arc::new(identity);
-    let wireauth_config = monad_wireauth::Config::default();
-    let auth_protocol = WireAuthProtocol::new(
-        &monad_raptorcast::auth::metrics::UDP_METRICS,
-        wireauth_config.clone(),
-        shared_key.clone(),
-    );
-    let direct_udp_auth_protocol = direct_udp_bind_address.map(|_| {
-        WireAuthProtocol::new(
-            &monad_raptorcast::auth::metrics::DIRECT_UDP_METRICS,
-            wireauth_config.clone(),
-            shared_key.clone(),
-        )
-    });
+    let auth_protocol =
+        WireAuthProtocol::new(&UDP_METRICS, WireAuthConfig::default(), shared_key.clone());
 
     MultiRouter::new(
         self_id,
@@ -878,13 +856,13 @@ where
                     .collect(),
             },
             secondary_instance: node_config.fullnode_raptorcast,
+            enable_direct_udp: network_config.enable_direct_udp,
         },
         dp_builder,
         peer_discovery_builder,
         current_epoch,
         epoch_validators,
         auth_protocol,
-        direct_udp_auth_protocol,
         direct_udp_peer_score_reader,
         proposer_schedule,
     )

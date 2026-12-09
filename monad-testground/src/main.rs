@@ -353,6 +353,7 @@ where
                                 invite_future_dist_max: Round(5),
                                 invite_accept_heartbeat_ms: 100,
                             },
+                            enable_direct_udp: false,
                         }),
                     },
 

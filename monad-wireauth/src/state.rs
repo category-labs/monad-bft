@@ -191,6 +191,7 @@ impl<M> State<M> {
         self.transport_sessions.get_mut(session_index)
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn has_transport_by_public_key(&self, public_key: &monad_secp::PubKey) -> bool {
         self.last_established_session_by_public_key
             .get(public_key)
@@ -199,6 +200,7 @@ impl<M> State<M> {
             .unwrap_or(false)
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn has_any_session_by_public_key(&self, public_key: &monad_secp::PubKey) -> bool {
         if self.has_transport_by_public_key(public_key) {
             return true;
@@ -214,6 +216,7 @@ impl<M> State<M> {
             .is_some()
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn has_initiator_session_by_public_key(&self, public_key: &monad_secp::PubKey) -> bool {
         self.initiated_session_by_peer.contains_key(public_key)
     }

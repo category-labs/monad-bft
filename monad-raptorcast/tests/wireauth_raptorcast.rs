@@ -34,7 +34,9 @@ use monad_peer_discovery::{
     driver::PeerDiscoveryDriver, message::Ping, mock::NopDiscovery, MonadNameRecord, NameRecord,
     PeerDiscoveryEvent,
 };
-use monad_raptorcast::{create_dataplane_for_tests, DataplaneHandles, RaptorCastEvent};
+use monad_raptorcast::{
+    auth::NopScore, create_dataplane_for_tests, DataplaneHandles, RaptorCastEvent,
+};
 use monad_secp::{KeyPair, SecpSignature};
 use monad_types::{Deserializable, Epoch, NodeId, Round, Serializable, Stake};
 use rstest::rstest;
@@ -148,25 +150,22 @@ impl ValidatorInfo {
         &self,
         tcp_addr: SocketAddrV4,
         auth_addr: SocketAddrV4,
-        direct_udp_addr: Option<SocketAddrV4>,
     ) -> MonadNameRecord<SecpSignature> {
-        self.create_name_record_with_legacy_udp_port(tcp_addr, auth_addr, direct_udp_addr, None)
+        self.create_name_record_with_legacy_udp_port(tcp_addr, auth_addr, None)
     }
 
     fn create_name_record_with_legacy_udp_port(
         &self,
         tcp_addr: SocketAddrV4,
         auth_addr: SocketAddrV4,
-        direct_udp_addr: Option<SocketAddrV4>,
         legacy_udp_port: Option<u16>,
     ) -> MonadNameRecord<SecpSignature> {
-        let name_record = NameRecord::new_with_ports(
+        let name_record = NameRecord::new(
             Ipv4Addr::new(127, 0, 0, 1),
             tcp_addr.port(),
             legacy_udp_port,
             auth_addr.port(),
-            direct_udp_addr.map(|addr| addr.port()),
-            None,
+            0,
             1,
         );
         MonadNameRecord::new(name_record, &*self.keypair)
@@ -201,6 +200,7 @@ fn create_raptorcast_config(
             invite_future_dist_max: monad_types::Round(5),
             invite_accept_heartbeat_ms: 100,
         },
+        enable_direct_udp: false,
     }
 }
 
@@ -255,24 +255,10 @@ fn spawn_wireauth_validator(
             dataplane.authenticated_socket,
             monad_raptorcast::auth::WireAuthProtocol::new(
                 &monad_raptorcast::auth::metrics::UDP_METRICS,
-                wireauth_config.clone(),
+                wireauth_config,
                 keypair.clone(),
             ),
         );
-        let direct_udp = dataplane.direct_udp_socket.map(|socket| {
-            let protocol = monad_raptorcast::auth::WireAuthProtocol::new(
-                &monad_raptorcast::auth::metrics::DIRECT_UDP_METRICS,
-                wireauth_config.clone(),
-                keypair.clone(),
-            );
-            (
-                socket,
-                protocol,
-                monad_raptorcast::auth::NopScore::<
-                    NodeId<CertificateSignaturePubKey<SecpSignature>>,
-                >::new(),
-            )
-        });
         let mut validator_rc = monad_raptorcast::RaptorCast::<
             SecpSignature,
             MockMessage,
@@ -286,7 +272,7 @@ fn spawn_wireauth_validator(
             monad_raptorcast::raptorcast_secondary::SecondaryRaptorCastModeConfig::None,
             dataplane.tcp_socket,
             authenticated,
-            direct_udp,
+            NopScore::new(),
             dataplane.control,
             shared_pd,
             monad_types::Epoch(0),
@@ -387,7 +373,6 @@ async fn establish_connections(
 #[derive(Clone, Copy)]
 enum RoutingType {
     PointToPoint,
-    DirectPointToPoint,
     Raptorcast,
     Broadcast,
 }
@@ -398,10 +383,9 @@ async fn run_test_scenario(
     record_has_legacy_udp_port: bool,
 ) {
     let validator_infos: Vec<_> = (1..=NUM_NODES as u8).map(ValidatorInfo::new).collect();
-    let use_direct_udp = matches!(routing_type, RoutingType::DirectPointToPoint);
 
     let dataplanes: Vec<_> = (0..NUM_NODES)
-        .map(|_| create_dataplane_for_tests(use_direct_udp))
+        .map(|_| create_dataplane_for_tests())
         .collect();
 
     let name_records: HashMap<_, _> = validator_infos
@@ -413,7 +397,6 @@ async fn run_test_scenario(
                 v.create_name_record_with_legacy_udp_port(
                     dp.tcp_addr,
                     dp.auth_addr,
-                    dp.direct_udp_addr,
                     record_has_legacy_udp_port.then_some(1),
                 ),
             )
@@ -485,20 +468,11 @@ async fn run_test_scenario(
     let sender_nodeid = validator_infos[sender_idx].nodeid;
 
     match routing_type {
-        RoutingType::PointToPoint | RoutingType::DirectPointToPoint => {
+        RoutingType::PointToPoint => {
             for receiver_idx in 1..NUM_NODES {
                 let message = MockMessage::new(1000 + receiver_idx as u32, message_size);
-                let target = match routing_type {
-                    RoutingType::PointToPoint => monad_types::RouterTarget::PointToPoint(
-                        validator_infos[receiver_idx].nodeid,
-                    ),
-                    RoutingType::DirectPointToPoint => {
-                        monad_types::RouterTarget::DirectPointToPoint(
-                            validator_infos[receiver_idx].nodeid,
-                        )
-                    }
-                    _ => unreachable!(),
-                };
+                let target =
+                    monad_types::RouterTarget::PointToPoint(validator_infos[receiver_idx].nodeid);
                 cmd_txs[sender_idx]
                     .send(RouterCommand::Publish { target, message })
                     .unwrap();
@@ -548,18 +522,13 @@ async fn test_rate_limiting_basic() {
     let validator_infos: Vec<_> = (1..=NUM_TEST_NODES as u8).map(ValidatorInfo::new).collect();
 
     let dataplanes: Vec<_> = (0..NUM_TEST_NODES)
-        .map(|_| create_dataplane_for_tests(false))
+        .map(|_| create_dataplane_for_tests())
         .collect();
 
     let name_records: HashMap<_, _> = validator_infos
         .iter()
         .zip(dataplanes.iter())
-        .map(|(v, dp)| {
-            (
-                v.nodeid,
-                v.create_name_record(dp.tcp_addr, dp.auth_addr, None),
-            )
-        })
+        .map(|(v, dp)| (v.nodeid, v.create_name_record(dp.tcp_addr, dp.auth_addr)))
         .collect();
 
     let known_addresses: HashMap<_, _> = validator_infos
@@ -708,7 +677,6 @@ async fn test_rate_limiting_p2p() {
 #[case(RoutingType::Broadcast, 10_000, true)]
 #[case(RoutingType::PointToPoint, 1_000, true)]
 #[case(RoutingType::PointToPoint, 1_000, false)]
-#[case(RoutingType::DirectPointToPoint, 4_096, true)]
 #[tokio::test(flavor = "current_thread")]
 async fn test_wireauth_matrix(
     #[case] routing_type: RoutingType,
@@ -729,9 +697,9 @@ async fn run_send_with_record_uses_name_record_address() {
     let alice_info = ValidatorInfo::new(1);
     let bob_info = ValidatorInfo::new(2);
 
-    let alice_dp = create_dataplane_for_tests(false);
-    let bob1_dp = create_dataplane_for_tests(false);
-    let bob2_dp = create_dataplane_for_tests(false);
+    let alice_dp = create_dataplane_for_tests();
+    let bob1_dp = create_dataplane_for_tests();
+    let bob2_dp = create_dataplane_for_tests();
 
     let alice_auth_addr = alice_dp.auth_addr;
     let bob1_auth_addr = bob1_dp.auth_addr;
@@ -742,11 +710,11 @@ async fn run_send_with_record_uses_name_record_address() {
     let name_records: HashMap<_, _> = [
         (
             alice_info.nodeid,
-            alice_info.create_name_record(alice_dp.tcp_addr, alice_auth_addr, None),
+            alice_info.create_name_record(alice_dp.tcp_addr, alice_auth_addr),
         ),
         (
             bob_info.nodeid,
-            bob_info.create_name_record(bob1_dp.tcp_addr, bob1_auth_addr, None),
+            bob_info.create_name_record(bob1_dp.tcp_addr, bob1_auth_addr),
         ),
     ]
     .into();
@@ -804,12 +772,11 @@ async fn run_send_with_record_uses_name_record_address() {
             alice_info.create_name_record(
                 SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 1),
                 SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 1),
-                None,
             ),
         ),
         (
             bob_info.nodeid,
-            bob_info.create_name_record(bob2_dp.tcp_addr, bob2_auth_addr, None),
+            bob_info.create_name_record(bob2_dp.tcp_addr, bob2_auth_addr),
         ),
     ]
     .into();
@@ -851,7 +818,6 @@ async fn run_send_with_record_uses_name_record_address() {
     let alice_local_name_record = alice_info.create_name_record(
         SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 1),
         SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 1),
-        None,
     );
 
     let ping = Ping {
