@@ -46,12 +46,13 @@ use monad_executor::{Executor, ExecutorMetrics, ExecutorMetricsChain};
 use monad_executor_glue::{
     ControlPanelEvent, GetFullNodes, GetPeers, Message, MonadEvent, PeerEntry, RouterCommand,
 };
+use monad_leanudp::Config as LeanUdpConfig;
 use monad_node_config::{FullNodeConfig, FullNodeRaptorCastConfig};
 use monad_peer_discovery::{
     driver::{PeerDiscoveryDriver, PeerDiscoveryEmit},
     message::PeerDiscoveryMessage,
     mock::{NopDiscovery, NopDiscoveryBuilder},
-    MonadNameRecord, NameRecord, PeerDiscoveryAlgo, PeerDiscoveryEvent,
+    Capability, MonadNameRecord, NameRecord, PeerDiscoveryAlgo, PeerDiscoveryEvent,
 };
 use monad_peer_score::IdentityScore;
 use monad_types::{
@@ -73,13 +74,14 @@ use util::{
 };
 
 use crate::{
-    auth::NopScore,
+    auth::{LeanUdpFramer, NopScore, Protocol},
     metrics::{
         init_router_executor_metrics, COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_FAILED,
         COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_FALLBACK,
         COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_OVERSIZE, COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_SENT,
-        GAUGE_RAPTORCAST_TOTAL_DESERIALIZE_ERRORS, GAUGE_RAPTORCAST_TOTAL_MESSAGES_RECEIVED,
-        GAUGE_RAPTORCAST_TOTAL_RECV_ERRORS,
+        COUNTER_RAPTORCAST_MULTIPLEX_DIRECT_UDP_RECEIVED,
+        COUNTER_RAPTORCAST_MULTIPLEX_UNKNOWN_PROTOCOL, GAUGE_RAPTORCAST_TOTAL_DESERIALIZE_ERRORS,
+        GAUGE_RAPTORCAST_TOTAL_MESSAGES_RECEIVED, GAUGE_RAPTORCAST_TOTAL_RECV_ERRORS,
     },
     packet::RetrofitResult as _,
     raptorcast_secondary::{
@@ -108,10 +110,6 @@ const TX_FORWARD_DIRECT_UDP_MAX_MESSAGE_SIZE_BYTES: usize = 512 * 1024;
 pub const UNICAST_MSG_BATCH_SIZE: usize = 32;
 
 pub(crate) type OwnedMessageBuilder<ST> = packet::MessageBuilder<'static, ST>;
-type DirectUdpTransport<ST, AP, DS> = auth::FramedAuthenticatedSocketHandle<
-    AP,
-    auth::LeanUdpFramer<NodeId<CertificateSignaturePubKey<ST>>, DS>,
->;
 
 pub struct RaptorCast<ST, M, OM, SE, PD, AP, DS>
 where
@@ -150,8 +148,8 @@ where
     tcp_reader: TcpSocketReader,
     tcp_writer: TcpSocketWriter,
     udp_socket: auth::AuthenticatedSocketHandle<AP>,
+    multiplexed_direct_udp: LeanUdpFramer<NodeId<CertificateSignaturePubKey<ST>>, DS>,
     enable_direct_udp: bool,
-    direct_udp_transport: Option<DirectUdpTransport<ST, AP, DS>>,
     dataplane_control: DataplaneControl,
     pending_events: VecDeque<RaptorCastEvent<M::Event, ST>>,
 
@@ -193,7 +191,7 @@ where
         secondary_mode: SecondaryRaptorCastModeConfig,
         tcp_socket: TcpSocketHandle,
         authenticated: (UdpSocketHandle, AP),
-        direct_udp: Option<(UdpSocketHandle, AP, DS)>,
+        direct_udp_peer_score: DS,
         control: DataplaneControl,
         peer_discovery_driver: Arc<Mutex<PeerDiscoveryDriver<PD>>>,
         current_epoch: Epoch,
@@ -245,20 +243,14 @@ where
         );
 
         let udp_socket = auth::AuthenticatedSocketHandle::new(authenticated.0, authenticated.1);
-        let direct_udp_transport = direct_udp.map(|(socket, protocol, direct_udp_peer_score)| {
-            let max_fragment_payload =
-                usize::from(segment_size_for_mtu(config.mtu).saturating_sub(AP::HEADER_SIZE));
-            let leanudp_config = monad_leanudp::Config {
-                max_message_size: TX_FORWARD_DIRECT_UDP_MAX_MESSAGE_SIZE_BYTES,
-                max_fragment_payload,
-                ..Default::default()
-            };
-            let socket = auth::AuthenticatedSocketHandle::new(socket, protocol);
-            auth::FramedAuthenticatedSocketHandle::new(
-                socket,
-                auth::LeanUdpFramer::new(direct_udp_peer_score, leanudp_config),
-            )
-        });
+        let max_fragment_payload =
+            usize::from(segment_size_for_mtu(config.mtu).saturating_sub(AP::HEADER_SIZE));
+        let leanudp_config = LeanUdpConfig {
+            max_message_size: TX_FORWARD_DIRECT_UDP_MAX_MESSAGE_SIZE_BYTES,
+            max_fragment_payload,
+            ..Default::default()
+        };
+        let multiplexed_direct_udp = LeanUdpFramer::new(direct_udp_peer_score, leanudp_config);
 
         let redundancy = Redundancy::from_f32(config.primary_instance.raptor10_redundancy)
             .expect("primary raptor10_redundancy doesn't fit");
@@ -311,8 +303,8 @@ where
             tcp_reader,
             tcp_writer,
             udp_socket,
+            multiplexed_direct_udp,
             enable_direct_udp: config.enable_direct_udp,
-            direct_udp_transport,
             dataplane_control: control,
             pending_events: Default::default(),
             channel_to_secondary: None,
@@ -375,10 +367,8 @@ where
             .into_iter()
             .filter_map(|epoch| self.epoch_validators.get(&epoch))
             .flat_map(|validator_set| validator_set.get_members().keys().copied());
-
-        if let Some(transport) = self.direct_udp_transport.as_mut() {
-            transport.set_dedicated_identities(validators);
-        }
+        self.multiplexed_direct_udp
+            .set_dedicated_identities(validators);
     }
 
     // Used only in tests
@@ -670,11 +660,48 @@ where
         priority: UdpPriority,
         self_id: NodeId<CertificateSignaturePubKey<ST>>,
     ) {
-        let Some(socket) = self
-            .direct_udp_transport
-            .as_mut()
-            .filter(|_| self.enable_direct_udp)
-        else {
+        if !self.enable_direct_udp {
+            trace!(target: "monad_raptorcast::direct_udp", ?target, "Direct UDP disabled, using RaptorCast");
+            self.metrics
+                .gauge(COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_FALLBACK)
+                .inc();
+            self.handle_publish(
+                RouterTarget::PointToPoint(target),
+                message,
+                priority,
+                self_id,
+            );
+            return;
+        }
+        let target_pubkey = target.pubkey();
+        let shared_addr = {
+            let pd = self.peer_discovery_driver.lock().unwrap();
+            pd.get_name_record(&target)
+                .filter(|record| record.name_record.check_capability(Capability::DirectUdp))
+                .map(|record| SocketAddr::V4(record.name_record.authenticated_udp_socket()))
+        };
+
+        let shared_addr = shared_addr.filter(|addr| {
+            let socket = &mut self.udp_socket;
+            if socket.is_connected_socket_and_public_key(addr, &target_pubkey) {
+                return true;
+            }
+            if !socket.has_initiator_session_by_socket_and_public_key(addr, &target_pubkey) {
+                if let Err(err) = socket.connect(&target_pubkey, *addr, DEFAULT_RETRY_ATTEMPTS) {
+                    warn!(
+                        ?target,
+                        ?addr,
+                        ?err,
+                        "shared-port direct udp connect failed"
+                    );
+                }
+                socket.flush();
+            }
+            false
+        });
+
+        let Some(shared_addr) = shared_addr else {
+            trace!(target: "monad_raptorcast::direct_udp", ?target, "No ready Direct UDP route, using RaptorCast");
             self.metrics
                 .gauge(COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_FALLBACK)
                 .inc();
@@ -686,37 +713,6 @@ where
             );
             return;
         };
-
-        let target_pubkey = target.pubkey();
-        if !socket.has_any_session_by_public_key(&target_pubkey) {
-            let discovered_addr = self
-                .peer_discovery_driver
-                .lock()
-                .ok()
-                .and_then(|pd| pd.get_direct_udp_addr(&target));
-
-            // Fall back when peer discovery doesn't have a direct UDP address for the target.
-            let Some(discovered_addr) = discovered_addr else {
-                self.metrics
-                    .gauge(COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_FALLBACK)
-                    .inc();
-                self.handle_publish(
-                    RouterTarget::PointToPoint(target),
-                    message,
-                    priority,
-                    self_id,
-                );
-                return;
-            };
-
-            if let Err(err) =
-                socket.connect(&target_pubkey, discovered_addr, DEFAULT_RETRY_ATTEMPTS)
-            {
-                warn!(?target, ?discovered_addr, ?err, "direct udp connect failed");
-                return;
-            }
-            socket.flush();
-        }
 
         let outbound_message =
             match OutboundRouterMessage::<OM, ST>::AppMessage(message).try_serialize() {
@@ -735,6 +731,7 @@ where
         let max_message_size = TX_FORWARD_DIRECT_UDP_MAX_MESSAGE_SIZE_BYTES;
 
         if payload_len > max_message_size {
+            trace!(target: "monad_raptorcast::direct_udp", ?target, payload_len, "Rejected oversized Direct UDP message");
             self.metrics
                 .gauge(COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_OVERSIZE)
                 .inc();
@@ -744,11 +741,23 @@ where
             );
             return;
         }
-        // buffer will be drained when session is established or dropped on timeout
-        if socket
-            .write_buffered(&target_pubkey, outbound_message, priority)
-            .is_ok()
-        {
+        let mut packets = match self.multiplexed_direct_udp.frame(outbound_message) {
+            Ok(packets) => packets,
+            Err(err) => {
+                warn!(
+                    ?target,
+                    ?err,
+                    "failed to frame shared-port direct udp message"
+                );
+                return;
+            }
+        };
+        let socket = &mut self.udp_socket;
+        let result = packets.try_for_each(|packet| {
+            socket.write_with_protocol(shared_addr, Protocol::DirectUdp, packet, priority)
+        });
+        if result.is_ok() {
+            trace!(target: "monad_raptorcast::direct_udp", ?target, payload_len, "Direct UDP message submitted");
             self.metrics
                 .gauge(COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_SENT)
                 .inc();
@@ -756,36 +765,26 @@ where
             self.metrics
                 .gauge(COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_FAILED)
                 .inc();
-            debug!(
-                ?target,
-                "failed to write or buffer direct udp point-to-point message"
-            );
+            debug!(?target, "failed to write direct udp point-to-point message");
         }
     }
 }
 
 pub struct DataplaneHandles {
-    pub tcp_socket: monad_dataplane::TcpSocketHandle,
+    pub tcp_socket: TcpSocketHandle,
     pub authenticated_socket: UdpSocketHandle,
-    pub direct_udp_socket: Option<UdpSocketHandle>,
     pub control: DataplaneControl,
     pub tcp_addr: SocketAddrV4,
     pub auth_addr: SocketAddrV4,
-    pub direct_udp_addr: Option<SocketAddrV4>,
 }
 
-pub fn create_dataplane_for_tests(with_direct_udp: bool) -> DataplaneHandles {
+pub fn create_dataplane_for_tests() -> DataplaneHandles {
     let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let up_bandwidth_mbps = 1_000;
 
-    let mut udp_sockets = vec![(UdpSocketId::AuthenticatedRaptorcast, bind_addr)];
-    if with_direct_udp {
-        udp_sockets.insert(0, (UdpSocketId::DirectUdp, bind_addr));
-    }
-
     let mut dp = DataplaneBuilder::new(up_bandwidth_mbps)
         .with_tcp_sockets([(TcpSocketId::Raptorcast, bind_addr)])
-        .with_udp_sockets(udp_sockets)
+        .with_udp_sockets([(UdpSocketId::AuthenticatedRaptorcast, bind_addr)])
         .build();
 
     let tcp_socket = dp.tcp_sockets.take(TcpSocketId::Raptorcast).unwrap();
@@ -803,28 +802,12 @@ pub fn create_dataplane_for_tests(with_direct_udp: bool) -> DataplaneHandles {
         _ => panic!("expected v4 address"),
     };
 
-    let (direct_udp_socket, direct_udp_addr) = if with_direct_udp {
-        let socket = dp
-            .udp_sockets
-            .take(UdpSocketId::DirectUdp)
-            .expect("direct udp socket");
-        let addr = match socket.local_addr() {
-            SocketAddr::V4(addr) => addr,
-            _ => panic!("expected v4 address"),
-        };
-        (Some(socket), Some(addr))
-    } else {
-        (None, None)
-    };
-
     DataplaneHandles {
         tcp_socket,
         authenticated_socket,
-        direct_udp_socket,
         control: dp.control,
         tcp_addr,
         auth_addr,
-        direct_udp_addr,
     }
 }
 
@@ -893,7 +876,6 @@ where
         mtu: DEFAULT_MTU,
         udp_message_max_age_ms: u64::MAX, // No timestamp validation for tests
         sig_verification_rate_limit: 10_000,
-        enable_direct_udp: true,
         primary_instance: Default::default(),
         secondary_instance: FullNodeRaptorCastConfig {
             enable_publisher: false,
@@ -911,6 +893,7 @@ where
             invite_future_dist_max: Round(5),
             invite_accept_heartbeat_ms: 100,
         },
+        enable_direct_udp: false,
     };
     let pd = PeerDiscoveryDriver::new(peer_discovery_builder);
     let shared_pd = Arc::new(Mutex::new(pd));
@@ -922,7 +905,7 @@ where
             dataplane.authenticated_socket,
             auth::NoopAuthProtocol::new(),
         ),
-        None,
+        NopScore::new(),
         dataplane.control,
         shared_pd,
         current_epoch,
@@ -958,7 +941,6 @@ where
         mtu: DEFAULT_MTU,
         udp_message_max_age_ms: u64::MAX,
         sig_verification_rate_limit: 10_000,
-        enable_direct_udp: true,
         primary_instance: Default::default(),
         secondary_instance: FullNodeRaptorCastConfig {
             enable_publisher: false,
@@ -976,6 +958,7 @@ where
             invite_future_dist_max: Round(5),
             invite_accept_heartbeat_ms: 100,
         },
+        enable_direct_udp: false,
     };
     let pd = PeerDiscoveryDriver::new(peer_discovery_builder);
     let shared_pd = Arc::new(Mutex::new(pd));
@@ -988,7 +971,7 @@ where
             dataplane.authenticated_socket,
             auth::WireAuthProtocol::new(&auth::metrics::UDP_METRICS, wireauth_config, shared_key),
         ),
-        None,
+        NopScore::new(),
         dataplane.control,
         shared_pd,
         current_epoch,
@@ -1221,18 +1204,13 @@ where
     }
 
     fn metrics(&self) -> ExecutorMetricsChain<'_> {
-        let mut chain = ExecutorMetricsChain::default()
+        ExecutorMetricsChain::default()
             .push(self.metrics.as_ref())
             .push(self.peer_discovery_metrics.as_ref())
             .push(self.udp_state.metrics().executor_metrics())
             .chain(self.udp_state.decoder_metrics())
-            .chain(self.udp_socket.metrics());
-
-        if let Some(socket) = &self.direct_udp_transport {
-            chain = chain.chain(socket.metrics());
-        }
-
-        chain
+            .chain(self.udp_socket.metrics())
+            .chain(self.multiplexed_direct_udp.metrics())
     }
 }
 
@@ -1247,7 +1225,6 @@ fn iter_ips<'a, ST: CertificateSignatureRecoverable, PD: PeerDiscoveryAlgo<Signa
 }
 
 const RAPTORCAST_POLL_QUOTA: usize = 256;
-const DIRECT_UDP_POLL_QUOTA: usize = 64;
 const TCP_POLL_QUOTA: usize = 16;
 
 impl<ST, M, OM, E, PD, AP, DS> Stream for RaptorCast<ST, M, OM, E, PD, AP, DS>
@@ -1304,6 +1281,45 @@ where
                 message.payload.len(),
                 message.src_addr
             );
+
+            match Protocol::try_from(message.protocol) {
+                Ok(Protocol::RaptorCast) => {}
+                Ok(Protocol::DirectUdp) => {
+                    let Some(from) = message.sender else {
+                        continue;
+                    };
+                    match this.multiplexed_direct_udp.deframe(from, message.payload) {
+                        Ok(Some(payload)) => {
+                            trace!(target: "monad_raptorcast::direct_udp", ?from, payload_len = payload.len(), "Shared Direct UDP message reassembled");
+                            this.metrics
+                                .gauge(COUNTER_RAPTORCAST_MULTIPLEX_DIRECT_UDP_RECEIVED)
+                                .inc();
+                            match InboundRouterMessage::<M, ST>::try_deserialize(&payload) {
+                                Ok(InboundRouterMessage::AppMessage(app_message)) => {
+                                    return Poll::Ready(Some(
+                                        RaptorCastEvent::Message(app_message.event(from)).into(),
+                                    ));
+                                }
+                                Ok(_) => debug!(
+                                    ?from,
+                                    "dropping control message received over direct udp"
+                                ),
+                                Err(err) => debug!(?from, ?err, "invalid direct udp message"),
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => debug!(?from, ?err, "invalid shared-port direct udp fragment"),
+                    }
+                    continue;
+                }
+                Err(protocol) => {
+                    this.metrics
+                        .gauge(COUNTER_RAPTORCAST_MULTIPLEX_UNKNOWN_PROTOCOL)
+                        .inc();
+                    debug!(protocol, addr=?message.src_addr, "dropping unknown authenticated udp protocol");
+                    continue;
+                }
+            }
 
             // Enter the received raptorcast chunk into the udp_state for reassembly.
             // If the field "first-hop recipient" in the chunk has our node Id, then
@@ -1418,53 +1434,6 @@ where
 
             if let Some(event) = this.pending_events.pop_front() {
                 return Poll::Ready(Some(event.into()));
-            }
-        }
-
-        if let Some(socket) = this.direct_udp_transport.as_mut() {
-            let mut poll_quota = DIRECT_UDP_POLL_QUOTA;
-            loop {
-                let mut recv_fut = pin!(budgeted(socket.recv(), &mut poll_quota));
-                match recv_fut.poll_unpin(cx) {
-                    Poll::Ready(Ok(msg)) => {
-                        let from = msg
-                            .sender
-                            .expect("framed direct udp transport requires authenticated messages");
-                        match InboundRouterMessage::<M, ST>::try_deserialize(&msg.payload) {
-                            Ok(InboundRouterMessage::AppMessage(app_message)) => {
-                                this.pending_events
-                                    .push_back(RaptorCastEvent::Message(app_message.event(from)));
-                            }
-                            Ok(InboundRouterMessage::PeerDiscoveryMessage(_)) => {
-                                trace!(
-                                    ?from,
-                                    "dropping peer discovery message received over direct udp"
-                                );
-                            }
-                            Ok(InboundRouterMessage::FullNodesGroup(_)) => {
-                                trace!(
-                                    ?from,
-                                    "dropping full-nodes group message received over direct udp"
-                                );
-                            }
-                            Err(err) => {
-                                trace!(
-                                    ?from,
-                                    ?err,
-                                    "direct udp recv payload failed to deserialize, dropping"
-                                );
-                            }
-                        }
-                        if let Some(event) = this.pending_events.pop_front() {
-                            return Poll::Ready(Some(event.into()));
-                        }
-                    }
-                    Poll::Ready(Err(err)) => {
-                        trace!(error=?err, "direct udp socket recv error");
-                        continue;
-                    }
-                    Poll::Pending => break,
-                }
             }
         }
 

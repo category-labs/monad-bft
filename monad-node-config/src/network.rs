@@ -25,6 +25,8 @@ pub struct NodeNetworkConfig {
     pub bind_address_port: Option<u16>,
     pub bind_address_tcp_port: Option<u16>,
     pub authenticated_bind_address_port: u16,
+    /// Deprecated. Direct UDP uses the authenticated UDP port.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub direct_udp_bind_address_port: Option<u16>,
     pub encrypted_tcp_bind_address_port: Option<u16>,
 
@@ -137,6 +139,12 @@ mod tests {
             "#
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn legacy_direct_udp_bind_port_is_accepted() {
+        let config = parse("max_mbps = 2000\ndirect_udp_bind_address_port = 8002");
+        assert_eq!(config.direct_udp_bind_address_port, Some(8002));
     }
 
     #[test]

@@ -97,7 +97,6 @@ where
         current_epoch: Epoch,
         epoch_validators: BTreeMap<Epoch, BTreeSet<NodeId<CertificateSignaturePubKey<ST>>>>,
         auth_protocol: AP,
-        direct_udp_auth_protocol: Option<AP>,
         direct_udp_peer_score: DS,
         proposer_schedule: BoxedProposerSchedule<CertificateSignaturePubKey<ST>>,
     ) -> Self
@@ -117,16 +116,6 @@ where
             .udp_sockets
             .take(UdpSocketId::AuthenticatedRaptorcast)
             .expect("authenticated raptorcast socket");
-        let direct_udp = match (
-            dp.udp_sockets.take(UdpSocketId::DirectUdp),
-            direct_udp_auth_protocol,
-        ) {
-            (Some(socket), Some(protocol)) => Some((socket, protocol, direct_udp_peer_score)),
-            (None, None) => None,
-            (Some(_), None) | (None, Some(_)) => {
-                panic!("direct udp socket and auth protocol must be set or unset together");
-            }
-        };
         let control = dp.control;
 
         // Create channels between primary and secondary raptorcast instances.
@@ -171,7 +160,7 @@ where
             secondary_mode,
             tcp_socket,
             (authenticated_socket, auth_protocol),
-            direct_udp,
+            direct_udp_peer_score,
             control,
             shared_pdd.clone(),
             current_epoch,

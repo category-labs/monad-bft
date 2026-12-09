@@ -190,7 +190,7 @@ where
                     SecondaryRaptorCastModeConfig::None,
                     tcp_socket,
                     authenticated,
-                    None,
+                    NopScore::new(),
                     control,
                     shared_peer_discovery_driver,
                     Epoch(0),

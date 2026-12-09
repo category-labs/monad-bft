@@ -42,7 +42,9 @@ use monad_peer_discovery::{
     mock::{NopDiscovery, NopDiscoveryBuilder},
     MonadNameRecord, NameRecord,
 };
-use monad_raptorcast::{create_dataplane_for_tests, DataplaneHandles, RaptorCastEvent};
+use monad_raptorcast::{
+    auth::NopScore, create_dataplane_for_tests, DataplaneHandles, RaptorCastEvent,
+};
 use monad_secp::{KeyPair, SecpSignature};
 use monad_types::{Deserializable, Epoch, NodeId, Round, Serializable, Stake};
 use monad_validator::{
@@ -147,13 +149,12 @@ impl ValidatorInfo {
     }
 
     fn create_name_record(&self, dp: &DataplaneHandles) -> MonadNameRecord<SecpSignature> {
-        let name_record = NameRecord::new_with_ports(
+        let name_record = NameRecord::new(
             Ipv4Addr::new(127, 0, 0, 1),
             dp.tcp_addr.port(),
             None,
             dp.auth_addr.port(),
-            None,
-            None,
+            0,
             1,
         );
         MonadNameRecord::new(name_record, &*self.keypair)
@@ -216,7 +217,6 @@ fn spawn_validator(
             mtu: monad_dataplane::udp::DEFAULT_MTU,
             udp_message_max_age_ms: u64::MAX,
             sig_verification_rate_limit: 10_000,
-            enable_direct_udp: false,
             primary_instance: Default::default(),
             secondary_instance: monad_node_config::FullNodeRaptorCastConfig {
                 enable_publisher: false,
@@ -234,6 +234,7 @@ fn spawn_validator(
                 invite_future_dist_max: Round(5),
                 invite_accept_heartbeat_ms: 100,
             },
+            enable_direct_udp: false,
         };
 
         let shared_pd = Arc::new(Mutex::new(PeerDiscoveryDriver::new(NopDiscoveryBuilder {
@@ -253,7 +254,7 @@ fn spawn_validator(
             MockEvent<PubKeyType>,
             NopDiscovery<SecpSignature>,
             monad_raptorcast::auth::NoopAuthProtocol<PubKeyType>,
-            monad_raptorcast::auth::NopScore<NodeId<PubKeyType>>,
+            NopScore<NodeId<PubKeyType>>,
         >::new(
             config,
             monad_raptorcast::raptorcast_secondary::SecondaryRaptorCastModeConfig::None,
@@ -262,7 +263,7 @@ fn spawn_validator(
                 dataplane.authenticated_socket,
                 monad_raptorcast::auth::NoopAuthProtocol::new(),
             ),
-            None,
+            NopScore::new(),
             dataplane.control,
             shared_pd,
             EPOCH_1,
@@ -301,7 +302,7 @@ fn leader_index(infos: &[ValidatorInfo], round: Round) -> usize {
 async fn run_epoch_boundary_scenario() {
     let infos: Vec<_> = (1..=NUM_NODES as u8).map(ValidatorInfo::new).collect();
     let dataplanes: Vec<_> = (0..NUM_NODES)
-        .map(|_| create_dataplane_for_tests(false))
+        .map(|_| create_dataplane_for_tests())
         .collect();
 
     let name_records: HashMap<_, _> = infos

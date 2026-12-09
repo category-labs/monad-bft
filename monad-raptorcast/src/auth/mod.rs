@@ -18,12 +18,12 @@ pub mod metrics;
 pub mod protocol;
 pub mod socket;
 
-pub use framing::{AuthPacketFramer, LeanUdpFramer, LeanUdpFramingError, NopScore};
+pub use framing::{LeanUdpFramer, LeanUdpFramingError, NopScore};
 pub use metrics::{
     GAUGE_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BYTES_READ,
     GAUGE_RAPTORCAST_AUTH_AUTHENTICATED_UDP_BYTES_WRITTEN,
 };
-pub use protocol::{AuthenticationProtocol, NoopAuthProtocol, NoopHeader, WireAuthProtocol};
-pub use socket::{
-    AuthRecvMsg, AuthenticatedSocketHandle, FramedAuthenticatedSocketHandle, FramedRecvError,
+pub use protocol::{
+    AuthenticationProtocol, NoopAuthProtocol, NoopHeader, Protocol, WireAuthProtocol,
 };
+pub use socket::{AuthRecvMsg, AuthenticatedSocketHandle};

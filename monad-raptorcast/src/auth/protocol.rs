@@ -21,6 +21,31 @@ use monad_executor::ExecutorMetricsChain;
 use monad_wireauth::messages::{DataPacketHeader, Packet};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    RaptorCast = 0,
+    DirectUdp = 1,
+}
+
+impl From<Protocol> for u8 {
+    fn from(protocol: Protocol) -> Self {
+        protocol as Self
+    }
+}
+
+impl TryFrom<u8> for Protocol {
+    type Error = u8;
+
+    fn try_from(protocol: u8) -> Result<Self, Self::Error> {
+        match protocol {
+            0 => Ok(Self::RaptorCast),
+            1 => Ok(Self::DirectUdp),
+            _ => Err(protocol),
+        }
+    }
+}
+
 pub trait AuthenticationProtocol {
     type PublicKey: PubKey;
     type Error: std::fmt::Debug;
@@ -39,17 +64,19 @@ pub trait AuthenticationProtocol {
         &mut self,
         packet: &mut [u8],
         remote_addr: SocketAddr,
-    ) -> Result<Option<(Bytes, Option<Self::PublicKey>)>, Self::Error>;
+    ) -> Result<Option<(Bytes, Option<Self::PublicKey>, u8)>, Self::Error>;
 
     fn encrypt_by_public_key(
         &mut self,
         public_key: &Self::PublicKey,
+        protocol: impl Into<u8>,
         plaintext: &mut [u8],
     ) -> Result<Self::Header, Self::Error>;
 
     fn encrypt_by_socket(
         &mut self,
         socket_addr: &SocketAddr,
+        protocol: impl Into<u8>,
         plaintext: &mut [u8],
     ) -> Result<Self::Header, Self::Error>;
 
@@ -59,8 +86,6 @@ pub trait AuthenticationProtocol {
         message: Bytes,
     ) -> Result<(), Self::Error>;
 
-    fn is_connected_public_key(&self, public_key: &Self::PublicKey) -> bool;
-
     fn is_connected_socket_and_public_key(
         &self,
         socket_addr: &SocketAddr,
@@ -68,10 +93,6 @@ pub trait AuthenticationProtocol {
     ) -> bool;
 
     fn get_socket_by_public_key(&self, public_key: &Self::PublicKey) -> Option<SocketAddr>;
-
-    fn has_any_session_by_public_key(&self, public_key: &Self::PublicKey) -> bool;
-
-    fn has_initiator_session_by_public_key(&self, public_key: &Self::PublicKey) -> bool;
 
     fn has_initiator_session_by_socket_and_public_key(
         &self,
@@ -126,7 +147,7 @@ impl AuthenticationProtocol for WireAuthProtocol {
         &mut self,
         packet: &mut [u8],
         remote_addr: SocketAddr,
-    ) -> Result<Option<(Bytes, Option<Self::PublicKey>)>, Self::Error> {
+    ) -> Result<Option<(Bytes, Option<Self::PublicKey>, u8)>, Self::Error> {
         match Packet::try_from(packet).map_err(monad_wireauth::Error::from)? {
             Packet::Control(control_packet) => {
                 self.api.dispatch_control(control_packet, remote_addr)?;
@@ -137,6 +158,7 @@ impl AuthenticationProtocol for WireAuthProtocol {
                 Ok(Some((
                     Bytes::copy_from_slice(plaintext.as_ref()),
                     Some(public_key),
+                    plaintext.protocol(),
                 )))
             }
         }
@@ -145,17 +167,21 @@ impl AuthenticationProtocol for WireAuthProtocol {
     fn encrypt_by_public_key(
         &mut self,
         public_key: &Self::PublicKey,
+        protocol: impl Into<u8>,
         plaintext: &mut [u8],
     ) -> Result<Self::Header, Self::Error> {
-        self.api.encrypt_by_public_key(public_key, plaintext)
+        self.api
+            .encrypt_by_public_key_with_protocol(public_key, protocol, plaintext)
     }
 
     fn encrypt_by_socket(
         &mut self,
         socket_addr: &SocketAddr,
+        protocol: impl Into<u8>,
         plaintext: &mut [u8],
     ) -> Result<Self::Header, Self::Error> {
-        self.api.encrypt_by_socket(socket_addr, plaintext)
+        self.api
+            .encrypt_by_socket_with_protocol(socket_addr, protocol, plaintext)
     }
 
     fn buffer_message(
@@ -178,10 +204,6 @@ impl AuthenticationProtocol for WireAuthProtocol {
         self.api.next_deadline()
     }
 
-    fn is_connected_public_key(&self, public_key: &Self::PublicKey) -> bool {
-        self.api.is_connected_public_key(public_key)
-    }
-
     fn is_connected_socket_and_public_key(
         &self,
         socket_addr: &SocketAddr,
@@ -193,14 +215,6 @@ impl AuthenticationProtocol for WireAuthProtocol {
 
     fn get_socket_by_public_key(&self, public_key: &Self::PublicKey) -> Option<SocketAddr> {
         self.api.get_socket_by_public_key(public_key)
-    }
-
-    fn has_any_session_by_public_key(&self, public_key: &Self::PublicKey) -> bool {
-        self.api.has_any_session_by_public_key(public_key)
-    }
-
-    fn has_initiator_session_by_public_key(&self, public_key: &Self::PublicKey) -> bool {
-        self.api.has_initiator_session_by_public_key(public_key)
     }
 
     fn has_initiator_session_by_socket_and_public_key(
@@ -260,13 +274,18 @@ impl<P: PubKey> AuthenticationProtocol for NoopAuthProtocol<P> {
         &mut self,
         packet: &mut [u8],
         _remote_addr: SocketAddr,
-    ) -> Result<Option<(Bytes, Option<Self::PublicKey>)>, Self::Error> {
-        Ok(Some((Bytes::copy_from_slice(packet), None)))
+    ) -> Result<Option<(Bytes, Option<Self::PublicKey>, u8)>, Self::Error> {
+        Ok(Some((
+            Bytes::copy_from_slice(packet),
+            None,
+            Protocol::RaptorCast.into(),
+        )))
     }
 
     fn encrypt_by_public_key(
         &mut self,
         _public_key: &Self::PublicKey,
+        _protocol: impl Into<u8>,
         _plaintext: &mut [u8],
     ) -> Result<Self::Header, Self::Error> {
         Ok(NoopHeader)
@@ -275,6 +294,7 @@ impl<P: PubKey> AuthenticationProtocol for NoopAuthProtocol<P> {
     fn encrypt_by_socket(
         &mut self,
         _socket_addr: &SocketAddr,
+        _protocol: impl Into<u8>,
         _plaintext: &mut [u8],
     ) -> Result<Self::Header, Self::Error> {
         Ok(NoopHeader)
@@ -298,10 +318,6 @@ impl<P: PubKey> AuthenticationProtocol for NoopAuthProtocol<P> {
         None
     }
 
-    fn is_connected_public_key(&self, _public_key: &Self::PublicKey) -> bool {
-        false
-    }
-
     fn is_connected_socket_and_public_key(
         &self,
         _socket_addr: &SocketAddr,
@@ -313,14 +329,6 @@ impl<P: PubKey> AuthenticationProtocol for NoopAuthProtocol<P> {
 
     fn get_socket_by_public_key(&self, _public_key: &Self::PublicKey) -> Option<SocketAddr> {
         None
-    }
-
-    fn has_any_session_by_public_key(&self, _public_key: &Self::PublicKey) -> bool {
-        false
-    }
-
-    fn has_initiator_session_by_public_key(&self, _public_key: &Self::PublicKey) -> bool {
-        false
     }
 
     fn has_initiator_session_by_socket_and_public_key(

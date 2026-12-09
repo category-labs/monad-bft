@@ -336,7 +336,6 @@ where
                             mtu: DEFAULT_MTU,
                             udp_message_max_age_ms: u64::MAX,
                             sig_verification_rate_limit: 10_000,
-                            enable_direct_udp: false,
                             primary_instance: Default::default(),
                             secondary_instance: FullNodeRaptorCastConfig {
                                 enable_publisher: false,
@@ -354,6 +353,7 @@ where
                                 invite_future_dist_max: Round(5),
                                 invite_accept_heartbeat_ms: 100,
                             },
+                            enable_direct_udp: false,
                         }),
                     },
 

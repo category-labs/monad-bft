@@ -66,9 +66,6 @@ struct Args {
     #[arg(long, help = "Authenticated UDP port for the name record")]
     authenticated_udp_port: NonZeroU16,
 
-    #[arg(long, help = "Optional direct UDP port")]
-    direct_udp_port: Option<NonZeroU16>,
-
     #[arg(
         long,
         conflicts_with = "node_config",
@@ -101,8 +98,8 @@ struct WriteArgs {
     #[arg(
         long,
         value_name = "FILE",
-        help = "Read advertised endpoints, sequence, and any configured signature from this node TOML file",
-        long_help = "Read advertised endpoints, sequence, and any configured signature from this node TOML file. \
+        help = "Read the advertised endpoints, capabilities, sequence, and signature from this node TOML file",
+        long_help = "Read the advertised endpoints, capabilities, sequence, and signature from this node TOML file. \
                      Omit peer_discovery.self_name_record_sig to sign automatically. A configured signature is used \
                      at revision 0.\n\n\
                      For a hostname in self_address, the first IPv4 DNS answer becomes the signed address. \
@@ -146,12 +143,9 @@ impl WriteArgs {
             )
         })?;
         let config: MonadNodeConfig = toml::from_str(&std::fs::read_to_string(self.node_config)?)?;
-        let peer_discovery = &config.peer_discovery;
-        let record = name_record::from_config(&config)?;
-        name_record::load_or_create(
+        name_record::load_or_create_from_config(
             &self.output,
-            record,
-            peer_discovery.self_name_record_sig,
+            &config,
             &keypair,
             name_record::Mode::ReadWrite,
         )?;
@@ -273,7 +267,6 @@ fn main() {
         tcp_port,
         udp_port,
         args.authenticated_udp_port.get(),
-        args.direct_udp_port.map(NonZeroU16::get),
         args.encrypted_tcp_port.map(NonZeroU16::get),
         self_record_seq_num,
     );
@@ -286,9 +279,6 @@ fn main() {
     endpoint.print_config();
     println!("self_record_seq_num = {}", self_record_seq_num);
     println!("self_auth_port = {}", args.authenticated_udp_port);
-    if let Some(direct_udp_port) = args.direct_udp_port {
-        println!("self_direct_udp_auth_port = {}", direct_udp_port);
-    }
     if let Some(encrypted_tcp_port) = args.encrypted_tcp_port {
         println!("self_encrypted_tcp_port = {}", encrypted_tcp_port);
     }

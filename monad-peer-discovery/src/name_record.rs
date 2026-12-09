@@ -27,7 +27,7 @@ use monad_crypto::certificate_signature::{
 };
 use monad_node_config::{NodeBootstrapConfig, NodeConfig};
 use tempfile::NamedTempFile;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{Capability, MonadNameRecord, NameRecord};
 
@@ -102,7 +102,6 @@ pub fn from_config<ST: CertificateSignatureRecoverable>(
         tcp_port,
         config.udp_port().map(NonZeroU16::get),
         config.self_auth_port.get(),
-        config.self_direct_udp_port.map(NonZeroU16::get),
         config.self_encrypted_tcp_port.map(NonZeroU16::get),
         config.self_record_seq_num,
     );
@@ -139,6 +138,23 @@ fn verify_identity<ST: CertificateSignatureRecoverable>(
         .ok_or(Error::InvalidSignature)
 }
 
+/// Prepare the configured name record, accepting existing legacy signatures when possible.
+pub fn load_or_create_from_config<ST: CertificateSignatureRecoverable>(
+    path: &Path,
+    config: &NodeConfig<ST>,
+    key: &ST::KeyPairType,
+    mode: Mode,
+) -> Result<MonadNameRecord<ST>, Error> {
+    load_or_create_with_legacy_port(
+        path,
+        from_config(config)?,
+        config.peer_discovery.self_name_record_sig,
+        key,
+        mode,
+        config.peer_discovery.self_direct_udp_port,
+    )
+}
+
 /// Load the saved record. Read-write mode can also sign and persist a new record.
 /// Read-only mode uses the saved revision and requires the configured fields to match.
 pub fn load_or_create<ST: CertificateSignatureRecoverable>(
@@ -147,6 +163,17 @@ pub fn load_or_create<ST: CertificateSignatureRecoverable>(
     signature: Option<ST>,
     key: &ST::KeyPairType,
     mode: Mode,
+) -> Result<MonadNameRecord<ST>, Error> {
+    load_or_create_with_legacy_port(path, name_record, signature, key, mode, None)
+}
+
+fn load_or_create_with_legacy_port<ST: CertificateSignatureRecoverable>(
+    path: &Path,
+    name_record: NameRecord,
+    signature: Option<ST>,
+    key: &ST::KeyPairType,
+    mode: Mode,
+    legacy_port: Option<NonZeroU16>,
 ) -> Result<MonadNameRecord<ST>, Error> {
     let pubkey = key.pubkey();
     let read_only = matches!(mode, Mode::ReadOnly);
@@ -186,6 +213,32 @@ pub fn load_or_create<ST: CertificateSignatureRecoverable>(
             _ => 0,
         };
         let mut name_record = name_record.with_revision(revision);
+        if read_only {
+            // Compare against the saved layout without changing the signed record on disk.
+            if let Some(port) = legacy_port
+                && previous
+                    .as_ref()
+                    .is_some_and(|record| record.name_record.legacy_direct_udp_port() == Some(port))
+            {
+                name_record.restore_legacy_direct_udp_port(Some(port));
+            }
+        } else if let Some(signature) = signature {
+            let mut configured = MonadNameRecord {
+                name_record,
+                signature,
+            };
+            if let Err(error) = verify_identity(&configured, pubkey) {
+                let Some(port) = legacy_port else {
+                    return Err(error);
+                };
+                configured
+                    .name_record
+                    .restore_legacy_direct_udp_port(Some(port));
+                verify_identity(&configured, pubkey)?;
+            }
+            name_record = configured.name_record;
+        }
+
         let reused = previous.as_ref().filter(|previous| {
             previous.name_record == name_record
                 && (!read_only || signature.is_none_or(|signature| signature == previous.signature))
@@ -207,14 +260,10 @@ pub fn load_or_create<ST: CertificateSignatureRecoverable>(
         }
 
         let record = match signature.filter(|_| !read_only) {
-            Some(signature) => {
-                let configured = MonadNameRecord {
-                    name_record,
-                    signature,
-                };
-                verify_identity(&configured, pubkey)?;
-                reused.cloned().unwrap_or(configured)
-            }
+            Some(signature) => reused.cloned().unwrap_or(MonadNameRecord {
+                name_record,
+                signature,
+            }),
             None => reused
                 .cloned()
                 .unwrap_or_else(|| MonadNameRecord::new(name_record, key)),
@@ -243,6 +292,12 @@ pub fn load_or_create<ST: CertificateSignatureRecoverable>(
             write_atomic(path, contents.as_bytes())?;
             action
         };
+        if record.name_record.legacy_direct_udp_port().is_some() {
+            warn!(
+                record_path = %path.display(),
+                "signed name record still advertises a legacy Direct UDP port; regenerate the record to remove it"
+            );
+        }
         let changes = record_changes(
             previous.as_ref().map(|record| &record.name_record),
             &record.name_record,
@@ -330,6 +385,40 @@ mod tests {
     use monad_secp::{KeyPair, SecpSignature};
 
     use super::*;
+
+    #[test]
+    fn legacy_direct_udp_record_can_be_loaded_and_migrated() -> Result<(), Error> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(NAME_RECORD_FILE);
+        let key = KeyPair::from_bytes(&mut [1; 32]).unwrap();
+        let record = NameRecord::new(Ipv4Addr::LOCALHOST, 8000, Some(8000), 8001, 0, 3);
+        let legacy_port = NonZeroU16::new(8002);
+        let mut legacy_record = record.clone();
+        legacy_record.restore_legacy_direct_udp_port(legacy_port);
+        let signed = MonadNameRecord::<SecpSignature>::new(legacy_record, &key);
+
+        let load = |signature, mode| {
+            load_or_create_with_legacy_port(
+                &path,
+                record.clone(),
+                signature,
+                &key,
+                mode,
+                legacy_port,
+            )
+        };
+
+        assert_eq!(load(Some(signed.signature), Mode::ReadWrite)?, signed);
+        let old_contents = fs::read(&path)?;
+        assert_eq!(load(Some(signed.signature), Mode::ReadOnly)?, signed);
+        assert_eq!(fs::read(&path)?, old_contents);
+
+        let updated = load(None, Mode::ReadWrite)?;
+        assert_eq!(fs::read(path.with_added_extension("bak"))?, old_contents);
+        assert_eq!(load(None, Mode::ReadOnly)?, updated);
+        assert_eq!(updated.name_record, record.with_revision(1));
+        Ok(())
+    }
 
     #[test]
     fn name_record_lifecycle() -> Result<(), Error> {

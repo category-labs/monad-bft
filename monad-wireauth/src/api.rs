@@ -819,6 +819,7 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
     }
 
     /// Encrypts plaintext in place using the latest established session for a public key.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn encrypt_by_public_key(
         &mut self,
         public_key: &monad_secp::PubKey,
@@ -864,6 +865,7 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
     }
 
     /// Encrypts plaintext in place using the latest established session for a socket address.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn encrypt_by_socket(
         &mut self,
         socket_addr: &SocketAddr,
@@ -956,6 +958,7 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
     }
 
     /// Checks if there is a session for the given public key.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn is_connected_public_key(&self, public_key: &monad_secp::PubKey) -> bool {
         self.state.has_transport_by_public_key(public_key)
     }
@@ -965,11 +968,13 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
     /// - Initiated: handshake in progress from initiator side
     /// - Accepted: handshake in progress from responder side
     /// - Established: ready for data transmission
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn has_any_session_by_public_key(&self, public_key: &monad_secp::PubKey) -> bool {
         self.state.has_any_session_by_public_key(public_key)
     }
 
     /// Checks if there is an initiator session for the given public key.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn has_initiator_session_by_public_key(&self, public_key: &monad_secp::PubKey) -> bool {
         self.state.has_initiator_session_by_public_key(public_key)
     }

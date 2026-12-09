@@ -32,8 +32,11 @@ pub struct PeerDiscoveryConfig<ST: CertificateSignatureRecoverable> {
     pub self_udp_port: Option<NonZeroU16>,
 
     pub self_auth_port: NonZeroU16,
-    #[serde(alias = "self_direct_udp_auth_port")]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Deprecated. Retained to verify signatures covering the old Direct UDP port.
+    #[serde(
+        alias = "self_direct_udp_auth_port",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub self_direct_udp_port: Option<NonZeroU16>,
 
     #[serde(skip_serializing_if = "Option::is_none")]

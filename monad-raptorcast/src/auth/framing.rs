@@ -25,23 +25,6 @@ use monad_peer_score::PeerStatus;
 use thiserror::Error;
 use zerocopy::IntoBytes;
 
-pub trait AuthPacketFramer<P> {
-    type Decoded;
-    type Error: std::fmt::Debug;
-
-    fn frame(&mut self, payload: Bytes) -> Result<impl Iterator<Item = Bytes>, Self::Error>;
-
-    fn deframe(
-        &mut self,
-        public_key: P,
-        packet: Bytes,
-    ) -> Result<Option<Self::Decoded>, Self::Error>;
-
-    fn metrics(&self) -> ExecutorMetricsChain<'_> {
-        ExecutorMetricsChain::default()
-    }
-}
-
 pub struct PeerScoreAdapter<S> {
     score_reader: S,
 }
@@ -132,18 +115,11 @@ where
             .push(self.encoder.executor_metrics())
             .push(self.decoder.executor_metrics())
     }
-}
 
-impl<P, N, S> AuthPacketFramer<P> for LeanUdpFramer<N, S>
-where
-    P: Into<N>,
-    N: Hash + Eq + Clone + Ord + Send + Sync,
-    S: monad_peer_score::IdentityScore<Identity = N>,
-{
-    type Decoded = Bytes;
-    type Error = LeanUdpFramingError;
-
-    fn frame(&mut self, payload: Bytes) -> Result<impl Iterator<Item = Bytes>, Self::Error> {
+    pub fn frame(
+        &mut self,
+        payload: Bytes,
+    ) -> Result<impl Iterator<Item = Bytes>, LeanUdpFramingError> {
         let fragments = self.encoder.fragment(payload)?;
 
         Ok(fragments.map(move |(header, data)| {
@@ -154,20 +130,15 @@ where
         }))
     }
 
-    fn deframe(
+    pub fn deframe(
         &mut self,
-        public_key: P,
+        identity: N,
         packet: Bytes,
-    ) -> Result<Option<Self::Decoded>, Self::Error> {
-        let identity = public_key.into();
+    ) -> Result<Option<Bytes>, LeanUdpFramingError> {
         match self.decoder.decode(identity, packet)? {
             DecodeOutcome::Pending => Ok(None),
             DecodeOutcome::Complete(payload) => Ok(Some(payload)),
         }
-    }
-
-    fn metrics(&self) -> ExecutorMetricsChain<'_> {
-        LeanUdpFramer::metrics(self)
     }
 }
 
@@ -205,9 +176,7 @@ mod tests {
 
     fn fragmented_message(framer: &mut LeanUdpFramer<u64, TestScore>, fill: u8) -> Vec<Bytes> {
         let payload = Bytes::from(vec![fill; framer.config().max_fragment_payload]);
-        <LeanUdpFramer<u64, TestScore> as AuthPacketFramer<u64>>::frame(framer, payload)
-            .unwrap()
-            .collect()
+        framer.frame(payload).unwrap().collect()
     }
 
     #[test]

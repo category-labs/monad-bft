@@ -1957,7 +1957,7 @@ mod tests {
         time::Duration,
     };
 
-    use alloy_rlp::Encodable;
+    use alloy_rlp::{Decodable, Encodable};
     use monad_crypto::{
         NopKeyPair, NopSignature,
         certificate_signature::{CertificateKeyPair, CertificateSignature, PubKey},
@@ -3166,76 +3166,6 @@ mod tests {
     }
 
     #[test]
-    fn test_update_peers_rejects_direct_udp_port_collision() {
-        let keys = create_keys::<SignatureType>(3);
-        let peer0 = &keys[0];
-        let peer1 = &keys[1];
-        let peer1_pubkey = NodeId::new(peer1.pubkey());
-        let peer2 = &keys[2];
-        let peer2_pubkey = NodeId::new(peer2.pubkey());
-
-        let (mut state, _clock) = generate_test_state(peer0, vec![]);
-
-        let peer1_record = MonadNameRecord::new(
-            NameRecord::new_with_ports(
-                Ipv4Addr::new(8, 8, 8, 8),
-                8000,
-                Some(8000),
-                9100,
-                Some(9000),
-                None,
-                1,
-            ),
-            peer1,
-        );
-        let peer1_entry = PeerEntry::from(peer1_record.with_pubkey(peer1.pubkey()));
-
-        let first_cmds = state.update_peers(vec![peer1_entry]);
-        let first_pings = extract_ping(first_cmds);
-        assert_eq!(first_pings.len(), 1);
-        assert_eq!(first_pings[0].0, peer1_pubkey);
-        assert_eq!(
-            state.get_pending_udp_addr_by_id(&peer1_pubkey),
-            peer1_record.udp_address()
-        );
-
-        state.handle_pong(
-            peer_source(peer1, name_record_addr(&peer1_record)),
-            Pong {
-                ping_id: first_pings[0].1.id,
-                local_record_seq: peer1_record.seq(),
-            },
-        );
-
-        assert_eq!(state.get_name_record(&peer1_pubkey), Some(&peer1_record));
-
-        let peer2_record = MonadNameRecord::new(
-            NameRecord::new_with_ports(
-                Ipv4Addr::new(8, 8, 8, 8),
-                8001,
-                Some(8001),
-                9101,
-                Some(9000),
-                None,
-                1,
-            ),
-            peer2,
-        );
-        let peer_entry = PeerEntry::from(peer2_record.with_pubkey(peer2.pubkey()));
-
-        let second_cmds = state.update_peers(vec![peer_entry]);
-
-        assert!(second_cmds.is_empty());
-        assert_eq!(state.get_pending_udp_addr_by_id(&peer2_pubkey), None);
-        assert_eq!(state.get_name_record(&peer2_pubkey), None);
-        assert_eq!(
-            state.metrics.gauge(GAUGE_PEER_DISC_SOCKET_COLLISIONS).get(),
-            1
-        );
-        assert_eq!(state.get_name_record(&peer1_pubkey), Some(&peer1_record));
-    }
-
-    #[test]
     fn test_socket_to_id_cleanup_on_excessive_peer_pruning() {
         let keys = create_keys::<SignatureType>(6);
         let peer0 = &keys[0];
@@ -3480,17 +3410,11 @@ mod tests {
             }
         };
 
-        // peer2 has authenticated UDP port and direct UDP port
+        // peer2 came from a legacy wire record with the retired Direct UDP tag.
         let peer2_name_record = {
-            let name_record = NameRecord::new_with_ports(
-                Ipv4Addr::new(8, 8, 4, 4),
-                8001,
-                Some(8001),
-                9001,
-                Some(9002),
-                None,
-                2,
-            );
+            let bytes =
+                hex::decode("dc8408080404d4c480821f41c401821f41c402822329c40382232a8002").unwrap();
+            let name_record = NameRecord::decode(&mut bytes.as_slice()).unwrap();
             let mut encoded = Vec::new();
             name_record.encode(&mut encoded);
             let signature = SecpSignature::sign::<signing_domain::NameRecord>(&encoded, peer2);
@@ -3506,7 +3430,6 @@ mod tests {
                 8002,
                 Some(8002),
                 9003,
-                None,
                 Some(9004),
                 3,
             );
@@ -3674,7 +3597,10 @@ mod tests {
             "peer2 auth port should match"
         );
         assert_eq!(
-            loaded_peer2.name_record.direct_udp_port(),
+            loaded_peer2
+                .name_record
+                .legacy_direct_udp_port()
+                .map(|port| port.get()),
             Some(9002),
             "peer2 direct UDP port should match"
         );
@@ -3692,7 +3618,7 @@ mod tests {
             "peer3 auth port should match"
         );
         assert_eq!(
-            loaded_peer3.name_record.direct_udp_port(),
+            loaded_peer3.name_record.legacy_direct_udp_port(),
             None,
             "peer3 direct UDP port should be empty"
         );

@@ -3,6 +3,9 @@ name = "monad-wireauth"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+test-utils = []
+
 [dependencies]
 monad-executor = { workspace = true }
 monad-secp = { workspace = true }
@@ -23,6 +26,7 @@ zeroize = { workspace = true, features = ["derive"] }
 clap = { workspace = true, features = ["derive"] }
 criterion = { workspace = true }
 insta = { workspace = true, features = ["yaml"] }
+monad-wireauth = { path = ".", features = ["test-utils"] }
 monoio = { workspace = true, features = ["sync", "macros"] }
 proptest = { workspace = true }
 rstest = { workspace = true }
