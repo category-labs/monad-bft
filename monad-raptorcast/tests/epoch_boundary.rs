@@ -216,6 +216,7 @@ fn spawn_validator(
             mtu: monad_dataplane::udp::DEFAULT_MTU,
             udp_message_max_age_ms: u64::MAX,
             sig_verification_rate_limit: 10_000,
+            enable_direct_udp: false,
             primary_instance: Default::default(),
             secondary_instance: monad_node_config::FullNodeRaptorCastConfig {
                 enable_publisher: false,

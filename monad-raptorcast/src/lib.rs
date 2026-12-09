@@ -150,6 +150,7 @@ where
     tcp_reader: TcpSocketReader,
     tcp_writer: TcpSocketWriter,
     udp_socket: auth::AuthenticatedSocketHandle<AP>,
+    enable_direct_udp: bool,
     direct_udp_transport: Option<DirectUdpTransport<ST, AP, DS>>,
     dataplane_control: DataplaneControl,
     pending_events: VecDeque<RaptorCastEvent<M::Event, ST>>,
@@ -310,6 +311,7 @@ where
             tcp_reader,
             tcp_writer,
             udp_socket,
+            enable_direct_udp: config.enable_direct_udp,
             direct_udp_transport,
             dataplane_control: control,
             pending_events: Default::default(),
@@ -668,8 +670,11 @@ where
         priority: UdpPriority,
         self_id: NodeId<CertificateSignaturePubKey<ST>>,
     ) {
-        // fall back to raptorcast point-to-point when direct UDP is not configured.
-        let Some(socket) = self.direct_udp_transport.as_mut() else {
+        let Some(socket) = self
+            .direct_udp_transport
+            .as_mut()
+            .filter(|_| self.enable_direct_udp)
+        else {
             self.metrics
                 .gauge(COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_FALLBACK)
                 .inc();
@@ -888,6 +893,7 @@ where
         mtu: DEFAULT_MTU,
         udp_message_max_age_ms: u64::MAX, // No timestamp validation for tests
         sig_verification_rate_limit: 10_000,
+        enable_direct_udp: true,
         primary_instance: Default::default(),
         secondary_instance: FullNodeRaptorCastConfig {
             enable_publisher: false,
@@ -952,6 +958,7 @@ where
         mtu: DEFAULT_MTU,
         udp_message_max_age_ms: u64::MAX,
         sig_verification_rate_limit: 10_000,
+        enable_direct_udp: true,
         primary_instance: Default::default(),
         secondary_instance: FullNodeRaptorCastConfig {
             enable_publisher: false,
