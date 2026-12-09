@@ -1,0 +1,14 @@
+[package]
+name = "monad-pq-ledger"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+monad-mcp-ledger = { workspace = true }
+monad-pq-api = { path = "../monad-pq-api" }
+
+[dev-dependencies]
+alloy-rlp = { workspace = true }
+
+[lints.clippy]
+iter_over_hash_type = "deny"
