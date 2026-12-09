@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::time::Duration;
+use std::{num::NonZeroU32, time::Duration};
 
 use zeroize::Zeroizing;
 
@@ -38,26 +38,29 @@ pub struct Config {
     pub rekey_jitter: Duration,
     /// absolute session lifetime regardless of activity (forces rekey)
     pub max_session_duration: Duration,
-    /// global rate limit (per reset interval) for handshake initiations without a valid cookie.
-    /// this budget is intended for "unproven" sources and prevents them from starving cookie-valid
-    /// handshakes.
+    /// Global quota per fixed window for handshakes without a valid cookie.
+    /// Zero makes these handshakes require a cookie.
     pub handshake_cookie_unverified_rate_limit: u64,
-    /// global rate limit (per reset interval) for handshake initiations with a valid cookie.
-    /// this budget is intended for "proven" sources.
+    /// Global quota per fixed window for handshakes with a valid cookie.
+    /// Zero rejects all cookie-verified handshakes.
     pub handshake_cookie_verified_rate_limit: u64,
-    /// window for handshake rate limiting
+    /// Fixed window for the global inbound handshake quotas.
     pub handshake_rate_reset_interval: Duration,
-    /// max outbound connect attempts per second (dos protection)
+    /// Maximum outbound connect attempts per reset interval.
     pub connect_rate_limit: u64,
-    /// window for outbound connect rate limiting
+    /// Fixed window for outbound connect rate limiting.
     pub connect_rate_reset_interval: Duration,
     /// cookie validity period (responder rotates cookie key)
     pub cookie_refresh_duration: Duration,
     /// nonzero lru capacity for cookies received from peers, keyed by public key.
     /// size alongside handshake/session limits to retain cookies until retries.
     pub cookie_cache_capacity: usize,
-    /// time window for counting cookie-valid handshake requests per ip
+    /// Per-IP cookie-verified handshake quota per window.
+    pub ip_rate_limit: NonZeroU32,
+    /// Per-IP cookie-verified handshake window. Zero disables the limit.
     pub ip_rate_limit_window: Duration,
+    /// maximum cookie-valid handshake tokens per ip, initially available in full
+    pub ip_rate_limit_burst: NonZeroU32,
     /// lru cache size for tracking recent cookie-valid handshake requests per ip
     pub ip_history_capacity: usize,
     /// maximum established transport sessions; also drop handshakes at this threshold
@@ -98,15 +101,17 @@ impl Default for Config {
             cookie_refresh_duration: Duration::from_secs(120),
             // Retain fresh cookies through the normal retry window. Eviction needs
             // this many other distinct peer keys touched by lookups or inserts.
-            // Over 11s (timeout + jitter), new admissions have up to 12 rate-limit
-            // batches of 500 unverified + 1,000 verified handshakes + 300 connects:
-            // 21,600 opportunities. Existing sessions can also touch cached keys.
+            // Over 11s (timeout + jitter), the default rates allow up to 18,000
+            // inbound handshakes and 3,600 outbound connects. Existing sessions
+            // can also touch cached keys.
             // Retries/rekeys reuse peer keys but bypass the initiated-session cap,
             // so these limits do not guarantee a retention time for every state.
             // Duplicate cookie replies cannot refresh recency. Revisit sizing when
             // changing admission limits; see the API cookie-flood tests.
             cookie_cache_capacity: 256_000,
+            ip_rate_limit: NonZeroU32::MIN,
             ip_rate_limit_window: Duration::from_secs(10),
+            ip_rate_limit_burst: NonZeroU32::new(4).unwrap(),
             ip_history_capacity: 1_000_000,
             total_transport_sessions: 40_000,
             max_pending_accepted_sessions: 20_000,
