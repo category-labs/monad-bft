@@ -1864,3 +1864,6 @@ fn rebroadcast_packet<ST, PD, AP>(
         UdpPriority::High,
     );
 }
+
+#[cfg(test)]
+mod multiplex_tests;
