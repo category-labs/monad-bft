@@ -1,0 +1,25 @@
+[package]
+name = "monad-pq-net"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alloy-rlp = { workspace = true }
+bytes = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "macros", "time", "sync"] }
+tracing = { workspace = true }
+
+monad-mcp-common = { workspace = true }
+monad-mcp-da = { workspace = true, features = ["enable_stub"] }
+monad-mcp-ledger = { workspace = true }
+monad-pq-api = { path = "../monad-pq-api" }
+
+[dev-dependencies]
+alloy-rlp = { workspace = true, features = ["derive"] }
+monad-mcp-epoch = { workspace = true, features = ["enable_stub"] }
+# its udp frame encoder, to check that the rpc's frames decode here
+monad-mcp-node = { path = "../monad-mcp-node", features = ["enable_stub"] }
+monad-pq-test-util = { path = "../monad-pq-test-util" }
+
+[lints.clippy]
+iter_over_hash_type = "deny"
