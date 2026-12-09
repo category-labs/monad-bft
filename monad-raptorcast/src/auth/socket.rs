@@ -207,18 +207,15 @@ where
             .has_initiator_session_by_socket_and_public_key(addr, public_key)
     }
 
+    /// Send a tagged packet on the established session at this address.
     pub(crate) fn write_with_protocol(
         &mut self,
-        public_key: &AP::PublicKey,
+        addr: SocketAddr,
         protocol: impl Into<u8>,
         packet: Bytes,
         priority: UdpPriority,
     ) -> Result<(), ()> {
-        let Some(addr) = self.get_socket_by_public_key(public_key) else {
-            return Err(());
-        };
-        let target = SendTarget::Peer { addr, public_key };
-        self.write_encrypted_piece(target, protocol.into(), packet, priority)
+        self.write_encrypted_piece(SendTarget::Address(addr), protocol.into(), packet, priority)
     }
 
     pub fn connect(

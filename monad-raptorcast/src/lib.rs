@@ -681,13 +681,13 @@ where
                 .map(|record| SocketAddr::V4(record.name_record.authenticated_udp_socket()))
         };
 
-        let shared_ready = shared_addr.is_some_and(|addr| {
+        let shared_addr = shared_addr.filter(|addr| {
             let socket = &mut self.udp_socket;
-            if socket.is_connected_socket_and_public_key(&addr, &target_pubkey) {
+            if socket.is_connected_socket_and_public_key(addr, &target_pubkey) {
                 return true;
             }
-            if !socket.has_initiator_session_by_socket_and_public_key(&addr, &target_pubkey) {
-                if let Err(err) = socket.connect(&target_pubkey, addr, DEFAULT_RETRY_ATTEMPTS) {
+            if !socket.has_initiator_session_by_socket_and_public_key(addr, &target_pubkey) {
+                if let Err(err) = socket.connect(&target_pubkey, *addr, DEFAULT_RETRY_ATTEMPTS) {
                     warn!(
                         ?target,
                         ?addr,
@@ -700,7 +700,7 @@ where
             false
         });
 
-        if !shared_ready {
+        let Some(shared_addr) = shared_addr else {
             trace!(target: "monad_raptorcast::direct_udp", ?target, "No ready Direct UDP route, using RaptorCast");
             self.metrics
                 .gauge(COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_FALLBACK)
@@ -712,7 +712,7 @@ where
                 self_id,
             );
             return;
-        }
+        };
 
         let outbound_message =
             match OutboundRouterMessage::<OM, ST>::AppMessage(message).try_serialize() {
@@ -754,7 +754,7 @@ where
         };
         let socket = &mut self.udp_socket;
         let result = packets.try_for_each(|packet| {
-            socket.write_with_protocol(&target_pubkey, Protocol::DirectUdp, packet, priority)
+            socket.write_with_protocol(shared_addr, Protocol::DirectUdp, packet, priority)
         });
         if result.is_ok() {
             trace!(target: "monad_raptorcast::direct_udp", ?target, payload_len, "Direct UDP message submitted");
