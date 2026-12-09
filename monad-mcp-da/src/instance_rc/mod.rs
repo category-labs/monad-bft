@@ -23,24 +23,28 @@ use serving_tracker::ServingTracker;
 
 use super::{
     assignment::{ChunkId, NodeIndex},
-    chunk::{
-        ChunkData, ChunkRequest, ChunkRequestType, ChunksSubset, InvalidChunk, VerifiedChunk,
-        WireChunkId,
-    },
+    chunk::{ChunkData, InvalidChunk, VerifiedChunk, WireChunkId},
     egress::ChunkEgress,
     layout::ProposalLayout,
+    message::{ChunksSubset, Pull},
     pending_chunk_store::PendingChunkStore,
     scheme::{MerkleFrontier, ProposalChunks, Resolved},
     send_order::shuffle_sends,
     types::{
-        NodeId, ProposalDAEvent, ProposalSignature, SignedProposalHeader, Timestamp, TimestampDelta,
+        NodeId, ProposalHeader, ProposalId, ProposalSignature, SignedProposalHeader, Timestamp,
+        TimestampDelta,
     },
     wire::SignedHeaderMsg,
 };
 
-// by owner, each owner once, in assignment (or validator) order; the requests
-// built from it are shuffled before they go out
-pub(crate) type MissingChunks = Vec<(NodeId, ChunksSubset)>;
+// What a node lacks of one proposal.
+pub(crate) struct Missing {
+    pub(crate) signed_header: bool,
+    // of the chunks that this node owns
+    pub(crate) mine: ChunksSubset,
+    // by owner, each owner once, in assignment (or validator) order
+    pub(crate) theirs: Vec<(NodeId, ChunksSubset)>,
+}
 
 // a proposal with its signed header: its chunks, their decoding, and the
 // relay of our owned chunks
@@ -61,7 +65,7 @@ pub(crate) struct RaptorcastInstance {
 
 impl RaptorcastInstance {
     // Takes the chunks that waited for the signed header. The caller must
-    // ensure the signature is the proposer's and `pending.admits(&frontier)`.
+    // ensure the signed header message is valid (`validate_signed_header_msg`).
     pub(crate) fn new(
         pending: PendingChunkStore,
         sig: ProposalSignature,
@@ -70,11 +74,11 @@ impl RaptorcastInstance {
         serve_window: TimestampDelta,
         egress: &mut ChunkEgress,
     ) -> Self {
-        debug_assert!(pending.admits(&frontier));
         let PendingChunkStore {
             layout,
             self_index,
             chunks: waiting,
+            ..
         } = pending;
 
         let pid = layout.pid();
@@ -123,16 +127,13 @@ impl RaptorcastInstance {
     }
 
     fn accept(&self, chunk_id: WireChunkId, sender: &NodeId) -> Result<ChunkId, InvalidChunk> {
-        let Some(routing) = self.layout.assignment().resolve_chunk_id(chunk_id) else {
+        let assignment = self.layout.assignment();
+        let Some(routing) = assignment.resolve_chunk_id(chunk_id) else {
             return Err(InvalidChunk::InvalidChunkId);
         };
         let owner = routing.owner_index();
-        let from_author = sender
-            == self
-                .layout
-                .assignment()
-                .node(self.layout.assignment().author());
-        let from_owner = sender == self.layout.assignment().node(owner);
+        let from_author = sender == assignment.node(assignment.author());
+        let from_owner = sender == assignment.node(owner);
         let to_owner = self.self_index == Some(owner);
         if !(from_author || from_owner || to_owner) {
             return Err(InvalidChunk::UnexpectedSender);
@@ -176,20 +177,24 @@ impl RaptorcastInstance {
         }
     }
 
-    // once our owned chunks from the author are complete. Consensus waits only on that
-    pub(crate) fn take_obligation_event(&mut self) -> Option<ProposalDAEvent> {
-        if !self.obligation.take_fulfilled() {
-            return None;
-        }
-        Some(ProposalDAEvent::ProposerObligationFulfilled(
-            self.layout.pid(),
-        ))
+    pub(crate) fn header(&self) -> &ProposalHeader {
+        self.layout.header()
+    }
+
+    pub(crate) fn pid(&self) -> ProposalId {
+        self.layout.pid()
+    }
+
+    // once, when all the chunks that this node owns are held
+    pub(crate) fn take_obligation_fulfilled(&mut self) -> bool {
+        self.obligation.take_fulfilled()
     }
 
     pub(crate) fn try_resolve(&mut self, egress: &mut ChunkEgress) -> Option<Resolved> {
         let resolved = self.chunks.try_resolve(&self.layout.header().root)?;
 
         if resolved.is_ok() {
+            self.obligation.complete();
             for chunk_id in self.relay.take_all() {
                 self.relay_chunk(chunk_id, egress);
             }
@@ -198,38 +203,25 @@ impl RaptorcastInstance {
     }
 
     // None once resolved, or outside the assignment, whose owners serve only its nodes
-    pub(crate) fn missing_chunks(&self) -> Option<MissingChunks> {
+    pub(crate) fn missing(&self) -> Option<Missing> {
         let resolved = self.chunks.is_resolved();
         if resolved || self.self_index.is_none() {
             return None;
         }
-
-        let mut by_owner = self.layout.assignment().by_node(|_| Vec::new());
-        for chunk_id in self.layout.assignment().chunk_ids() {
-            if self.chunks.contains(chunk_id) {
-                continue;
-            }
-            let owner = self.layout.assignment().routing(chunk_id).owner_index();
-            by_owner[owner].push(chunk_id);
-        }
-
-        let missing = self
-            .layout
-            .assignment()
-            .nodes()
-            .zip(by_owner)
-            .filter(|(_, chunk_ids)| !chunk_ids.is_empty())
-            .map(|((_, owner), chunk_ids)| (*owner, ChunksSubset::narrowed(chunk_ids)))
-            .collect();
-        Some(missing)
+        let held = |chunk_id| self.chunks.contains(chunk_id);
+        let (mine, theirs) = self.layout.missing(self.self_index, held);
+        Some(Missing {
+            signed_header: false,
+            mine,
+            theirs,
+        })
     }
 
-    // serve the requester the requested chunks we hold. A request for all
-    // of our chunks comes from a node that may lack the signed header, so
-    // the header message goes first.
-    pub(crate) fn handle_chunk_request(
+    // Sends the requester what it asks for and this node holds, within the
+    // requester's share of the serve window.
+    pub(crate) fn serve(
         &mut self,
-        request: ChunkRequest,
+        pull: &Pull,
         requester: &NodeId,
         now: Timestamp,
         egress: &mut ChunkEgress,
@@ -238,20 +230,12 @@ impl RaptorcastInstance {
             // not a validator: the assignment lists them all
             return;
         };
-        let wants_header = match request.subset {
-            ChunksSubset::HeaderOnly => true,
-            ChunksSubset::All => request.kind == ChunkRequestType::YourChunks,
-            ChunksSubset::Narrowed(_) => false,
-        };
         // a header counts as one chunk
-        if wants_header && self.serving.grant(requester_index, 1, now) == 1 {
+        if pull.signed_header && self.serving.grant(requester_index, 1, now) == 1 {
             egress.enqueue_header(vec![*requester], self.signed_header_msg());
         }
-        if request.subset == ChunksSubset::HeaderOnly {
-            return;
-        }
 
-        let mut held = self.requested_chunks(request, requester_index);
+        let mut held = self.requested_chunks(pull, requester_index);
         held.retain(|chunk_id| self.chunks.contains(*chunk_id));
         let granted = self.serving.grant(requester_index, held.len(), now);
         held.truncate(granted);
@@ -276,21 +260,19 @@ impl RaptorcastInstance {
         egress.enqueue(to, self.layout.header(), chunk_id.to_wire(), data);
     }
 
-    // the chunks a recovery request resolves to. Out-of-range ids are
-    // dropped.
-    fn requested_chunks(&self, request: ChunkRequest, requester: NodeIndex) -> Vec<ChunkId> {
-        let ChunkRequest { kind, subset, .. } = request;
-        // outside the assignment we own nothing
-        let Some(owner) = kind.owner(Some(requester), self.self_index) else {
-            return vec![];
+    // the chunks that a pull names: the requester's, then ours. Out-of-range
+    // ids are dropped.
+    fn requested_chunks(&self, pull: &Pull, requester: NodeIndex) -> Vec<ChunkId> {
+        let owned = |owner| {
+            let routings = self.layout.assignment().owned_chunks(owner);
+            routings.map(|routing| routing.chunk_id())
         };
-
-        let owned = self
-            .layout
-            .assignment()
-            .owned_chunks(owner)
-            .map(|routing| routing.chunk_id());
-        subset.restrict(owned).collect()
+        let mut chunk_ids: Vec<ChunkId> = pull.mine.restrict(owned(requester)).collect();
+        // outside the assignment we own nothing
+        if let Some(self_index) = self.self_index {
+            chunk_ids.extend(pull.yours.restrict(owned(self_index)));
+        }
+        chunk_ids
     }
 }
 
@@ -300,13 +282,14 @@ mod tests {
 
     use super::{
         super::{
+            message::DAMessage,
             runtime::DAContext,
             scheme::InvalidEncoding,
             test_util::{
-                MESSAGE_LEN, NOW, author, context, context_for, inconsistent_proposal_chunks,
+                MESSAGE_LEN, NOW, SLOT, author, context, context_for, inconsistent_proposal_chunks,
                 proposal_chunks, timing,
             },
-            types::MerkleHash,
+            types::{Lane, ProposalScope},
             wire::Chunk,
         },
         *,
@@ -337,13 +320,7 @@ mod tests {
     }
 
     fn instance(msg: &SignedHeaderMsg, context: &DAContext) -> RaptorcastInstance {
-        admitted(pending(msg, context), msg, context, &mut released())
-    }
-
-    fn released() -> ChunkEgress {
-        let mut egress = ChunkEgress::new();
-        egress.release();
-        egress
+        admitted(pending(msg, context), msg, context, &mut ChunkEgress::new())
     }
 
     // one chunk from the author, handled as the proposer does
@@ -372,14 +349,35 @@ mod tests {
         owned
     }
 
-    // the wire ids in the drained messages, sorted
-    fn sent(egress: &mut ChunkEgress) -> Vec<WireChunkId> {
-        let mut ids = Vec::new();
-        for dissemination in egress.drain() {
-            ids.extend(dissemination.message.chunk_data().keys().copied());
+    // the signed header messages and the sorted wire ids of the chunks
+    // among the drained messages
+    fn drained(egress: &mut ChunkEgress) -> (Vec<SignedHeaderMsg>, Vec<WireChunkId>) {
+        let (mut headers, mut ids) = (Vec::new(), Vec::new());
+        for outbound in egress.drain() {
+            match outbound.message {
+                DAMessage::SignedHeader(header) => headers.push(header),
+                DAMessage::Dissemination(dissemination) => {
+                    ids.extend(dissemination.chunks.iter().map(|(id, _)| *id));
+                }
+                DAMessage::Pull(_) => panic!("an instance pulls nothing"),
+            }
         }
         ids.sort();
-        ids
+        (headers, ids)
+    }
+
+    fn sent(egress: &mut ChunkEgress) -> Vec<WireChunkId> {
+        drained(egress).1
+    }
+
+    fn pull(pid: ProposalId, signed_header: bool, mine: ChunksSubset, yours: ChunksSubset) -> Pull {
+        Pull {
+            scope: ProposalScope::new(SLOT, Lane::new_unchecked(0)),
+            pid,
+            signed_header,
+            mine,
+            yours,
+        }
     }
 
     #[test]
@@ -407,7 +405,7 @@ mod tests {
         let context = context();
         let (header, chunks) = proposal_chunks(&context, 1);
         let mut instance = instance(&header, &context);
-        let mut egress = released();
+        let mut egress = ChunkEgress::new();
         let data = chunks[0].data.clone();
 
         let out_of_range = instance.ingest(99, data.clone(), &author(), &mut egress);
@@ -428,23 +426,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_layer_of_the_header_is_admitted() {
-        let context = context();
-        let (header, _) = proposal_chunks(&context, 1);
-        let (other, _) = proposal_chunks(&context, 2);
-        let pending = pending(&header, &context);
-        assert!(pending.admits(&header.frontier));
-
-        // the layer of another proposal
-        assert!(!pending.admits(&other.frontier));
-        // a layer above: it folds to the root, and no chunk leads to it
-        let root = MerkleFrontier::new(vec![header.frontier.root().0]);
-        assert!(!pending.admits(&root.expect("one node")));
-        let forged = MerkleFrontier::new(vec![MerkleHash([7; 32]); 16]);
-        assert!(!pending.admits(&forged.expect("a layer")));
-    }
-
-    #[test]
     fn the_chunks_that_waited_are_taken_with_the_signed_header() {
         let context = context();
         let (header, chunks) = proposal_chunks(&context, 1);
@@ -460,7 +441,7 @@ mod tests {
         let from_owner = pending.ingest(1, forged, &NodeId::dummy(3));
         from_owner.expect("unverifiable without the frontier");
 
-        let mut egress = released();
+        let mut egress = ChunkEgress::new();
         let mut instance = admitted(pending, &header, &context, &mut egress);
         // ours is relayed, the forged one is dropped
         assert_eq!(sent(&mut egress), [2]);
@@ -476,7 +457,7 @@ mod tests {
         let context = context();
         let (header, chunks) = proposal_chunks(&context, 1);
         let mut instance = instance(&header, &context);
-        let mut egress = released();
+        let mut egress = ChunkEgress::new();
 
         // chunk 2 is ours: forwarded on arrival, not on the repeat
         assert_eq!(ingest(&mut instance, &chunks[2], &mut egress), Ok(None));
@@ -495,14 +476,14 @@ mod tests {
         let context = context();
         let (header, chunks) = inconsistent_proposal_chunks(&context);
         let mut instance = instance(&header, &context);
-        let mut egress = released();
+        let mut egress = ChunkEgress::new();
 
         // chunk 2 is ours
         assert_eq!(ingest(&mut instance, &chunks[2], &mut egress), Ok(None));
         let decoded = ingest(&mut instance, &chunks[0], &mut egress);
         assert_eq!(decoded, Ok(Some(Err(InvalidEncoding))));
 
-        assert!(instance.missing_chunks().is_none());
+        assert!(instance.missing().is_none());
         // later chunks are ignored
         assert_eq!(ingest(&mut instance, &chunks[4], &mut egress), Ok(None));
 
@@ -518,25 +499,24 @@ mod tests {
         let context = context_for(NodeId::dummy(1), 5);
         let (header, chunks) = proposal_chunks(&context, 1);
         let mut instance = instance(&header, &context);
-        let mut egress = released();
+        let mut egress = ChunkEgress::new();
         let [first, last] = owned(&instance, NodeId::dummy(1))[..] else {
             panic!("we own two chunks");
         };
 
-        assert!(instance.take_obligation_event().is_none());
+        assert!(!instance.take_obligation_fulfilled());
 
         ingest(&mut instance, &chunks[first], &mut egress).expect("valid");
-        assert!(instance.take_obligation_event().is_none());
+        assert!(!instance.take_obligation_fulfilled());
         ingest(&mut instance, &chunks[last], &mut egress).expect("valid");
-        assert_eq!(
-            instance.take_obligation_event(),
-            Some(ProposalDAEvent::ProposerObligationFulfilled(header.pid()))
-        );
+        assert!(instance.take_obligation_fulfilled());
+        // reported once
+        assert!(!instance.take_obligation_fulfilled());
 
         // another node's chunk settles nothing
         let other = owned(&instance, NodeId::dummy(2))[0];
         ingest(&mut instance, &chunks[other], &mut egress).expect("valid");
-        assert!(instance.take_obligation_event().is_none());
+        assert!(!instance.take_obligation_fulfilled());
     }
 
     #[test]
@@ -545,10 +525,10 @@ mod tests {
         let context = context_for(NodeId::dummy(9), 4);
         let (header, chunks) = proposal_chunks(&context, 1);
         let mut instance = instance(&header, &context);
-        let mut egress = released();
+        let mut egress = ChunkEgress::new();
 
         // owners serve only nodes in the assignment, so nothing is pulled
-        assert!(instance.missing_chunks().is_none());
+        assert!(instance.missing().is_none());
 
         let mut decoded = None;
         for chunk in &chunks[..2] {
@@ -560,51 +540,83 @@ mod tests {
 
         // nothing of ours to serve, but once decoded theirs is derivable
         let requester = NodeId::dummy(3);
-        let root = header.pid();
-        let your_chunks = ChunkRequest::all(root, ChunkRequestType::YourChunks);
-        instance.handle_chunk_request(your_chunks, &requester, NOW, &mut egress);
+        let (none, all) = (ChunksSubset::None, ChunksSubset::All);
+        let yours = pull(header.pid(), false, none.clone(), all.clone());
+        instance.serve(&yours, &requester, NOW, &mut egress);
         assert!(sent(&mut egress).is_empty());
-        let my_chunks = ChunkRequest::all(root, ChunkRequestType::MyChunks);
-        instance.handle_chunk_request(my_chunks, &requester, NOW, &mut egress);
+        let mine = pull(header.pid(), false, all, none);
+        instance.serve(&mine, &requester, NOW, &mut egress);
         assert_eq!(sent(&mut egress), [1, 5, 9]);
     }
 
     #[test]
-    fn the_signed_header_is_served_to_validators_alone() {
+    fn a_pull_gets_the_named_parts_that_are_held() {
         let context = context();
-        let (header, _) = proposal_chunks(&context, 1);
+        let (header, chunks) = proposal_chunks(&context, 1);
         let mut instance = instance(&header, &context);
-        let mut egress = released();
-        let request = |subset: ChunksSubset| ChunkRequest {
-            pid: header.pid(),
-            kind: ChunkRequestType::YourChunks,
-            subset,
-        };
-        let header_only = request(ChunksSubset::HeaderOnly);
+        let mut egress = ChunkEgress::new();
+        let (none, all) = (ChunksSubset::None, ChunksSubset::All);
+        let ids = |ids: &[WireChunkId]| ChunksSubset::Narrowed(ids.iter().copied().collect());
+
+        // we hold our chunk 2. A second chunk would decode the proposal.
+        ingest(&mut instance, &chunks[2], &mut egress).expect("valid");
+        assert_eq!(sent(&mut egress), [2]);
 
         // validator 9 is not in the validator set
-        let outsider = NodeId::dummy(9);
-        instance.handle_chunk_request(header_only.clone(), &outsider, NOW, &mut egress);
-        assert!(egress.drain_headers().is_empty());
-
-        instance.handle_chunk_request(header_only, &NodeId::dummy(3), NOW, &mut egress);
-        let replies = egress.drain_headers();
-        let [reply] = replies.as_slice() else {
-            panic!("one reply");
-        };
-        assert_eq!(reply.message, header);
-        assert_eq!(reply.to, [NodeId::dummy(3)]);
+        let whole = pull(header.pid(), true, all.clone(), all);
+        instance.serve(&whole, &NodeId::dummy(9), NOW, &mut egress);
         assert!(egress.drain().is_empty());
 
-        // a request for all of our chunks is from a node that may lack the header
-        let all = request(ChunksSubset::All);
-        instance.handle_chunk_request(all, &NodeId::dummy(2), NOW, &mut egress);
-        assert_eq!(egress.drain_headers().len(), 1);
-        let narrowed = request(ChunksSubset::narrowed([ChunkId::unchecked(2)]));
-        instance.handle_chunk_request(narrowed, &NodeId::dummy(0), NOW, &mut egress);
-        let all_of_theirs = ChunkRequest::all(header.pid(), ChunkRequestType::MyChunks);
-        instance.handle_chunk_request(all_of_theirs, &NodeId::dummy(0), NOW, &mut egress);
-        assert!(egress.drain_headers().is_empty());
+        // validator 3 gets the header and our chunk 2. Its own are not held.
+        instance.serve(&whole, &NodeId::dummy(3), NOW, &mut egress);
+        let (headers, sent) = drained(&mut egress);
+        assert_eq!(headers, [header.clone()]);
+        assert_eq!(sent, [2]);
+
+        // the header alone
+        let header_only = pull(header.pid(), true, none.clone(), none);
+        instance.serve(&header_only, &NodeId::dummy(2), NOW, &mut egress);
+        let (headers, sent) = drained(&mut egress);
+        assert_eq!((headers.len(), sent.len()), (1, 0));
+
+        // named ids: those of the owner that the pull names, when held
+        let named = pull(header.pid(), false, ids(&[2, 4]), ids(&[2, 5, 6]));
+        instance.serve(&named, &NodeId::dummy(0), NOW, &mut egress);
+        let (headers, sent) = drained(&mut egress);
+        assert!(headers.is_empty());
+        assert_eq!(sent, [2]);
+
+        // once decoded every chunk is derivable: the requester's, then ours
+        ingest(&mut instance, &chunks[1], &mut egress).expect("valid");
+        egress.drain();
+        let named = pull(header.pid(), false, ids(&[4, 5]), ids(&[2, 5, 6]));
+        instance.serve(&named, &NodeId::dummy(0), NOW, &mut egress);
+        assert_eq!(drained(&mut egress).1, [2, 4, 6]);
+    }
+
+    #[test]
+    fn what_is_missing_names_our_chunks_and_each_other_owner() {
+        let context = context();
+        let (header, chunks) = proposal_chunks(&context, 1);
+        let mut instance = instance(&header, &context);
+        let mut egress = ChunkEgress::new();
+        let ids = |ids: &[WireChunkId]| ChunksSubset::Narrowed(ids.iter().copied().collect());
+
+        // our chunk 2 is held
+        ingest(&mut instance, &chunks[2], &mut egress).expect("valid");
+        let missing = instance.missing().expect("not resolved");
+        assert!(!missing.signed_header);
+        assert_eq!(missing.mine, ids(&[6, 10]));
+        let theirs = vec![
+            (NodeId::dummy(0), ids(&[0, 4, 8])),
+            (NodeId::dummy(3), ids(&[1, 5, 9])),
+            (NodeId::dummy(2), ids(&[3, 7, 11])),
+        ];
+        assert_eq!(missing.theirs, theirs);
+
+        // once resolved nothing is missing
+        ingest(&mut instance, &chunks[1], &mut egress).expect("valid");
+        assert!(instance.missing().is_none());
     }
 
     #[test]
@@ -612,7 +624,7 @@ mod tests {
         let context = context();
         let (header, chunks) = proposal_chunks(&context, 1);
         let mut instance = instance(&header, &context);
-        let mut egress = released();
+        let mut egress = ChunkEgress::new();
 
         // two source chunks: one received is not enough, any two decode
         assert_eq!(ingest(&mut instance, &chunks[1], &mut egress), Ok(None));
@@ -626,9 +638,6 @@ mod tests {
         let (header, _) = proposal_chunks(&context, 1);
         let mut instance = instance(&header, &context);
 
-        assert_eq!(
-            instance.take_obligation_event(),
-            Some(ProposalDAEvent::ProposerObligationFulfilled(header.pid()))
-        );
+        assert!(instance.take_obligation_fulfilled());
     }
 }

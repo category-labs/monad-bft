@@ -162,9 +162,9 @@ where
         voters
     }
 
-    // the distinct votes cast, each with its voters, in first-vote order. For
-    // logging only: anything that decides behavior goes through a tally, which
-    // orders the buckets canonically
+    // The distinct votes cast, each with its voters, in first-vote order. No
+    // decision may depend on that order: look a vote up by equality, or go
+    // through a tally, which orders the buckets canonically.
     pub(crate) fn buckets(&self) -> impl Iterator<Item = (&V, &ValidatorSet)> {
         self.buckets.iter().map(|(vote, voters)| (vote, voters))
     }

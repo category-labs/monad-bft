@@ -18,28 +18,21 @@ use std::{
     sync::Arc,
 };
 
-use monad_mcp_cadence::spec::ProposalHeader as _;
-
 use super::{
-    chunk::{ChunkRequest, ProposalEnvelope},
-    egress::{Dissemination, HeaderDissemination},
-    header::InvalidProposalHeader,
-    scheme::Resolved,
+    egress::DAOutbound,
+    message::DAMessage,
     slot_rc::SlotRaptorcast,
     types::{
-        ChorusDACommand, ChorusDAEvent, EpochHandle, Lane, NodeCredential, NodeId, Outbound,
-        Proposal, ProposalId, ProposalKeyPair, ProposalScope, Qos, Scheme, Slot, SlotLifecycle,
-        SlotOutOfBound, Timestamp, TimestampDelta, ValidatorData, WirePriority,
+        ChorusDACommand, ChorusDAEvent, EpochHandle, NodeId, Slot, SlotLifecycle, SlotOutOfBound,
+        Timestamp, TimestampDelta, ValidatorData,
     },
-    wire::{SignedHeaderMsg, proposal::AuthoredProposal},
 };
 
-// What this node needs to take part in the DA of one slot: its id, its
-// proposal key and the validators of the slot.
+// What this node needs to take part in the DA of one slot: its id and the
+// validators of the slot.
 #[derive(Clone)]
 pub struct DAContext {
     pub self_id: NodeId,
-    pub key_pair: Arc<ProposalKeyPair>,
     pub validator_data: Arc<ValidatorData>,
 }
 
@@ -65,7 +58,7 @@ impl DAConfig {
 // when a proposer's pulls happen, and how often its requests are served
 #[derive(Clone, Copy)]
 pub(crate) struct Timing {
-    // from the slot deadline, when owners release their relays
+    // from the slot deadline to the first pull for a pin
     pub(crate) pull_delay: TimestampDelta,
     pub(crate) pull_interval: TimestampDelta,
     // shorter than pull_interval, so jittered honest requests still fit
@@ -74,7 +67,7 @@ pub(crate) struct Timing {
 
 pub struct DARuntime {
     config: DAConfig,
-    credential: NodeCredential,
+    self_id: NodeId,
     epoch_handle: EpochHandle,
     raptorcast_map: BTreeMap<Slot, SlotRaptorcast>,
 
@@ -84,18 +77,11 @@ pub struct DARuntime {
     outbox: VecDeque<DAOutput>,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct ChunkPull {
-    pub slot: Slot,
-    pub lane: Lane,
-    pub request: ChunkRequest,
-}
-
 impl DARuntime {
-    pub fn new(config: DAConfig, credential: &NodeCredential, epoch_handle: EpochHandle) -> Self {
+    pub fn new(config: DAConfig, self_id: NodeId, epoch_handle: EpochHandle) -> Self {
         Self {
             config,
-            credential: credential.clone(),
+            self_id,
             epoch_handle,
             raptorcast_map: Default::default(),
             next_tick: Timestamp::GENESIS,
@@ -103,81 +89,16 @@ impl DARuntime {
         }
     }
 
-    pub fn ingest(
-        &mut self,
-        sender: &NodeId,
-        envelope: ProposalEnvelope,
-    ) -> Result<(), InvalidProposalHeader> {
-        let slot = envelope.header().slot();
+    // A message of a peer, or of this node as a proposer.
+    pub fn ingest(&mut self, message: DAMessage, sender: &NodeId, now: Timestamp) {
+        let slot = message.scope().slot;
         let Some(slot_raptorcast) = self.raptorcast_map.get_mut(&slot) else {
-            return Err(InvalidProposalHeader::SlotOutOfRange);
-        };
-
-        slot_raptorcast.ingest(sender, envelope)?;
-        self.collect(slot);
-        Ok(())
-    }
-
-    pub fn ingest_signed_header(
-        &mut self,
-        message: SignedHeaderMsg,
-    ) -> Result<(), InvalidProposalHeader> {
-        let slot = message.signed_header.slot();
-        let Some(slot_raptorcast) = self.raptorcast_map.get_mut(&slot) else {
-            return Err(InvalidProposalHeader::SlotOutOfRange);
-        };
-
-        slot_raptorcast.ingest_signed_header(message)?;
-        self.collect(slot);
-        Ok(())
-    }
-
-    // our proposal. The signed header message goes to every validator.
-    // With a send order, the first hop of the chunks goes out validator by
-    // validator in that order (`AuthoredProposal::into_disseminations_in`);
-    // without, in chunk-id order
-    pub fn propose(&mut self, scheme: Scheme, proposal: Proposal, send_order: Option<&[NodeId]>) {
-        let Ok(context) = self.context_at(proposal.slot) else {
-            tracing::warn!(slot = ?proposal.slot, "no validators for the slot of our proposal");
-            return;
-        };
-        let authored = AuthoredProposal::build(scheme, &context, &proposal);
-        let Some(mut authored) = authored else {
-            tracing::warn!("proposal does not fit the scheme");
+            tracing::debug!(?slot, ?sender, "dropping a message for a slot not open");
             return;
         };
 
-        // our own instance takes the chunks only under the signed header
-        if let Err(reason) = self.ingest_signed_header(authored.signed_header_msg()) {
-            tracing::error!(?reason, "rejected our own signed header");
-        }
-        let header_dissemination = authored.header_dissemination();
-        self.outbox
-            .push_back(DAOutput::SendHeader(header_dissemination));
-
-        let self_id = self.credential.node_id;
-        if let Some(own_envelope) = authored.split_off(&self_id) {
-            self.ingest_own(own_envelope);
-        }
-
-        // optimization: ingest all chunks for early decode, so peers
-        // don't have to relay back to author.
-        self.ingest_own(authored.envelope());
-
-        let disseminations = match send_order {
-            Some(order) => authored.into_disseminations_in(order),
-            None => authored.into_disseminations(),
-        };
-        for dissemination in disseminations {
-            self.outbox.push_back(DAOutput::Send(dissemination));
-        }
-    }
-
-    fn ingest_own(&mut self, envelope: ProposalEnvelope) {
-        let self_id = self.credential.node_id;
-        if let Err(reason) = self.ingest(&self_id, envelope) {
-            tracing::error!(?reason, "rejected our own proposal envelope");
-        }
+        slot_raptorcast.ingest(message, sender, now);
+        self.collect(slot);
     }
 
     // move the slot's pending outputs to the outbox
@@ -186,32 +107,12 @@ impl DARuntime {
             return;
         };
 
-        let mut outputs = Vec::new();
-        for (to, message) in slot_raptorcast.drain_requests() {
-            let qos = Qos {
-                priority: WirePriority::High,
-                repeat_until: None,
-            };
-            outputs.push(DAOutput::Pull(Outbound { to, message, qos }));
-        }
-        for (lane, pid, message) in slot_raptorcast.drain_resolved() {
-            let scope = ProposalScope::new(slot, lane);
-            outputs.push(DAOutput::Resolved {
-                scope,
-                pid,
-                message,
-            });
-        }
         for event in slot_raptorcast.drain_events() {
-            outputs.push(DAOutput::Consensus(slot, event));
+            self.outbox.push_back(DAOutput::Event(slot, event));
         }
-        for message in slot_raptorcast.drain_headers() {
-            outputs.push(DAOutput::SendHeader(message));
+        for outbound in slot_raptorcast.drain_messages() {
+            self.outbox.push_back(DAOutput::Send(outbound));
         }
-        for message in slot_raptorcast.drain_messages() {
-            outputs.push(DAOutput::Send(message));
-        }
-        self.outbox.extend(outputs);
     }
 
     // the first event of a slot. Consensus opens each slot once
@@ -236,26 +137,9 @@ impl DARuntime {
     fn context_at(&self, slot: Slot) -> Result<DAContext, SlotOutOfBound> {
         let validator_data = self.epoch_handle.validators_at(slot)?;
         Ok(DAContext {
-            self_id: self.credential.node_id,
-            key_pair: self.credential.proposal_key.clone(),
+            self_id: self.self_id,
             validator_data,
         })
-    }
-
-    pub fn handle_chunk_request(&mut self, req: ChunkPull, from: &NodeId, now: Timestamp) {
-        let ChunkPull {
-            slot,
-            lane,
-            request,
-        } = req;
-
-        let Some(slot_raptorcast) = self.raptorcast_map.get_mut(&slot) else {
-            tracing::debug!(?slot, "dropping a chunk request for a slot not open");
-            return;
-        };
-
-        slot_raptorcast.handle_chunk_request(request, lane, from, now);
-        self.collect(slot);
     }
 
     pub fn handle_slot_lifecycle(&mut self, event: SlotLifecycle) {
@@ -307,39 +191,26 @@ impl DARuntime {
 }
 
 pub enum DAOutput {
-    // notification for the consensus layer's slot instance
-    Consensus(Slot, ChorusDAEvent),
+    // a message for peers
+    Send(DAOutbound),
 
-    // the message of the proposal (slot, lane, pid), or why it has none,
-    // for the layer that recovers proposals
-    Resolved {
-        scope: ProposalScope,
-        pid: ProposalId,
-        message: Resolved,
-    },
-
-    // deliver a proposal's signed header message to peers
-    SendHeader(HeaderDissemination),
-
-    // deliver a proposal's chunks to peers
-    Send(Dissemination),
-
-    // request chunks from a peer
-    Pull(Outbound<ChunkPull, NodeId>),
+    // a report to the slot instance of consensus
+    Event(Slot, ChorusDAEvent),
 }
 
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use monad_mcp_common::{Qos, ValidatorSet, WirePriority};
 
     use super::{
         super::{
-            chunk::ChunkRequestType,
             test_util::{
-                MESSAGE_LEN, NOW, SLOT, author, context, da_config, epoch_handle, group,
-                proposal_chunks, proposal_chunks_from,
+                MESSAGE_LEN, NOW, SLOT, author, context, context_for, da_config, epoch_handle,
+                first_hop, group, proposal_chunks, proposal_chunks_from,
             },
-            types::{NodeCredential, ProposalDAEvent, Timestamp},
+            types::{Lane, ProposalDAEvent, ProposalScope, Timestamp},
+            wire::SignedHeaderMsg,
         },
         *,
     };
@@ -355,7 +226,7 @@ mod tests {
             ..da_config()
         };
         let epoch_handle = epoch_handle(4, vec![author()]);
-        DARuntime::new(config, &NodeCredential::dummy(validator), epoch_handle)
+        DARuntime::new(config, NodeId::dummy(validator), epoch_handle)
     }
 
     fn open(runtime: &mut DARuntime, slots: impl IntoIterator<Item = u64>) {
@@ -376,21 +247,23 @@ mod tests {
         outputs
     }
 
+    // whether the signed header message of the proposer causes any output
+    fn takes(runtime: &mut DARuntime, header: SignedHeaderMsg) -> bool {
+        runtime.ingest(DAMessage::SignedHeader(header), &author(), NOW);
+        !outputs(runtime).is_empty()
+    }
+
     #[test]
     fn ingestion_is_bounded_by_the_opened_slots() {
         let mut runtime = runtime(1);
         let context = context();
-        let (_, chunks) = proposal_chunks(&context, 1);
+        let (header, _) = proposal_chunks(&context, 1);
+        let (later, _) = proposal_chunks_from(&context, 0, Slot(5), 1);
 
-        let closed = runtime.ingest(&author(), group(&chunks[..1]));
-        assert_eq!(closed, Err(InvalidProposalHeader::SlotOutOfRange));
-
+        assert!(!takes(&mut runtime, header.clone()));
         open(&mut runtime, [0, 1]);
-        assert_eq!(runtime.ingest(&author(), group(&chunks[..1])), Ok(()));
-
-        let (_, later) = proposal_chunks_from(&context, 0, Slot(5), 1);
-        let beyond = runtime.ingest(&author(), group(&later[..1]));
-        assert_eq!(beyond, Err(InvalidProposalHeader::SlotOutOfRange));
+        assert!(takes(&mut runtime, header));
+        assert!(!takes(&mut runtime, later));
     }
 
     #[test]
@@ -398,149 +271,117 @@ mod tests {
         let mut runtime = runtime(1);
         let context = context();
         open(&mut runtime, [0, 1, 2]);
-        let (_, slot0) = proposal_chunks_from(&context, 0, Slot(0), 1);
-        let (_, slot1) = proposal_chunks_from(&context, 0, Slot(1), 1);
-        assert_eq!(runtime.ingest(&author(), group(&slot0[..1])), Ok(()));
-        assert_eq!(runtime.ingest(&author(), group(&slot1[..1])), Ok(()));
+        // each signed header of a slot is news once
+        let slot0 = |payload| proposal_chunks_from(&context, 0, Slot(0), payload).0;
+        let slot1 = |payload| proposal_chunks_from(&context, 0, Slot(1), payload).0;
+        assert!(takes(&mut runtime, slot0(1)));
+        assert!(takes(&mut runtime, slot1(1)));
 
         // cap 1 closes slot 0, kept for one slot of retention
         runtime.handle_slot_lifecycle(SlotLifecycle::CapAdvance { cap: Slot(1) });
-        assert_eq!(runtime.ingest(&author(), group(&slot0[1..2])), Ok(()));
+        assert!(takes(&mut runtime, slot0(2)));
 
         // cap 2: slot 0 leaves the retention window, slot 1 stays
         runtime.handle_slot_lifecycle(SlotLifecycle::CapAdvance { cap: Slot(2) });
-        let retired = runtime.ingest(&author(), group(&slot0[2..3]));
-        assert_eq!(retired, Err(InvalidProposalHeader::SlotOutOfRange));
-        assert_eq!(runtime.ingest(&author(), group(&slot1[1..2])), Ok(()));
+        assert!(!takes(&mut runtime, slot0(3)));
+        assert!(takes(&mut runtime, slot1(2)));
     }
 
     #[test]
-    fn a_decode_reaches_execution_then_consensus_then_the_wire() {
+    fn a_decode_reaches_consensus_and_then_the_wire() {
         let mut runtime = runtime(1);
         let context = context();
         open(&mut runtime, [0, 1]);
-        runtime.handle_command(ChorusDACommand::ReleaseChunks, SLOT, NOW);
         let (header, chunks) = proposal_chunks(&context, 1);
-        runtime
-            .ingest_signed_header(header.clone())
-            .expect("signed by the proposer");
-        runtime
-            .ingest(&author(), group(&chunks[..3]))
-            .expect("valid");
+        runtime.ingest(DAMessage::SignedHeader(header.clone()), &author(), NOW);
+        let chunks = DAMessage::Dissemination(group(&chunks[..3]));
+        runtime.ingest(chunks, &author(), NOW);
 
-        let mut decoded_at = None;
-        let mut consensus_decoded_at = None;
-        let mut disseminated_at = Vec::new();
-        for (i, output) in outputs(&mut runtime).iter().enumerate() {
-            match output {
-                DAOutput::Resolved {
-                    scope,
-                    pid,
-                    message,
-                } => {
-                    assert_eq!(
-                        (scope.slot, scope.lane, *pid),
-                        (SLOT, Lane::new_unchecked(0), header.pid())
-                    );
-                    assert_eq!(message, &Ok(Bytes::from(vec![1u8; MESSAGE_LEN])));
-                    decoded_at = Some(i);
-                }
-                DAOutput::Consensus(slot, event) => {
-                    assert_eq!(*slot, SLOT);
-                    if event.event == ProposalDAEvent::Decoded(header.pid()) {
-                        consensus_decoded_at = Some(i);
-                    }
-                }
-                DAOutput::Send(dissemination) => {
-                    // we did not propose, so nothing is prioritized
-                    assert_eq!(dissemination.qos, Qos::default());
-                    // our chunk 2 on arrival and 6 once derivable, one message
-                    let ids: Vec<_> = dissemination.message.chunk_data().keys().copied().collect();
-                    assert_eq!(ids, [2, 6]);
-                    disseminated_at.push(i);
-                }
-                DAOutput::SendHeader(_) => panic!("no peer asked for the header"),
-                DAOutput::Pull(_) => panic!("nothing to recover"),
-            }
-        }
-
-        let decoded_at = decoded_at.expect("the message is delivered");
-        let consensus_decoded_at = consensus_decoded_at.expect("consensus learns of it");
-        assert!(consensus_decoded_at > decoded_at);
-        assert_eq!(disseminated_at.len(), 1);
-        assert!(disseminated_at[0] > decoded_at);
-    }
-
-    #[test]
-    fn our_proposal_leaves_as_a_signed_header_message_and_then_its_chunks() {
-        let mut runtime = runtime_of(0, 1);
-        let context = context();
-        open(&mut runtime, [0, 1]);
-        runtime.handle_command(ChorusDACommand::ReleaseChunks, SLOT, NOW);
-        let (header, chunks) = proposal_chunks(&context, 1);
-        let proposal = Proposal {
-            slot: SLOT,
-            lane: Lane::new_unchecked(0),
-            payload: Bytes::from(vec![1u8; MESSAGE_LEN]),
-        };
-        runtime.propose(Scheme::D33, proposal, None);
-
-        let mut header_at = None;
-        let mut resolved = Vec::new();
         let mut events = Vec::new();
-        let mut first_hop = Vec::new();
-        for (i, output) in outputs(&mut runtime).into_iter().enumerate() {
+        let mut relayed_at = Vec::new();
+        let outputs = outputs(&mut runtime);
+        for (i, output) in outputs.iter().enumerate() {
             match output {
-                DAOutput::SendHeader(dissemination) => {
-                    assert_eq!(dissemination.message, header);
-                    assert_eq!(dissemination.qos.priority, WirePriority::High);
-                    let mut to = dissemination.to;
-                    to.sort();
-                    assert_eq!(to, [1, 2, 3].map(NodeId::dummy));
-                    assert!(header_at.replace(i).is_none());
+                DAOutput::Event(slot, event) => {
+                    assert_eq!((*slot, event.j), (SLOT, Lane::new_unchecked(0)));
+                    events.push((i, event.event.clone()));
                 }
-                DAOutput::Send(dissemination) => {
-                    assert!(header_at.is_some_and(|header_at| header_at < i));
-                    first_hop.extend(dissemination.message.chunk_data().keys().copied());
+                DAOutput::Send(outbound) => {
+                    // we did not propose, so nothing is prioritized
+                    assert_eq!(outbound.qos, Qos::default());
+                    let DAMessage::Dissemination(dissemination) = &outbound.message else {
+                        panic!("no peer asked for anything but chunks");
+                    };
+                    // our chunk 2 on arrival and 6 once derivable, one message
+                    let ids: Vec<_> = dissemination.chunks.iter().map(|(id, _)| *id).collect();
+                    assert_eq!(ids, [2, 6]);
+                    relayed_at.push(i);
                 }
-                DAOutput::Resolved { message, .. } => resolved.push(message),
-                DAOutput::Consensus(_, event) => events.push(event.event),
-                DAOutput::Pull(_) => panic!("nothing to recover"),
             }
         }
 
-        // our own instance takes the proposal like one from a peer
-        assert_eq!(resolved, [Ok(Bytes::from(vec![1u8; MESSAGE_LEN]))]);
-        let seen = ProposalDAEvent::HeaderSeen(header.signed_header.clone());
-        assert_eq!(events.first(), Some(&seen));
-        assert!(events.contains(&ProposalDAEvent::Decoded(header.pid())));
-
-        // the others' chunks leave on the first hop, ours by relay. Our
-        // partial chunk 8 covers no node but us.
-        first_hop.sort();
-        let mut sent: Vec<_> = chunks.iter().map(|chunk| chunk.chunk_id).collect();
-        sent.retain(|chunk_id| *chunk_id != 8);
-        assert_eq!(first_hop, sent);
+        let received = ProposalDAEvent::HeaderReceived(header.signed_header.clone());
+        assert_eq!(events[0], (0, received));
+        let message = Bytes::from(vec![1u8; MESSAGE_LEN]);
+        let resolved = ProposalDAEvent::Resolved(header.pid(), Ok(message));
+        let resolved_at = events.iter().find(|(_, event)| *event == resolved);
+        let (resolved_at, _) = resolved_at.expect("consensus learns of it");
+        assert_eq!(relayed_at.len(), 1);
+        assert!(relayed_at[0] > *resolved_at);
     }
 
     #[test]
-    fn chunk_requests_for_unknown_slots_are_ignored() {
+    fn the_proposer_takes_its_first_hop_like_a_proposal_of_a_peer() {
+        let mut runtime = runtime_of(0, 1);
+        let context = context_for(author(), 4);
+        open(&mut runtime, [0, 1]);
+        let first_hop = first_hop(&context, 1);
+        let header = first_hop.signed_header_msg();
+
+        // the router gives both to DA with this node as the sender
+        runtime.ingest(DAMessage::SignedHeader(header.clone()), &author(), NOW);
+        let whole = DAMessage::Dissemination(first_hop.whole());
+        runtime.ingest(whole, &author(), NOW);
+
+        let mut events = Vec::new();
+        let mut relayed = Vec::new();
+        for output in outputs(&mut runtime) {
+            match output {
+                DAOutput::Event(_, event) => events.push(event.event),
+                DAOutput::Send(outbound) => {
+                    let DAMessage::Dissemination(dissemination) = outbound.message else {
+                        panic!("the proposer relays chunks only");
+                    };
+                    relayed.extend(dissemination.chunks.into_iter().map(|(id, _)| id));
+                }
+            }
+        }
+
+        let received = ProposalDAEvent::HeaderReceived(header.signed_header.clone());
+        assert_eq!(events.first(), Some(&received));
+        let message = Bytes::from(vec![1u8; MESSAGE_LEN]);
+        let resolved = ProposalDAEvent::Resolved(header.pid(), Ok(message));
+        assert!(events.contains(&resolved));
+        // it relays the chunks that it owns. Its partial chunk 8 covers no
+        // node but itself.
+        relayed.sort();
+        assert_eq!(relayed, [0, 4]);
+    }
+
+    #[test]
+    fn a_message_of_a_slot_that_is_not_open_is_dropped() {
         let mut runtime = runtime(1);
         let context = context();
         open(&mut runtime, [0, 1]);
-        let (header, _) = proposal_chunks(&context, 1);
+        let (_, chunks) = proposal_chunks_from(&context, 0, Slot(7), 1);
 
-        let unknown_slot = ChunkPull {
-            slot: Slot(7),
-            lane: Lane::new_unchecked(0),
-            request: ChunkRequest::all(header.pid(), ChunkRequestType::YourChunks),
-        };
-        runtime.handle_chunk_request(unknown_slot, &NodeId::dummy(2), NOW);
+        let chunks = DAMessage::Dissemination(group(&chunks[..1]));
+        runtime.ingest(chunks, &NodeId::dummy(2), NOW);
         assert!(outputs(&mut runtime).is_empty());
     }
 
     #[test]
-    fn pulls_leave_as_recovery_requests_once_due() {
+    fn the_pulls_of_a_pin_leave_once_due() {
         let mut runtime = runtime(1);
         let context = context();
         let (header, chunks) = proposal_chunks(&context, 1);
@@ -555,41 +396,43 @@ mod tests {
 
         // the tick is due from the start, then every Delta
         assert_eq!(runtime.next_tick(), NOW);
-        runtime
-            .ingest_signed_header(header.clone())
-            .expect("signed by the proposer");
-        runtime
-            .ingest(&author(), group(&chunks[..1]))
-            .expect("valid");
+        runtime.ingest(DAMessage::SignedHeader(header.clone()), &author(), NOW);
+        let chunks = DAMessage::Dissemination(group(&chunks[..1]));
+        runtime.ingest(chunks, &author(), NOW);
         outputs(&mut runtime);
 
-        // within the grace period nothing is asked
+        // with the signed header and no pin nothing is pulled
+        runtime.handle_tick(at(200));
+        assert!(outputs(&mut runtime).is_empty());
+
+        // a pin before D_s + Delta waits
+        let pin = ChorusDACommand::Pin {
+            j: Lane::new_unchecked(0),
+            pid: header.pid(),
+            holders: ValidatorSet::new(),
+        };
+        runtime.handle_command(pin, SLOT, at(100));
         runtime.handle_tick(at(100));
         assert_eq!(runtime.next_tick(), at(200));
         assert!(outputs(&mut runtime).is_empty());
 
-        // then the author for ours and for its own, and every other owner
+        // then the proposer for ours and for its own, and every other owner
         // for theirs
         runtime.handle_tick(at(200));
         let mut peers = Vec::new();
         for output in outputs(&mut runtime) {
-            let DAOutput::Pull(outbound) = output else {
-                continue;
+            let DAOutput::Send(outbound) = output else {
+                panic!("only pulls are due");
             };
-            let request = outbound.message;
-            assert_eq!((request.slot, request.lane), (SLOT, Lane::new_unchecked(0)));
-            assert_eq!(request.request.pid, header.pid());
-            peers.push(outbound.to);
+            let DAMessage::Pull(pull) = outbound.message else {
+                panic!("only pulls are due");
+            };
+            assert_eq!(pull.scope, ProposalScope::new(SLOT, Lane::new_unchecked(0)));
+            assert_eq!(pull.pid, header.pid());
+            assert_eq!(outbound.qos.priority, WirePriority::High);
+            peers.extend(outbound.to);
         }
         peers.sort();
-        assert_eq!(
-            peers,
-            [
-                NodeId::dummy(0),
-                NodeId::dummy(0),
-                NodeId::dummy(2),
-                NodeId::dummy(3)
-            ]
-        );
+        assert_eq!(peers, [0, 2, 3].map(NodeId::dummy));
     }
 }

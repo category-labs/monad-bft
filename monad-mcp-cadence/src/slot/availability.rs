@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    chorus::ProposalDAEvent,
+    chorus::{InvalidEncoding, ProposalDAEvent},
     types::{EquivCert, ProposalId, SignedProposalHeader},
 };
 use crate::spec::ProposalHeader as _;
@@ -42,25 +42,24 @@ impl ProposalAvailability {
     // the equivocation certificate a newly seen header forms, if any
     pub fn ingest(&mut self, event: ProposalDAEvent) -> Option<EquivCert> {
         match event {
-            ProposalDAEvent::HeaderSeen(header) => return self.record_header(header),
-            ProposalDAEvent::ProposerObligationFulfilled(pid) => {
-                if !self.author_fulfilled.contains(&pid) {
-                    self.author_fulfilled.push(pid);
-                }
-            }
-            ProposalDAEvent::Decoded(pid) => {
+            ProposalDAEvent::HeaderReceived(header) => return self.record_header(header),
+            ProposalDAEvent::ObligationFulfilled(pid) => self.fulfill(pid),
+            ProposalDAEvent::Resolved(pid, Ok(_)) => {
                 self.decoded.insert(pid);
-                // decoding implies possession of every chunk, our own
-                // author-assigned ones included
-                if !self.author_fulfilled.contains(&pid) {
-                    self.author_fulfilled.push(pid);
-                }
+                // a decoded proposal gives every chunk, our own included
+                self.fulfill(pid);
             }
-            ProposalDAEvent::DecodingFailed(pid) => {
+            ProposalDAEvent::Resolved(pid, Err(InvalidEncoding)) => {
                 self.invalid.insert(pid);
             }
         }
         None
+    }
+
+    fn fulfill(&mut self, pid: ProposalId) {
+        if !self.author_fulfilled.contains(&pid) {
+            self.author_fulfilled.push(pid);
+        }
     }
 
     // invariant: every recorded header is authenticated, so any two
@@ -68,7 +67,7 @@ impl ProposalAvailability {
     // certificate is formed once, by the second distinct pid.
     //
     // todo: turn signed into & or Cow
-    fn record_header(&mut self, signed: SignedProposalHeader) -> Option<EquivCert> {
+    pub fn record_header(&mut self, signed: SignedProposalHeader) -> Option<EquivCert> {
         let pid = signed.pid();
         if self.headers.contains_key(&pid) {
             return None;
@@ -103,6 +102,8 @@ impl ProposalAvailability {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use super::{super::super::test_utils::dummy_signature, *};
     use crate::env::stub::{MerkleHash, MerkleRoot, NodeId, ProposalHeader};
 
@@ -126,16 +127,16 @@ mod tests {
         let mut avail = ProposalAvailability::default();
 
         assert!(avail.fetch_proposal().is_none());
-        avail.ingest(ProposalDAEvent::HeaderSeen(header(1)));
+        avail.ingest(ProposalDAEvent::HeaderReceived(header(1)));
         // header alone is not enough to vote positively
         assert!(avail.fetch_proposal().is_none());
 
-        avail.ingest(ProposalDAEvent::ProposerObligationFulfilled(pid(1)));
+        avail.ingest(ProposalDAEvent::ObligationFulfilled(pid(1)));
         assert_eq!(avail.fetch_proposal(), Some(&header(1)));
 
         // a later fulfillment does not displace the vote target
-        avail.ingest(ProposalDAEvent::HeaderSeen(header(2)));
-        avail.ingest(ProposalDAEvent::ProposerObligationFulfilled(pid(2)));
+        avail.ingest(ProposalDAEvent::HeaderReceived(header(2)));
+        avail.ingest(ProposalDAEvent::ObligationFulfilled(pid(2)));
         assert_eq!(avail.fetch_proposal(), Some(&header(1)));
     }
 
@@ -145,7 +146,7 @@ mod tests {
 
         assert!(
             avail
-                .ingest(ProposalDAEvent::HeaderSeen(header(1)))
+                .ingest(ProposalDAEvent::HeaderReceived(header(1)))
                 .is_none()
         );
         // repeated root is not a conflict
@@ -167,8 +168,8 @@ mod tests {
     fn decoded_implies_positive_vote_target() {
         let mut avail = ProposalAvailability::default();
 
-        avail.ingest(ProposalDAEvent::HeaderSeen(header(1)));
-        avail.ingest(ProposalDAEvent::Decoded(pid(1)));
+        avail.ingest(ProposalDAEvent::HeaderReceived(header(1)));
+        avail.ingest(ProposalDAEvent::Resolved(pid(1), Ok(Bytes::new())));
 
         assert_eq!(avail.fetch_proposal(), Some(&header(1)));
     }
@@ -178,8 +179,8 @@ mod tests {
         let mut avail = ProposalAvailability::default();
 
         assert!(!avail.is_resolved(&pid(1)));
-        avail.ingest(ProposalDAEvent::Decoded(pid(1)));
-        avail.ingest(ProposalDAEvent::DecodingFailed(pid(2)));
+        avail.ingest(ProposalDAEvent::Resolved(pid(1), Ok(Bytes::new())));
+        avail.ingest(ProposalDAEvent::Resolved(pid(2), Err(InvalidEncoding)));
 
         assert!(avail.is_resolved(&pid(1)));
         assert!(avail.is_resolved(&pid(2)));
@@ -192,7 +193,7 @@ mod tests {
         let mut avail = ProposalAvailability::default();
 
         assert!(!avail.is_decoded(&pid(1)));
-        avail.ingest(ProposalDAEvent::Decoded(pid(1)));
+        avail.ingest(ProposalDAEvent::Resolved(pid(1), Ok(Bytes::new())));
 
         assert!(avail.is_decoded(&pid(1)));
         assert!(!avail.is_decoded(&pid(2)));

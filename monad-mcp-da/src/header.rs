@@ -16,14 +16,8 @@
 use super::{
     scheme,
     types::{NodeId, SignedProposalHeader, ValidatorData},
+    wire::SignedHeaderMsg,
 };
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InvalidProposalHeader {
-    SlotOutOfRange,
-    // not signed by a proposer of the slot, or no tree fits its message
-    Unauthenticated,
-}
 
 // The header check that consensus and DA share: a tree fits the message
 // among the validators, and the proposer signed the proposal id.
@@ -43,18 +37,67 @@ pub fn validate_header(
     signed.sig.recover_author(pid.as_bytes()).as_ref() == Some(proposer)
 }
 
+// A signed header message is valid when its header is, and its frontier is
+// the layer that the header's scheme carries under the signed root.
+pub(crate) fn validate_signed_header_msg(
+    message: &SignedHeaderMsg,
+    validators: &ValidatorData,
+    proposer: &NodeId,
+) -> bool {
+    use monad_mcp_common::spec::ValidatorData as _;
+
+    let header = &message.signed_header.header;
+    let Some(dimension) = scheme::dimension(header.msg_len, validators.len()) else {
+        return false;
+    };
+    let frontier = &message.frontier;
+    let num_frontier_nodes = scheme::num_frontier_nodes(header.scheme, &dimension);
+    if frontier.nodes().len() != num_frontier_nodes || frontier.root() != header.root {
+        return false;
+    }
+    validate_header(&message.signed_header, validators, proposer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         super::{
-            scheme::d33::MAX_MESSAGE_LEN,
+            scheme::{MerkleFrontier, d33::MAX_MESSAGE_LEN},
             test_util::{
                 SLOT, author, context, proposal_chunks, proposal_chunks_from, signed_header,
             },
             types::{MerkleHash, MerkleRoot, SignedProposalHeader},
+            wire::SignedHeaderMsg,
         },
-        validate_header,
+        validate_header, validate_signed_header_msg,
     };
+
+    #[test]
+    fn a_signed_header_message_needs_the_layer_under_its_root() {
+        let context = context();
+        let (message, _) = proposal_chunks(&context, 1);
+        let (other, _) = proposal_chunks(&context, 2);
+        let valid = |message: &SignedHeaderMsg| {
+            validate_signed_header_msg(message, &context.validator_data, &author())
+        };
+        let with = |frontier: MerkleFrontier| SignedHeaderMsg {
+            signed_header: message.signed_header.clone(),
+            frontier,
+        };
+        assert!(valid(&message));
+
+        // the layer of another proposal
+        assert!(!valid(&with(other.frontier)));
+        // a layer above: it folds to the root, and no chunk leads to it
+        let root = MerkleFrontier::new(vec![message.frontier.root().0]);
+        assert!(!valid(&with(root.expect("one node"))));
+        let forged = MerkleFrontier::new(vec![MerkleHash([7; 32]); 16]);
+        assert!(!valid(&with(forged.expect("a layer"))));
+
+        // the right layer under a header that the proposer did not sign
+        let (unsigned, _) = proposal_chunks_from(&context, 2, SLOT, 1);
+        assert!(!valid(&unsigned));
+    }
 
     #[test]
     fn authentication_needs_a_fitting_message_signed_by_the_proposer() {

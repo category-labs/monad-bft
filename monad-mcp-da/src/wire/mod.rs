@@ -15,28 +15,30 @@
 
 //! The wire forms of the DA messages.
 
-pub mod proposal;
-pub mod request;
+pub mod pull;
 pub mod v2;
 
 use bytes::Bytes;
 
 pub use self::v2::{Chunk, MalformedPacket, SignedHeaderMsg};
-use super::chunk::ProposalEnvelope;
+use super::message::Dissemination;
 
-pub fn read_envelope(bytes: Bytes) -> Result<ProposalEnvelope, MalformedPacket> {
-    let chunk = Chunk::read(bytes)?;
-    Ok(ProposalEnvelope::from_chunk(chunk))
-}
-
-// one frame per chunk
-pub fn write_envelope(envelope: &ProposalEnvelope) -> Vec<Bytes> {
-    let mut frames = Vec::with_capacity(envelope.num_chunks());
-    for (chunk_id, data) in envelope.chunk_data() {
-        let frame = v2::write_chunk(envelope.header(), *chunk_id, data);
-        frames.push(frame);
+impl Dissemination {
+    // one frame for each chunk
+    pub fn write(&self) -> Vec<Bytes> {
+        let mut frames = Vec::with_capacity(self.chunks.len());
+        for (chunk_id, data) in &self.chunks {
+            let frame = v2::write_chunk(&self.header, *chunk_id, data);
+            frames.push(frame);
+        }
+        frames
     }
-    frames
+
+    // the chunk of one frame
+    pub fn read(frame: Bytes) -> Result<Self, MalformedPacket> {
+        let chunk = Chunk::read(frame)?;
+        Ok(Self::from(chunk))
+    }
 }
 
 #[cfg(test)]
@@ -47,16 +49,16 @@ mod tests {
     };
 
     #[test]
-    fn an_envelope_is_one_frame_per_chunk() {
+    fn a_dissemination_is_one_frame_per_chunk() {
         let (_, chunks) = proposal_chunks(&context(), 1);
-        let envelope = group(&chunks[1..4]);
+        let dissemination = group(&chunks[1..4]);
 
-        let frames = write_envelope(&envelope);
+        let frames = dissemination.write();
         assert_eq!(frames.len(), 3);
         for (frame, chunk) in frames.into_iter().zip(&chunks[1..4]) {
             assert_eq!(frame, chunk.write());
-            let single = ProposalEnvelope::from_chunk(chunk.clone());
-            assert_eq!(read_envelope(frame), Ok(single));
+            let single = Dissemination::from(chunk.clone());
+            assert_eq!(Dissemination::read(frame), Ok(single));
         }
     }
 }

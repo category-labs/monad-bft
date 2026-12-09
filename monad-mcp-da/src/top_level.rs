@@ -18,9 +18,11 @@ use super::env::{cadence, common, epoch};
 mod assignment;
 pub(crate) mod chunk;
 mod egress;
+mod first_hop;
 mod header;
 mod instance_rc;
 mod layout;
+mod message;
 mod pending_chunk_store;
 mod proposer_rc;
 mod runtime;
@@ -33,16 +35,15 @@ pub(crate) mod wire;
 #[cfg(test)]
 pub(crate) mod test_util;
 
-pub use chunk::{ChunkRequest, ProposalEnvelope};
-pub use egress::{Dissemination, HeaderDissemination};
-pub use header::{InvalidProposalHeader, validate_header};
-pub use runtime::{ChunkPull, DAConfig, DAContext, DAOutput, DARuntime};
+pub use chunk::{ChunkData, WireChunkId};
+pub use egress::DAOutbound;
+pub use first_hop::FirstHopDissemination;
+pub use header::validate_header;
+pub use message::{ChunksSubset, DAMessage, Dissemination, Pull};
+pub use runtime::{DAConfig, DAContext, DAOutput, DARuntime};
 #[cfg(feature = "enable_hollow")]
 pub use scheme::hollow::taint;
 pub use scheme::{InvalidEncoding, MerkleFrontier, Resolved};
 #[cfg(feature = "enable_hollow")]
 pub use wire::v2::{nominal_chunk_len, nominal_signed_header_len};
-pub use wire::{
-    Chunk, MalformedPacket, SignedHeaderMsg, proposal::AuthoredProposal, read_envelope,
-    write_envelope,
-};
+pub use wire::{Chunk, MalformedPacket, SignedHeaderMsg};

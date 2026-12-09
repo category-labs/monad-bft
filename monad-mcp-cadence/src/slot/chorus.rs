@@ -17,6 +17,7 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use alloy_rlp::{Decodable, Encodable};
+use bytes::Bytes;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use super::fast::FallbackEvidenceForTest;
@@ -33,13 +34,14 @@ use super::{
     types::{
         EpochHandle, FinalizationPath, Lane, Lanes, NodeId, ProposalId, RepeatUntil,
         SignatureCollection, SignedProposalHeader, Slot, SlotOutOfBound, SlotScoped,
-        TimestampDelta, ValidatorIndex, ValidatorSet,
+        TimestampDelta, ValidatorData, ValidatorIndex, ValidatorSet,
     },
 };
 pub use super::{
     context::ChorusConfig,
     fast::{BatchVoteMsg, Entry, FallbackVoteMsg},
 };
+use crate::spec::vote::SignatureCollection as _;
 
 /// The fallback path's agreement protocol, at the instantiation Chorus runs it
 type FallbackState = MonadMvba<Metablock, EnterFallbackCert>;
@@ -150,6 +152,18 @@ impl SlotFinalization {
         }
     }
 
+    // Validators to pull the proposal under j from. The signers of the
+    // commit certificate share an honest node with its positive voters. In
+    // a fallback block, the signers of the entry voted for it or decoded it.
+    fn holders(&self, j: Lane, validators: &ValidatorData) -> ValidatorSet {
+        let mut holders = self.sigcol().signers(validators).unwrap_or_default();
+        if let Self::Fallback { block, .. } = self {
+            let entry = block.certified_entries()[j];
+            holders.union_with(&entry.signers(validators));
+        }
+        holders
+    }
+
     pub fn pids(&self) -> Lanes<Option<ProposalId>> {
         let entries = match self {
             Self::Fast { qc } => &qc.verdict.entries,
@@ -170,52 +184,31 @@ pub struct ChorusDAEvent {
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum ProposalDAEvent {
-    // a validated proposer-signed header observed (once per pid)
-    HeaderSeen(SignedProposalHeader),
+    // a signed header of the lane's proposer, once for each proposal
+    HeaderReceived(SignedProposalHeader),
 
-    // all our own assigned chunks of the proposal have arrived
-    ProposerObligationFulfilled(ProposalId),
+    // DA holds all our own chunks of the proposal
+    ObligationFulfilled(ProposalId),
 
-    // decode-then-re-encode verified. implies all chunks recoverable
-    // from DA.
-    Decoded(ProposalId),
-    DecodingFailed(ProposalId),
+    // the message that encodes to the proposal's root, or the fact that none does
+    Resolved(ProposalId, Result<Bytes, InvalidEncoding>),
 }
 
-// must be non-empty. ordered by total stake on each pid; the voters are
-// validators of the slot's epoch
-pub type MissingHeaders = Vec<(ProposalId, ValidatorSet)>;
+// the chunks decode to no message that encodes to the root of their header
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct InvalidEncoding;
 
 // An effect directed at the DA layer.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ChorusDACommand {
-    // release the slot's chunks to peers: relay our owned
-    // chunks, held and arriving, and serve chunk recovery requests.
-    ReleaseChunks,
-
-    // validators that decoded the proposal under j, so they can serve our own
-    // chunks
-    AddDecodedHolders {
+    // The proposal that consensus must decode under j, and validators that
+    // hold its signed header and can serve its chunks. A later pin of the
+    // same proposal adds holders, and a pin of another proposal replaces
+    // this one.
+    Pin {
         j: Lane,
         pid: ProposalId,
         holders: ValidatorSet,
-    },
-
-    // the committed entry under j. None when it needs no data
-    PinFinal {
-        j: Lane,
-        pid: Option<ProposalId>,
-    },
-
-    PullHeader {
-        j: Lane,
-        missing: MissingHeaders,
-    },
-
-    // an unseen header from a peer's fallback entry
-    IngestProposalHeader {
-        sender: ValidatorIndex,
-        header: SignedProposalHeader,
     },
 }
 
@@ -490,19 +483,16 @@ impl Chorus {
         self.finalize(SlotFinalization::Fast { qc });
     }
 
+    // The last pin of each positive lane. It names the validators that voted
+    // for the proposal here, and those that the finalization names.
     fn pin_final(&mut self, finalization: &SlotFinalization) {
         for (j, pid) in finalization.pids().into_indexed_iter() {
-            self.command_da(ChorusDACommand::PinFinal { j, pid });
-        }
-
-        let SlotFinalization::Fallback { block, .. } = finalization else {
-            return;
-        };
-        for (j, cert) in block.certified_entries().into_indexed_iter() {
-            let Some((pid, holders)) = cert.decoded_holders(self.context.validators()) else {
+            let Some(pid) = pid else {
                 continue;
             };
-            self.command_da(ChorusDACommand::AddDecodedHolders { j, pid, holders });
+            let mut holders = self.fast.positive_voters(j, &pid);
+            holders.union_with(&finalization.holders(j, self.context.validators()));
+            self.command_da(ChorusDACommand::Pin { j, pid, holders });
         }
     }
 
@@ -696,7 +686,7 @@ mod tests {
     };
 
     #[test]
-    fn deadline_releases_chunks() {
+    fn an_all_negative_vote_pins_nothing() {
         let mut chorus = Chorus::new(chorus_context(0, Slot(1), 2));
 
         chorus.handle_deadline();
@@ -709,7 +699,7 @@ mod tests {
         }
 
         // nothing is available, so the all-negative vote pins no proposal
-        assert_eq!(commands, vec![ChorusDACommand::ReleaseChunks]);
+        assert_eq!(commands, vec![]);
     }
 
     #[test]
@@ -823,9 +813,7 @@ mod tests {
         let mut pins = Vec::new();
         while let Some(output) = chorus.poll() {
             match output {
-                SlotOutput::Local(ChorusLocalOut::DA(
-                    command @ ChorusDACommand::PinFinal { .. },
-                )) => {
+                SlotOutput::Local(ChorusLocalOut::DA(command @ ChorusDACommand::Pin { .. })) => {
                     order.push("pin");
                     pins.push(command);
                 }
@@ -834,9 +822,13 @@ mod tests {
             }
         }
         assert_eq!(order, ["pin", "finalize"]);
-        let pinned = ChorusDACommand::PinFinal {
+        // no deadline vote arrived, so the pin names the signers of the
+        // certificate: one honest signer voted for the proposal and holds it
+        let holders = [0, 2, 3].map(|id| dummy_index(NodeId::dummy(id)));
+        let pinned = ChorusDACommand::Pin {
             j: Lane::new_unchecked(0),
-            pid: Some(pid),
+            pid,
+            holders: ValidatorSet::from_iter(holders),
         };
         assert_eq!(pins, [pinned]);
     }

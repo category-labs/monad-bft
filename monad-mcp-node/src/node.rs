@@ -24,7 +24,9 @@ use monad_mcp_common::{Slot, Timestamp, spec::ValidatorData as _};
 use crate::{
     RunError,
     cadence::{SlotManager, conductor::CadenceConductor, types::HeaderAuth},
-    component::{Cadence, Component, DA, MempoolProposing, Proposing, RandomProposing},
+    component::{
+        Cadence, Component, DA, FirstHopEncoder, MempoolProposing, Proposing, RandomProposing,
+    },
     config::{NodeConfig, SourceKind},
     da::{DARuntime, validate_header},
     epoch::{EpochHandle, EpochManager},
@@ -81,21 +83,25 @@ impl<W> Node<NodeRouter, W> {
         let cadence = Cadence::new(slot_manager, conductor, epoch_handle.clone());
 
         let da_config = config.da.runtime(config.cadence.delta);
-        let da = DARuntime::new(da_config, &credential, epoch_handle.clone());
+        let da = DARuntime::new(da_config, credential.node_id, epoch_handle.clone());
 
         let planner = config.planner(epoch_handle.clone());
-        let proposing: Proposing = match config.proposal.source {
+        let scheme = config.proposal.encoding_scheme;
+        let node_id = credential.node_id;
+        let encoder = FirstHopEncoder::new(scheme, credential, epoch_handle.clone());
+        let proposal = &config.proposal;
+        let proposing: Proposing = match proposal.source {
             SourceKind::Random | SourceKind::Fixed => {
-                let proposing = RandomProposing::new(planner, &config.proposal, config.rng());
+                let proposing = RandomProposing::new(planner, proposal, config.rng(), encoder);
                 Box::new(proposing)
             }
             SourceKind::Mempool => {
                 let mempool = Mempool::new(config.mempool.into());
-                let proposing = MempoolProposing::new(planner, &config.proposal, mempool);
+                let proposing = MempoolProposing::new(planner, proposal, mempool, encoder);
                 Box::new(proposing)
             }
         };
-        let mut network = Network::new(credential.node_id, epoch_handle.clone());
+        let mut network = Network::new(node_id, epoch_handle.clone());
         if let Some(repeater) = config.repeater() {
             network = network.with_repeater(repeater);
         }

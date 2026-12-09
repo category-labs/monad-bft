@@ -30,10 +30,7 @@ use crate::{
     cadence::{Recipients, SlotLifecycle},
     common::NodeId,
     component::{CadenceWireMsg, Component},
-    da::{
-        ChunkPull, MalformedPacket, ProposalEnvelope, SignedHeaderMsg, read_envelope,
-        write_envelope,
-    },
+    da::{Dissemination, MalformedPacket, Pull, SignedHeaderMsg},
     epoch::EpochHandle,
 };
 
@@ -45,14 +42,14 @@ pub enum AppMessage<C, H, K, Q, T> {
     SignedHeader(H),
     // an unsigned header with some of its chunks
     Chunk(K),
-    ChunkRequest(Q),
+    // a request for parts of a proposal
+    Pull(Q),
     // sent by the rpc to the proposer it chose
     Tx(T),
 }
 
 // the message at the node boundary
-pub type NodeAppMessage =
-    AppMessage<CadenceWireMsg, SignedHeaderMsg, ProposalEnvelope, ChunkPull, Tx>;
+pub type NodeAppMessage = AppMessage<CadenceWireMsg, SignedHeaderMsg, Dissemination, Pull, Tx>;
 
 // the app message of the transport: the kind is a field of its header
 pub type WireAppMessage<W = Bytes> = AppMessage<W, W, W, W, W>;
@@ -62,7 +59,7 @@ pub enum Malformed {
     Cadence(alloy_rlp::Error),
     SignedHeader(MalformedPacket),
     Chunk(MalformedPacket),
-    ChunkRequest(alloy_rlp::Error),
+    Pull(alloy_rlp::Error),
     Tx(TxError),
 }
 
@@ -70,7 +67,7 @@ pub enum Malformed {
 impl Wire<NodeAppMessage> for WireAppMessage {
     type Malformed = Malformed;
 
-    // An envelope is one packet for each chunk.
+    // A dissemination is one packet for each chunk.
     fn to_wire(message: &NodeAppMessage) -> impl Iterator<Item = Self> {
         let (one, packets) = match message {
             AppMessage::Cadence(message) => {
@@ -80,10 +77,10 @@ impl Wire<NodeAppMessage> for WireAppMessage {
             AppMessage::SignedHeader(message) => {
                 (Some(Self::SignedHeader(message.write())), Vec::new())
             }
-            AppMessage::Chunk(envelope) => (None, write_envelope(envelope)),
-            AppMessage::ChunkRequest(request) => {
-                let bytes = alloy_rlp::encode(request).into();
-                (Some(Self::ChunkRequest(bytes)), Vec::new())
+            AppMessage::Chunk(dissemination) => (None, dissemination.write()),
+            AppMessage::Pull(pull) => {
+                let bytes = alloy_rlp::encode(pull).into();
+                (Some(Self::Pull(bytes)), Vec::new())
             }
             AppMessage::Tx(tx) => (Some(Self::Tx(tx.to_rlp())), Vec::new()),
         };
@@ -101,12 +98,12 @@ impl Wire<NodeAppMessage> for WireAppMessage {
                 NodeAppMessage::SignedHeader(message)
             }
             AppMessage::Chunk(bytes) => {
-                let envelope = read_envelope(bytes).map_err(Malformed::Chunk)?;
-                NodeAppMessage::Chunk(envelope)
+                let dissemination = Dissemination::read(bytes).map_err(Malformed::Chunk)?;
+                NodeAppMessage::Chunk(dissemination)
             }
-            AppMessage::ChunkRequest(bytes) => {
-                let request = alloy_rlp::decode_exact(&bytes).map_err(Malformed::ChunkRequest)?;
-                NodeAppMessage::ChunkRequest(request)
+            AppMessage::Pull(bytes) => {
+                let pull = alloy_rlp::decode_exact(&bytes).map_err(Malformed::Pull)?;
+                NodeAppMessage::Pull(pull)
             }
             AppMessage::Tx(bytes) => {
                 let tx = Tx::decode_exact(&bytes).map_err(Malformed::Tx)?;

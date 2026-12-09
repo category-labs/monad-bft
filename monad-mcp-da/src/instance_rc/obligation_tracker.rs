@@ -49,6 +49,14 @@ impl ObligationTracker {
         self.fulfilled = self.remaining == 0;
     }
 
+    // A decoded proposal gives every chunk, the owed ones included.
+    pub(crate) fn complete(&mut self) {
+        if self.remaining > 0 {
+            self.remaining = 0;
+            self.fulfilled = true;
+        }
+    }
+
     // true once, when our owned chunks are complete
     pub(crate) fn take_fulfilled(&mut self) -> bool {
         std::mem::take(&mut self.fulfilled)

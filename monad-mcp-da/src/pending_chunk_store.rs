@@ -15,13 +15,15 @@
 
 use std::collections::BTreeMap;
 
+use monad_mcp_common::{ValidatorSet, spec::ValidatorData as _};
+
 use super::{
     assignment::{ChunkId, NodeIndex, Upstream},
     chunk::{ChunkData, InvalidChunk, PartiallyVerifiedChunk, WireChunkId},
+    instance_rc::Missing,
     layout::ProposalLayout,
     runtime::DAContext,
-    scheme::MerkleFrontier,
-    types::{NodeId, ProposalHeader},
+    types::{NodeId, ProposalHeader, Stake, ValidatorData},
 };
 
 // The chunks of one proposal that has no admitted signed header: each
@@ -31,6 +33,10 @@ pub(crate) struct PendingChunkStore {
     // None when this node is outside the assignment (e.g. a full node)
     pub(crate) self_index: Option<NodeIndex>,
     pub(crate) chunks: BTreeMap<ChunkId, PartiallyVerifiedChunk>,
+    // the nodes that added a chunk, in the order of their first one
+    senders: Vec<NodeIndex>,
+    // how many senders were asked for the signed header
+    header_asks: usize,
 }
 
 impl PendingChunkStore {
@@ -46,14 +52,9 @@ impl PendingChunkStore {
             layout,
             self_index,
             chunks: BTreeMap::new(),
+            senders: Vec::new(),
+            header_asks: 0,
         })
-    }
-
-    // whether the frontier is the layer that the header's scheme carries
-    // under its root
-    pub(crate) fn admits(&self, frontier: &MerkleFrontier) -> bool {
-        let num_nodes = self.layout.num_frontier_nodes();
-        frontier.nodes().len() == num_nodes && frontier.root() == self.layout.header().root
     }
 
     // Keeps a new chunk that its upstream sent. Without a frontier only
@@ -69,13 +70,8 @@ impl PendingChunkStore {
             return Err(InvalidChunk::InvalidChunkId);
         };
         let chunk_id = routing.chunk_id();
-        let upstream = self
-            .self_index
-            .and_then(|receiver| routing.upstream(receiver));
-        let upstream = match upstream {
-            Some(Upstream::Author) => assignment.author(),
-            Some(Upstream::Owner(owner)) => owner,
-            None => return Err(InvalidChunk::UnexpectedSender),
+        let Some(upstream) = self.upstream(chunk_id) else {
+            return Err(InvalidChunk::UnexpectedSender);
         };
         if sender != assignment.node(upstream) {
             return Err(InvalidChunk::UnexpectedSender);
@@ -86,7 +82,67 @@ impl PendingChunkStore {
 
         let chunk = self.layout.check(chunk_id, data)?;
         self.chunks.insert(chunk_id, chunk);
+        if !self.senders.contains(&upstream) {
+            self.senders.push(upstream);
+        }
         Ok(())
+    }
+
+    // The one node that this store accepts the chunk from: the proposer
+    // for a chunk that this node owns, else the owner.
+    // None: the chunk is not relayed to this node
+    fn upstream(&self, chunk_id: ChunkId) -> Option<NodeIndex> {
+        let assignment = self.layout.assignment();
+        let routing = assignment.routing(chunk_id);
+        match routing.upstream(self.self_index?)? {
+            Upstream::Author => Some(assignment.author()),
+            Upstream::Owner(owner) => Some(owner),
+        }
+    }
+
+    pub(crate) fn num_senders(&self) -> usize {
+        self.senders.len()
+    }
+
+    pub(crate) fn has_sender(&self, node: &NodeId) -> bool {
+        let assignment = self.layout.assignment();
+        let mut senders = self.senders.iter();
+        senders.any(|sender| assignment.node(*sender) == node)
+    }
+
+    pub(crate) fn senders_stake(&self, validators: &ValidatorData) -> Stake {
+        let mut senders = ValidatorSet::new();
+        for sender in &self.senders {
+            let node = self.layout.assignment().node(*sender);
+            senders.extend(validators.index_of(node));
+        }
+        validators.sum_stake(&senders)
+    }
+
+    // Up to `count` senders to ask for the signed header. Each call
+    // continues with the senders after those of the last call.
+    pub(crate) fn next_header_sources(&mut self, count: usize) -> Vec<NodeId> {
+        let count = count.min(self.senders.len());
+        let mut sources = Vec::with_capacity(count);
+        for _ in 0..count {
+            let sender = self.senders[self.header_asks % self.senders.len()];
+            self.header_asks += 1;
+            sources.push(*self.layout.assignment().node(sender));
+        }
+        sources
+    }
+
+    // the signed header, and each chunk that did not arrive and that this
+    // store accepts
+    pub(crate) fn missing(&self) -> Missing {
+        let is_held = |chunk_id: &ChunkId| self.chunks.contains_key(chunk_id);
+        let skip = |chunk_id: ChunkId| is_held(&chunk_id) || self.upstream(chunk_id).is_none();
+        let (mine, theirs) = self.layout.missing(self.self_index, skip);
+        Missing {
+            signed_header: true,
+            mine,
+            theirs,
+        }
     }
 }
 
@@ -124,6 +180,71 @@ mod tests {
 
         let kept: Vec<_> = store.chunks.keys().map(|id| id.to_wire()).collect();
         assert_eq!(kept, [1, 2]);
+    }
+
+    #[test]
+    fn the_senders_are_asked_for_the_signed_header_in_turn() {
+        let context = context();
+        let (msg, chunks) = proposal_chunks(&context, 1);
+        let mut store = store(&context, msg.signed_header.header);
+        assert!(store.next_header_sources(3).is_empty());
+
+        // the author, node 3 and node 2 each send a chunk, in this order
+        for (wire, sender) in [(2, 0), (1, 3), (6, 0), (3, 2)] {
+            let chunk = chunks[wire].clone();
+            let sender = NodeId::dummy(sender);
+            store.ingest(chunk.chunk_id, chunk.data, &sender).unwrap();
+        }
+        assert_eq!(store.num_senders(), 3);
+        for node in [0, 2, 3] {
+            assert!(store.has_sender(&NodeId::dummy(node)));
+        }
+        assert!(!store.has_sender(&NodeId::dummy(1)));
+
+        let sources = |store: &mut PendingChunkStore, count| store.next_header_sources(count);
+        assert_eq!(sources(&mut store, 2), [0, 3].map(NodeId::dummy));
+        assert_eq!(sources(&mut store, 2), [2, 0].map(NodeId::dummy));
+        // no sender twice in one call
+        assert_eq!(sources(&mut store, 5), [3, 2, 0].map(NodeId::dummy));
+    }
+
+    #[test]
+    fn what_is_missing_names_only_chunks_that_the_store_accepts() {
+        use super::super::message::ChunksSubset;
+
+        let context = context();
+        let (msg, chunks) = proposal_chunks(&context, 1);
+        let mut store = store(&context, msg.signed_header.header);
+        let ids = |ids: &[WireChunkId]| ChunksSubset::Narrowed(ids.iter().copied().collect());
+        let accepted = |store: &mut PendingChunkStore, wire: usize, sender: u64| {
+            let chunk = chunks[wire].clone();
+            let sender = NodeId::dummy(sender);
+            store.ingest(chunk.chunk_id, chunk.data, &sender).is_ok()
+        };
+
+        // The rounding chunks 8, 9 and 11 of the other owners are not relayed
+        // to us. Our own rounding chunk 10 comes from the proposer.
+        let missing = store.missing();
+        assert!(missing.signed_header);
+        assert_eq!(missing.mine, ids(&[2, 6, 10]));
+        let theirs = vec![
+            (NodeId::dummy(0), ids(&[0, 4])),
+            (NodeId::dummy(3), ids(&[1, 5])),
+            (NodeId::dummy(2), ids(&[3, 7])),
+        ];
+        assert_eq!(missing.theirs, theirs);
+        for (wire, owner) in [(8, 0), (9, 3), (11, 2)] {
+            assert!(!accepted(&mut store, wire, owner));
+        }
+
+        // an owner whose chunks all arrived is not listed
+        assert!(accepted(&mut store, 1, 3));
+        assert!(accepted(&mut store, 5, 3));
+        assert!(accepted(&mut store, 10, 0));
+        let missing = store.missing();
+        assert_eq!(missing.mine, ids(&[2, 6]));
+        let owners: Vec<NodeId> = missing.theirs.iter().map(|(node, _)| *node).collect();
+        assert_eq!(owners, [0, 2].map(NodeId::dummy));
     }
 
     #[test]

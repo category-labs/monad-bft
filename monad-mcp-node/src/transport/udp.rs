@@ -37,7 +37,7 @@ type NodeLink = Link<WireInbound<WireAppMessage>, WireOutbound<WireAppMessage>>;
 
 const CADENCE: u8 = 1;
 const CHUNK: u8 = 2;
-const CHUNK_REQUEST: u8 = 3;
+const PULL: u8 = 3;
 const TX: u8 = 4;
 const SIGNED_HEADER: u8 = 5;
 
@@ -145,7 +145,7 @@ fn parts(message: &WireAppMessage) -> (u8, &Bytes) {
         AppMessage::Cadence(payload) => (CADENCE, payload),
         AppMessage::SignedHeader(payload) => (SIGNED_HEADER, payload),
         AppMessage::Chunk(payload) => (CHUNK, payload),
-        AppMessage::ChunkRequest(payload) => (CHUNK_REQUEST, payload),
+        AppMessage::Pull(payload) => (PULL, payload),
         AppMessage::Tx(payload) => (TX, payload),
     }
 }
@@ -155,7 +155,7 @@ fn from_parts(kind: u8, payload: Bytes) -> Option<WireAppMessage> {
         CADENCE => Some(AppMessage::Cadence(payload)),
         SIGNED_HEADER => Some(AppMessage::SignedHeader(payload)),
         CHUNK => Some(AppMessage::Chunk(payload)),
-        CHUNK_REQUEST => Some(AppMessage::ChunkRequest(payload)),
+        PULL => Some(AppMessage::Pull(payload)),
         TX => Some(AppMessage::Tx(payload)),
         _ => None,
     }
@@ -195,7 +195,7 @@ mod tests {
             WireAppMessage::Cadence(payload.clone()),
             WireAppMessage::SignedHeader(payload.clone()),
             WireAppMessage::Chunk(payload.clone()),
-            WireAppMessage::ChunkRequest(payload.clone()),
+            WireAppMessage::Pull(payload.clone()),
             WireAppMessage::Tx(payload.clone()),
         ];
         for original in messages {

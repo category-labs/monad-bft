@@ -22,21 +22,22 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use super::{
-    assignment::{ChunkAssignment, ChunkId, PacketLossResistance},
-    chunk::{ProposalEnvelope, WireChunkId},
+    assignment::{ChunkAssignment, PacketLossResistance},
     egress::ChunkEgress,
     epoch::election::{Election as _, FixedProposerSchedule},
+    first_hop::FirstHopDissemination,
     instance_rc::RaptorcastInstance,
     layout::ProposalLayout,
+    message::Dissemination,
     pending_chunk_store::PendingChunkStore,
     runtime::{DAConfig, DAContext, Timing},
     scheme::{self, ChunkingDimension, Encoded, Resolved, d33::D33Encoded},
     types::{
-        EpochHandle, Lane, MerkleHash, MerkleRoot, NodeId, Proposal, ProposalHeader,
-        ProposalKeyPair, ProposalScope, ProposerSet, Scheme, SignedProposalHeader, Slot, Stake,
-        Timestamp, TimestampDelta, ValidatorData,
+        EpochHandle, Lane, MerkleHash, MerkleRoot, NodeId, ProposalHeader, ProposalKeyPair,
+        ProposalScope, ProposerSet, Scheme, SignedProposalHeader, Slot, Stake, Timestamp,
+        TimestampDelta, ValidatorData,
     },
-    wire::{Chunk, SignedHeaderMsg, proposal::AuthoredProposal},
+    wire::{Chunk, SignedHeaderMsg},
 };
 
 pub(crate) const SLOT: Slot = Slot(1);
@@ -84,7 +85,6 @@ pub(crate) fn staked_validator_data(stakes: &[u64]) -> ValidatorData {
 pub(crate) fn context_for(self_id: NodeId, num_validators: u64) -> DAContext {
     DAContext {
         self_id,
-        key_pair: Arc::new(ProposalKeyPair::dummy(self_id)),
         validator_data: Arc::new(validator_data(num_validators)),
     }
 }
@@ -145,10 +145,10 @@ pub(crate) fn signed_header(header: ProposalHeader, author_id: u64) -> SignedPro
     SignedProposalHeader { header, sig }
 }
 
-// the signed header message and every chunk of an authored proposal, in
-// wire id order
-fn chunks_of(authored: &AuthoredProposal) -> (SignedHeaderMsg, Vec<Chunk>) {
-    let (header, chunks) = authored.envelope().into_parts();
+// the signed header message and every chunk of a first hop, in wire id
+// order
+fn chunks_of(first_hop: &FirstHopDissemination) -> (SignedHeaderMsg, Vec<Chunk>) {
+    let Dissemination { header, chunks } = first_hop.whole();
     let mut all = Vec::with_capacity(chunks.len());
     for (chunk_id, data) in chunks {
         all.push(Chunk {
@@ -157,17 +157,31 @@ fn chunks_of(authored: &AuthoredProposal) -> (SignedHeaderMsg, Vec<Chunk>) {
             data,
         });
     }
-    (authored.signed_header_msg(), all)
+    (first_hop.signed_header_msg(), all)
 }
 
-// what validator `author_id` sees among the validators of `context`
-fn authoring(context: &DAContext, author_id: u64) -> DAContext {
-    let author = NodeId::dummy(author_id);
-    DAContext {
-        self_id: author,
-        key_pair: Arc::new(ProposalKeyPair::dummy(author)),
-        validator_data: context.validator_data.clone(),
-    }
+// the first hop of a MESSAGE_LEN message that validator `author_id`
+// proposes among the validators of `context`
+pub(crate) fn first_hop_under(
+    context: &DAContext,
+    scheme: Scheme,
+    scope: ProposalScope,
+    author_id: u64,
+    payload: u8,
+) -> FirstHopDissemination {
+    let message = Bytes::from(vec![payload; MESSAGE_LEN]);
+    let proposer = NodeId::dummy(author_id);
+    let key = ProposalKeyPair::dummy(proposer);
+    let validators = &context.validator_data;
+    let first_hop =
+        FirstHopDissemination::build(scheme, scope, &message, &key, &proposer, validators);
+    first_hop.expect("the fixture's message fits")
+}
+
+// the default fixture's first hop: of the author's proposal at lane 0
+pub(crate) fn first_hop(context: &DAContext, payload: u8) -> FirstHopDissemination {
+    let scope = ProposalScope::new(SLOT, Lane::new_unchecked(0));
+    first_hop_under(context, Scheme::D33, scope, 0, payload)
 }
 
 // encode a distinct proposal per payload byte, authored by validator
@@ -195,14 +209,7 @@ pub(crate) fn proposal_chunks_under(
     author_id: u64,
     payload: u8,
 ) -> (SignedHeaderMsg, Vec<Chunk>) {
-    let proposal = Proposal {
-        slot: scope.slot,
-        lane: scope.lane,
-        payload: Bytes::from(vec![payload; MESSAGE_LEN]),
-    };
-    let authoring = authoring(context, author_id);
-    let authored = AuthoredProposal::build(scheme, &authoring, &proposal);
-    chunks_of(&authored.expect("the fixture's message fits"))
+    chunks_of(&first_hop_under(context, scheme, scope, author_id, payload))
 }
 
 pub(crate) fn proposal_chunks(context: &DAContext, payload: u8) -> (SignedHeaderMsg, Vec<Chunk>) {
@@ -238,36 +245,35 @@ pub(crate) fn inconsistent_proposal_chunks(context: &DAContext) -> (SignedHeader
 
     let layout = ProposalLayout::new(header, &author(), &context.validator_data);
     let layout = layout.expect("the fixture's message fits");
-    let key_pair = ProposalKeyPair::dummy(author());
-    let authored = AuthoredProposal::new(layout, Box::new(encoded), &key_pair);
-    chunks_of(&authored)
+    let key = ProposalKeyPair::dummy(author());
+    let first_hop = FirstHopDissemination::new(layout, Box::new(encoded), &key);
+    chunks_of(&first_hop)
 }
 
-// the verified id of a wire chunk id under the default fixture's assignment
-pub(crate) fn chunk_id(context: &DAContext, wire: WireChunkId) -> ChunkId {
-    assignment(context)
-        .resolve_chunk_id(wire)
-        .expect("in range")
-        .chunk_id()
-}
-
-pub(crate) fn group(chunks: &[Chunk]) -> ProposalEnvelope {
-    let mut groups = ProposalEnvelope::group(chunks.iter().cloned());
-    let envelope = groups.next().expect("nonempty chunks");
-    assert!(groups.next().is_none(), "chunks share a header");
-    envelope
+// the chunks, which share a header, as one dissemination
+pub(crate) fn group(chunks: &[Chunk]) -> Dissemination {
+    let header = chunks.first().expect("nonempty chunks").header.clone();
+    let mut grouped = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        assert_eq!(chunk.header, header, "chunks share a header");
+        grouped.push((chunk.chunk_id, chunk.data.clone()));
+    }
+    Dissemination {
+        header,
+        chunks: grouped,
+    }
 }
 
 // what a node of `context` resolves when it gets the signed header message
-// and then every chunk of the proposal from its author
+// and then every chunk of the proposal from its proposer
 pub(crate) fn resolve_from_author(
     context: &DAContext,
-    authored: &AuthoredProposal,
+    first_hop: &FirstHopDissemination,
 ) -> Vec<Resolved> {
     let SignedHeaderMsg {
         signed_header,
         frontier,
-    } = authored.signed_header_msg();
+    } = first_hop.signed_header_msg();
     let author = context.self_id;
     let pending = PendingChunkStore::new(signed_header.header, &author, context);
     let pending = pending.expect("the fixture's message fits");
@@ -282,9 +288,8 @@ pub(crate) fn resolve_from_author(
         &mut egress,
     );
 
-    let (_, chunks) = authored.envelope().into_parts();
     let mut resolved = Vec::new();
-    for (wire_chunk_id, data) in chunks {
+    for (wire_chunk_id, data) in first_hop.whole().chunks {
         let ingested = instance.ingest(wire_chunk_id, data, &author, &mut egress);
         ingested.expect("a chunk of the proposal");
         resolved.extend(instance.try_resolve(&mut egress));

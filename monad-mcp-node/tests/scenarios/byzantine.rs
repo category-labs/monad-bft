@@ -18,7 +18,7 @@
 use std::time::Duration;
 
 use monad_mcp_common::Slot;
-use monad_mcp_node::{Node, cadence::env::Scheme, common::NodeId, component::DAInput, da};
+use monad_mcp_node::{Node, cadence::env::Scheme, common::NodeId, da};
 use monad_sim_swarm::Network;
 
 use crate::{
@@ -26,22 +26,23 @@ use crate::{
         SLOT_INTERVAL, SimNode, assert_consistent_progress, deadline_of_slot, node_config,
         parallel_from_env, start_swarm, time_of,
     },
-    tamper::{Routed, Tampered},
+    tamper::{Effect, Tampered},
 };
 
-// makes the message of every proposal on its way to DA an invalid encoding
-fn taint_proposals(routed: Routed) -> Vec<Routed> {
-    if let Routed::DA(DAInput::Propose { proposal, .. }) = &routed {
-        da::taint(&proposal.payload);
+// makes each proposal of this node an invalid encoding, before a node
+// decodes it
+fn taint_proposals(effect: Effect) -> Vec<Effect> {
+    if let Effect::Proposing(output) = &effect {
+        da::taint(output.first_hop.header());
     }
-    vec![routed]
+    vec![effect]
 }
 
 // A proposer whose chunks form no codeword: every chunk is valid under
 // its root, so validators receive their chunks and vote, and its lanes
 // commit; then every node finds at decoding that the message does not
 // encode to the root. With hollow chunks, the proposer declares a root its
-// message does not encode to: its router taints each message (da::taint).
+// message does not encode to: its router taints each first hop (da::taint).
 // Every node must resolve those lanes invalid alike and keep finalizing.
 #[test]
 fn the_lanes_of_an_inconsistent_proposer_resolve_invalid_on_every_node() {
@@ -60,7 +61,7 @@ fn the_lanes_of_an_inconsistent_proposer_resolve_invalid_on_every_node() {
         config.proposal.encoding_scheme = Scheme::D33Hollow;
         let node = Node::new(&config).expect("config builds");
         let node = if id == BYZANTINE {
-            let tainting = |router| Tampered::from(router).tamper_post(taint_proposals);
+            let tainting = |router| Tampered::from(router).tamper_pre(taint_proposals);
             SimNode::new(node_id, node.map_router(tainting))
         } else {
             SimNode::new(node_id, node)

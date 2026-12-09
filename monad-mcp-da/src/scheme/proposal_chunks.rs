@@ -15,6 +15,7 @@
 
 use bytes::Bytes;
 
+pub use super::super::types::InvalidEncoding;
 use super::{
     super::{
         assignment::ChunkId,
@@ -23,10 +24,6 @@ use super::{
     },
     MerkleFrontier,
 };
-
-// decoded proposal does not reencode back to root
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvalidEncoding;
 
 pub type Resolved = Result<Bytes, InvalidEncoding>;
 

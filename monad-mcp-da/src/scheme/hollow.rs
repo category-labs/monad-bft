@@ -14,8 +14,11 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    sync::{Arc, LazyLock, Mutex, MutexGuard, Weak},
+    collections::{BTreeSet, HashMap},
+    sync::{
+        Arc, LazyLock, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use bytes::Bytes;
@@ -24,7 +27,7 @@ use super::{
     super::{
         assignment::ChunkId,
         chunk::{ChunkData, InvalidChunk, PartiallyVerifiedChunk, VerifiedChunk},
-        types::{MerkleHash, MerkleRoot},
+        types::{MerkleHash, MerkleRoot, ProposalHeader},
     },
     Decoder, Encoded, MerkleFrontier, PartialRoot,
 };
@@ -38,12 +41,14 @@ pub(crate) fn encode(message: &Bytes) -> Published {
     Published(SharedMessage::publish(message.clone()))
 }
 
-// Makes every hollow proposal of `message` built from now on an invalid
-// encoding: its chunks bind to the root its proposer signs, and they
-// decode to a message that encodes to another root. For a Byzantine
-// proposer in simulations.
-pub fn taint(message: &Bytes) {
-    tainted().insert(root_of(message));
+// Makes the published hollow proposal of the header an invalid encoding:
+// its chunks bind to the root that its proposer signed, and they decode to
+// a message that encodes to another root. For a Byzantine proposer in
+// simulations. The caller must taint before a node decodes the proposal.
+pub fn taint(header: &ProposalHeader) {
+    if let Some(shared) = SharedMessage::lookup(&header.root) {
+        shared.tainted.store(true, Ordering::Relaxed);
+    }
 }
 
 // folds a chunk to the root that its stand-in proof names
@@ -125,7 +130,7 @@ pub(crate) type HollowEncoded = Arc<SharedMessage>;
 
 impl Encoded for HollowEncoded {
     fn root(&self) -> MerkleRoot {
-        self.actual
+        self.actual()
     }
 
     fn frontier(&self) -> MerkleFrontier {
@@ -189,47 +194,29 @@ fn thin_air() -> MutexGuard<'static, HashMap<MerkleRoot, Weak<SharedMessage>>> {
     THIN_AIR.lock().expect("no thread panics holding thin air")
 }
 
-// the declared roots of the tainted messages
-static TAINTED: LazyLock<Mutex<HashSet<MerkleRoot>>> = LazyLock::new(Default::default);
-
-fn tainted() -> MutexGuard<'static, HashSet<MerkleRoot>> {
-    TAINTED.lock().expect("no thread panics holding the taints")
-}
-
 // a proposal's message, shared by every node that holds its hollow
 // chunks. it leaves thin air with its last holder.
 pub(crate) struct SharedMessage {
     // the root the proposer signed, which is the key in thin air
     declared: MerkleRoot,
-    // the root the message encodes to
-    actual: MerkleRoot,
     message: Bytes,
+    // the message does not encode to the declared root
+    tainted: AtomicBool,
 }
 
 impl SharedMessage {
-    // under a root that the message does not encode to, if it is tainted
+    // a declared root determines its message, so a live one is reused
     fn publish(message: Bytes) -> Arc<Self> {
         let declared = root_of(&message);
-        let MerkleRoot(mut actual) = declared;
-        if tainted().contains(&declared) {
-            actual.0[0] ^= 1;
-        }
-        Self::publish_under(declared, MerkleRoot(actual), message)
-    }
-
-    // a declared root determines what it was published with, so a live
-    // one is reused
-    fn publish_under(declared: MerkleRoot, actual: MerkleRoot, message: Bytes) -> Arc<Self> {
         let mut thin_air = thin_air();
         if let Some(shared) = thin_air.get(&declared).and_then(Weak::upgrade) {
-            let same = shared.actual == actual && shared.message == message;
-            assert!(same, "two publications share a declared root");
+            assert!(shared.message == message, "two messages share a root");
             return shared;
         }
         let shared = Arc::new(Self {
             declared,
-            actual,
             message,
+            tainted: AtomicBool::new(false),
         });
         thin_air.insert(declared, Arc::downgrade(&shared));
         shared
@@ -237,6 +224,15 @@ impl SharedMessage {
 
     fn lookup(root: &MerkleRoot) -> Option<Arc<Self>> {
         thin_air().get(root).and_then(Weak::upgrade)
+    }
+
+    // the root the message encodes to
+    fn actual(&self) -> MerkleRoot {
+        let MerkleRoot(mut actual) = self.declared;
+        if self.tainted.load(Ordering::Relaxed) {
+            actual.0[0] ^= 1;
+        }
+        MerkleRoot(actual)
     }
 }
 
@@ -478,10 +474,16 @@ mod tests {
         // payloads no other test publishes, so no other test holds the roots
         let honest = encode(&Bytes::from(vec![0x45; MESSAGE_LEN]));
         let message = Bytes::from(vec![0x42; MESSAGE_LEN]);
-        taint(&message);
         let published = encode(&message);
         let declared = published.root();
         assert_eq!(declared, root_of(&message));
+        let header = ProposalHeader {
+            root: declared,
+            ..header_at(SLOT, Lane::new_unchecked(0))
+        };
+        taint(&header);
+        // the proposer still declares the same root
+        assert_eq!(published.root(), declared);
 
         for order in 0..32 {
             let (_, mut hollow_received) =

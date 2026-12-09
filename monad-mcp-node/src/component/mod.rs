@@ -33,7 +33,10 @@ pub use self::{
     cadence::{Cadence, CadenceInput, CadenceOutput, CadenceWireMsg},
     da::{DA, DAInput},
     finalization::FinalizationInput,
-    proposing::{MempoolProposing, Proposing, ProposingInput, ProposingOutput, RandomProposing},
+    proposing::{
+        FirstHopEncoder, MempoolProposing, Proposing, ProposingInput, ProposingOutput,
+        RandomProposing,
+    },
 };
 use crate::clock::Clock;
 

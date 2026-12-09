@@ -18,7 +18,6 @@
 
 use std::{collections::BTreeMap, net::SocketAddr};
 
-use monad_mcp_cadence::spec::ProposalHeader as _;
 use monad_mcp_common::{
     FinalizationPath, Lane, Lanes, Slot, Timestamp, TimestampDelta, WirePriority,
 };
@@ -110,7 +109,7 @@ pub fn wire_kind(message: &WireAppMessage) -> &'static str {
     match message {
         WireAppMessage::Chunk(_) => CHUNK_KIND,
         WireAppMessage::SignedHeader(_) => "da-signed-header",
-        WireAppMessage::ChunkRequest(_) => "da-chunk-request",
+        WireAppMessage::Pull(_) => "da-pull",
         WireAppMessage::Tx(_) => "tx",
         WireAppMessage::Cadence(bytes) => cadence_kind(bytes),
     }
@@ -141,7 +140,7 @@ fn payload_len(message: &WireAppMessage) -> usize {
         WireAppMessage::Cadence(bytes)
         | WireAppMessage::SignedHeader(bytes)
         | WireAppMessage::Chunk(bytes)
-        | WireAppMessage::ChunkRequest(bytes)
+        | WireAppMessage::Pull(bytes)
         | WireAppMessage::Tx(bytes) => bytes.len(),
     }
 }
@@ -482,11 +481,11 @@ impl SimNode {
         };
         match &message.message {
             WireAppMessage::Chunk(bytes) if message.is_first_hop() => {
-                let Ok(envelope) = da::read_envelope(bytes.clone()) else {
+                let Ok(dissemination) = da::Dissemination::read(bytes.clone()) else {
                     return;
                 };
-                let header = envelope.header();
-                let key = (header.slot(), header.lane());
+                let scope = dissemination.header.scope;
+                let key = (scope.slot, scope.lane);
                 let (_, times) = records
                     .first_hop_in
                     .entry(key)
@@ -501,7 +500,7 @@ impl SimNode {
         let (kind, bytes) = match message {
             WireAppMessage::Cadence(bytes) => (0u8, bytes),
             WireAppMessage::Chunk(bytes) => (1, bytes),
-            WireAppMessage::ChunkRequest(bytes) => (2, bytes),
+            WireAppMessage::Pull(bytes) => (2, bytes),
             WireAppMessage::Tx(bytes) => (3, bytes),
             WireAppMessage::SignedHeader(bytes) => (4, bytes),
         };
@@ -704,7 +703,7 @@ pub fn sim_wire_size(message: &SimMessage) -> usize {
 }
 
 // Strict priority on each node's uplink for the messages it sends at high
-// priority, which are its own first-hop shares and its chunk requests
+// priority, which are the first hop of its own proposals and its pulls
 // (docs/0005 §5.6), as the network's priority classes: they go on the wire
 // at once, everything else waits until the uplink is idle, so a first-hop
 // share waits behind at most the one message already on the wire. `network`

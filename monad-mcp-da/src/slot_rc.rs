@@ -13,43 +13,28 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::collections::HashSet;
-
-use monad_mcp_cadence::spec::proposal::ProposalHeader as _;
-
 use super::{
-    chunk::{ChunkRequest, ProposalEnvelope},
-    egress::{ChunkEgress, Dissemination, HeaderDissemination},
-    header::{InvalidProposalHeader, validate_header},
+    egress::{ChunkEgress, DAOutbound},
+    message::DAMessage,
     proposer_rc::ProposerRaptorcast,
-    runtime::{ChunkPull, DAContext, Timing},
-    scheme::Resolved,
+    runtime::{DAContext, Timing},
     types::{
-        ChorusDACommand, ChorusDAEvent, Lane, Lanes, NodeId, ProposalId, ProposerSet,
-        SignedProposalHeader, Slot, Timestamp,
+        ChorusDACommand, ChorusDAEvent, Lane, Lanes, NodeId, ProposalScope, ProposerSet, Slot,
+        Timestamp,
     },
-    wire::SignedHeaderMsg,
 };
 
-// per-slot raptorcast tracking. mainly handles proposer-related
-// validation.
+// The raptorcast of one slot: one lane for each proposer.
 pub struct SlotRaptorcast {
     context: DAContext,
-    slot: Slot,
 
     // None if the lane has no proposer
     raptorcasts: Lanes<Option<ProposerRaptorcast>>,
-
-    // memoize the lane of headers that authenticated. todo:
-    // bound per proposer.
-    authenticated_headers: HashSet<SignedProposalHeader>,
 
     egress: ChunkEgress,
 
     // events pending delivery since the last drain
     out_events: Vec<ChorusDAEvent>,
-    // recovery requests pending delivery since the last drain
-    out_requests: Vec<(NodeId, ChunkPull)>,
 }
 
 impl SlotRaptorcast {
@@ -63,18 +48,15 @@ impl SlotRaptorcast {
         // K is the proposer set's, so DA and consensus index proposals alike
         let raptorcasts = Lanes::new(proposer_set.num_lanes(), |j| {
             let proposer = proposer_set.proposer(j)?;
-            let self_id = context.self_id;
-            Some(ProposerRaptorcast::new(proposer, self_id, deadline, timing))
+            let scope = ProposalScope::new(slot, j);
+            Some(ProposerRaptorcast::new(scope, proposer, deadline, timing))
         });
 
         Self {
             context,
-            slot,
             raptorcasts,
-            authenticated_headers: HashSet::new(),
             egress: ChunkEgress::new(),
             out_events: Vec::new(),
-            out_requests: Vec::new(),
         }
     }
 
@@ -82,192 +64,63 @@ impl SlotRaptorcast {
         std::mem::take(&mut self.out_events)
     }
 
-    pub(crate) fn drain_requests(&mut self) -> Vec<(NodeId, ChunkPull)> {
-        std::mem::take(&mut self.out_requests)
-    }
-
-    pub fn drain_messages(&mut self) -> Vec<Dissemination> {
+    pub fn drain_messages(&mut self) -> Vec<DAOutbound> {
         self.egress.drain()
     }
 
-    pub fn drain_headers(&mut self) -> Vec<HeaderDissemination> {
-        self.egress.drain_headers()
-    }
-
-    // Chunks under an unsigned header: the lane verifies them against a
-    // signed header, or keeps them until one arrives.
-    pub fn ingest(
-        &mut self,
-        sender: &NodeId,
-        envelope: ProposalEnvelope,
-    ) -> Result<(), InvalidProposalHeader> {
-        debug_assert_eq!(envelope.header().slot(), self.slot);
-        let j = envelope.header().lane();
-        let raptorcast = self.raptorcasts.get_mut(j).and_then(Option::as_mut);
-        let Some(raptorcast) = raptorcast else {
-            return Err(InvalidProposalHeader::Unauthenticated);
+    // The caller must pass a message of this slot.
+    pub(crate) fn ingest(&mut self, message: DAMessage, sender: &NodeId, now: Timestamp) {
+        let j = message.scope().lane;
+        let Some(raptorcast) = lane_mut(&mut self.raptorcasts, j) else {
+            tracing::debug!(?j, "dropping a message for a lane with no proposer");
+            return;
         };
-        raptorcast.ingest(envelope, sender, &self.context, &mut self.egress);
+        let (context, egress) = (&self.context, &mut self.egress);
+        match message {
+            DAMessage::SignedHeader(message) => {
+                raptorcast.ingest_signed_header(message, sender, context, egress);
+            }
+            DAMessage::Dissemination(dissemination) => {
+                raptorcast.ingest(dissemination, sender, now, context, egress);
+            }
+            DAMessage::Pull(pull) => raptorcast.serve(&pull, sender, now, egress),
+        }
         self.collect_events(j);
-        Ok(())
-    }
-
-    pub fn ingest_signed_header(
-        &mut self,
-        message: SignedHeaderMsg,
-    ) -> Result<(), InvalidProposalHeader> {
-        debug_assert_eq!(message.signed_header.slot(), self.slot);
-        let j = self
-            .authenticate(&message.signed_header)
-            .ok_or(InvalidProposalHeader::Unauthenticated)?;
-
-        let raptorcast = self.raptorcasts[j]
-            .as_mut()
-            .expect("authenticated indices have proposers");
-        raptorcast.ingest_signed_header(message, &self.context, &mut self.egress);
-        self.collect_events(j);
-        Ok(())
     }
 
     fn collect_events(&mut self, j: Lane) {
-        let Some(raptorcast) = self.raptorcasts[j].as_mut() else {
+        let Some(raptorcast) = lane_mut(&mut self.raptorcasts, j) else {
             return;
         };
-        for event in raptorcast.drain_events() {
+        for event in raptorcast.take_events() {
             self.out_events.push(ChorusDAEvent { j, event });
         }
     }
 
-    // proposals resolved since the last drain, under j, with their roots and messages
-    pub(crate) fn drain_resolved(&mut self) -> Vec<(Lane, ProposalId, Resolved)> {
-        let mut resolved = Vec::new();
-        for j in self.raptorcasts.indices() {
-            let Some(raptorcast) = self.raptorcasts[j].as_mut() else {
-                continue;
-            };
-            for (pid, message) in raptorcast.drain_resolved() {
-                resolved.push((j, pid, message));
-            }
-        }
-        resolved
-    }
-
-    // the lane of a proposer-signed header for this slot
-    fn authenticate(&mut self, header: &SignedProposalHeader) -> Option<Lane> {
-        use monad_mcp_cadence::spec::ProposalHeader as _;
-
-        let lane = header.lane();
-        if self.authenticated_headers.contains(header) {
-            return Some(lane);
-        }
-        let proposer = self.raptorcasts.get(lane)?.as_ref()?.proposer();
-        if !validate_header(header, &self.context.validator_data, proposer) {
-            return None;
-        }
-        self.authenticated_headers.insert(header.clone());
-        Some(lane)
-    }
-
     pub(crate) fn handle_command(&mut self, command: ChorusDACommand, now: Timestamp) {
-        match command {
-            ChorusDACommand::ReleaseChunks => {
-                self.egress.release();
-            }
-            ChorusDACommand::AddDecodedHolders { j, pid, holders } => {
-                let Some(j) = self.raptorcasts.checked_index(usize::from(j)) else {
-                    return;
-                };
-                let Some(raptorcast) = self.raptorcasts[j].as_mut() else {
-                    return;
-                };
-                let requests = raptorcast.add_decoded_holders(&holders, &pid, now, &self.context);
-                for (to, request) in requests {
-                    let request = ChunkPull {
-                        slot: self.slot,
-                        lane: j,
-                        request,
-                    };
-                    self.out_requests.push((to, request));
-                }
-            }
-            ChorusDACommand::PinFinal { j, pid } => {
-                let Some(j) = self.raptorcasts.checked_index(usize::from(j)) else {
-                    return;
-                };
-                let Some(raptorcast) = self.raptorcasts[j].as_mut() else {
-                    return;
-                };
-                raptorcast.pin_final(pid);
-                self.collect_events(j);
-            }
-            ChorusDACommand::PullHeader { j, missing } => {
-                let Some(j) = self.raptorcasts.checked_index(usize::from(j)) else {
-                    return;
-                };
-                let Some(raptorcast) = self.raptorcasts[j].as_ref() else {
-                    return;
-                };
-                let requests = raptorcast.pull_header(missing, &self.context.validator_data);
-
-                for (to, request) in requests {
-                    let request = ChunkPull {
-                        slot: self.slot,
-                        lane: j,
-                        request,
-                    };
-                    self.out_requests.push((to, request));
-                }
-            }
-            // consensus has no frontier, so the header is recorded and a
-            // pull brings its message
-            ChorusDACommand::IngestProposalHeader { header, .. } => {
-                let Some(j) = self.authenticate(&header) else {
-                    tracing::debug!("dropping an unauthenticated header from consensus");
-                    return;
-                };
-                let raptorcast = self.raptorcasts[j]
-                    .as_mut()
-                    .expect("authenticated indices have proposers");
-                raptorcast.note_header(&header);
-                self.collect_events(j);
-            }
-        }
+        let ChorusDACommand::Pin { j, pid, holders } = command;
+        let Some(raptorcast) = lane_mut(&mut self.raptorcasts, j) else {
+            return;
+        };
+        raptorcast.pin(pid, holders, &self.context);
+        // a pin can make a pull due
+        raptorcast.pull(now, &self.context, &mut self.egress);
     }
 
-    // every proposer's pulls due by now
+    // every lane's pulls due by now
     pub(crate) fn tick(&mut self, now: Timestamp) {
-        for j in self.raptorcasts.indices() {
-            let Some(raptorcast) = self.raptorcasts[j].as_mut() else {
-                continue;
-            };
-            let requests = raptorcast.poll_chunk_requests(now, &self.context);
-            for (to, request) in requests {
-                let request = ChunkPull {
-                    slot: self.slot,
-                    lane: j,
-                    request,
-                };
-                self.out_requests.push((to, request));
-            }
+        for raptorcast in self.raptorcasts.iter_mut().flatten() {
+            raptorcast.pull(now, &self.context, &mut self.egress);
         }
     }
+}
 
-    // serve a peer chunks of proposer j's proposal
-    pub(crate) fn handle_chunk_request(
-        &mut self,
-        request: ChunkRequest,
-        lane: Lane,
-        requester: &NodeId,
-        now: Timestamp,
-    ) {
-        let Some(lane) = self.raptorcasts.checked_index(usize::from(lane)) else {
-            return;
-        };
-        let Some(raptorcast) = self.raptorcasts[lane].as_mut() else {
-            return;
-        };
-        raptorcast.handle_chunk_request(request, requester, now, &mut self.egress);
-    }
+// None if the lane is out of range or has no proposer
+fn lane_mut(
+    raptorcasts: &mut Lanes<Option<ProposerRaptorcast>>,
+    j: Lane,
+) -> Option<&mut ProposerRaptorcast> {
+    raptorcasts.get_mut(j).and_then(Option::as_mut)
 }
 
 #[cfg(test)]
@@ -275,15 +128,18 @@ mod tests {
     use std::collections::BTreeSet;
 
     use bytes::Bytes;
+    use monad_mcp_common::ValidatorSet;
 
     use super::{
         super::{
-            chunk::{ChunkRequestType, ChunksSubset, WireChunkId},
+            chunk::WireChunkId,
+            message::{ChunksSubset, Dissemination, Pull},
             test_util::{
                 MESSAGE_LEN, NOW, SLOT, author, context, context_for, group, proposal_chunks,
-                proposal_chunks_from, proposal_chunks_under, proposer_set, timing,
+                proposal_chunks_under, proposer_set, timing,
             },
-            types::{ProposalDAEvent, ProposalScope, Scheme, ValidatorData},
+            types::{ProposalDAEvent, ProposalId, Scheme},
+            wire::SignedHeaderMsg,
         },
         *,
     };
@@ -304,28 +160,39 @@ mod tests {
         to.iter().copied().collect()
     }
 
-    // the wire ids carried by the messages, sorted
-    fn chunk_ids<'a>(messages: impl IntoIterator<Item = &'a Dissemination>) -> Vec<WireChunkId> {
+    // the wire ids of the chunks in the messages, sorted
+    fn chunk_ids<'a>(messages: impl IntoIterator<Item = &'a DAOutbound>) -> Vec<WireChunkId> {
         let mut ids = Vec::new();
-        for dissemination in messages {
-            ids.extend(dissemination.message.chunk_data().keys().copied());
+        for outbound in messages {
+            if let DAMessage::Dissemination(dissemination) = &outbound.message {
+                ids.extend(dissemination.chunks.iter().map(|(id, _)| *id));
+            }
         }
         ids.sort();
         ids
     }
 
+    // the signed header message from the proposer
     fn admit(raptorcast: &mut SlotRaptorcast, header: &SignedHeaderMsg) {
-        raptorcast
-            .ingest_signed_header(header.clone())
-            .expect("signed by the proposer");
+        let message = DAMessage::SignedHeader(header.clone());
+        raptorcast.ingest(message, &author(), NOW);
     }
 
-    // ingest, returning the messages it caused
-    fn ingest(raptorcast: &mut SlotRaptorcast, envelope: ProposalEnvelope) -> Vec<Dissemination> {
-        raptorcast
-            .ingest(&author(), envelope)
-            .expect("a lane with a proposer");
+    // chunks from the proposer, returning the messages they caused
+    fn ingest(raptorcast: &mut SlotRaptorcast, dissemination: Dissemination) -> Vec<DAOutbound> {
+        let message = DAMessage::Dissemination(dissemination);
+        raptorcast.ingest(message, &author(), NOW);
         raptorcast.drain_messages()
+    }
+
+    fn pull(pid: ProposalId, signed_header: bool, mine: ChunksSubset, yours: ChunksSubset) -> Pull {
+        Pull {
+            scope: ProposalScope::new(SLOT, Lane::new_unchecked(0)),
+            pid,
+            signed_header,
+            mine,
+            yours,
+        }
     }
 
     // node 3 asks for our chunk 2, returning the messages it caused
@@ -333,157 +200,107 @@ mod tests {
         raptorcast: &mut SlotRaptorcast,
         pid: ProposalId,
         now: Timestamp,
-    ) -> Vec<Dissemination> {
-        let request = ChunkRequest {
-            pid,
-            kind: ChunkRequestType::YourChunks,
-            subset: ChunksSubset::Narrowed(BTreeSet::from([2])),
-        };
-        raptorcast.handle_chunk_request(request, Lane::new_unchecked(0), &NodeId::dummy(3), now);
+    ) -> Vec<DAOutbound> {
+        let yours = ChunksSubset::Narrowed(BTreeSet::from([2]));
+        let pull = pull(pid, false, ChunksSubset::None, yours);
+        raptorcast.ingest(DAMessage::Pull(pull), &NodeId::dummy(3), now);
         raptorcast.drain_messages()
-    }
-
-    #[test]
-    fn chunks_are_held_until_released() {
-        let (context, mut raptorcast) = slot_raptorcast();
-        let (header, chunks) = proposal_chunks(&context, 1);
-        admit(&mut raptorcast, &header);
-
-        // our chunk 2 arrives and node 3 asks for it: nothing leaves
-        assert!(ingest(&mut raptorcast, group(&chunks[2..3])).is_empty());
-        assert!(your_chunks(&mut raptorcast, header.pid(), NOW).is_empty());
-
-        // released: the second hop to the other owners, and the answer
-        // to node 3, both pending until now
-        raptorcast.handle_command(ChorusDACommand::ReleaseChunks, NOW);
-        let messages = raptorcast.drain_messages();
-        assert_eq!(chunk_ids(&messages), [2, 2]);
-        assert_eq!(set(&messages[0].to), nodes([2, 3]));
-        assert_eq!(set(&messages[1].to), nodes([3]));
-
-        // released: a repeat a window later is answered at once
-        let a_window_later = NOW + timing().serve_window;
-        let repeat = your_chunks(&mut raptorcast, header.pid(), a_window_later);
-        assert_eq!(chunk_ids(&repeat), [2]);
     }
 
     #[test]
     fn a_requester_is_cut_off_at_its_quota() {
         let (context, mut raptorcast) = slot_raptorcast();
         let (header, chunks) = proposal_chunks(&context, 1);
-        raptorcast.handle_command(ChorusDACommand::ReleaseChunks, NOW);
         admit(&mut raptorcast, &header);
         ingest(&mut raptorcast, group(&chunks[2..3]));
 
         // node 3's 3 chunks, our 3 and the header: 7 per window
         let pid = header.pid();
         for _ in 0..7 {
-            assert_eq!(chunk_ids(&your_chunks(&mut raptorcast, pid, NOW)), [2]);
+            let served = your_chunks(&mut raptorcast, pid, NOW);
+            assert_eq!(chunk_ids(&served), [2]);
+            assert_eq!(set(&served[0].to), nodes([3]));
         }
         assert!(your_chunks(&mut raptorcast, pid, NOW).is_empty());
 
         let a_window_later = NOW + timing().serve_window;
-        assert_eq!(
-            chunk_ids(&your_chunks(&mut raptorcast, pid, a_window_later)),
-            [2]
-        );
+        let served = your_chunks(&mut raptorcast, pid, a_window_later);
+        assert_eq!(chunk_ids(&served), [2]);
     }
 
     #[test]
-    fn own_chunks_are_forwarded_once_on_arrival() {
+    fn own_chunks_are_relayed_once_on_arrival() {
         let (context, mut raptorcast) = slot_raptorcast();
         let (header, chunks) = proposal_chunks(&context, 1);
-        raptorcast.handle_command(ChorusDACommand::ReleaseChunks, NOW);
         admit(&mut raptorcast, &header);
 
-        // our chunk 6 is forwarded on arrival, a repeat is not
+        // our chunk 6 is relayed on arrival, before the deadline. A repeat
+        // is not.
         let messages = ingest(&mut raptorcast, group(&chunks[6..7]));
         assert_eq!(chunk_ids(&messages), [6]);
         assert_eq!(set(&messages[0].to), nodes([2, 3]));
         assert!(ingest(&mut raptorcast, group(&chunks[6..7])).is_empty());
 
-        // a chunk we do not own is not ours to forward. A second chunk
+        // a chunk we do not own is not ours to relay. A second chunk
         // would decode the proposal here, so this one goes to a fresh slot
         let (_, mut fresh) = slot_raptorcast();
-        fresh.handle_command(ChorusDACommand::ReleaseChunks, NOW);
         admit(&mut fresh, &header);
         assert!(ingest(&mut fresh, group(&chunks[1..2])).is_empty());
     }
 
     #[test]
-    fn own_chunks_in_one_envelope_leave_in_one_message() {
+    fn own_chunks_of_one_dissemination_leave_in_one_message() {
         let (context, mut raptorcast) = slot_raptorcast();
         let (header, chunks) = proposal_chunks(&context, 1);
-        raptorcast.handle_command(ChorusDACommand::ReleaseChunks, NOW);
         admit(&mut raptorcast, &header);
 
         // chunks 2 and 6 are ours, 1 is not
-        let envelope = group(&[chunks[1].clone(), chunks[2].clone(), chunks[6].clone()]);
-        let messages = ingest(&mut raptorcast, envelope);
+        let mixed = group(&[chunks[1].clone(), chunks[2].clone(), chunks[6].clone()]);
+        let messages = ingest(&mut raptorcast, mixed);
         assert_eq!(messages.len(), 1);
         assert_eq!(chunk_ids(&messages), [2, 6]);
     }
 
     #[test]
-    fn decoding_forwards_the_derivable_own_chunks() {
+    fn decoding_relays_the_derivable_own_chunks() {
         let (context, mut raptorcast) = slot_raptorcast();
         let (header, chunks) = proposal_chunks(&context, 1);
-        raptorcast.handle_command(ChorusDACommand::ReleaseChunks, NOW);
         admit(&mut raptorcast, &header);
 
         // chunks 1 and 3 belong to others; the second one decodes
         assert!(ingest(&mut raptorcast, group(&chunks[1..2])).is_empty());
         let messages = ingest(&mut raptorcast, group(&chunks[3..4]));
 
+        let message = Bytes::from(vec![1u8; MESSAGE_LEN]);
         let decoded = ChorusDAEvent {
             j: Lane::new_unchecked(0),
-            event: ProposalDAEvent::Decoded(header.pid()),
+            event: ProposalDAEvent::Resolved(header.pid(), Ok(message)),
         };
-        assert!(raptorcast.drain_events().contains(&decoded));
+        // the decode rebuilt our own chunks, which fulfils the obligation
+        let fulfilled = ChorusDAEvent {
+            j: Lane::new_unchecked(0),
+            event: ProposalDAEvent::ObligationFulfilled(header.pid()),
+        };
+        let events = raptorcast.drain_events();
+        assert_eq!(events[events.len() - 2..], [fulfilled, decoded]);
         // our chunks 2 and 6 never arrived, but re-encoding derives them;
         // our partial chunk 10 covers no node but us
         assert_eq!(chunk_ids(&messages), [2, 6]);
     }
 
     #[test]
-    fn unauthenticated_headers_are_rejected() {
+    fn a_message_of_a_lane_without_a_proposer_is_dropped() {
         let (context, mut raptorcast) = slot_raptorcast();
-        // signed by validator 2, who proposes nothing
-        let (header, chunks) = proposal_chunks_from(&context, 2, SLOT, 1);
+        let scope = ProposalScope::new(SLOT, Lane::new_unchecked(1));
+        let (header, chunks) = proposal_chunks_under(&context, Scheme::D33, scope, 0, 1);
 
-        let rejected = raptorcast.ingest_signed_header(header);
-        assert_eq!(rejected, Err(InvalidProposalHeader::Unauthenticated));
-        assert!(raptorcast.drain_events().is_empty());
-
-        // its chunks wait for a signed header that never passes
+        admit(&mut raptorcast, &header);
         assert!(ingest(&mut raptorcast, group(&chunks[2..3])).is_empty());
         assert!(raptorcast.drain_events().is_empty());
     }
 
     #[test]
-    fn chunks_of_a_lane_without_a_proposer_are_rejected() {
-        let (context, mut raptorcast) = slot_raptorcast();
-        let scope = ProposalScope::new(SLOT, Lane::new_unchecked(1));
-        let (_, chunks) = proposal_chunks_under(&context, Scheme::D33, scope, 0, 1);
-
-        let rejected = raptorcast.ingest(&author(), group(&chunks[..1]));
-        assert_eq!(rejected, Err(InvalidProposalHeader::Unauthenticated));
-    }
-
-    #[test]
-    fn authentication_is_memoized_per_header() {
-        let (context, mut raptorcast) = slot_raptorcast();
-        let (header, _) = proposal_chunks(&context, 1);
-
-        admit(&mut raptorcast, &header);
-        admit(&mut raptorcast, &header);
-        let authenticated = HashSet::from([header.signed_header.clone()]);
-        assert_eq!(raptorcast.authenticated_headers, authenticated);
-    }
-
-    // the (peer, request) pairs among the outputs
-    #[test]
-    fn a_second_proposers_events_carry_its_index() {
+    fn a_second_proposers_events_carry_its_lane() {
         let proposers = vec![author(), NodeId::dummy(2)];
         let context = context_for(NodeId::dummy(1), 4);
         let proposer_set = proposer_set(proposers);
@@ -492,47 +309,57 @@ mod tests {
         let scope = ProposalScope::new(SLOT, Lane::new_unchecked(1));
         let (header, _) = proposal_chunks_under(&context, Scheme::D33, scope, 2, 1);
 
+        // the signed header of a lane comes from the proposer of that lane
         admit(&mut raptorcast, &header);
-        let events = raptorcast.drain_events();
-        assert!(events.contains(&ChorusDAEvent {
+        assert!(raptorcast.drain_events().is_empty());
+        let message = DAMessage::SignedHeader(header.clone());
+        raptorcast.ingest(message, &NodeId::dummy(2), NOW);
+        let received = ChorusDAEvent {
             j: Lane::new_unchecked(1),
-            event: ProposalDAEvent::HeaderSeen(header.signed_header.clone()),
-        }));
-        assert!(events.iter().all(|event| event.j == Lane::new_unchecked(1)));
+            event: ProposalDAEvent::HeaderReceived(header.signed_header.clone()),
+        };
+        assert_eq!(raptorcast.drain_events(), vec![received]);
     }
 
     #[test]
-    fn a_header_from_consensus_pins_its_proposal() {
+    fn a_pin_pulls_at_once_when_a_pull_is_due() {
         let (context, mut raptorcast) = slot_raptorcast();
         let (header, _) = proposal_chunks(&context, 1);
-        let header = header.signed_header;
-
-        let command = ChorusDACommand::IngestProposalHeader {
-            sender: ValidatorData::dummy_index(2),
-            header: header.clone(),
-        };
-        raptorcast.handle_command(command, NOW);
-        assert!(raptorcast.drain_requests().is_empty());
-        let seen = ChorusDAEvent {
+        let pin = |holders: ValidatorSet| ChorusDACommand::Pin {
             j: Lane::new_unchecked(0),
-            event: ProposalDAEvent::HeaderSeen(header),
+            pid: header.pid(),
+            holders,
         };
-        assert_eq!(raptorcast.drain_events(), vec![seen]);
+        let is_pull = |outbound: &DAOutbound| matches!(outbound.message, DAMessage::Pull(_));
 
-        // pinned, so its chunks are pulled once pulls are due
-        raptorcast.tick(NOW + timing().pull_delay);
-        assert!(!raptorcast.drain_requests().is_empty());
+        // before D_s + Delta the pin waits for the tick
+        raptorcast.handle_command(pin(ValidatorSet::new()), NOW);
+        assert!(raptorcast.drain_messages().is_empty());
+        let first_pull = NOW + timing().pull_delay;
+        raptorcast.tick(first_pull);
+        let pulls = raptorcast.drain_messages();
+        assert_eq!(pulls.len(), 3);
+        assert!(pulls.iter().all(is_pull));
+
+        // a new holder is asked with the command, and it alone
+        use monad_mcp_common::spec::ValidatorData as _;
+        let holder = context.validator_data.index_of(&NodeId::dummy(3));
+        raptorcast.handle_command(pin(ValidatorSet::from_iter(holder)), first_pull);
+        let pulls = raptorcast.drain_messages();
+        assert_eq!(pulls.len(), 1);
+        assert_eq!(pulls[0].to, [NodeId::dummy(3)]);
     }
 
     // deliver messages to their recipients among `nodes`, dropping
     // those `lost` names
     fn deliver(
         nodes: &mut [(DAContext, SlotRaptorcast)],
-        messages: Vec<(NodeId, Dissemination)>,
+        messages: Vec<(NodeId, DAOutbound)>,
         lost: &BTreeSet<NodeId>,
+        now: Timestamp,
     ) {
-        for (sender, dissemination) in messages {
-            for to in &dissemination.to {
+        for (sender, outbound) in messages {
+            for to in &outbound.to {
                 if lost.contains(to) {
                     continue;
                 }
@@ -540,31 +367,13 @@ mod tests {
                 else {
                     continue;
                 };
-                let envelope = dissemination.message.clone();
-                node.ingest(&sender, envelope).expect("valid");
-            }
-        }
-    }
-
-    // deliver the signed header messages to their recipients among `nodes`
-    fn deliver_headers(nodes: &mut [(DAContext, SlotRaptorcast)]) {
-        let mut headers = Vec::new();
-        for (_, node) in nodes.iter_mut() {
-            headers.extend(node.drain_headers());
-        }
-        for dissemination in headers {
-            for to in &dissemination.to {
-                let Some((_, node)) = nodes.iter_mut().find(|(handle, _)| handle.self_id == *to)
-                else {
-                    continue;
-                };
-                admit(node, &dissemination.message);
+                node.ingest(outbound.message.clone(), &sender, now);
             }
         }
     }
 
     // each message with the node that sent it
-    fn drain_all(nodes: &mut [(DAContext, SlotRaptorcast)]) -> Vec<(NodeId, Dissemination)> {
+    fn drain_all(nodes: &mut [(DAContext, SlotRaptorcast)]) -> Vec<(NodeId, DAOutbound)> {
         let mut messages = Vec::new();
         for (handle, node) in nodes {
             for message in node.drain_messages() {
@@ -577,73 +386,68 @@ mod tests {
     // the messages decoded since the last call
     fn decoded(node: &mut SlotRaptorcast) -> Vec<Bytes> {
         let mut messages = Vec::new();
-        for (_, _, message) in node.drain_resolved() {
-            let Ok(message) = message else {
-                continue;
-            };
-            messages.push(message);
+        for event in node.drain_events() {
+            if let ProposalDAEvent::Resolved(_, Ok(message)) = event.event {
+                messages.push(message);
+            }
         }
         messages
     }
 
-    fn message() -> Bytes {
-        Bytes::from(vec![1u8; MESSAGE_LEN])
-    }
-
     #[test]
-    fn chunks_reach_everyone_through_the_second_hop_and_requests() {
+    fn chunks_reach_everyone_through_the_second_hop_and_pulls() {
+        use monad_mcp_common::spec::ValidatorData as _;
+
         // validators 0, 1, 2 and 3 own three chunks each of validator 0's
         // proposal
         let mut nodes = Vec::new();
         for id in 1..=3 {
             let context = context_for(NodeId::dummy(id), 4);
             let proposer_set = proposer_set(vec![author()]);
-            let mut node = SlotRaptorcast::new(context.clone(), SLOT, NOW, &proposer_set, timing());
-            node.handle_command(ChorusDACommand::ReleaseChunks, NOW);
+            let node = SlotRaptorcast::new(context.clone(), SLOT, NOW, &proposer_set, timing());
             nodes.push((context, node));
         }
         let (header, chunks) = proposal_chunks(&nodes[0].0, 1);
+        let message = Bytes::from(vec![1u8; MESSAGE_LEN]);
 
         // the author's first hop reaches 1 and 2; 3 is cut off entirely
         let cut_off = BTreeSet::from([NodeId::dummy(3)]);
         admit(&mut nodes[0].1, &header);
         admit(&mut nodes[1].1, &header);
         let ones = group(&[chunks[2].clone(), chunks[6].clone(), chunks[10].clone()]);
-        nodes[0].1.ingest(&author(), ones).expect("valid");
+        let ones = DAMessage::Dissemination(ones);
+        nodes[0].1.ingest(ones, &author(), NOW);
         let twos = group(&[chunks[3].clone(), chunks[7].clone(), chunks[11].clone()]);
-        nodes[1].1.ingest(&author(), twos).expect("valid");
+        let twos = DAMessage::Dissemination(twos);
+        nodes[1].1.ingest(twos, &author(), NOW);
+
         let second_hop = drain_all(&mut nodes);
-        deliver(&mut nodes, second_hop, &cut_off);
-        assert_eq!(decoded(&mut nodes[0].1), vec![message()]);
-        assert_eq!(decoded(&mut nodes[1].1), vec![message()]);
+        deliver(&mut nodes, second_hop, &cut_off, NOW);
+        assert_eq!(decoded(&mut nodes[0].1), vec![message.clone()]);
+        assert_eq!(decoded(&mut nodes[1].1), vec![message.clone()]);
         assert!(decoded(&mut nodes[2].1).is_empty());
 
-        // 3 asks a decoded peer for its own chunks, and both peers for theirs
-        let pid = header.pid();
-        let requests = [
-            (1, ChunkRequest::all(pid, ChunkRequestType::MyChunks)),
-            (1, ChunkRequest::all(pid, ChunkRequestType::YourChunks)),
-            (2, ChunkRequest::all(pid, ChunkRequestType::YourChunks)),
-        ];
-        for (peer, request) in requests {
-            let peer = NodeId::dummy(peer);
-            let (_, server) = nodes
-                .iter_mut()
-                .find(|(handle, _)| handle.self_id == peer)
-                .unwrap();
-            server.handle_chunk_request(request, Lane::new_unchecked(0), &NodeId::dummy(3), NOW);
-        }
-        // a request for all chunks brings the signed header message first
-        deliver_headers(&mut nodes);
-        // 1 answers both asks in one message, 2 in another; together
-        // they carry every chunk but the author's own
-        let responses = drain_all(&mut nodes);
-        assert_eq!(responses.len(), 2);
-        assert_eq!(
-            chunk_ids(responses.iter().map(|(_, message)| message)),
-            [1, 2, 3, 5, 6, 7, 9, 10, 11]
-        );
-        deliver(&mut nodes, responses, &BTreeSet::new());
-        assert_eq!(decoded(&mut nodes[2].1), vec![message()]);
+        // consensus pins the proposal on 3 with holder 1: 3 pulls the signed
+        // header and its own chunks from 1, and from each peer its chunks
+        let holder = nodes[2].0.validator_data.index_of(&NodeId::dummy(1));
+        let pin = ChorusDACommand::Pin {
+            j: Lane::new_unchecked(0),
+            pid: header.pid(),
+            holders: ValidatorSet::from_iter(holder),
+        };
+        let first_pull = NOW + timing().pull_delay;
+        nodes[2].1.handle_command(pin, first_pull);
+        let pulls = drain_all(&mut nodes);
+        assert_eq!(pulls.len(), 3);
+        deliver(&mut nodes, pulls, &BTreeSet::new(), first_pull);
+
+        // 1 answers with the signed header message and one dissemination,
+        // 2 with another. Together they carry every chunk but the author's own
+        let replies = drain_all(&mut nodes);
+        assert_eq!(replies.len(), 3);
+        let disseminations = replies.iter().map(|(_, outbound)| outbound);
+        assert_eq!(chunk_ids(disseminations), [1, 2, 3, 5, 6, 7, 9, 10, 11]);
+        deliver(&mut nodes, replies, &BTreeSet::new(), first_pull);
+        assert_eq!(decoded(&mut nodes[2].1), vec![message]);
     }
 }

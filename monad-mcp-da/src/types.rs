@@ -13,24 +13,18 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use bytes::Bytes;
 pub(crate) use monad_mcp_common::{
-    Lane, Lanes, Outbound, ProposalScope, Qos, Slot, Timestamp, TimestampDelta, WirePriority,
+    Lane, Lanes, Outbound, ProposalScope, Slot, Timestamp, TimestampDelta, WirePriority,
 };
 
-pub(crate) use super::common::{
-    NodeCredential, NodeId, ProposalKeyPair, ProposalSignature, Stake, ValidatorData,
-};
+pub(crate) use super::common::{NodeId, ProposalKeyPair, ProposalSignature, Stake, ValidatorData};
 // re-export cadence types
 pub use super::{
     cadence::{
         SlotLifecycle,
         env::{MerkleHash, Scheme, Seed},
-        slot::chorus::{ChorusDACommand, ChorusDAEvent, MissingHeaders, ProposalDAEvent},
-        types::{EquivCert, MerkleRoot, ProposalHeader, ProposalId, SignedProposalHeader},
+        slot::chorus::{ChorusDACommand, ChorusDAEvent, InvalidEncoding, ProposalDAEvent},
+        types::{MerkleRoot, ProposalHeader, ProposalId, SignedProposalHeader},
     },
     epoch::{EpochHandle, SlotOutOfBound, election::ProposerSet},
 };
-
-// a proposal's payload is opaque bytes to DA
-pub type Proposal = monad_mcp_common::Proposal<Bytes>;

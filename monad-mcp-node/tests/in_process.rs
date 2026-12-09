@@ -23,8 +23,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use monad_mcp_common::{Proposal, Timestamp, TimestampDelta};
-use monad_mcp_ledger::{FinalizationPath, LedgerReader, LedgerWriter, Tx, decode_batch};
+use monad_mcp_common::{Timestamp, TimestampDelta};
+use monad_mcp_ledger::{
+    FinalizationPath, LedgerReader, LedgerWriter, Tx, decode_batch, encode_batch,
+};
 use monad_mcp_node::{
     Component, FinalizedSlot, Node, NodeOutput, NodeRouter, Router,
     cadence::slot::chorus::ChorusMessage,
@@ -271,13 +273,15 @@ impl Component for DropFirstBatch {
     }
 
     fn poll(&mut self) -> Option<ProposingOutput> {
-        let proposal = self.inner.poll()?;
-        let Proposal { slot, payload, .. } = &proposal.proposal;
-        let has_txs = !decode_batch(payload).unwrap().is_empty();
+        let output = self.inner.poll()?;
+        let header = output.first_hop.header();
+        // a batch with a tx is longer than each empty batch
+        let largest_empty_batch = encode_batch(u64::MAX, &[]).len();
+        let has_txs = header.msg_len as usize > largest_empty_batch;
         if !has_txs || self.dropped.get().is_some() {
-            return Some(proposal);
+            return Some(output);
         }
-        self.dropped.set(slot.0).expect("dropped once");
+        self.dropped.set(header.scope.slot.0).expect("dropped once");
         self.inner.poll()
     }
 }

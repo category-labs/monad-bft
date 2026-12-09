@@ -14,14 +14,19 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use bytes::Bytes;
-use monad_mcp_common::{FinalizationPath, Lanes, Proposal, Slot, SlotLifecycle, Timestamp};
+use monad_mcp_common::{
+    FinalizationPath, Lanes, Proposal, ProposalScope, Slot, SlotLifecycle, Timestamp,
+};
 use monad_mcp_ledger::Tx;
 use rand_chacha::ChaCha8Rng;
 
 use super::Component;
 use crate::{
-    common::NodeId,
+    cadence::env::Scheme,
+    common::{NodeCredential, NodeId},
     config::{ProposalConfig, SourceKind},
+    da::FirstHopDissemination,
+    epoch::EpochHandle,
     proposing::{
         self, FixedLeadPlanner, Mempool, MempoolInput, MempoolSource, ProposingRuntime,
         RandomSource, VoteReceived,
@@ -38,18 +43,66 @@ pub enum ProposingInput {
     VoteReceived(VoteReceived),
 }
 
-// a sealed proposal for DA, with the first-hop send order the planner
-// chose; None: DA's own order (chunk-id order)
+// A proposal of this node at its time, encoded and signed, with the
+// first-hop send order the planner chose; None: the order of the chunk
+// assignment
 pub struct ProposingOutput {
-    pub proposal: Proposal<Bytes>,
+    pub first_hop: FirstHopDissemination,
     pub send_order: Option<Vec<NodeId>>,
 }
 
-impl From<Proposal<Bytes>> for ProposingOutput {
-    fn from(proposal: Proposal<Bytes>) -> Self {
+// What makes a sealed proposal a first hop: the encoding scheme, the
+// proposal key of this node, and the validators of each slot.
+pub struct FirstHopEncoder {
+    scheme: Scheme,
+    credential: NodeCredential,
+    epoch_handle: EpochHandle,
+}
+
+impl FirstHopEncoder {
+    pub fn new(scheme: Scheme, credential: NodeCredential, epoch_handle: EpochHandle) -> Self {
         Self {
-            proposal,
-            send_order: None,
+            scheme,
+            credential,
+            epoch_handle,
+        }
+    }
+
+    // None, logged: the slot has no validators here, or no tree fits the payload
+    fn encode(&self, proposal: &Proposal<Bytes>) -> Option<FirstHopDissemination> {
+        let scope = ProposalScope::new(proposal.slot, proposal.lane);
+        let Ok(validators) = self.epoch_handle.validators_at(proposal.slot) else {
+            tracing::warn!(?scope, "no validators for the slot of our proposal");
+            return None;
+        };
+        let first_hop = FirstHopDissemination::build(
+            self.scheme,
+            scope,
+            &proposal.payload,
+            &self.credential.proposal_key,
+            &self.credential.node_id,
+            &validators,
+        );
+        if first_hop.is_none() {
+            tracing::warn!(?scope, "proposal does not fit the scheme");
+        }
+        first_hop
+    }
+
+    // the next sealed proposal that encodes, as an output
+    fn next_output(
+        &self,
+        mut next_sealed: impl FnMut() -> Option<Proposal<Bytes>>,
+    ) -> Option<ProposingOutput> {
+        loop {
+            let proposal = next_sealed()?;
+            if let Some(first_hop) = self.encode(&proposal) {
+                let send_order = None;
+                return Some(ProposingOutput {
+                    first_hop,
+                    send_order,
+                });
+            }
         }
     }
 }
@@ -81,13 +134,19 @@ impl Component for Proposing {
 // decides when we propose in a slot and proposes the mempool's head
 pub struct MempoolProposing {
     runtime: ProposingRuntime<MempoolSource>,
+    encoder: FirstHopEncoder,
 }
 
 impl MempoolProposing {
-    pub fn new(planner: FixedLeadPlanner, config: &ProposalConfig, mempool: Mempool) -> Self {
+    pub fn new(
+        planner: FixedLeadPlanner,
+        config: &ProposalConfig,
+        mempool: Mempool,
+        encoder: FirstHopEncoder,
+    ) -> Self {
         let source = MempoolSource::new(mempool, config.proposal_size_limit());
         let runtime = ProposingRuntime::new(planner, source);
-        Self { runtime }
+        Self { runtime, encoder }
     }
 }
 
@@ -121,7 +180,7 @@ impl Component for MempoolProposing {
     }
 
     fn poll(&mut self) -> Option<ProposingOutput> {
-        self.runtime.poll().map(ProposingOutput::from)
+        self.encoder.next_output(|| self.runtime.poll())
     }
 }
 
@@ -130,17 +189,23 @@ impl Component for MempoolProposing {
 // the fixed source, every proposal is exactly the size limit
 pub struct RandomProposing {
     runtime: ProposingRuntime<RandomSource>,
+    encoder: FirstHopEncoder,
 }
 
 impl RandomProposing {
-    pub fn new(planner: FixedLeadPlanner, config: &ProposalConfig, rng: ChaCha8Rng) -> Self {
+    pub fn new(
+        planner: FixedLeadPlanner,
+        config: &ProposalConfig,
+        rng: ChaCha8Rng,
+        encoder: FirstHopEncoder,
+    ) -> Self {
         let limit = config.proposal_size_limit();
         let source = match config.source {
             SourceKind::Fixed => RandomSource::fixed_size(limit, rng),
             SourceKind::Random | SourceKind::Mempool => RandomSource::log_uniform(limit, rng),
         };
         let runtime = ProposingRuntime::new(planner, source);
-        Self { runtime }
+        Self { runtime, encoder }
     }
 }
 
@@ -175,12 +240,13 @@ impl Component for RandomProposing {
     }
 
     fn poll(&mut self) -> Option<ProposingOutput> {
-        self.runtime.poll().map(ProposingOutput::from)
+        self.encoder.next_output(|| self.runtime.poll())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use monad_mcp_common::Lane;
     use monad_mcp_ledger::decode_sealed_batch; // demo(tx-timeline)
 
     use super::*;
@@ -190,11 +256,33 @@ mod tests {
         NodeConfig::single_node(0, Timestamp::from_millis(10_000), "unused-ledger")
     }
 
+    fn encoder_of(config: &NodeConfig) -> FirstHopEncoder {
+        let epoch_handle = config.epoch_manager().unwrap().genesis();
+        let scheme = config.proposal.encoding_scheme;
+        FirstHopEncoder::new(scheme, config.credential(), epoch_handle)
+    }
+
     fn proposing_of(config: &NodeConfig) -> MempoolProposing {
         let epoch_handle = config.epoch_manager().unwrap().genesis();
         let planner = config.planner(epoch_handle);
         let mempool = Mempool::new(config.mempool.into());
-        MempoolProposing::new(planner, &config.proposal, mempool)
+        MempoolProposing::new(planner, &config.proposal, mempool, encoder_of(config))
+    }
+
+    #[test]
+    fn the_largest_proposal_size_limit_still_encodes() {
+        let encoder = encoder_of(&config());
+        let encodes = |len| {
+            let proposal = Proposal {
+                slot: Slot(0),
+                lane: Lane::new_unchecked(0),
+                payload: Bytes::from(vec![7; len]),
+            };
+            encoder.encode(&proposal).is_some()
+        };
+        let max = ProposalConfig::MAX_PROPOSAL_SIZE_LIMIT;
+        assert!(!encodes(max + 1));
+        assert!(encodes(max));
     }
 
     // demo(tx-timeline)
@@ -211,14 +299,36 @@ mod tests {
         let due = proposing.next_due().expect("a seal is due");
         proposing.handle_due(due);
 
-        let Some(ProposingOutput { proposal, .. }) = proposing.poll() else {
-            panic!("a proposal at the seal time");
-        };
+        let proposal = proposing.runtime.poll();
+        let proposal = proposal.expect("a proposal at the seal time");
         assert_eq!(proposal.slot, Slot(0));
         let sealed_at_ns = due.as_nanos() as u64;
         assert_eq!(
             decode_sealed_batch(&proposal.payload).unwrap(),
             (sealed_at_ns, vec![])
         );
+    }
+
+    #[test]
+    fn a_sealed_proposal_leaves_as_its_first_hop() {
+        let mut proposing = proposing_of(&config());
+        let deadline = Timestamp::from_millis(10_000);
+        let opened = SlotLifecycle::Opened {
+            slot: Slot(0),
+            deadline,
+        };
+        proposing.handle(
+            Timestamp::from_millis(1_000),
+            ProposingInput::Lifecycle(opened),
+        );
+        let due = proposing.next_due().expect("a seal is due");
+        proposing.handle_due(due);
+
+        let output = proposing.poll().expect("a first hop at the seal time");
+        let header = output.first_hop.header();
+        assert_eq!(header.scope.slot, Slot(0));
+        assert_eq!(header.scheme, config().proposal.encoding_scheme);
+        // a lone validator is the proposer, and it sends to no other node
+        assert!(output.first_hop.signed_header_recipients().is_empty());
     }
 }

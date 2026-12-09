@@ -13,15 +13,16 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use monad_mcp_common::{Inbound, Outbound, ProposalScope, Recipients, Timestamp};
+use monad_mcp_common::{Inbound, Outbound, Qos, Recipients, Timestamp, WirePriority};
 
 use crate::{
-    cadence::{SlotLifecycle, env::Scheme},
+    cadence::{SlotLifecycle, slot::chorus::ProposalDAEvent},
+    common::NodeId,
     component::{
         CadenceInput, CadenceOutput, DAInput, FinalizationInput, ProposingInput, ProposingOutput,
     },
     config::NodeConfig,
-    da::DAOutput,
+    da::{DAMessage, DAOutput},
     epoch::EpochHandle,
     finalization::FinalizedSlot,
     network::{
@@ -71,14 +72,14 @@ pub trait Router<W> {
 }
 
 pub struct NodeRouter {
-    // the scheme our proposals go to DA under
-    proposal_scheme: Scheme,
+    // this node, the sender of what its own DA gets of its proposals
+    node_id: NodeId,
 }
 
 impl NodeRouter {
     pub fn new(config: &NodeConfig) -> Self {
         Self {
-            proposal_scheme: config.proposal.encoding_scheme,
+            node_id: config.node_id,
         }
     }
 
@@ -148,16 +149,13 @@ impl NodeRouter {
                 sink.send(Routed::Cadence(input));
             }
             AppMessage::SignedHeader(message) => {
-                let input = DAInput::SignedHeader(Inbound { sender, message });
-                sink.send(Routed::DA(input));
+                send_to_da(sender, DAMessage::SignedHeader(message), sink);
             }
             AppMessage::Chunk(message) => {
-                let input = DAInput::Envelope(Inbound { sender, message });
-                sink.send(Routed::DA(input));
+                send_to_da(sender, DAMessage::Dissemination(message), sink);
             }
-            AppMessage::ChunkRequest(message) => {
-                let input = DAInput::ChunkRequest(Inbound { sender, message });
-                sink.send(Routed::DA(input));
+            AppMessage::Pull(message) => {
+                send_to_da(sender, DAMessage::Pull(message), sink);
             }
             AppMessage::Tx(tx) => {
                 let from = sender;
@@ -185,73 +183,80 @@ impl<W> Router<W> for NodeRouter {
             }
             Effect::Cadence(output) => self.route_cadence(output, sink),
             Effect::DA(output) => route_da(now, output, sink),
-            Effect::Proposing(proposal) => route_proposal(self.proposal_scheme, proposal, sink),
+            Effect::Proposing(output) => route_first_hop(self.node_id, output, sink),
             Effect::Finalization(finalized) => sink.send(Routed::Ledger(finalized)),
         }
     }
 }
 
-fn route_proposal<W>(
-    proposal_scheme: Scheme,
-    output: ProposingOutput,
-    sink: &mut impl Sink<Routed<W>>,
-) {
+fn send_to_da<W>(sender: NodeId, message: DAMessage, sink: &mut impl Sink<Routed<W>>) {
+    let input = DAInput::Message(Inbound { sender, message });
+    sink.send(Routed::DA(input));
+}
+
+fn send_to_peers<W>(to: Recipients, message: NodeAppMessage, sink: &mut impl Sink<Routed<W>>) {
+    let qos = Qos {
+        priority: WirePriority::High,
+        repeat_until: None,
+    };
+    let outbound = Outbound { to, message, qos };
+    sink.send(Routed::Network(NetworkInput::Send(outbound)));
+}
+
+// Our own DA takes the proposal as it takes one of a peer. Every other
+// validator gets the signed header message, and each owner its chunks.
+fn route_first_hop<W>(node_id: NodeId, output: ProposingOutput, sink: &mut impl Sink<Routed<W>>) {
     let ProposingOutput {
-        proposal,
-        send_order: _,
+        first_hop,
+        send_order,
     } = output;
+    let header = first_hop.header();
     tracing::info!(
-        ?proposal.slot,
-        ?proposal.lane,
-        len = proposal.payload.len(),
+        slot = ?header.scope.slot,
+        lane = ?header.scope.lane,
+        len = header.msg_len,
         "proposing"
     );
-    let input = DAInput::Propose {
-        scheme: proposal_scheme,
-        proposal,
-    };
-    sink.send(Routed::DA(input));
+
+    let signed_header = first_hop.signed_header_msg();
+    let own_copy = DAMessage::SignedHeader(signed_header.clone());
+    send_to_da(node_id, own_copy, sink);
+    let whole = first_hop.whole();
+    send_to_da(node_id, DAMessage::Dissemination(whole), sink);
+
+    let to = Recipients::Nodes(first_hop.signed_header_recipients());
+    send_to_peers(to, AppMessage::SignedHeader(signed_header), sink);
+    let send_order = send_order.unwrap_or_default();
+    for (owner, chunks) in first_hop.into_disseminations(&send_order) {
+        send_to_peers(Recipients::Node(owner), AppMessage::Chunk(chunks), sink);
+    }
 }
 
 fn route_da<W>(now: Timestamp, output: DAOutput, sink: &mut impl Sink<Routed<W>>) {
     match output {
-        DAOutput::Consensus(slot, event) => {
+        DAOutput::Event(slot, event) => {
+            // the message of a resolved proposal is for the ledger
+            if let ProposalDAEvent::Resolved(pid, message) = &event.event {
+                let input = FinalizationInput::Resolved {
+                    at: now, // demo(tx-timeline)
+                    slot,
+                    lane: event.j,
+                    pid: *pid,
+                    message: message.clone(),
+                };
+                sink.send(Routed::Finalization(input));
+            }
             sink.send(Routed::Cadence(CadenceInput::DAEvent(slot, event)));
         }
-        DAOutput::Resolved {
-            scope,
-            pid,
-            message,
-        } => {
-            let ProposalScope { slot, lane } = scope;
-            let input = FinalizationInput::Resolved {
-                at: now, // demo(tx-timeline)
-                slot,
-                lane,
-                pid,
-                message,
-            };
-            sink.send(Routed::Finalization(input));
-        }
         // todo: DA names its recipients by node id for now
-        DAOutput::SendHeader(dissemination) => {
-            let Outbound { to, message, qos } = dissemination;
+        DAOutput::Send(outbound) => {
+            let Outbound { to, message, qos } = outbound;
             let to = Recipients::Nodes(to);
-            let message = AppMessage::SignedHeader(message);
-            let outbound = Outbound { to, message, qos };
-            sink.send(Routed::Network(NetworkInput::Send(outbound)));
-        }
-        DAOutput::Send(dissemination) => {
-            let Outbound { to, message, qos } = dissemination;
-            let to = Recipients::Nodes(to);
-            let message = AppMessage::Chunk(message);
-            let outbound = Outbound { to, message, qos };
-            sink.send(Routed::Network(NetworkInput::Send(outbound)));
-        }
-        DAOutput::Pull(request) => {
-            let Outbound { to, message, qos } = request;
-            let to = Recipients::Node(to);
-            let message = AppMessage::ChunkRequest(message);
+            let message = match message {
+                DAMessage::SignedHeader(message) => AppMessage::SignedHeader(message),
+                DAMessage::Dissemination(message) => AppMessage::Chunk(message),
+                DAMessage::Pull(message) => AppMessage::Pull(message),
+            };
             let outbound = Outbound { to, message, qos };
             sink.send(Routed::Network(NetworkInput::Send(outbound)));
         }

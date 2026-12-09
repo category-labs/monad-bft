@@ -28,8 +28,8 @@
 //! Availability reaches consensus the way the real layer reports it: as
 //! `ChorusDAEvent`s, which the node wiring (see [`crate::node`]) takes
 //! from [`MockDa::poll`] and injects into the runtime. A newly available
-//! proposal yields a `HeaderSeen` for its signed header followed by a
-//! `Decoded` for its root — the mock treats availability as whole rather
+//! proposal yields a `HeaderReceived` for its signed header followed by a
+//! `Resolved` for its proposal — the mock treats availability as whole rather
 //! than per chunk.
 //!
 //! The mock owns the header check the real layer owns: an announcement is
@@ -178,10 +178,11 @@ impl MockDa {
                 let header = announcement.header;
                 self.available.insert((slot, lane), header.clone());
                 // The mock makes a proposal available as a whole: the signed
-                // header and its decoding at once.
+                // header and its decoding at once. Consensus does not read
+                // the message, so the mock gives none.
                 for event in [
-                    ProposalDAEvent::HeaderSeen(header),
-                    ProposalDAEvent::Decoded(pid),
+                    ProposalDAEvent::HeaderReceived(header),
+                    ProposalDAEvent::Resolved(pid, Ok(Bytes::new())),
                 ] {
                     let event = ChorusDAEvent { j: lane, event };
                     self.outputs.push_back(MockDaOutput::Event(slot, event));
@@ -289,7 +290,7 @@ mod tests {
         let MockDaOutput::Event(_, event) = output? else {
             return None;
         };
-        let ProposalDAEvent::HeaderSeen(header) = event.event else {
+        let ProposalDAEvent::HeaderReceived(header) = event.event else {
             return None;
         };
         Some(header.header.root)
@@ -299,7 +300,7 @@ mod tests {
         let Some(MockDaOutput::Event(_, event)) = output else {
             return false;
         };
-        matches!(event.event, ProposalDAEvent::Decoded(_))
+        matches!(event.event, ProposalDAEvent::Resolved(_, Ok(_)))
     }
 
     #[test]

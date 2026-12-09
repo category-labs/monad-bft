@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{cmp::Reverse, collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc};
 
 use alloy_rlp::{
     Decodable, Encodable, RlpDecodable, RlpDecodableWrapper, RlpEncodable, RlpEncodableWrapper,
@@ -25,7 +25,7 @@ use monad_mcp_common::spec::{Stake as _, ValidatorData as _};
 use super::types::KeyPair;
 use super::{
     availability::ProposalAvailability,
-    chorus::{ChorusDACommand, ChorusDAEvent, MissingHeaders},
+    chorus::{ChorusDACommand, ChorusDAEvent},
     context::ChorusContext,
     fallback::Metablock,
     types::{
@@ -72,6 +72,10 @@ pub struct FastPath {
     // what we know about each proposal's DA
     availability: Lanes<ProposalAvailability>,
 
+    // The proposal that this node pinned under each lane. It stays until
+    // finalization, so that a node keeps the proposal that it voted for.
+    pinned: Lanes<Option<ProposalId>>,
+
     // effects for the DA layer, drained by the slot consensus wrapper
     commands: VecDeque<ChorusDACommand>,
 }
@@ -95,6 +99,7 @@ impl FastPath {
             phase: Phase::Initial,
             proposals: Lanes::new(num_lanes, |j| j),
             availability: Lanes::new_default(num_lanes),
+            pinned: Lanes::new_default(num_lanes),
             commands: VecDeque::new(),
 
             context,
@@ -226,13 +231,11 @@ impl FastPath {
         j: Lane,
         entry: FallbackSignedEntry,
     ) {
-        // 1. an unseen header goes to DA
+        // 1. record its header, which `evidence_valid` authenticated
         if let Some(header) = entry.header()
-            && self.availability[j].header_for(&header.pid()).is_none()
+            && let Some(equiv_cert) = self.availability[j].record_header(header.clone())
         {
-            let header = header.clone();
-            let sender = voter;
-            self.emit(ChorusDACommand::IngestProposalHeader { sender, header });
+            self.certs[j].try_upgrade(equiv_cert);
         }
 
         // 2. count the vote
@@ -257,10 +260,7 @@ impl FastPath {
     #[must_use]
     pub(crate) fn on_deadline(&mut self) -> Option<BatchVoteMsg> {
         // a FastBlock arriving before deadline can skip voting phase
-        // (enter FastCommitVote). We will always serve our chunks
-        // after deadline regardless of current phase.
-        self.emit(ChorusDACommand::ReleaseChunks);
-
+        // (enter FastCommitVote).
         if self.phase != Phase::Initial {
             return None; // already voted; no-op
         }
@@ -280,6 +280,15 @@ impl FastPath {
                 signature: vote_msg.signature,
             }
         });
+
+        // the fast path decodes what it votes for
+        for (j, vote) in votes.as_ref().into_indexed_iter() {
+            if let Entry::Positive(pid) = &vote.entry {
+                let (pid, holders) = (*pid, ValidatorSet::new());
+                self.pinned[j] = Some(pid);
+                self.emit(ChorusDACommand::Pin { j, pid, holders });
+            }
+        }
 
         Some(BatchVoteMsg {
             slot: self.context.slot,
@@ -303,11 +312,7 @@ impl FastPath {
                 continue;
             }
 
-            // pull the unseen headers when we're undecided
-            let missing = self.missing_headers(j);
-            if !missing.is_empty() {
-                self.emit(ChorusDACommand::PullHeader { j, missing });
-            }
+            self.pin_undecided(j);
         }
 
         let Ok(states) = states.try_into_total::<ProposalState>() else {
@@ -465,26 +470,43 @@ impl FastPath {
         None
     }
 
-    fn missing_headers(&self, j: Lane) -> MissingHeaders {
-        let avail = &self.availability[j];
-        let tally = self.votes[j].tally();
-        let mut missing = MissingHeaders::new();
-        for (entry, sigcol) in tally.groups() {
-            let Entry::Positive(pid) = entry else {
-                continue;
-            };
-            if avail.header_for(pid).is_some() {
-                continue;
-            }
-            let signers = sigcol
-                .signers(self.context.validators())
-                .expect("a tally's collections match the validator set");
-            missing.push((*pid, signers));
+    // An undecided lane decodes its pinned proposal, and each check names
+    // the voters known by then as holders. A lane with no pin gets the first
+    // unresolved proposal that f+1 voted for.
+    fn pin_undecided(&mut self, j: Lane) {
+        let pinned = self.pinned[j].or_else(|| self.unresolved_weak_quorum(j));
+        let Some(pid) = pinned else {
+            return;
+        };
+        if self.availability[j].is_resolved(&pid) {
+            return;
         }
-        // heuristic: the best-backed proposal first
-        missing
-            .sort_by_cached_key(|(_, voters)| Reverse(self.context.validators().sum_stake(voters)));
-        missing
+        self.pinned[j] = Some(pid);
+        let holders = self.positive_voters(j, &pid);
+        self.emit(ChorusDACommand::Pin { j, pid, holders });
+    }
+
+    // the first proposal with f+1 positive votes that DA did not resolve
+    fn unresolved_weak_quorum(&self, j: Lane) -> Option<ProposalId> {
+        let avail = &self.availability[j];
+        for qc in self.votes[j].tally().weak_qcs() {
+            if let Entry::Positive(pid) = qc.verdict
+                && !avail.is_resolved(&pid)
+            {
+                return Some(pid);
+            }
+        }
+        None
+    }
+
+    // the validators whose deadline vote under j is for the proposal
+    pub(crate) fn positive_voters(&self, j: Lane, pid: &ProposalId) -> ValidatorSet {
+        let mut buckets = self.votes[j].buckets();
+        let bucket = buckets.find(|(entry, _)| **entry == Entry::Positive(*pid));
+        match bucket {
+            Some((_, voters)) => *voters,
+            None => ValidatorSet::new(),
+        }
     }
 
     fn try_form_fallback_qc(&mut self, j: Lane) {
@@ -791,20 +813,6 @@ impl IsVote for FallbackEntry {
 
 pub type FallbackQc = WeakQc<FallbackEntry>;
 
-impl FallbackQc {
-    // a positive signer decoded the proposal
-    fn decoded_holders(
-        &self,
-        validator_data: &ValidatorData,
-    ) -> Option<(ProposalId, ValidatorSet)> {
-        let Entry::Positive(pid) = self.verdict.0 else {
-            return None;
-        };
-        let signers = self.sigcol.signers(validator_data)?;
-        Some((pid, signers))
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum EvidenceStrength {
     // From lowest to highest
@@ -849,15 +857,16 @@ impl CertifiedEntry {
         }
     }
 
-    // the proposal and the nodes known to have decoded it
-    pub(crate) fn decoded_holders(
-        &self,
-        validator_data: &ValidatorData,
-    ) -> Option<(ProposalId, ValidatorSet)> {
-        let CertifiedEntry::FallbackQc(qc) = self else {
-            return None;
+    // The validators whose signatures certify the entry. For a positive
+    // entry they voted for its proposal at the deadline, or decoded it for
+    // the fallback.
+    pub(crate) fn signers(&self, validator_data: &ValidatorData) -> ValidatorSet {
+        let sigcol = match self {
+            CertifiedEntry::FastQc(qc) => &qc.sigcol,
+            CertifiedEntry::FallbackQc(qc) => &qc.sigcol,
+            CertifiedEntry::EquivCert(_) => return ValidatorSet::new(),
         };
-        qc.decoded_holders(validator_data)
+        sigcol.signers(validator_data).unwrap_or_default()
     }
 
     /// Whether this certificate is well-formed and
@@ -1294,6 +1303,7 @@ impl Decodable for FastCommitVote {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use monad_mcp_common::MAX_PROPOSER_SET_SIZE;
 
     use super::{
@@ -1334,7 +1344,6 @@ mod tests {
         FastPath::new(Arc::new(context))
     }
 
-    // the pins among the drained commands, for proposal 0
     fn drain_commands(fast: &mut FastPath) -> Vec<ChorusDACommand> {
         let mut commands = Vec::new();
         while let Some(command) = fast.next_da_command() {
@@ -1463,7 +1472,7 @@ mod tests {
     }
 
     #[test]
-    fn a_positive_fallback_qc_names_its_signers_as_decoded_holders() {
+    fn a_certified_entry_names_its_signers() {
         let entry = FallbackEntry(Entry::Positive(pid(1)));
         let validator_data = Arc::new(ValidatorData::dummy(4));
         let scope = ProposalScope::new(SLOT, Lane::new_unchecked(0));
@@ -1479,48 +1488,52 @@ mod tests {
             .into_iter()
             .next()
             .expect("two of four votes form a weak qc");
-        let cert = CertifiedEntry::FallbackQc(qc);
 
-        let (decoded_id, holders) = cert
-            .decoded_holders(&validator_data)
-            .expect("a positive fallback qc");
-        assert_eq!(decoded_id, pid(1));
-        assert_eq!(holders, dummies([0, 2]));
+        // the validators that decoded the proposal for the fallback
+        let decoded = CertifiedEntry::FallbackQc(qc);
+        assert_eq!(decoded.signers(&validator_data), dummies([0, 2]));
+        // the validators that voted for it at the deadline
+        let voted = CertifiedEntry::FastQc(fast_qc(scope, 1));
+        assert_eq!(voted.signers(&validator_data), dummies([0, 2, 3]));
+    }
+
+    fn pin<const N: usize>(byte: u8, holders: [u64; N]) -> ChorusDACommand {
+        ChorusDACommand::Pin {
+            j: Lane::new_unchecked(0),
+            pid: pid(byte),
+            holders: dummies(holders),
+        }
     }
 
     #[test]
-    fn deadline_releases_chunks_without_pinning() {
+    fn the_deadline_pins_the_proposal_we_vote_for() {
         let mut fast = fast_path();
 
-        let _ = fast.handle_da_event(ChorusDAEvent {
-            j: Lane::new_unchecked(0),
-            event: ProposalDAEvent::HeaderSeen(header(1)),
-        });
-        let _ = fast.handle_da_event(ChorusDAEvent {
-            j: Lane::new_unchecked(0),
-            event: ProposalDAEvent::ProposerObligationFulfilled(pid(1)),
-        });
+        da_event(&mut fast, ProposalDAEvent::HeaderReceived(header(1)));
+        da_event(&mut fast, ProposalDAEvent::ObligationFulfilled(pid(1)));
         let _ = fast.on_deadline();
 
-        let mut commands = Vec::new();
-        while let Some(command) = fast.next_da_command() {
-            commands.push(command);
-        }
-        assert_eq!(commands, vec![ChorusDACommand::ReleaseChunks]);
+        assert_eq!(drain_commands(&mut fast), vec![pin(1, [])]);
     }
 
     #[test]
-    fn deadline_releases_chunks_after_an_early_fast_commit_vote() {
+    fn a_negative_vote_pins_nothing() {
+        let mut fast = fast_path();
+
+        da_event(&mut fast, ProposalDAEvent::HeaderReceived(header(1)));
+        let _ = fast.on_deadline();
+
+        assert!(drain_commands(&mut fast).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_pinned_at_the_deadline_after_an_early_fast_commit_vote() {
         let mut fast = fast_path();
         assert!(fast.handle_fast_block(fast_block(1)).is_some());
 
-        // the fast commit vote replaced our batch vote, not our chunk serving
+        // the fast commit vote replaced our batch vote
         assert!(fast.on_deadline().is_none());
-        let mut commands = Vec::new();
-        while let Some(command) = fast.next_da_command() {
-            commands.push(command);
-        }
-        assert_eq!(commands, vec![ChorusDACommand::ReleaseChunks]);
+        assert!(drain_commands(&mut fast).is_empty());
     }
 
     fn batch_vote(voter: u64, entry: Entry) -> (NodeId, BatchVoteMsg) {
@@ -1545,7 +1558,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_transition_waits_on_an_unresolved_root_without_commands() {
+    fn an_undecided_lane_pins_the_proposal_with_a_weak_quorum_on_every_check() {
         let mut fast = fast_path();
         let _ = fast.on_deadline();
         let votes = [
@@ -1556,22 +1569,25 @@ mod tests {
         for (voter, msg) in votes {
             let _ = fast.handle_batch_vote(dummy_index(voter), msg);
         }
-        let _ = drain_commands(&mut fast);
+        assert!(drain_commands(&mut fast).is_empty());
 
-        // without the header the votes do not count
-        let outcome = fast.try_fallback_transition();
-        assert!(matches!(outcome, FallbackTransitionOutcome::Waiting));
-        let _ = drain_commands(&mut fast);
-
-        // f+1 positive votes on an unresolved root: wait, DA pulls it by itself
-        da_event(&mut fast, ProposalDAEvent::HeaderSeen(header(1)));
+        // without the header the votes do not count, and DA pulls it
         for _ in 0..2 {
             let outcome = fast.try_fallback_transition();
             assert!(matches!(outcome, FallbackTransitionOutcome::Waiting));
-            assert!(drain_commands(&mut fast).is_empty());
+            assert_eq!(drain_commands(&mut fast), vec![pin(1, [0, 3])]);
         }
 
-        da_event(&mut fast, ProposalDAEvent::Decoded(pid(1)));
+        // with the header the proposal is still unresolved
+        da_event(&mut fast, ProposalDAEvent::HeaderReceived(header(1)));
+        let outcome = fast.try_fallback_transition();
+        assert!(matches!(outcome, FallbackTransitionOutcome::Waiting));
+        assert_eq!(drain_commands(&mut fast), vec![pin(1, [0, 3])]);
+
+        da_event(
+            &mut fast,
+            ProposalDAEvent::Resolved(pid(1), Ok(Bytes::new())),
+        );
         let outcome = fast.try_fallback_transition();
         assert!(matches!(
             outcome,
@@ -1580,38 +1596,59 @@ mod tests {
         assert!(drain_commands(&mut fast).is_empty());
     }
 
+    // An equivocating proposer gets f+1 votes for each of two proposals.
+    // A node that voted for one of them must keep it, to serve it.
     #[test]
-    fn a_missing_header_is_pulled_from_its_voters_on_every_check() {
-        let mut fast = fast_path();
-        let _ = fast.on_deadline();
-        let votes = [
-            batch_vote(0, Entry::Positive(pid(1))),
-            batch_vote(3, Entry::Positive(pid(1))),
-            batch_vote(2, Entry::Negative),
-        ];
-        for (voter, msg) in votes {
-            let _ = fast.handle_batch_vote(dummy_index(voter), msg);
-        }
-        let _ = drain_commands(&mut fast);
+    fn a_positive_voter_keeps_its_pin_when_another_proposal_has_a_weak_quorum() {
+        for (ours, other) in [(1, 2), (2, 1)] {
+            let mut fast = fast_path();
+            da_event(&mut fast, ProposalDAEvent::HeaderReceived(header(ours)));
+            da_event(&mut fast, ProposalDAEvent::ObligationFulfilled(pid(ours)));
+            let _ = fast.on_deadline();
+            assert_eq!(drain_commands(&mut fast), vec![pin(ours, [])]);
 
-        let voters = dummies([0, 3]);
-        let pull = ChorusDACommand::PullHeader {
-            j: Lane::new_unchecked(0),
-            missing: MissingHeaders::from([(pid(1), voters)]),
-        };
-        for _ in 0..2 {
-            let outcome = fast.try_fallback_transition();
-            assert!(matches!(outcome, FallbackTransitionOutcome::Waiting));
-            assert_eq!(drain_commands(&mut fast), vec![pull.clone()]);
+            // validators 1 and 2 voted for ours, the proposer and 3 for the other
+            let votes = [
+                batch_vote(1, Entry::Positive(pid(ours))),
+                batch_vote(2, Entry::Positive(pid(ours))),
+                batch_vote(0, Entry::Positive(pid(other))),
+                batch_vote(3, Entry::Positive(pid(other))),
+            ];
+            for (voter, msg) in votes {
+                let _ = fast.handle_batch_vote(dummy_index(voter), msg);
+            }
+            for _ in 0..2 {
+                let outcome = fast.try_fallback_transition();
+                assert!(matches!(outcome, FallbackTransitionOutcome::Waiting));
+                assert_eq!(drain_commands(&mut fast), vec![pin(ours, [1, 2])]);
+            }
         }
-
-        da_event(&mut fast, ProposalDAEvent::HeaderSeen(header(1)));
-        let _ = fast.try_fallback_transition();
-        assert!(drain_commands(&mut fast).is_empty());
     }
 
     #[test]
-    fn missing_headers_come_best_backed_first() {
+    fn a_lane_with_no_vote_keeps_its_first_pin() {
+        for (first, second) in [(1, 2), (2, 1)] {
+            let mut fast = fast_path();
+            let _ = fast.on_deadline();
+            for voter in [0, 3] {
+                let (voter, msg) = batch_vote(voter, Entry::Positive(pid(first)));
+                let _ = fast.handle_batch_vote(dummy_index(voter), msg);
+            }
+            let _ = fast.try_fallback_transition();
+            assert_eq!(drain_commands(&mut fast), vec![pin(first, [0, 3])]);
+
+            // a second weak quorum does not move the pin
+            for voter in [1, 2] {
+                let (voter, msg) = batch_vote(voter, Entry::Positive(pid(second)));
+                let _ = fast.handle_batch_vote(dummy_index(voter), msg);
+            }
+            let _ = fast.try_fallback_transition();
+            assert_eq!(drain_commands(&mut fast), vec![pin(first, [0, 3])]);
+        }
+    }
+
+    #[test]
+    fn a_proposal_below_a_weak_quorum_is_not_pinned() {
         let mut fast = fast_path();
         let _ = fast.on_deadline();
         let votes = [
@@ -1622,40 +1659,9 @@ mod tests {
         for (voter, msg) in votes {
             let _ = fast.handle_batch_vote(dummy_index(voter), msg);
         }
-        let _ = drain_commands(&mut fast);
 
         let _ = fast.try_fallback_transition();
-        let missing = vec![(pid(1), dummies([0, 3])), (pid(2), dummies([2]))];
-        let pull = ChorusDACommand::PullHeader {
-            j: Lane::new_unchecked(0),
-            missing,
-        };
-        assert_eq!(drain_commands(&mut fast), vec![pull]);
-    }
-
-    #[test]
-    fn a_rival_header_is_pulled_while_the_first_root_is_unresolved() {
-        let mut fast = fast_path();
-        let _ = fast.on_deadline();
-        let votes = [
-            batch_vote(0, Entry::Positive(pid(1))),
-            batch_vote(3, Entry::Positive(pid(1))),
-            batch_vote(2, Entry::Positive(pid(2))),
-        ];
-        for (voter, msg) in votes {
-            let _ = fast.handle_batch_vote(dummy_index(voter), msg);
-        }
-        da_event(&mut fast, ProposalDAEvent::HeaderSeen(header(1)));
-        let _ = drain_commands(&mut fast);
-
-        let outcome = fast.try_fallback_transition();
-        assert!(matches!(outcome, FallbackTransitionOutcome::Waiting));
-        let missing = vec![(pid(2), dummies([2]))];
-        let pull = ChorusDACommand::PullHeader {
-            j: Lane::new_unchecked(0),
-            missing,
-        };
-        assert_eq!(drain_commands(&mut fast), vec![pull]);
+        assert_eq!(drain_commands(&mut fast), vec![pin(1, [0, 3])]);
     }
 
     // the dummy validators with these ids
@@ -1679,27 +1685,22 @@ mod tests {
     }
 
     #[test]
-    fn an_unseen_fallback_entry_header_goes_to_da() {
+    fn the_header_of_a_fallback_entry_is_recorded() {
         let mut fast = fast_path();
+        let lane = Lane::new_unchecked(0);
 
         let (voter, msg) = fallback_vote(2, header(1));
         fast.handle_fallback_vote(dummy_index(voter), msg);
-        let ingest = ChorusDACommand::IngestProposalHeader {
-            sender: dummy_index(voter),
-            header: header(1),
-        };
-        assert_eq!(drain_commands(&mut fast), vec![ingest]);
-        assert!(
-            fast.availability[Lane::new_unchecked(0)]
-                .header_for(&pid(1))
-                .is_none()
+        assert_eq!(
+            fast.availability[lane].header_for(&pid(1)),
+            Some(&header(1))
         );
-
-        // once DA reports it back, the header is seen and not sent again
-        da_event(&mut fast, ProposalDAEvent::HeaderSeen(header(1)));
-        let (voter, msg) = fallback_vote(3, header(1));
-        fast.handle_fallback_vote(dummy_index(voter), msg);
         assert!(drain_commands(&mut fast).is_empty());
+
+        // a second header of the proposer is evidence of equivocation
+        let (voter, msg) = fallback_vote(3, header(2));
+        fast.handle_fallback_vote(dummy_index(voter), msg);
+        assert!(fast.certs[lane].strength() == EvidenceStrength::EquivCert);
     }
 
     #[test]
@@ -1711,7 +1712,7 @@ mod tests {
         }
         assert!(fast.certs[Lane::new_unchecked(0)].fast_qc().is_none());
 
-        da_event(&mut fast, ProposalDAEvent::HeaderSeen(header(1)));
+        da_event(&mut fast, ProposalDAEvent::HeaderReceived(header(1)));
         assert!(fast.certs[Lane::new_unchecked(0)].fast_qc().is_some());
     }
 
@@ -1733,11 +1734,14 @@ mod tests {
         assert!(matches!(outcome, FallbackTransitionOutcome::Waiting));
 
         // f+1 positive votes on an unresolved root leave the entry undecided
-        da_event(&mut fast, ProposalDAEvent::HeaderSeen(header(1)));
+        da_event(&mut fast, ProposalDAEvent::HeaderReceived(header(1)));
         let outcome = fast.try_fallback_transition();
         assert!(matches!(outcome, FallbackTransitionOutcome::Waiting));
 
-        da_event(&mut fast, ProposalDAEvent::Decoded(pid(1)));
+        da_event(
+            &mut fast,
+            ProposalDAEvent::Resolved(pid(1), Ok(Bytes::new())),
+        );
         let FallbackTransitionOutcome::FallbackVote(msg) = fast.try_fallback_transition() else {
             panic!("the decoded root decides the entry");
         };

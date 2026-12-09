@@ -13,28 +13,21 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use bytes::Bytes;
-use monad_mcp_common::{Proposal, Slot, Timestamp};
+use monad_mcp_common::{Slot, Timestamp};
 
 use super::Component;
 use crate::{
-    cadence::{Inbound, SlotLifecycle, env::Scheme, slot::chorus::ChorusDACommand},
-    da::{ChunkPull, DAOutput, DARuntime, ProposalEnvelope, SignedHeaderMsg},
+    cadence::{Inbound, SlotLifecycle, slot::chorus::ChorusDACommand},
+    da::{DAMessage, DAOutput, DARuntime},
 };
 
 pub type DA = DARuntime;
 
 pub enum DAInput {
-    SignedHeader(Inbound<SignedHeaderMsg>),
-    Envelope(Inbound<ProposalEnvelope>),
-    ChunkRequest(Inbound<ChunkPull>),
+    // from a peer, or the first hop of this node's own proposal
+    Message(Inbound<DAMessage>),
     Lifecycle(SlotLifecycle),
     Command(Slot, ChorusDACommand),
-    // our proposal, encoded under the scheme at the time DA handles it
-    Propose {
-        scheme: Scheme,
-        proposal: Proposal<Bytes>,
-    },
 }
 
 impl Component for DA {
@@ -43,22 +36,9 @@ impl Component for DA {
 
     fn handle(&mut self, now: Timestamp, input: DAInput) {
         match input {
-            DAInput::SignedHeader(Inbound { message, .. }) => {
-                if let Err(reason) = self.ingest_signed_header(message) {
-                    tracing::debug!(?reason, "rejected signed header");
-                }
-            }
-            DAInput::Envelope(Inbound { sender, message }) => {
-                if let Err(reason) = self.ingest(&sender, message) {
-                    tracing::debug!(?reason, "rejected proposal envelope");
-                }
-            }
-            DAInput::ChunkRequest(Inbound { sender, message }) => {
-                self.handle_chunk_request(message, &sender, now);
-            }
+            DAInput::Message(Inbound { sender, message }) => self.ingest(message, &sender, now),
             DAInput::Lifecycle(event) => self.handle_slot_lifecycle(event),
             DAInput::Command(slot, command) => self.handle_command(command, slot, now),
-            DAInput::Propose { scheme, proposal } => self.propose(scheme, proposal, None),
         }
     }
 
@@ -72,52 +52,5 @@ impl Component for DA {
 
     fn handle_due(&mut self, now: Timestamp) {
         self.handle_tick(now);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use monad_mcp_common::Lane;
-
-    use super::*;
-    use crate::{
-        config::{NodeConfig, ProposalConfig},
-        node::Node,
-    };
-
-    #[test]
-    fn the_largest_proposal_size_limit_still_encodes() {
-        let config = NodeConfig::single_node(0, Timestamp::from_millis(10_000), "unused-ledger");
-        let node: Node = Node::new(&config).unwrap();
-        let mut da = node.parts.da;
-        let now = Timestamp::from_millis(1_000);
-        let deadline = Timestamp::from_millis(10_000);
-        let opened = SlotLifecycle::Opened {
-            slot: Slot(0),
-            deadline,
-        };
-        da.handle(now, DAInput::Lifecycle(opened));
-
-        // a lone validator owns every chunk: an encoded proposal shows as its own decode
-        let mut encodes = |len| {
-            let proposal = Proposal {
-                slot: Slot(0),
-                lane: Lane::new_unchecked(0),
-                payload: Bytes::from(vec![7; len]),
-            };
-            let input = DAInput::Propose {
-                scheme: Scheme::D33,
-                proposal,
-            };
-            da.handle(now, input);
-            let mut outputs = 0;
-            while Component::poll(&mut da).is_some() {
-                outputs += 1;
-            }
-            outputs > 0
-        };
-        let max = ProposalConfig::MAX_PROPOSAL_SIZE_LIMIT;
-        assert!(!encodes(max + 1));
-        assert!(encodes(max));
     }
 }

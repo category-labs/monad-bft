@@ -18,8 +18,9 @@ use monad_mcp_cadence::spec::ProposalHeader as _;
 use monad_mcp_common::spec::ValidatorData as _;
 
 use super::{
-    assignment::{ChunkAssignment, ChunkId},
+    assignment::{ChunkAssignment, ChunkId, NodeIndex},
     chunk::{ChunkData, InvalidChunk, PartiallyVerifiedChunk},
+    message::ChunksSubset,
     scheme::{self, ChunkingDimension, Encoded, ProposalChunks},
     types::{NodeId, ProposalHeader, ProposalId, ProposalScope, Scheme, Seed, ValidatorData},
 };
@@ -98,11 +99,6 @@ impl ProposalLayout {
         &self.assignment
     }
 
-    // the nodes of the tree layer that the signed header message carries
-    pub(crate) fn num_frontier_nodes(&self) -> usize {
-        scheme::num_frontier_nodes(self.header.scheme, &self.dimension)
-    }
-
     // folds a chunk of the scheme's sizes to its partial root
     pub(crate) fn check(
         &self,
@@ -117,5 +113,36 @@ impl ProposalLayout {
     pub(crate) fn decoder(&self) -> Box<dyn ProposalChunks> {
         let num_chunks = self.assignment.num_chunks();
         scheme::decoder(&self.header, self.seed, self.dimension, num_chunks)
+    }
+
+    // The chunks to ask for, all but those of `skip`: the ones that `node`
+    // owns, and the ones of each other owner that has any, in assignment
+    // order.
+    pub(crate) fn missing(
+        &self,
+        node: Option<NodeIndex>,
+        skip: impl Fn(ChunkId) -> bool,
+    ) -> (ChunksSubset, Vec<(NodeId, ChunksSubset)>) {
+        let assignment = &self.assignment;
+        let mut by_owner = assignment.by_node(|_| Vec::new());
+        for chunk_id in assignment.chunk_ids() {
+            if skip(chunk_id) {
+                continue;
+            }
+            let owner = assignment.routing(chunk_id).owner_index();
+            by_owner[owner].push(chunk_id);
+        }
+
+        let mut mine = ChunksSubset::None;
+        let mut theirs = Vec::new();
+        for ((owner, owner_id), chunk_ids) in assignment.nodes().zip(by_owner) {
+            let subset = ChunksSubset::narrowed(chunk_ids);
+            if node == Some(owner) {
+                mine = subset;
+            } else if subset != ChunksSubset::None {
+                theirs.push((*owner_id, subset));
+            }
+        }
+        (mine, theirs)
     }
 }

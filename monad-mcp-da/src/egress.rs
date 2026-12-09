@@ -13,36 +13,31 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::collections::BTreeMap;
-
 use super::{
-    chunk::{ChunkData, ProposalEnvelope, WireChunkId},
-    types::{NodeId, Outbound, ProposalHeader},
+    chunk::{ChunkData, WireChunkId},
+    message::{DAMessage, Dissemination, Pull},
+    types::{NodeId, Outbound, ProposalHeader, WirePriority},
     wire::SignedHeaderMsg,
 };
 
 // recipients in send order, which decides delivery times
-pub type Dissemination = Outbound<ProposalEnvelope, Vec<NodeId>>;
-pub type HeaderDissemination = Outbound<SignedHeaderMsg, Vec<NodeId>>;
+pub type DAOutbound = Outbound<DAMessage, Vec<NodeId>>;
 
+// what a slot sends, in the order it was made
 pub(crate) struct ChunkEgress {
-    released: bool,
-    headers: Vec<HeaderDissemination>,
-    pending: Vec<Dissemination>,
+    // todo: bound the buffer
+    outbound: Vec<DAOutbound>,
 }
 
 impl ChunkEgress {
     pub(crate) fn new() -> Self {
         Self {
-            // todo: flip to true to rebroadcast immediately as in
-            // ChunkSync proposal.
-            released: false,
-            headers: Vec::new(),
-            pending: Vec::new(),
+            outbound: Vec::new(),
         }
     }
 
-    // todo: bound the pending buffer
+    // Consecutive chunks of one proposal to the same recipients share a
+    // dissemination.
     pub(crate) fn enqueue(
         &mut self,
         recipients: Vec<NodeId>,
@@ -53,45 +48,41 @@ impl ChunkEgress {
         if recipients.is_empty() {
             return;
         }
-        if let Some(last) = self.pending.last_mut()
+        if let Some(last) = self.outbound.last_mut()
             && last.to == recipients
-            && last.message.header() == header
+            && let DAMessage::Dissemination(dissemination) = &mut last.message
+            && dissemination.header == *header
         {
-            // merge with existing envelop
-            last.message.insert(chunk_id, data);
+            dissemination.chunks.push((chunk_id, data));
             return;
         }
 
-        let chunks = BTreeMap::from([(chunk_id, data)]);
-        let envelope = ProposalEnvelope::new(header.clone(), chunks);
-        let dissemination = Dissemination::multicast(recipients, envelope);
-        self.pending.push(dissemination);
+        let dissemination = Dissemination {
+            header: header.clone(),
+            chunks: vec![(chunk_id, data)],
+        };
+        let message = DAMessage::Dissemination(dissemination);
+        self.outbound
+            .push(DAOutbound::multicast(recipients, message));
     }
 
     pub(crate) fn enqueue_header(&mut self, recipients: Vec<NodeId>, message: SignedHeaderMsg) {
         if recipients.is_empty() {
             return;
         }
-        let dissemination = HeaderDissemination::multicast(recipients, message);
-        self.headers.push(dissemination);
+        let message = DAMessage::SignedHeader(message);
+        self.outbound
+            .push(DAOutbound::multicast(recipients, message));
     }
 
-    pub(crate) fn release(&mut self) {
-        self.released = true;
+    pub(crate) fn enqueue_pull(&mut self, to: NodeId, pull: Pull) {
+        let outbound = DAOutbound::multicast(vec![to], DAMessage::Pull(pull));
+        self.outbound
+            .push(outbound.with_priority(WirePriority::High));
     }
 
-    pub(crate) fn drain(&mut self) -> Vec<Dissemination> {
-        if !self.released {
-            return vec![];
-        }
-        std::mem::take(&mut self.pending)
-    }
-
-    pub(crate) fn drain_headers(&mut self) -> Vec<HeaderDissemination> {
-        if !self.released {
-            return vec![];
-        }
-        std::mem::take(&mut self.headers)
+    pub(crate) fn drain(&mut self) -> Vec<DAOutbound> {
+        std::mem::take(&mut self.outbound)
     }
 }
 
@@ -109,12 +100,6 @@ mod tests {
         ids.into_iter().map(NodeId::dummy).collect()
     }
 
-    fn released() -> ChunkEgress {
-        let mut egress = ChunkEgress::new();
-        egress.release();
-        egress
-    }
-
     fn enqueue(egress: &mut ChunkEgress, chunk: &Chunk, recipients: Vec<NodeId>) {
         egress.enqueue(
             recipients,
@@ -124,10 +109,17 @@ mod tests {
         );
     }
 
+    fn num_chunks(outbound: &DAOutbound) -> usize {
+        let DAMessage::Dissemination(dissemination) = &outbound.message else {
+            panic!("chunks");
+        };
+        dissemination.chunks.len()
+    }
+
     #[test]
-    fn consecutive_chunks_to_the_same_recipients_share_an_envelope() {
+    fn consecutive_chunks_to_the_same_recipients_share_a_dissemination() {
         let (_, chunks) = proposal_chunks(&context(), 1);
-        let mut egress = released();
+        let mut egress = ChunkEgress::new();
 
         enqueue(&mut egress, &chunks[0], to([2, 3]));
         enqueue(&mut egress, &chunks[1], to([2, 3]));
@@ -135,42 +127,31 @@ mod tests {
         let messages = egress.drain();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].to, to([2, 3]));
-        assert_eq!(messages[0].message.chunk_data().len(), 2);
+        assert_eq!(num_chunks(&messages[0]), 2);
         assert!(egress.drain().is_empty());
     }
 
     #[test]
     fn a_new_message_starts_on_other_recipients_or_another_header() {
         let context = context();
-        let (_, a) = proposal_chunks(&context, 1);
+        let (header, a) = proposal_chunks(&context, 1);
         let (_, b) = proposal_chunks(&context, 2);
-        let mut egress = released();
+        let mut egress = ChunkEgress::new();
 
         enqueue(&mut egress, &a[0], to([2, 3]));
         enqueue(&mut egress, &a[1], to([3]));
         enqueue(&mut egress, &b[0], to([3]));
         // a repeat of an earlier key is not merged backwards
         enqueue(&mut egress, &a[2], to([3]));
+        // a signed header message between two chunks keeps its place
+        egress.enqueue_header(to([3]), header);
+        enqueue(&mut egress, &a[3], to([3]));
 
         let messages = egress.drain();
-        assert_eq!(messages.len(), 4);
-        for dissemination in &messages {
-            assert_eq!(dissemination.message.chunk_data().len(), 1);
+        assert_eq!(messages.len(), 6);
+        for dissemination in messages.iter().filter(|outbound| outbound.to == to([3])) {
+            let is_header = matches!(dissemination.message, DAMessage::SignedHeader(_));
+            assert!(is_header || num_chunks(dissemination) == 1);
         }
-    }
-
-    #[test]
-    fn nothing_drains_before_release() {
-        let (header, chunks) = proposal_chunks(&context(), 1);
-        let mut egress = ChunkEgress::new();
-
-        enqueue(&mut egress, &chunks[0], to([2, 3]));
-        egress.enqueue_header(to([3]), header);
-        assert!(egress.drain().is_empty());
-        assert!(egress.drain_headers().is_empty());
-
-        egress.release();
-        assert_eq!(egress.drain().len(), 1);
-        assert_eq!(egress.drain_headers().len(), 1);
     }
 }
