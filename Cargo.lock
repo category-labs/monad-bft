@@ -6114,6 +6114,184 @@ dependencies = [
 ]
 
 [[package]]
+name = "monad-pq-api"
+version = "0.1.0"
+dependencies = [
+ "alloy-rlp",
+ "bytes",
+ "monad-mcp-cadence",
+ "monad-mcp-common",
+ "monad-mcp-da",
+ "monad-mcp-epoch",
+ "monad-mcp-ledger",
+ "monad-pq-test-util",
+]
+
+[[package]]
+name = "monad-pq-cadence"
+version = "0.1.0"
+dependencies = [
+ "alloy-rlp",
+ "bytes",
+ "monad-mcp-cadence",
+ "monad-mcp-common",
+ "monad-mcp-epoch",
+ "monad-pq-api",
+ "monad-pq-coda",
+ "monad-pq-test-util",
+ "tracing",
+]
+
+[[package]]
+name = "monad-pq-coda"
+version = "0.1.0"
+dependencies = [
+ "alloy-rlp",
+ "bytes",
+ "monad-mcp-common",
+ "monad-pq-api",
+ "monad-pq-test-util",
+]
+
+[[package]]
+name = "monad-pq-da"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "monad-mcp-cadence",
+ "monad-mcp-common",
+ "monad-mcp-da",
+ "monad-pq-api",
+ "monad-pq-test-util",
+ "tracing",
+]
+
+[[package]]
+name = "monad-pq-discovery"
+version = "0.1.0"
+dependencies = [
+ "monad-pq-api",
+]
+
+[[package]]
+name = "monad-pq-epoch"
+version = "0.1.0"
+dependencies = [
+ "monad-pq-api",
+ "monad-pq-test-util",
+]
+
+[[package]]
+name = "monad-pq-ledger"
+version = "0.1.0"
+dependencies = [
+ "alloy-rlp",
+ "monad-mcp-ledger",
+ "monad-pq-api",
+]
+
+[[package]]
+name = "monad-pq-net"
+version = "0.1.0"
+dependencies = [
+ "alloy-rlp",
+ "bytes",
+ "monad-mcp-common",
+ "monad-mcp-da",
+ "monad-mcp-epoch",
+ "monad-mcp-ledger",
+ "monad-mcp-node",
+ "monad-pq-api",
+ "monad-pq-test-util",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "monad-pq-proposing"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "monad-mcp-common",
+ "monad-mcp-epoch",
+ "monad-mcp-proposing",
+ "monad-pq-api",
+ "monad-pq-test-util",
+ "rand 0.8.5",
+ "rand_chacha 0.3.1",
+ "tracing",
+]
+
+[[package]]
+name = "monad-pq-sync"
+version = "0.1.0"
+dependencies = [
+ "alloy-rlp",
+ "bytes",
+ "monad-mcp-cadence",
+ "monad-mcp-common",
+ "monad-mcp-ledger",
+ "monad-pq-api",
+ "monad-pq-da",
+ "monad-pq-test-util",
+ "tracing",
+]
+
+[[package]]
+name = "monad-pq-test-util"
+version = "0.1.0"
+dependencies = [
+ "alloy-rlp",
+ "bytes",
+ "monad-mcp-cadence",
+ "monad-mcp-common",
+ "monad-mcp-da",
+ "monad-mcp-epoch",
+]
+
+[[package]]
+name = "monad-pq-translation"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "monad-pq-api",
+ "monad-pq-test-util",
+]
+
+[[package]]
+name = "monad-pq-validator"
+version = "0.1.0"
+dependencies = [
+ "alloy-rlp",
+ "bytes",
+ "getrandom 0.2.16",
+ "monad-mcp-cadence",
+ "monad-mcp-common",
+ "monad-mcp-ledger",
+ "monad-mcp-node",
+ "monad-mcp-proposing",
+ "monad-pq-api",
+ "monad-pq-cadence",
+ "monad-pq-coda",
+ "monad-pq-da",
+ "monad-pq-discovery",
+ "monad-pq-epoch",
+ "monad-pq-ledger",
+ "monad-pq-net",
+ "monad-pq-proposing",
+ "monad-pq-sync",
+ "monad-pq-translation",
+ "monad-sim",
+ "monad-sim-swarm",
+ "rapidhash",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "monad-randomized-tests"
 version = "0.1.0"
 dependencies = [

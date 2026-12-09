@@ -1,0 +1,17 @@
+[package]
+name = "monad-pq-test-util"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+alloy-rlp = { workspace = true }
+bytes = { workspace = true }
+
+monad-mcp-cadence = { workspace = true, features = ["enable_stub"] }
+monad-mcp-common = { workspace = true }
+monad-mcp-da = { workspace = true, features = ["enable_stub"] }
+monad-mcp-epoch = { workspace = true, features = ["enable_stub"] }
+
+[lints.clippy]
+iter_over_hash_type = "deny"

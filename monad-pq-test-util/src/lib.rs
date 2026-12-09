@@ -1,0 +1,102 @@
+// Copyright (C) 2025 Category Labs, Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+//! Test helpers shared by the tests of the monad-pq crates (dev-only).
+//! It depends on the mcp crates only, so monad-pq-api's tests can use it.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use monad_mcp_cadence::stub::types::{ProposalId, SignedProposalHeader};
+use monad_mcp_common::{
+    Proposal, ProposalScope,
+    stub::{NodeId, ProposalKeyPair, Stake, ValidatorData},
+};
+use monad_mcp_da::stub::{AuthoredProposal, DAContext, ProposalScheme};
+use monad_mcp_epoch::stub::{EpochHandle, election::FixedProposerSchedule};
+
+// the unix seconds in every header built here
+pub const HEADER_TS: u64 = 1_000;
+
+pub fn pid(byte: u8) -> ProposalId {
+    alloy_rlp::decode_exact(alloy_rlp::encode([byte; 32])).expect("32 bytes")
+}
+
+pub fn epoch_with(n: u64, proposers: u64) -> EpochHandle {
+    let proposers = (0..proposers.min(n)).map(NodeId::dummy).collect();
+    EpochHandle::new(
+        ValidatorData::dummy(n),
+        FixedProposerSchedule::new(proposers),
+    )
+}
+
+// dummy validator i with stake stakes[i]; the first `proposers` propose
+pub fn epoch_with_stakes(stakes: &[u64], proposers: u64) -> EpochHandle {
+    use monad_mcp_common::spec::KeyPair as _;
+
+    let nodes = (0..stakes.len() as u64).map(NodeId::dummy);
+    let valset = nodes
+        .clone()
+        .zip(stakes)
+        .map(|(node, stake)| (node, Stake::from(*stake)))
+        .collect();
+    let mapping = nodes.map(|node| (node, node.keypair().pubkey())).collect();
+    let proposers = (0..proposers.min(stakes.len() as u64))
+        .map(NodeId::dummy)
+        .collect();
+    EpochHandle::new(
+        ValidatorData::new(valset, mapping),
+        FixedProposerSchedule::new(proposers),
+    )
+}
+
+// n dummy validators (validator i is node i), two lanes
+pub fn epoch_of(n: u64) -> EpochHandle {
+    epoch_with(n, 2)
+}
+
+pub fn single_proposer_epoch(n: u64) -> EpochHandle {
+    epoch_with(n, 1)
+}
+
+// the d33 header `author` signs over `payload` at `scope`, as its DA builds it
+pub fn header_by(
+    author: NodeId,
+    epoch: &EpochHandle,
+    scope: ProposalScope,
+    payload: &Bytes,
+) -> SignedProposalHeader {
+    let context = DAContext {
+        self_id: author,
+        key_pair: Arc::new(ProposalKeyPair::dummy(author)),
+        validator_data: epoch.validators_at(scope.slot).expect("in the epoch"),
+    };
+    let proposal = Proposal {
+        slot: scope.slot,
+        lane: scope.lane,
+        payload: payload.clone(),
+    };
+    AuthoredProposal::build(ProposalScheme::D33, &context, &proposal, HEADER_TS)
+        .expect("fits d33")
+        .header()
+        .clone()
+}
+
+// the header of the lane's proposer
+pub fn header(epoch: &EpochHandle, scope: ProposalScope, payload: &Bytes) -> SignedProposalHeader {
+    let proposers = epoch.proposers_at(scope.slot).expect("in the epoch");
+    let author = proposers.proposer(scope.lane).expect("a proposer");
+    header_by(author, epoch, scope, payload)
+}
