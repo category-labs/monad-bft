@@ -31,6 +31,7 @@ use futures::{future::poll_fn, Stream};
 use monad_dataplane::udp::DEFAULT_MTU;
 use monad_executor::{Executor, MetricDef};
 use monad_executor_glue::{Message, RouterCommand};
+use monad_leanudp::metrics::COUNTER_LEANUDP_ERROR_INVALID_HEADER;
 use monad_node_config::{FullNodeConfig, FullNodeRaptorCastConfig};
 use monad_peer_discovery::{
     discovery::{PeerDiscovery, PeerDiscoveryBuilder},
@@ -43,7 +44,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
 use crate::{
-    auth::{metrics::UDP_METRICS, NopScore, Protocol, WireAuthProtocol},
+    auth::{metrics::UDP_METRICS, AuthenticatedSocketHandle, NopScore, Protocol, WireAuthProtocol},
     config::RaptorCastConfig,
     create_dataplane_for_tests, dummy_proposer_schedule,
     message::OutboundRouterMessage,
@@ -192,7 +193,7 @@ impl Pair {
         tokio::time::timeout(
             Duration::from_secs(10),
             poll_fn(|cx| {
-                for i in 0..2 {
+                'routers: for i in 0..2 {
                     for _ in 0..32 {
                         match Pin::new(&mut self.routers[i]).poll_next(cx) {
                             Poll::Ready(Some(RaptorCastEvent::Message(event))) => {
@@ -200,9 +201,11 @@ impl Pair {
                             }
                             Poll::Ready(Some(_)) => {}
                             Poll::Ready(None) => panic!("router stopped"),
-                            Poll::Pending => break,
+                            Poll::Pending => continue 'routers,
                         }
                     }
+                    // A router that hit the quota did not return Pending.
+                    cx.waker().wake_by_ref();
                 }
                 if done(self) {
                     Poll::Ready(())
@@ -264,8 +267,13 @@ impl Pair {
         }]);
     }
 
-    fn metric(&mut self, i: usize, metric: &'static MetricDef) -> u64 {
-        self.routers[i].metrics.gauge(metric).get()
+    fn metric(&self, i: usize, metric: &'static MetricDef) -> u64 {
+        self.routers[i]
+            .metrics()
+            .into_inner()
+            .into_iter()
+            .find_map(|(name, value, _)| (name == metric.name).then_some(value))
+            .unwrap_or_else(|| panic!("missing metric {}", metric.name))
     }
 }
 
@@ -321,14 +329,59 @@ async fn shared_port_interleaves_raptorcast_and_fragmented_direct_udp() {
 }
 
 #[tokio::test]
+async fn direct_udp_uses_the_signed_endpoint_when_another_session_is_newer() {
+    let mut pair = Pair::new([true, true]);
+    pair.ready().await;
+    let peer = pair.ids[1];
+    let public_key = peer.pubkey();
+    let signed_addr = SocketAddr::V4(pair.records[1].name_record.authenticated_udp_socket());
+
+    let dataplane = create_dataplane_for_tests();
+    let other_addr = SocketAddr::V4(dataplane.auth_addr);
+    let protocol = WireAuthProtocol::new(
+        &UDP_METRICS,
+        Default::default(),
+        pair.routers[1].signing_key.clone(),
+    );
+    let mut other_socket = AuthenticatedSocketHandle::new(dataplane.authenticated_socket, protocol);
+    let sender = &mut pair.routers[0].udp_socket;
+    sender.connect(&public_key, other_addr, 2).unwrap();
+    sender.flush();
+
+    tokio::select! {
+        () = pair.until(|pair| {
+            pair.routers[0].udp_socket.get_socket_by_public_key(&public_key) == Some(other_addr)
+        }) => {}
+        packet = other_socket.recv() => panic!("unexpected data during the handshake: {}", packet.is_ok()),
+    }
+    assert!(pair.routers[0].is_connected_to(&signed_addr, &public_key));
+
+    let payload = Bytes::from_static(b"signed endpoint");
+    pair.send(0, RouterTarget::DirectPointToPoint(peer), payload.clone());
+    tokio::select! {
+        () = pair.until(|pair| pair.events[1].len() == 1) => {}
+        _ = other_socket.recv() => panic!("Direct UDP used the unsigned endpoint"),
+    }
+    assert_eq!(pair.events[1][0], (pair.ids[0], payload));
+    assert_eq!(
+        pair.metric(0, COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_SENT),
+        1
+    );
+    assert_eq!(
+        pair.metric(0, COUNTER_RAPTORCAST_DIRECT_UDP_FORWARD_FALLBACK),
+        0
+    );
+}
+
+#[tokio::test]
 async fn prepared_receiver_dispatches_tags_and_drops_unknown_or_malformed_frames() {
     let mut pair = Pair::new([false, false]);
     pair.ready().await;
-    let public_key = pair.ids[1].pubkey();
+    let addr = SocketAddr::V4(pair.records[1].name_record.authenticated_udp_socket());
     let socket = &mut pair.routers[0].udp_socket;
     socket
         .write_with_protocol(
-            &public_key,
+            addr,
             255u8,
             Bytes::from_static(b"unknown"),
             UdpPriority::Regular,
@@ -336,13 +389,13 @@ async fn prepared_receiver_dispatches_tags_and_drops_unknown_or_malformed_frames
         .unwrap();
     socket
         .write_with_protocol(
-            &public_key,
+            addr,
             Protocol::DirectUdp,
             Bytes::from_static(b"bad"),
             UdpPriority::Regular,
         )
         .unwrap();
-    // Bypass the explicit opt-out only in this test to exercise prepared readers.
+    // The opt-out gates outbound routing. Inject a valid frame to exercise receive-only mode.
     let payload = OutboundRouterMessage::<Payload, SecpSignature>::AppMessage(Payload {
         bytes: Bytes::from_static(b"prepared decoder"),
     })
@@ -357,12 +410,7 @@ async fn prepared_receiver_dispatches_tags_and_drops_unknown_or_malformed_frames
     for packet in packets {
         router
             .udp_socket
-            .write_with_protocol(
-                &public_key,
-                Protocol::DirectUdp,
-                packet,
-                UdpPriority::Regular,
-            )
+            .write_with_protocol(addr, Protocol::DirectUdp, packet, UdpPriority::Regular)
             .unwrap();
     }
     pair.send(
@@ -370,7 +418,14 @@ async fn prepared_receiver_dispatches_tags_and_drops_unknown_or_malformed_frames
         RouterTarget::PointToPoint(pair.ids[1]),
         Bytes::from_static(b"legacy still works"),
     );
-    pair.until(|pair| pair.events[1].len() == 2).await;
+    pair.until(|pair| {
+        pair.events[1].len() >= 2
+            && pair.metric(1, COUNTER_RAPTORCAST_MULTIPLEX_UNKNOWN_PROTOCOL) > 0
+            && pair.metric(1, COUNTER_LEANUDP_ERROR_INVALID_HEADER) > 0
+    })
+    .await;
+    assert_eq!(pair.events[1].len(), 2);
+    assert_eq!(pair.metric(1, COUNTER_LEANUDP_ERROR_INVALID_HEADER), 1);
     assert_eq!(
         pair.metric(1, COUNTER_RAPTORCAST_MULTIPLEX_UNKNOWN_PROTOCOL),
         1
