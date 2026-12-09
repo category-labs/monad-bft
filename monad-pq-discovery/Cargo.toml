@@ -1,0 +1,10 @@
+[package]
+name = "monad-pq-discovery"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+monad-pq-api = { path = "../monad-pq-api" }
+
+[lints.clippy]
+iter_over_hash_type = "deny"
