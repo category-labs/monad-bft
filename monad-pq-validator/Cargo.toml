@@ -1,0 +1,51 @@
+[package]
+name = "monad-pq-validator"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "monad-pq-validator"
+path = "src/main.rs"
+
+[dependencies]
+alloy-rlp = { workspace = true }
+bytes = { workspace = true }
+# persist log sync marker nonces
+getrandom = { workspace = true }
+# persist log record checksums
+rapidhash = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+monad-mcp-common = { workspace = true }
+monad-mcp-ledger = { workspace = true }
+# its NodeConfig, so that the rpc's --node-config and the explorer read the same toml
+monad-mcp-node = { path = "../monad-mcp-node", features = ["enable_stub"] }
+monad-mcp-proposing = { workspace = true, features = ["enable_stub"] }
+monad-pq-api = { path = "../monad-pq-api" }
+monad-pq-cadence = { path = "../monad-pq-cadence" }
+monad-pq-da = { path = "../monad-pq-da" }
+monad-pq-discovery = { path = "../monad-pq-discovery" }
+monad-pq-epoch = { path = "../monad-pq-epoch" }
+monad-pq-ledger = { path = "../monad-pq-ledger" }
+monad-pq-net = { path = "../monad-pq-net" }
+monad-pq-proposing = { path = "../monad-pq-proposing" }
+monad-pq-sync = { path = "../monad-pq-sync" }
+monad-pq-translation = { path = "../monad-pq-translation" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+# the header trait, to read a proposal envelope's scope
+monad-mcp-cadence = { workspace = true, features = ["enable_stub"] }
+# enable_hollow, for scenarios that opt into the hollow scheme
+monad-mcp-node = { path = "../monad-mcp-node", features = ["enable_stub", "enable_hollow"] }
+# Coda's messages, to name and inspect them on the wire
+monad-pq-coda = { path = "../monad-pq-coda" }
+monad-sim = { workspace = true }
+monad-sim-swarm = { workspace = true }
+
+[lints.clippy]
+iter_over_hash_type = "deny"
