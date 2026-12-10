@@ -39,6 +39,14 @@ pub enum ChainSyncInput {
     // DA's resolution, with the header Chain Sync serves along with it
     Resolved(ProposalScope, SignedProposalHeader, Option<Bytes>),
     Received(Inbound<ChainSyncMessage, NodeId>),
+    // from State Sync: state through `slot` applied, R_slot = chain_hash; the
+    // log restarts at slot + 1 unless already past it. deviation(F-cs-jump)
+    Anchor {
+        slot: Slot,
+        chain_hash: ChainHash,
+        // a quorum voted it (ApplyState), not the Ledger's own recovered state
+        certified: bool,
+    },
 }
 
 pub enum ChainSyncOutput {

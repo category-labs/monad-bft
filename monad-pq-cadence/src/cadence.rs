@@ -183,7 +183,11 @@ impl Component for Cadence {
                 // deviation(F-cert-local): the signer set is not re-counted here
                 self.runtime(now).handle_chain_cert(cert.vote.cap);
             }
-            CadenceInput::StateCert(cert) => self.runtime(now).handle_state_cert(cert.vote.cap),
+            CadenceInput::StateCert(cert) => {
+                // the vote's slot is the last executed one: the cap is the next
+                let cap = cert.vote.slot.checked_next().unwrap_or(Slot::MAX_CAP);
+                self.runtime(now).handle_state_cert(cap)
+            }
         }
         self.collect();
     }

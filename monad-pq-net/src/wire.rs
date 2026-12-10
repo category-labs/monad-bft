@@ -346,8 +346,9 @@ mod tests {
             chain_hash: ChainHash([1; 32]),
         };
         let state = ExecState {
-            cap: Slot(8),
+            slot: Slot(7),
             state_root: StateRoot([2; 32]),
+            chain_hash: ChainHash([1; 32]),
         };
         let response = StateSyncResponse {
             data: ExecStateData { state },

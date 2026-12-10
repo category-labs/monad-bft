@@ -1071,21 +1071,24 @@ fn a_chain_cert_jumps_a_lagging_node() {
 #[test]
 fn a_state_cert_is_passed_through_as_exec_agreed() {
     use monad_pq_api::{
+        chain_sync::ChainHash,
         ledger::StateRoot,
         state_sync::{StateCert, StateVote},
     };
 
     let mut sim = Sim::new(4, 1);
     sim.start();
-    let cert = |cap| StateCert {
+    // a vote names the last executed slot: slot 4 agrees on the cap 5
+    let cert = |slot| StateCert {
         vote: StateVote {
-            cap: Slot(cap),
+            slot: Slot(slot),
             state_root: StateRoot::default(),
+            chain_hash: ChainHash::default(),
         },
         signers: ValidatorSet::full(4),
     };
     sim.with_node(0, |cadence| {
-        cadence.handle(at(1), CadenceInput::StateCert(cert(5)))
+        cadence.handle(at(1), CadenceInput::StateCert(cert(4)))
     });
     sim.with_node(0, |cadence| {
         cadence.handle(at(2), CadenceInput::StateCert(cert(3)))

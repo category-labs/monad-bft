@@ -23,3 +23,4 @@ mod harness;
 mod loss;
 mod partition;
 mod restart;
+mod statesync;

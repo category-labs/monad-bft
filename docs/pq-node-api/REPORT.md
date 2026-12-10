@@ -12,7 +12,7 @@
 2. One `SlotLifecycle` stream carries four meanings, and each consumer maps it to a different cap (F-lifecycle-map, F-repeat). Ledger has no Lifecycle input (F-ledger-lifecycle).
 3. DA and Proposing have no Epoch input. By code reading, DA would panic at the next epoch, and forwarding also fixes its handle at construction (F-epoch-inputs).
 4. Chain Sync commits slots without Cadence but has no Commit output (F-cs-path). The router derives Proposing's settle from BlockEntry by tracking state (F-cs-settle). BlockEntry lacks deadline, commit time and path (F-ledger-meta).
-5. After a state sync, nothing moves Chain Sync's tip (F-cs-jump). A node behind by more than `retention` slots is stranded (F-cs-reach).
+5. Resolved: a node more than `live_to_statesync` (3000) slots behind state-syncs to a quorum-voted (slot, root, R) and anchors Chain Sync there, which pulls every slot after it (F-cs-jump). Lags below that are Chain Sync's, whose reach is now 3000 and retention 4000 (F-cs-reach).
 6. `ChorusDAEvent` carries no chunks and no holder count, so "f+1 positive ⇒ decodable" breaks (F-da-wait, P-no-chunks). `ProposalResp` now carries the proposer's `SignedProposalHeader` (and `DAOutput::Resolved` the header), so one response is checked against its pid (resolved, F-cs-proposal-check).
 7. The persistence trait states no output gate and no serialization bound; it also lacks an end-of-recovery call, a per-node sync barrier and "at least once" replay (F-persist-gate, F-cs-persist, F-recover-done, F-persist-log, F-recover-replay).
 8. Transport jobs the page lists but does not specify are load-bearing for PQ: fragmentation (F-pq-datagram) and sender authentication (F-sender-auth, F-cadence-unsigned).
@@ -32,10 +32,10 @@ Legend: ✓ worked as specified · + added · − missing · ∅ unused · Δ ch
 | Cadence | all page inputs/outputs | + `CommitPath::ChainSync` (F-path-sync); + `PersistKey::Conductor` (F-persist-key); − `Finalized` output (F-finalized-edge); − Coda view (F-coda-view-hidden) | `RepeatUntil::Commit`, cert `signers`, 2 DA commands, Coda `Abandon` (F-cadence-unused) | `Path`→`CommitPath` (F-path); no CapAdvance or conductor message (F-conductor-cap, F-no-conductor-msg) | NopAcs; stub signatures |
 | DA | Command/Consensus/Resolved/Pull; `Propose` (option 1) | − `Epoch` (F-epoch-inputs); − holder count / re-query (F-da-wait, F-da-cap) | `AddDecodedHolders`, `IngestProposalHeader` (F-da-unused); `CapAgreed` | Chunk+ChunkHeader → `ProposalEnvelope` (F-da-merge); prunes at `ExecAgreed` (F-lifecycle-map) | mcp-da stub crypto; persists nothing; restart behaviour not verified (F-da-replay) |
 | Proposing | Tx, Lifecycle, `Propose(scope, bytes)` | + `Forward(Outbound<Tx>)` (F-prop-forward); − `Epoch` (F-epoch-inputs); − scheme in output (F-prop-unused) | `LinkLatency`, `ProposingTicket`, path (F-prop-unused, F-prop-path) | `Finalized` derived from Cadence Commit (F-finalized-edge) and, for Chain-Sync slots, from BlockEntry (F-cs-settle); chaining gate at `CapAgreed` | mcp fixed-lead planner and mempool |
-| Chain Sync | Commit+Resolved → ordered `BlockEntry`; votes and cert; Req/Resp pull, exercised by the catch-up scenario and e2e restart | − `Anchor` (F-cs-jump); − Commit output (F-cs-path); − anchor in `MetablockResp` (F-cs-anchor); − slot cap per `MetablockResp` (F-lanes-cap) | Lifecycle except `CapAgreed` (F-cs-lifecycle); `out_of_reach()`, `committed_via_chain_sync()` have no caller | votes at the metablock tip (F-cs-vote-point); f+1 (stake > floor(T/3)) validation (P-cs-f1); proposals checked against the header (F-cs-proposal-check); stake-weighted counting (F-count-not-stake); vote refresh (F-cs-repeat); dense log (F-cs-dense) | — |
+| Chain Sync | Commit+Resolved → ordered `BlockEntry`; votes and cert; Req/Resp pull, exercised by the catch-up scenario and e2e restart | + `Anchor` (F-cs-jump, added); − Commit output (F-cs-path); − anchor in `MetablockResp` (F-cs-anchor); − slot cap per `MetablockResp` (F-lanes-cap) | Lifecycle except `CapAgreed` (F-cs-lifecycle); `out_of_reach()`, `committed_via_chain_sync()` have no caller | votes at the metablock tip (F-cs-vote-point); f+1 (stake > floor(T/3)) validation (P-cs-f1); proposals checked against the header (F-cs-proposal-check); stake-weighted counting (F-count-not-stake); vote refresh (F-cs-repeat); dense log (F-cs-dense) | — |
 | Translation | BlockEntry → Block | − deadline, commit time, path (F-ledger-meta) | — | — | identity merge |
 | Ledger/Execution | Block/ApplyState/Executed | − `Lifecycle` (F-ledger-lifecycle) | — | `ExecState.slot`→`cap` (F-execstate-cap) | keccak root chain; state copy = root (F-ledger-placeholder) |
-| State Sync | votes, gated StateCert, Req/Resp, ApplyState | + sender/recipients (F-statesync-sender); − `chain_hash` (F-cs-jump); − ExecAgreed repeat (F-ss-repeat) | Lifecycle except `ExecAgreed` (F-ss-unused) | `StateVote{cap, state_root}` (F-statevote); latest response per peer (F-ss-resp) | validators-only whitelist |
+| State Sync | votes, gated StateCert, Req/Resp, ApplyState | + sender/recipients (F-statesync-sender); + `chain_hash`, + `Anchor` output (F-cs-jump, added); − ExecAgreed repeat (F-ss-repeat) | Lifecycle except `ExecAgreed` (F-ss-unused) | `StateVote{slot, state_root, chain_hash}`, slot inclusive (F-statevote); sync mode at 3000 / hand-off at 2000 (F-cs-jump); latest response per peer (F-ss-resp) | validators-only whitelist |
 | Epoch | `Sealed` once | − slot-free membership (F-membership) | `Lifecycle`, `Executed` (F-epoch-static) | — | static staking |
 | RPC | Tx over the mcp frame (E18 = E6), incl. to its own validator (confirmed by run) | − own sender id (F-rpc-self-sender); − routing policy home (F-prop-forward) | E17 has no in-node consumer (F-e17) | — | separate mcp-rpc process (F-compat) |
 | Persistence | `Persist`/`Forget`, `recover(K,V)` | + `recovered(now)` (F-recover-done); − output gate in the trait (F-persist-gate); − serialization bound (F-cs-persist); − replay contract (F-recover-replay); − sync barrier (F-persist-log) | 7 of 10 components persist nothing | output gate per node step with group commit (F-persist-gate, F-persist-log); custom `PersistK` (F-persist-key) | append-only checksummed log per component with nonce sync markers (F-persist-log) |
@@ -64,7 +64,7 @@ Status values: as specified · adapted (exists, but its type or meaning changed)
 | E13 | ChainSync → Translation : BlockEntry | as specified (lacks metadata) | 353-356 | F-ledger-meta |
 | E14 | Translation → Ledger : Block | as specified | 365-366 | — |
 | E15 | Ledger → StateSync : Executed | adapted (`ExecState.cap`) | 373-374 | F-execstate-cap |
-| E16 | StateSync → Ledger : ApplyState | as specified (no Chain Sync counterpart) | 397-400 | F-cs-jump |
+| E16 | StateSync → Ledger : ApplyState | as specified (followed by `Anchor` to Chain Sync) | 397-400 | F-cs-jump |
 | E17 | Ledger → RPC : exec state | unused (Observer only) | 379-381 | F-e17 |
 | E18 | RPC → Proposing : Tx | adapted (is E6; no arm of its own) | 208-217 | F-e17, F-rpc-self-sender |
 | E19 | ChainSync → Cadence : ChainCert | adapted (local cert) | 349-352 | F-cert-local |
@@ -82,7 +82,7 @@ Status values: as specified · adapted (exists, but its type or meaning changed)
 | nd→add | Proposing → Network : Forward(Outbound<Tx>) | added (the diagram note lists Proposing; the page has no Send) | 334-338 | F-prop-forward, F-udp-laneless |
 | add | Cadence → Observer : Lifecycle, SpeculativeCommit, Commit | added (ledger dir deadline, fast time, path) | 253-254, 260-265, 274-276 | F-ledger-meta, F-speculative-unused |
 | add | ChainSync → Observer : BlockEntry | added (ledger dir) | 357-358 | F-ledger-meta |
-| proposed | StateSync/Ledger → ChainSync : `Anchor{cap, chain_hash}` | missing (not in the contract) | — | F-cs-jump |
+| added | StateSync → ChainSync : `Anchor{slot, chain_hash}` | after ApplyState, and for State Sync's first Executed since boot | router.rs `route_state_sync` | F-cs-jump |
 | proposed | ChainSync → Proposing/Observer : `Committed(slot, metablock)` | missing (router workaround E10'; the ledger dir infers the path from a missing Commit) | — | F-cs-path, F-cs-settle |
 | proposed | Cadence → Network : `Abandon{slot, below_view}` | missing (Coda's Abandon is dropped) | — | F-coda-abandon, F-cadence-abandon |
 | proposed | Cadence → (consumer) : SpeculativeCommit | missing consumer | 260-265 | F-speculative-unused |
@@ -197,7 +197,7 @@ pub struct ForwardConfig { me, epoch: EpochHandle, lead, margin_slots, horizon, 
   pub struct LogRecord { pub metablock: Metablock, pub via_sync: bool,
                          pub chain_hash: Option<ChainHash>, pub proposals: Option<Lanes<Emitted>> } // monad-pq-sync/src/chain_sync/mod.rs:109-119, F-cs-persist; Emitted: the lane's bytes with the proposer's header
   ```
-- **Missing:** `Anchor` (F-cs-jump), a Commit output (F-cs-path; router workaround F-cs-settle), anchor and size bounds on `MetablockResp` (F-cs-anchor, F-lanes-cap). (`unix_ts` is no longer missing: `ProposalResp` carries the header, F-cs-proposal-check.)
+- **Missing:** a Commit output (F-cs-path; router workaround F-cs-settle), anchor and size bounds on `MetablockResp` (F-cs-anchor, F-lanes-cap). (`unix_ts` is no longer missing: `ProposalResp` carries the header, F-cs-proposal-check.)
 - **No callers:** `out_of_reach()` and `committed_via_chain_sync()` (`monad-pq-sync/src/chain_sync/mod.rs:280-296`) are not called anywhere in the node (F-cs-reach).
 - A record without a chain hash freezes the log (F-cs-anchor-lost). Recovery must come before any input (F-cs-recover-order).
 
@@ -385,11 +385,11 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
   - `SpeculativeCommit` gets a consumer or is dropped.
 
 ### 5.17 Chain Sync jump/anchor after state sync, and the retention cliff
-- **Problem:** after ApplyState, Chain Sync cannot move its tip, and `ExecState`/`ExecStateData` carry no R (F-cs-jump).
-- Peers serve `retention` slots below their emit tip. A node further behind sees only f+1 votes it cannot reach, and is stranded (F-cs-reach). `out_of_reach()` reports this, but nothing calls it.
-- The catch-up scenario stays inside the cliff on purpose: it boots at slot 130, past Cadence's window of 100 but within `retention` 256 (§9).
-- `MetablockResp` has no anchor (F-cs-anchor, F-cs-lag-trigger). A lost anchor freezes the log (F-cs-anchor-lost).
-- **API should say:** `chain_hash` in `StateVote`/`ExecStateData`; `ChainSyncInput::Anchor{cap, chain_hash}`, persisted as the first record; `MetablockResp` carries R_{start−1}.
+- **Resolved (F-cs-jump):** `StateVote` and `ExecState` carry the inclusive `slot` and R_slot. State Sync enters sync mode past `live_to_statesync` (3000) slots of lag, re-targets newer quorum states while the agreed state stays more than `statesync_to_live` (2000) past the verified one, then emits `ApplyState` and `Anchor{slot, chain_hash}`. Chain Sync restarts at slot + 1 and pulls every slot after it. The node has no ledger history before the anchor.
+- Peers serve `retention` (now 4000) slots below their emit tip; a node further behind is State Sync's (F-cs-reach). `out_of_reach()` still has no caller.
+- The catch-up scenario stays inside Chain Sync's reach (boot at slot 130). The `statesync` scenarios boot 3050 slots late, empty or from 40-slot-old stores (§9).
+- `MetablockResp` has no anchor (F-cs-anchor, F-cs-lag-trigger). A frozen log (F-cs-anchor-lost) now takes an `Anchor`, which State Sync sends from the recovered Ledger state at boot.
+- **API still could say:** `MetablockResp` carries R_{start−1}.
 
 ### 5.18 Tx routing policy has no home
 - **Problem:** the RPC note says txs go "to txpool/proposing component or next proposer", but `ProposingOutput` has only `Propose`. Lanes are capped at 5 (`MAX_PROPOSER_SET_SIZE`), so at n = 8, at any slot, three validators hold no lane. A tx sent directly to such a validator waited for its next lane, about 29 slots: max 2.86–2.98 s over udp_self and udp_other in four pre-forwarding runs (F-udp-laneless).
@@ -563,7 +563,7 @@ pub enum ProposingOutput {
 pub enum ChainSyncInput { Epoch(EpochHandle), Lifecycle(SlotLifecycle), Commit(Slot, Metablock),
     Resolved(ProposalScope, ProposalId, Option<Bytes>, SignedProposalHeader), // F-cs-proposal-check
     Received(Inbound<ChainSyncMessage, NodeId>),
-    Anchor { cap: Slot, chain_hash: ChainHash } }                       // after ApplyState  F-cs-jump
+    Anchor { slot: Slot, chain_hash: ChainHash, certified: bool } }     // after ApplyState  F-cs-jump (in the tree)
 pub enum ChainSyncOutput { Send(Outbound<ChainSyncMessage>), ChainCert(ChainCert), BlockEntry(BlockEntry),
     Committed(Slot, Metablock),                 // replaces the router's stateful derivation  F-cs-path, F-cs-settle
     OutOfReach(ChainVote) }                     // fatal: resync            F-cs-reach
@@ -584,17 +584,19 @@ pub enum ChainSyncMessage {
 // ---------- state sync ----------
 pub enum StateSyncInput { Epoch(EpochHandle), Lifecycle(SlotLifecycle), Executed(ExecState),
                           Received(Inbound<StateSyncMessage, NodeId>) }  // F-statesync-sender
-pub enum StateSyncOutput { Send(Outbound<StateSyncMessage>), StateCert(StateCert), ApplyState(ExecStateData) } // F-statesync-sender
-pub struct StateVote { pub cap: Slot, pub state_root: StateRoot,        // F-statevote
-                       pub chain_hash: ChainHash }                       // F-cs-jump
+pub enum StateSyncOutput { Send(Outbound<StateSyncMessage>), StateCert(StateCert), ApplyState(ExecStateData), // F-statesync-sender
+                           Anchor { slot: Slot, chain_hash: ChainHash, certified: bool } } // F-cs-jump (in the tree)
+pub struct StateVote { pub slot: Slot /* inclusive */, pub state_root: StateRoot, // F-statevote (in the tree)
+                       pub chain_hash: ChainHash /* R_slot */ }          // F-cs-jump
 pub struct StateCert { pub vote: StateVote, pub signers: ValidatorSet } // local  F-cert-local
 
 // ---------- ledger / translation / epoch ----------
 pub enum LedgerInput { Block(ExecutionBlock), ApplyState(ExecStateData),
                        Lifecycle(SlotLifecycle) }                        // F-ledger-lifecycle
 pub enum LedgerOutput { Executed(ExecState) }
-pub struct ExecState { pub cap: Slot, pub state_root: StateRoot }       // F-execstate-cap
-pub struct ExecStateData { pub state: ExecState, pub chain_hash: ChainHash /* R at cap-1 */ } // F-cs-jump
+pub struct ExecState { pub slot: Slot /* inclusive */, pub state_root: StateRoot,
+                       pub chain_hash: ChainHash /* R_slot */ }          // F-execstate-cap, F-cs-jump (in the tree)
+pub struct ExecStateData { pub state: ExecState }                        // carries R through ExecState
 pub struct ExecutionBlock { pub slot: Slot, pub chain_hash: ChainHash, pub lanes: Vec<ExecutionLane>,
                             pub path: CommitPath, pub deadline: Timestamp, pub committed_at: Timestamp } // F-ledger-meta
 pub enum EpochInput { Lifecycle(SlotLifecycle), Executed(ExecState) }
@@ -659,8 +661,10 @@ What the 22 scenarios assert:
 | restart.rs | `a_crash_between_vote_and_path_vote_does_not_change_the_votes` | 4 | pass | no second different vote (F-halted-without-pathvote) |
 | restart.rs | `a_crash_after_a_coda_vote1_does_not_change_the_votes` | 4 | pass | mid-Coda VOTE-1 |
 | restart.rs | `a_crash_after_a_coda_vote2_before_a_view_change` | 4 | pass | mid-Coda VOTE-2 |
-| catchup.rs | `a_late_validator_catches_up_by_chain_sync` | 4 | pass | boot at slot 130 (> Cadence window 100, < retention 256); slots 0..119 via ChainSync, using MetablockReq/Resp and ProposalReq/Resp |
+| catchup.rs | `a_late_validator_catches_up_by_chain_sync` | 4 | pass | boot at slot 130 (> Cadence window 100, < retention 4000); slots 0..119 via ChainSync, using MetablockReq/Resp and ProposalReq/Resp |
 | catchup.rs | `eight_validators_late_one` | 8 | pass | as above |
+| statesync.rs | `a_validator_starting_3000_slots_late_state_syncs` | 4 | pass | empty node boots at slot 3050: StateReq/Resp, ApplyState and Anchor at 3050, slots 3051..3084 pulled by Chain Sync (Cadence deaf for 30 slots), every slot after the anchor equal to the peers' (F-cs-jump) |
+| statesync.rs | `a_validator_down_for_3000_slots_state_syncs_from_its_old_stores` | 4 | pass | as above, crashed at slot 40 and restarted from its kept stores at 3050 |
 
 ### Local e2e (`monad-pq-node/scripts/e2e.sh`, final binary)
 - **Source:** runs in `target/pq-runs-final`; summaries in `docs/pq-node-api/e2e/e2e-{1,4,8}-summary.json` and `e2e-{4,8}-summary-restart.json`.
@@ -720,7 +724,7 @@ What the 22 scenarios assert:
 | F-cs-dense | log dense from slot 0 | 4 Chain Sync |
 | F-cs-echo-above | echo votes above own tip | 4 Chain Sync |
 | F-cs-frame | ProposalResp > 1 frame (S: solved by fragmentation) | 5.12 |
-| F-cs-jump | no Anchor input after state sync | 5.17 |
+| F-cs-jump | state sync anchors Chain Sync (S: resolved) | 5.17 |
 | F-cs-lag-trigger | f+1 (stake > floor(T/3)) lag trigger, single responder per span | 5.17 |
 | F-cs-lifecycle | only CapAgreed read | 5.2 |
 | F-cs-none | None accepted on matching answers of stake > floor(T/3) | 5.5 |

@@ -17,6 +17,7 @@ use alloy_rlp::{RlpDecodable, RlpEncodable};
 
 use crate::{
     EpochHandle, Inbound, NodeId, Outbound, Slot, SlotLifecycle, ValidatorSet,
+    chain_sync::ChainHash,
     ledger::{ExecState, ExecStateData, StateRoot},
 };
 
@@ -39,6 +40,14 @@ pub enum StateSyncOutput {
     StateCert(StateCert),
     // to Ledger
     ApplyState(ExecStateData),
+    // to Chain Sync, after ApplyState and for the first Executed since boot.
+    // deviation(F-cs-jump)
+    Anchor {
+        slot: Slot,
+        chain_hash: ChainHash,
+        // after ApplyState; false: the first Executed since boot
+        certified: bool,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -49,26 +58,49 @@ pub enum StateSyncMessage {
     StateResp(StateSyncResponse),
 }
 
-// deviation(F-statevote): the page's StateVote(Slot, ExecSlot, StateRoot)
-// does not say what the first slot is. Here: "every slot strictly below cap
-// is executed at the sender and the state after them is state_root".
+// deviation(F-statevote): the sender's ExecState; a quorum certifies (slot,
+// root, R_slot), so a synced node can anchor Chain Sync at it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, RlpEncodable, RlpDecodable)]
 pub struct StateVote {
-    pub cap: Slot,
+    pub slot: Slot,
     pub state_root: StateRoot,
+    pub chain_hash: ChainHash,
 }
 
-// a local count of matching state votes of more than 2/3 of the stake; see ChainCert
+impl StateVote {
+    // the slots executed, slot + 1, as ExecState::executed
+    pub fn executed(&self) -> u64 {
+        self.slot.get().saturating_add(1)
+    }
+}
+
+impl From<ExecState> for StateVote {
+    fn from(state: ExecState) -> Self {
+        let ExecState {
+            slot,
+            state_root,
+            chain_hash,
+        } = state;
+        Self {
+            slot,
+            state_root,
+            chain_hash,
+        }
+    }
+}
+
+// a local count of matching state votes of more than 2/3 of the stake; see
+// ChainCert. Cadence's ExecAgreed cap is vote.slot + 1.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct StateCert {
     pub vote: StateVote,
     pub signers: ValidatorSet,
 }
 
-// a state at least as recent as `cap`
+// a state executed through `slot` or later
 #[derive(Clone, Copy, PartialEq, Eq, Debug, RlpEncodable, RlpDecodable)]
 pub struct StateSyncRequest {
-    pub cap: Slot,
+    pub slot: Slot,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

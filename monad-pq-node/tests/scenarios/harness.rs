@@ -46,6 +46,7 @@ use monad_pq_api::{
     chain_sync::{BlockEntry, ChainSyncMessage},
     ledger::ExecState,
     network::{WireInbound, WireOutbound},
+    persist::PersistStore,
     state_sync::StateSyncMessage,
 };
 use monad_pq_cadence::CadenceWireMsg;
@@ -251,6 +252,8 @@ pub struct CrashTrigger {
     down_for: Duration,
 }
 
+pub type SendDelay = Box<dyn Fn(Time, &WireMessage) -> Option<Duration> + Send>;
+
 // builds a node over the given stores: at boot and at every restart
 pub type Factory = Box<dyn FnMut(NodeStores) -> Box<dyn Validator> + Send>;
 
@@ -285,6 +288,8 @@ pub struct SimNode {
     executed: Option<ExecState>,
     executed_at_crash: Option<ExecState>,
     executed_at_boot: Option<ExecState>,
+    // the last block emitted when the boot's first state was reported
+    last_block_at_boot_state: Option<Slot>,
     // sends whose recipients the epoch could not resolve
     unroutable: u64,
     // Cadence messages received, by (sender, bytes) hash
@@ -306,6 +311,8 @@ pub struct SimNode {
     // crash right after sending a matching message, restart after a delay
     crash_on: Option<CrashTrigger>,
     crash_now: Option<Duration>,
+    // holds a sent message back this long before it goes on the wire
+    send_delay: Option<SendDelay>,
     // the node's clock reads sim time + clock_offset
     clock_offset: ClockDiff,
     // down: crashed, or not booted yet; it neither steps nor receives
@@ -333,6 +340,7 @@ impl SimNode {
             executed: None,
             executed_at_crash: None,
             executed_at_boot: None,
+            last_block_at_boot_state: None,
             unroutable: 0,
             received_cadence: BTreeSet::new(),
             carried: BTreeSet::new(),
@@ -346,6 +354,7 @@ impl SimNode {
             resent: 0,
             crash_on: None,
             crash_now: None,
+            send_delay: None,
             clock_offset: ClockDiff(0),
             down: false,
             incarnation: 0,
@@ -444,6 +453,23 @@ impl SimNode {
         self.executed_at_boot
     }
 
+    pub fn last_block_at_boot_state(&self) -> Option<Slot> {
+        self.last_block_at_boot_state
+    }
+
+    // the Ledger's latest Executed
+    pub fn executed(&self) -> Option<ExecState> {
+        self.executed
+    }
+
+    // while down: the next boot finds an empty Ledger store, the others kept
+    pub fn wipe_ledger_store(&mut self) {
+        assert!(self.down, "wipe a store only while down");
+        if let Some(stores) = &mut self.stores {
+            stores.ledger = Box::new(PersistStore::default());
+        }
+    }
+
     // sends dropped because their recipients did not resolve
     pub fn unroutable(&self) -> u64 {
         self.unroutable
@@ -506,6 +532,16 @@ impl SimNode {
             }
         }
         self.arm_due_alarm(ctx);
+    }
+
+    // every sent message `delay` returns a duration for (from its send time
+    // and content) is held back that long
+    pub fn delay_sends(
+        mut self,
+        delay: impl Fn(Time, &WireMessage) -> Option<Duration> + Send + 'static,
+    ) -> Self {
+        self.send_delay = Some(Box::new(delay));
+        self
     }
 
     // crash right after the first sent message `trigger` matches, and boot
@@ -622,7 +658,10 @@ impl SimNode {
             }
             Observation::Executed(state) => {
                 self.executed = Some(state);
-                self.executed_at_boot.get_or_insert(state);
+                if self.executed_at_boot.is_none() {
+                    self.executed_at_boot = Some(state);
+                    self.last_block_at_boot_state = self.blocks.keys().next_back().copied();
+                }
             }
             Observation::Lifecycle(_) | Observation::BlockEntry(_) => {}
         }
@@ -664,9 +703,14 @@ impl SimNode {
             self.crash_now = Some(crash.down_for);
             self.crash_on = None;
         }
+        let held = self
+            .send_delay
+            .as_ref()
+            .and_then(|delay| delay(ctx.now(), &message.message))
+            .unwrap_or(Duration::ZERO);
         ctx.schedule(
             net,
-            ctx.now(),
+            ctx.now() + held,
             StepLabel::source("send"),
             move |net, ctx| {
                 for (node, message) in deliveries {
@@ -920,6 +964,17 @@ pub fn crash_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Time) {
         .schedule(handle, at, "crash", |node: &mut SimNode, _| node.crash());
 }
 
+// a restart whose Ledger store was lost; Cadence and Chain Sync keep theirs
+pub fn restart_without_ledger_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Time) {
+    let handle = swarm.handle(&id).expect("a node");
+    swarm
+        .sim()
+        .schedule(handle, at, "restart", |node: &mut SimNode, ctx| {
+            node.wipe_ledger_store();
+            node.restart(ctx)
+        });
+}
+
 pub fn restart_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Time) {
     let handle = swarm.handle(&id).expect("a node");
     swarm
@@ -975,7 +1030,7 @@ pub fn run_digest(swarm: &Swarm<SimNode>) -> u64 {
             hasher.write(&node.agreed_cap.0.to_le_bytes());
             hasher.write(&node.exec_cap.0.to_le_bytes());
             if let Some(state) = node.executed {
-                hasher.write(&state.cap.0.to_le_bytes());
+                hasher.write(&state.slot.0.to_le_bytes());
                 hasher.write(&state.state_root.0);
             }
             hasher.write(&node.unroutable.to_le_bytes());
@@ -987,12 +1042,22 @@ pub fn run_digest(swarm: &Swarm<SimNode>) -> u64 {
 
 // every node emitted every slot below `horizon`, all with the same entry
 pub fn assert_blocks_agree(swarm: &Swarm<SimNode>, horizon: Slot) -> BTreeMap<Slot, BlockEntry> {
+    assert_blocks_agree_from(swarm, horizon, |_| Slot::FIRST)
+}
+
+// every node emitted every slot from `first(node)` below `horizon`, all
+// with the same entry (a state-synced node has none below its anchor)
+pub fn assert_blocks_agree_from(
+    swarm: &Swarm<SimNode>,
+    horizon: Slot,
+    first: impl Fn(NodeId) -> Slot,
+) -> BTreeMap<Slot, BlockEntry> {
     let mut seen: BTreeMap<Slot, BlockEntry> = BTreeMap::new();
     for id in swarm.node_ids() {
         swarm.with_node(&id, |node| {
             // every send resolved to recipients (none silently dropped)
             assert_eq!(node.unroutable, 0, "node {id:?} dropped unroutable sends");
-            for slot in (0..horizon.0).map(Slot) {
+            for slot in (first(id).0..horizon.0).map(Slot) {
                 let record = node
                     .blocks
                     .get(&slot)
