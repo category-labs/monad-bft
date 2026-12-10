@@ -22,7 +22,7 @@ Admit, forward, propose and validate 0x40 transactions authenticated with `FLEX_
 
 | ID | Decision | Status | Impact here |
 |---|---|---|---|
-| D1 | Level 1 scope | Proposed | Only `0x0b` and `0x0c` become valid. `0x05` and `0x0d` still fail decoding. |
+| D1 | Level 1 scope | Decided | Only `0x0b` and `0x0c` become valid, and `0x0c` may accompany `0x06`. `0x05` and `0x0d` still fail decoding. |
 | D2 | Authentication gas | Open | `compute_intrinsic_gas`, and possibly `compute_floor_data_gas`, must match C++ exactly. |
 | D3 | Verifier implementation | Proposed | Call execution's C API through the gitlink instead of a Rust verifier. |
 | D4 | SLH-DSA library | Open | Arrives through D3. Affects the build and the verification cost. |
@@ -30,6 +30,8 @@ Admit, forward, propose and validate 0x40 transactions authenticated with `FLEX_
 | D7 | Activation flag and active schemes | Proposed | New `ExecutionChainParams` fields. The pool and the validator check the gate before verifying. |
 | D9 | Txpool verification order | Proposed | See section 4.3. |
 | D10 | RPC surface | Proposed | New drop reasons are part of the IPC format shared with monad-rpc. |
+| D12 | Verifier on its own branch | Decided | The verifier crate comes from monad `feat/flex-auth-verifier`, through the gitlink. |
+| D13 | Build order inside Level 1 | Proposed | Commit order only, in one PR: first move the three sender call sites to `authenticate()` with `SENDER` and its ECDSA rule, then add flex verification. |
 
 ## 3. Baseline behaviour
 
@@ -75,7 +77,7 @@ Recovery runs on the global rayon pool of 8 threads (`monad-node/src/main.rs:124
 ### 4.1 Dependencies
 
 - [ ] Bump the `monad-execution` gitlink to the execution Level 1 commit. The baseline pins `8c7209f2`, which is no longer on any branch.
-- [ ] Path-link the verifier crate from the gitlink in `Cargo.toml`, the way `monad-transaction` already is (`:62`).
+- [ ] Path-link the verifier crate from the gitlink in `Cargo.toml`, the way `monad-transaction` already is (`:62`). The crate is built on monad `feat/flex-auth-verifier` (D12) and reaches this repository through the execution Level 1 commit.
 
 ### 4.2 Authentication (D3, D5)
 
@@ -160,3 +162,5 @@ Benchmark the worst case on validator hardware: the validator checks a full bloc
 | Date | Decision | Change |
 |---|---|---|
 | 2026-12-10 | All | Plan created. Statuses mirror the execution plan. |
+| 2026-12-10 | D12, D13 | Mirrored: D12 decided, D13 proposed. |
+| 2026-12-10 | D1, D13 | Mirrored: D1 decided, D13 reworded as commit order only. |
