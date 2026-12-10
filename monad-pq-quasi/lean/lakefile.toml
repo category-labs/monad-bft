@@ -1,0 +1,26 @@
+name = "QuasiSpec"
+version = "0.1.0"
+keywords = ["math"]
+defaultTargets = ["QuasiSpec", "quasi-model"]
+
+[leanOptions]
+pp.unicode.fun = true # pretty-prints `fun a ↦ b`
+relaxedAutoImplicit = false
+weak.linter.style.header = false
+maxSynthPendingDepth = 3
+
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+rev = "v4.37.0-rc2"
+
+[[lean_lib]]
+name = "QuasiSpec"
+
+[[lean_exe]]
+name = "quasi-model"
+root = "QuasiModel"
+
+[[lean_exe]]
+name = "quasi-check"
+root = "QuasiCheck"

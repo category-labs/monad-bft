@@ -5819,6 +5819,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "monad-pq-quasi"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "criterion",
+ "monad-pq-quasi",
+ "proptest",
+ "rand 0.8.6",
+ "rand_chacha 0.3.1",
+ "serde_json",
+]
+
+[[package]]
 name = "monad-randomized-tests"
 version = "0.1.0"
 dependencies = [

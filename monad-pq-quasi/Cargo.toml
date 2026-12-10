@@ -1,0 +1,25 @@
+[package]
+name = "monad-pq-quasi"
+version = "0.1.0"
+edition = "2024"
+description = "Deterministic QUASI (arXiv 2612.06526): hash-based quorum attestation, with a Lean 4 specification and proofs"
+publish = false
+
+[features]
+# Exposes the non-cryptographic `hash::testing::ToyHash`; enabled only for this crate's own tests.
+testing = []
+
+[dependencies]
+blake3 = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+monad-pq-quasi = { path = ".", features = ["testing"] }
+proptest = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+serde_json = { workspace = true }
+
+[[bench]]
+name = "certificate"
+harness = false
