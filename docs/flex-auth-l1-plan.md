@@ -22,12 +22,12 @@ Admit, forward, propose and validate 0x40 transactions authenticated with `FLEX_
 
 | ID | Decision | Status | Impact here |
 |---|---|---|---|
-| D1 | Level 1 scope | Decided | Only `0x0b` and `0x0c` become valid, and `0x0c` may accompany `0x06`. `0x05` and `0x0d` still fail decoding. |
+| D1 | Level 1 scope | Decided | Only `0x0b` and `0x0c` become valid, and `0x0c` may accompany `0x06`. `0x05` and `0x0d` still fail decoding. Schemes `0x01` (ML-DSA-65) and `0x02` (SLH-DSA-SHA2-128s) are active. |
 | D2 | Authentication gas | Open | `compute_intrinsic_gas`, and possibly `compute_floor_data_gas`, must match C++ exactly. |
 | D3 | Verifier implementation | Proposed | Call execution's C API through the gitlink instead of a Rust verifier. |
-| D4 | SLH-DSA library | Open | Arrives through D3. Affects the build and the verification cost. |
+| D4 | SLH-DSA library | Decided | SLH-DSA comes from #2966's verifier, through the execution C API (D3). No Rust implementation is needed here. |
 | D5 | Rust transaction and authentication API | Open | Replaces the three `secp256k1_recover` call sites and the EIP-2 check. |
-| D7 | Activation flag and active schemes | Proposed | New `ExecutionChainParams` fields. The pool and the validator check the gate before verifying. |
+| D7 | Activation flag and active schemes | Proposed | New `ExecutionChainParams` fields, with `0x01` and `0x02` active. The pool and the validator check the gate before verifying. |
 | D9 | Txpool verification order | Proposed | See section 4.3. |
 | D10 | RPC surface | Proposed | New drop reasons are part of the IPC format shared with monad-rpc. |
 | D12 | Verifier on its own branch | Decided | The verifier crate comes from monad `feat/flex-auth-verifier`, through the gitlink. |
@@ -141,12 +141,12 @@ Recovery runs on the global rayon pool of 8 threads (`monad-node/src/main.rs:124
 | Limit | Value | Effect |
 |---|---|---|
 | `max_eip2718_encoded_length` (`monad-eth-txpool/src/pool/transaction.rs:40-42`) | 384 KiB from V_TWO | Fits any Level 1 transaction. |
-| `proposal_byte_limit` (`monad-chain-config/src/revision.rs:132`) | 1,500,000 bytes | About 280 ML-DSA or 185 SLH-DSA transactions per block. This is the binding limit. |
+| `proposal_byte_limit` (`monad-chain-config/src/revision.rs:132`) | 1,500,000 bytes | About 280 ML-DSA-65 or 185 SLH-DSA transactions per block. This is the binding limit. |
 | `tx_limit`, `proposal_gas_limit` | 3,750; 150M | Not binding for post-quantum transactions. |
-| Forward egress cap (`monad-eth-txpool-executor/src/forward.rs:45-47`) | 384 KiB per message | About 72 ML-DSA or 48 SLH-DSA transactions per message. |
+| Forward egress cap (`monad-eth-txpool-executor/src/forward.rs:45-47`) | 384 KiB per message | About 72 ML-DSA-65 or 48 SLH-DSA transactions per message. |
 | IPC batch; IPC frame | 128 transactions or 8 ms; 64 MiB | Unchanged. |
 
-Benchmark the worst case on validator hardware: the validator checks a full block of SLH-DSA transactions while the pool ingests the same load, both on the shared rayon pool.
+Benchmark the worst case on validator hardware: the validator checks a full block of post-quantum transactions, for each scheme, while the pool ingests the same load, both on the shared rayon pool.
 
 ## 6. Tests
 
@@ -164,3 +164,5 @@ Benchmark the worst case on validator hardware: the validator checks a full bloc
 | 2026-12-10 | All | Plan created. Statuses mirror the execution plan. |
 | 2026-12-10 | D12, D13 | Mirrored: D12 decided, D13 proposed. |
 | 2026-12-10 | D1, D13 | Mirrored: D1 decided, D13 reworded as commit order only. |
+| 2026-12-10 | D1, D4, D7 | Mirrored: SLH-DSA deferred, D4 deferred, `0x01` is the only active scheme. |
+| 2026-12-10 | D1, D4, D7 | Mirrored: SLH-DSA restored through #2966 (D4 decided); `0x01` and `0x02` are active. |
