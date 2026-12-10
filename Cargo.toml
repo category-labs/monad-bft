@@ -141,7 +141,7 @@ inventory = "0.3"
 iset = "0.3.1"
 itertools = "0.13"
 jemalloc_pprof = "0.8"
-k256 = { version = "0.13", features = ["hash2curve"] }
+k256 = { version = "0.14", default-features = false, features = ["hash2curve", "sha2"] }
 libc = "0.2.153"
 lru = "0.16"
 lz4 = "1.28"

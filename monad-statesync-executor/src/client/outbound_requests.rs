@@ -39,9 +39,6 @@ pub(crate) struct OutboundRequests<PT: PubKey> {
 
     pending_requests: BTreeSet<StateSyncRequest>,
     in_flight_requests: BTreeMap<StateSyncRequest, InFlightRequest<PT>>,
-
-    /// for each prefix, the node (if any) that all further responses must come from
-    prefix_peers: HashMap<u64, NodeId<PT>>,
 }
 
 struct PeerInfo {
@@ -202,8 +199,6 @@ impl<PT: PubKey> OutboundRequests<PT> {
 
             pending_requests: Default::default(),
             in_flight_requests: Default::default(),
-
-            prefix_peers: Default::default(),
         }
     }
 
@@ -214,10 +209,6 @@ impl<PT: PubKey> OutboundRequests<PT> {
 
     pub fn is_trusted_peer(&self, peer: &NodeId<PT>) -> bool {
         self.peers.contains_key(peer)
-    }
-
-    pub fn clear_prefix_peers(&mut self) {
-        self.prefix_peers.clear();
     }
 
     pub fn queue_request(&mut self, request: StateSyncRequest) {
@@ -239,18 +230,6 @@ impl<PT: PubKey> OutboundRequests<PT> {
         from: NodeId<PT>,
         response: StateSyncResponse,
     ) -> Vec<StateSyncResponse> {
-        let maybe_prefix_peer = self.prefix_peers.get(&response.request.prefix);
-        if maybe_prefix_peer.is_some_and(|prefix_peer| prefix_peer != &from) {
-            tracing::debug!(
-                ?from,
-                ?response,
-                "dropping statesync response, already fixed to different prefix_peer"
-            );
-            return Vec::new();
-        }
-        // valid request
-        self.prefix_peers.insert(response.request.prefix, from);
-
         let Entry::Occupied(mut in_flight_request) =
             self.in_flight_requests.entry(response.request)
         else {
@@ -261,6 +240,16 @@ impl<PT: PubKey> OutboundRequests<PT> {
             );
             return Vec::new();
         };
+        // A peer that a timed-out request was sent to earlier may still answer
+        // it. Chunks of two peers' responses must not be combined.
+        if in_flight_request.get().peer != from {
+            tracing::debug!(
+                ?from,
+                ?response,
+                "dropping statesync response, request is in flight to a different peer"
+            );
+            return Vec::new();
+        }
         let responses = in_flight_request.get_mut().apply_response(&from, response);
         if let Some(response) = responses.last() {
             if response.response_n != 0 {
@@ -347,11 +336,7 @@ impl<PT: PubKey> OutboundRequests<PT> {
         }
     }
 
-    fn choose_peer(&self, prefix: u64) -> Option<NodeId<PT>> {
-        if let Some(prefix_peer) = self.prefix_peers.get(&prefix) {
-            return Some(*prefix_peer);
-        }
-
+    fn choose_peer(&self) -> Option<NodeId<PT>> {
         if self.peers.is_empty() {
             // no peers left to statesync from
             return None;
@@ -380,7 +365,7 @@ impl<PT: PubKey> OutboundRequests<PT> {
     // If no peer is available, insert to pending requests instead and yield
     #[must_use]
     fn insert_request(&mut self, mut to_send: StateSyncRequest) -> RequestPollResult<PT> {
-        let Some(peer) = self.choose_peer(to_send.prefix) else {
+        let Some(peer) = self.choose_peer() else {
             self.pending_requests.insert(to_send);
             // no peers left to statesync from, so yield forever
             return RequestPollResult::Timer(None);
@@ -433,11 +418,13 @@ impl<PT: PubKey> OutboundRequests<PT> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use monad_crypto::NopPubKey;
     use monad_executor_glue::{StateSyncRequest, StateSyncResponse, SELF_STATESYNC_VERSION};
     use monad_types::NodeId;
 
-    use super::InFlightRequest;
+    use super::{InFlightRequest, OutboundRequests, RequestPollResult};
 
     fn node_id(seed: u8) -> NodeId<NopPubKey> {
         let pubkey =
@@ -489,6 +476,88 @@ mod tests {
                 .map(|response| response.response_index)
                 .collect::<Vec<_>>(),
             vec![0, 1]
+        );
+    }
+
+    /// A sent request times out at the next poll.
+    fn outbound_requests_with_two_peers() -> OutboundRequests<NopPubKey> {
+        OutboundRequests::new(1, Duration::ZERO, &[node_id(1), node_id(2)])
+    }
+
+    fn send(
+        outbound_requests: &mut OutboundRequests<NopPubKey>,
+    ) -> (NodeId<NopPubKey>, StateSyncRequest) {
+        match outbound_requests.poll() {
+            RequestPollResult::Request(peer, request) => (peer, request),
+            RequestPollResult::Timer(_) => panic!("expected a request to be sent"),
+        }
+    }
+
+    fn last_response(request: StateSyncRequest) -> StateSyncResponse {
+        StateSyncResponse {
+            request,
+            response_n: 1,
+            ..response(0)
+        }
+    }
+
+    #[test]
+    fn timed_out_pass_moves_off_peer_that_served_previous_pass() {
+        let mut outbound_requests = outbound_requests_with_two_peers();
+
+        // Time the first pass out on one peer so that the peer serving it
+        // is the only one that has never timed out, and so is chosen for
+        // the second pass.
+        outbound_requests.queue_request(request());
+        send(&mut outbound_requests);
+        let (first_peer, first_pass) = send(&mut outbound_requests);
+        assert_eq!(
+            outbound_requests
+                .handle_response(first_peer, last_response(first_pass))
+                .len(),
+            1
+        );
+        assert!(outbound_requests.is_empty());
+
+        outbound_requests.queue_request(StateSyncRequest {
+            target: 20,
+            from: 11,
+            until: 20,
+            old_target: 10,
+            ..request()
+        });
+        let (timed_out_peer, second_pass) = send(&mut outbound_requests);
+        assert_eq!(timed_out_peer, first_peer);
+        let (retry_peer, retried_pass) = send(&mut outbound_requests);
+        assert_eq!(second_pass, retried_pass);
+        assert_ne!(retry_peer, first_peer);
+    }
+
+    #[test]
+    fn response_from_peer_whose_request_timed_out_is_dropped() {
+        let mut outbound_requests = outbound_requests_with_two_peers();
+
+        outbound_requests.queue_request(request());
+        let (timed_out_peer, pass) = send(&mut outbound_requests);
+        let (retry_peer, _) = send(&mut outbound_requests);
+        assert_ne!(timed_out_peer, retry_peer);
+
+        let late = StateSyncResponse {
+            request: pass,
+            ..response(0)
+        };
+        assert!(outbound_requests
+            .handle_response(timed_out_peer, late)
+            .is_empty());
+
+        let retried = StateSyncResponse {
+            request: pass,
+            nonce: 2,
+            ..response(0)
+        };
+        assert_eq!(
+            outbound_requests.handle_response(retry_peer, retried).len(),
+            1
         );
     }
 }
