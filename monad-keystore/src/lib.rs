@@ -13,6 +13,9 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+pub mod bundle;
+#[cfg(any(test, feature = "v3-write"))]
+mod bundle_writer;
 pub mod checksum_module;
 pub mod cipher_module;
 pub mod hex_string;
