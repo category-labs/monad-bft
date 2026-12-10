@@ -60,6 +60,12 @@ engine (sequential or parallel, any thread count); wall times do.
 | `EVAL_WARMUP_SLOTS` | unset | add `phases` checkpoints `warmup` at `D_w` and `measured` at the last measured deadline: steady-state counts without start-up and tail |
 | `EVAL_CATCHUP_STEP_MS` | unset | after a heal, step the run this much virtual time at a time until every correct node holds every slot due by the heal; `phases` checkpoints `caught-up-header` and `caught-up` (header-only, then payload-complete); with `EVAL_CATCHUP_TRACE=1` also a `catch-up-step` checkpoint at every step before the headers are in |
 | `EVAL_L_MS` | Δ | seal lead: proposals sealed this long before the deadline (`propose_before_deadline`; `withhold_before_deadline` is 10 ms less, the least the node's config accepts without a warning) |
+| `EVAL_PAYLOAD_BYTES` | unset | every occupied lane carries a proposal of exactly this many bytes (`source = "fixed"`, at most 1 MiB) instead of the random payloads of at most 2 000 bytes; `params.payload_bytes` |
+| `EVAL_OPERATORS` | unset | groups the validator keys into operators ([Operators](#operators)): `zipf:<percent>` or key counts `28,14,9`; unset: every key is its own operator |
+| `EVAL_OPERATOR_UPLINK_MBPS` | 10000 | the uplink of an operator with more than `EVAL_OPERATOR_BASE_KEYS` keys; the others have `EVAL_UPLINK_MBPS` |
+| `EVAL_OPERATOR_BASE_KEYS` | 2 | see above |
+| `EVAL_CUTOFF` | `remote` | the validators S5 cuts off: `remote` (the f most remote), `operator` (every key of the largest operator: the outage of one large validator), `regions:SGP+TYO+SYD` (every validator in these regions of the table: a regional outage); at most f. The variant name gains `-operator` or `-<regions>` |
+| `EVAL_SAMPLE_MS` | unset | a `sample` checkpoint in `phases` every this many ms of virtual time; every checkpoint then carries `sent_bytes_by_node`, the bytes each validator sent so far: traffic over time, its peaks, and sums per operator |
 | `EVAL_REPEATER_MS` | 4Δ (`mcp_testnet` 500) | Finalized repeater interval |
 | `EVAL_CERT_RETENTION` | runtime default | `certificate_retention` (slots of Finalized certificates the repeater keeps) |
 | `EVAL_OUT` | unset | directory for the JSON records; unset: stdout only |
@@ -67,7 +73,7 @@ engine (sequential or parallel, any thread count); wall times do.
 | `MCP_SIM_THREADS` | unset | `0`: the sequential engine; `k`: the parallel engine on `k` threads (domains: `EVAL_DOMAINS`); unset: parallel on the default pool from n = 32 on, else sequential. Recorded as `params.engine`; compare wall times only between runs on the same engine |
 | `EVAL_DOMAINS` | `node` | the parallel engine's domains on a geographic network: `node` (one per validator; lookahead = the smallest one-way delay) or `region` (one per region; recorded as `parallel-k-region`). Results are identical; at n = 190 (S1, 60 slots, 16 threads) `node` took 35 s (stub) / 67 s (ML-DSA) against 71 s / 213 s for `region`, which the largest regions bound to ≈ 2 cores. Recommended: `MCP_SIM_THREADS=16`, and for many small runs several processes in parallel instead |
 
-Fixed: genesis deadline 200 ms, proposals from the random source (every
+Fixed: genesis deadline 200 ms; without `EVAL_PAYLOAD_BYTES`, proposals from the random source (every
 lane carries a ≤ 2 000-byte payload, so slots are non-empty unless a lane
 is ⊥). Slot `s` has deadline `D_s = 200 ms + s·τ`.
 
@@ -105,6 +111,26 @@ labels and clock offsets, the longest one-way base latency, jitter, uplink.
 
 `lan` (10 ms everywhere, no uplink limit) only checks that the suite runs;
 it is not part of any reported job set.
+
+### Operators
+
+Quantum Chorus counts validators, not stake (`Quorum::from_validators`
+rejects unequal stake), so stake is modelled the only way the protocol
+allows: an operator with k times the unit stake runs k validator keys.
+`EVAL_OPERATORS=zipf:15` gives the largest operator ⌊15 % · n⌋ keys and
+operator i (from 1) that count divided by i, rounded, while that is more
+than one key; every other key is its own operator (n = 190: 28, 14, 9, 7,
+6, 5, 4, 4, 3, 3, 3, then seven of 2 and 90 of 1; 108 operators). Which
+keys an operator holds is seeded (not a run of low indices: the proposer
+schedule's first rotations hold those). The keys of an operator are
+placed like any others (not co-located) and share its uplink, divided
+evenly: `EVAL_UPLINK_MBPS` for an operator of at most
+`EVAL_OPERATOR_BASE_KEYS` keys, `EVAL_OPERATOR_UPLINK_MBPS` above.
+`params.operators` records the groups; sum `sent_bytes` of `nodes` (or
+`sent_bytes_by_node` of the `sample` checkpoints) over an operator's keys
+for its traffic. An operator's k keys each send their own votes, so its
+vote traffic is k times a validator's; under stake-weighted quorums it
+would be one validator's.
 
 ### Partitions
 

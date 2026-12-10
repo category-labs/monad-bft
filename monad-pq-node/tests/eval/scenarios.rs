@@ -103,16 +103,17 @@ fn split(mut scenario: Scenario, params: &Params, k: u64) -> Scenario {
 }
 
 // f validators are cut off for `k` slots (Scenario::remote: the most
-// remote regions first unless EVAL_SPLIT=index)
+// remote regions first unless EVAL_SPLIT=index), or with EVAL_CUTOFF the
+// largest operator's keys or whole regions
 fn minority(params: &Params, seed: u64, k: u64) -> Scenario {
-    let variant = offset_variant(params, format!("K{k}"));
+    let variant = offset_variant(params, format!("K{k}{}", params.cutoff.suffix()));
     let mut scenario = Scenario::new("S5-minority", variant, params, seed);
     let (n, f) = (scenario.n, scenario.f());
     let (from, to) = (
         scenario.deadline(FAULT_FROM),
         heal_time(&scenario, params, FAULT_FROM + k),
     );
-    let cut = scenario.remote(f);
+    let cut = scenario.cut(f);
     let rest = (0..n).filter(|id| !cut.contains(id)).collect();
     scenario.partitions = vec![(from..to, vec![rest, cut])];
     scenario.heal_at = Some(to);

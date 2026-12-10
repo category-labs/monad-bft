@@ -25,7 +25,7 @@ use std::{
 
 use monad_mcp_cadence::spec::ProposalHeader as _;
 use monad_mcp_common::{Slot, Timestamp, TimestampDelta};
-use monad_mcp_node::network::WireAppMessage;
+use monad_mcp_node::{config::SourceKind, network::WireAppMessage};
 use monad_pq_chorus::sig::meter;
 use monad_pq_node::{
     PqNode,
@@ -45,7 +45,7 @@ use crate::{
         timestamp_of,
     },
     metrics::{self, Record},
-    params::{NetworkKind, PARALLEL_FROM_N, Params, Split, Weights},
+    params::{Cutoff, NetworkKind, PARALLEL_FROM_N, Params, Split, Weights},
     tamper::Tampered,
 };
 
@@ -139,6 +139,38 @@ pub struct Scenario {
     pub catchup_trace: bool,
     // extra virtual time after the last measured deadline
     pub tail_ms: u64,
+    // the size of every proposal (EVAL_PAYLOAD_BYTES)
+    pub payload_bytes: Option<usize>,
+    // the keys of every operator, largest operator first; one key each
+    // without EVAL_OPERATORS
+    pub operators: Vec<Vec<u64>>,
+    // the uplink of the operators above `operator_base_keys` keys
+    pub operator_uplink_mbps: u64,
+    pub operator_base_keys: u64,
+    // which validators S5 cuts off (EVAL_CUTOFF)
+    pub cutoff: Cutoff,
+    // `sample` checkpoints (EVAL_SAMPLE_MS)
+    pub sample_ms: Option<u64>,
+}
+
+// the keys grouped into operators of these sizes: the keys in a seeded
+// order (the proposer schedule's first rotations hold the low indices, so
+// an operator must not hold a run of them), cut into consecutive groups
+fn operator_keys(sizes: &[u64], n: u64, seed: u64) -> Vec<Vec<u64>> {
+    if sizes.iter().all(|&keys| keys == 1) {
+        return (0..n).map(|id| vec![id]).collect();
+    }
+    let mut ids: Vec<u64> = (0..n).collect();
+    ids.sort_by_key(|&id| (node_seed(seed ^ 0x0be7_a705, id), id));
+    let mut ids = ids.into_iter();
+    sizes
+        .iter()
+        .map(|&keys| {
+            let mut group: Vec<u64> = ids.by_ref().take(keys as usize).collect();
+            group.sort_unstable();
+            group
+        })
+        .collect()
 }
 
 impl Scenario {
@@ -181,6 +213,12 @@ impl Scenario {
             catchup_step_ms: params.catchup_step_ms,
             catchup_trace: params.catchup_trace,
             tail_ms: 2_000,
+            payload_bytes: params.payload_bytes,
+            operators: operator_keys(&params.operators.sizes(params.n), params.n, seed),
+            operator_uplink_mbps: params.operator_uplink_mbps,
+            operator_base_keys: params.operator_base_keys,
+            cutoff: params.cutoff.clone(),
+            sample_ms: params.sample_ms,
         }
     }
 
@@ -231,6 +269,10 @@ impl Scenario {
             repeater.certificate_retention = retention;
         }
         config.quantum.signature = self.sig;
+        if let Some(bytes) = self.payload_bytes {
+            config.base.proposal.source = SourceKind::Fixed;
+            config.base.proposal.max_payload_bytes = Some(bytes);
+        }
         adapter::tune(&mut config);
         config
     }
@@ -246,6 +288,50 @@ impl Scenario {
     pub fn clock_offsets(&self) -> Vec<ClockDiff> {
         let sigma = Duration::from_secs_f64(self.net.skew_ms / 1e3);
         normal_clock_offsets(self.seed, self.n as usize, sigma)
+    }
+
+    // whether some operator holds more than one key
+    pub fn has_operators(&self) -> bool {
+        self.operators.iter().any(|keys| keys.len() > 1)
+    }
+
+    // an operator's uplink in Mbit/s (0: unlimited): the validators' uplink
+    // up to `operator_base_keys` keys, the operators' uplink above
+    pub fn operator_uplink_mbps(&self, keys: usize) -> u64 {
+        if self.net.uplink_mbps == 0 || keys as u64 <= self.operator_base_keys {
+            self.net.uplink_mbps
+        } else {
+            self.operator_uplink_mbps
+        }
+    }
+
+    // the validators S5 cuts off, at most `f`
+    pub fn cut(&self, f: u64) -> Vec<u64> {
+        let cut = match &self.cutoff {
+            Cutoff::Remote => return self.remote(f),
+            Cutoff::Operator => self.operators[0].clone(),
+            Cutoff::Regions(regions) => {
+                let geo = self
+                    .geo()
+                    .expect("EVAL_CUTOFF=regions needs a geographic network");
+                for region in regions {
+                    assert!(
+                        geo.regions().contains(region),
+                        "EVAL_CUTOFF: no region {region} in {:?}",
+                        geo.regions()
+                    );
+                }
+                (0..self.n)
+                    .filter(|&id| regions.iter().any(|r| r == geo.label(&NodeId::dummy(id))))
+                    .collect()
+            }
+        };
+        assert!(
+            !cut.is_empty() && cut.len() as u64 <= f,
+            "EVAL_CUTOFF cuts off {} validators: 1 to f = {f}",
+            cut.len()
+        );
+        cut
     }
 
     fn links(&self) -> Links {
@@ -380,6 +466,15 @@ impl Scenario {
             Some(geo) => harness::geo_network(geo, &self.links()),
             None => Network::reliable(Duration::from_millis(self.net.lan_ms)).loss(self.loss),
         };
+        // an operator's uplink, divided evenly among its keys
+        if geo.is_some() && self.net.uplink_mbps > 0 && self.has_operators() {
+            for keys in &self.operators {
+                let rate = self.operator_uplink_mbps(keys.len()) * 1_000_000 / keys.len() as u64;
+                for &id in keys {
+                    network = network.egress_rate(NodeId::dummy(id), rate);
+                }
+            }
+        }
         for (window, groups) in &self.partitions {
             let window = time_of(window.start)..time_of(window.end);
             let groups: Vec<Vec<NodeId>> = groups
@@ -729,6 +824,15 @@ pub fn run(scenario: &Scenario) -> Outcome {
         checkpoints.push(("warmup", scenario.deadline(warmup)));
         checkpoints.push(("measured", scenario.deadline(scenario.slots)));
     }
+    if let Some(step) = scenario.sample_ms {
+        assert!(step > 0, "EVAL_SAMPLE_MS > 0");
+        let step = TimestampDelta::from_millis(step);
+        let mut at = GENESIS_DEADLINE;
+        while at < end {
+            checkpoints.push(("sample", at));
+            at = at.checked_add_delta(step).expect("in range");
+        }
+    }
     checkpoints.push(("end", end));
     checkpoints.sort_by_key(|(_, at)| *at);
     let mut phases = Vec::new();
@@ -844,8 +948,10 @@ fn phase(
     let mut bytes: BTreeMap<String, u64> = BTreeMap::new();
     let mut received: BTreeMap<String, u64> = BTreeMap::new();
     let (mut records, mut complete) = (0u64, 0u64);
+    let mut by_node: Vec<u64> = Vec::new();
     for id in 0..scenario.n {
         swarm.with_node(&NodeId::dummy(id), |node| {
+            by_node.push(node.traffic().values().map(|t| t.sent.bytes).sum());
             for (kind, traffic) in node.traffic() {
                 *kinds.entry(kind.to_string()).or_default() += traffic.sent.messages;
                 *bytes.entry(kind.to_string()).or_default() += traffic.sent.bytes;
@@ -869,9 +975,12 @@ fn phase(
             .and_then(|kb| kb.parse().ok())
             .unwrap_or(0)
     };
+    // with EVAL_SAMPLE_MS: the bytes each validator sent so far
+    let by_node = scenario.sample_ms.map(|_| by_node);
     serde_json::json!({
         "label": label,
         "at_ms": at.as_nanos() as f64 / 1e6,
+        "sent_bytes_by_node": by_node,
         "sign": sign,
         "verify": verify,
         "signatures_by_key": by_key,

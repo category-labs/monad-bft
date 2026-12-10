@@ -83,6 +83,35 @@ fn nonempty(record: &Finalized) -> bool {
         .any(|(_, pid)| pid.is_some())
 }
 
+// the operators with more than one key (none: every key is an operator):
+// their keys and the uplink the keys share
+fn operators_json(scenario: &Scenario) -> Value {
+    if !scenario.has_operators() {
+        return Value::Null;
+    }
+    let single = scenario
+        .operators
+        .iter()
+        .filter(|keys| keys.len() == 1)
+        .count();
+    let multi: Vec<Value> = scenario
+        .operators
+        .iter()
+        .filter(|keys| keys.len() > 1)
+        .map(|keys| {
+            json!({
+                "keys": keys,
+                "uplink_mbps": scenario.operator_uplink_mbps(keys.len()),
+            })
+        })
+        .collect();
+    json!({
+        "multi_key": multi,
+        "single_key": single,
+        "single_key_uplink_mbps": scenario.operator_uplink_mbps(1),
+    })
+}
+
 fn traffic_json(traffic: &KindTraffic, per_slot: f64) -> Value {
     let dropped_messages = traffic
         .sent
@@ -527,6 +556,8 @@ pub fn measure(scenario: &Scenario, outcome: &Outcome, params: &Params) -> Recor
             "delta_ms": scenario.delta_ms,
             "tau_ms": scenario.tau_ms,
             "lead_ms": scenario.lead_ms,
+            "payload_bytes": scenario.payload_bytes,
+            "operators": operators_json(scenario),
             "repeater_ms": scenario.repeater_ms,
             "on_time_ms": scenario.on_time_ms,
             "network": scenario.network_json(),

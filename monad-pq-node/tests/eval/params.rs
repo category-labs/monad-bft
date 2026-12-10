@@ -91,6 +91,109 @@ impl Split {
     }
 }
 
+// how the validator keys are grouped into operators; EVAL_OPERATORS. The
+// protocol counts validators, not stake, so an operator with a larger stake
+// runs several keys; the keys of an operator share its uplink
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Operators {
+    // every key is its own operator (unset)
+    Single,
+    // `zipf:<percent>`: the largest operator holds that share of the keys
+    // (rounded down, at least one), operator i (from 1) holds that count
+    // divided by i, rounded, and at least one key, until the keys run out
+    Zipf(u64),
+    // `28,14,9`: these key counts, largest first; every other key is its
+    // own operator
+    Sizes(Vec<u64>),
+}
+
+impl Operators {
+    fn parse(value: &str) -> Self {
+        if let Some(percent) = value.strip_prefix("zipf:") {
+            let percent: u64 = percent
+                .trim()
+                .parse()
+                .expect("EVAL_OPERATORS=zipf:<percent>");
+            assert!((1..=33).contains(&percent), "EVAL_OPERATORS: 1 to 33 %");
+            return Operators::Zipf(percent);
+        }
+        let sizes: Vec<u64> = value
+            .split(',')
+            .map(|item| item.trim().parse().expect("EVAL_OPERATORS: key counts"))
+            .collect();
+        assert!(
+            sizes.iter().all(|&keys| keys > 0),
+            "EVAL_OPERATORS: positive key counts"
+        );
+        Operators::Sizes(sizes)
+    }
+
+    // the key count of every operator over `n` keys, largest first
+    pub fn sizes(&self, n: u64) -> Vec<u64> {
+        let mut sizes: Vec<u64> = match self {
+            Operators::Single => Vec::new(),
+            Operators::Zipf(percent) => {
+                let top = (n * percent / 100).max(1);
+                let mut sizes = Vec::new();
+                let mut left = n;
+                for rank in 1.. {
+                    let keys = ((top as f64 / rank as f64).round() as u64).max(1);
+                    if keys == 1 || left == 0 {
+                        break;
+                    }
+                    let keys = keys.min(left);
+                    sizes.push(keys);
+                    left -= keys;
+                }
+                sizes
+            }
+            Operators::Sizes(sizes) => sizes.clone(),
+        };
+        let held: u64 = sizes.iter().sum();
+        assert!(held <= n, "EVAL_OPERATORS: {held} keys of {n}");
+        sizes.sort_by(|a, b| b.cmp(a));
+        sizes.extend(std::iter::repeat_n(1, (n - held) as usize));
+        sizes
+    }
+}
+
+// which validators S5 cuts off; EVAL_CUTOFF
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cutoff {
+    // the f most remote (`remote`, default; see EVAL_SPLIT)
+    Remote,
+    // every key of the largest operator (`operator`): the outage of one
+    // large validator
+    Operator,
+    // every validator in these regions (`regions:SGP+TYO+SYD`, the labels
+    // of the network's table): a regional outage
+    Regions(Vec<String>),
+}
+
+impl Cutoff {
+    fn parse(value: &str) -> Self {
+        match value {
+            "remote" => Cutoff::Remote,
+            "operator" => Cutoff::Operator,
+            other => match other.strip_prefix("regions:") {
+                Some(regions) => {
+                    Cutoff::Regions(regions.split('+').map(|r| r.trim().to_string()).collect())
+                }
+                None => panic!("EVAL_CUTOFF={other}: remote, operator or regions:<A+B>"),
+            },
+        }
+    }
+
+    // the tail of the variant name; none for the default
+    pub fn suffix(&self) -> String {
+        match self {
+            Cutoff::Remote => String::new(),
+            Cutoff::Operator => String::from("-operator"),
+            Cutoff::Regions(regions) => format!("-{}", regions.join("+")),
+        }
+    }
+}
+
 // without MCP_SIM_THREADS, runs of this many validators or more use the
 // parallel engine
 pub const PARALLEL_FROM_N: u64 = 32;
@@ -163,6 +266,29 @@ pub struct Params {
     // EVAL_REPEATER_MS, EVAL_CERT_RETENTION
     pub repeater_ms: Option<u64>,
     pub cert_retention: Option<u64>,
+    // every occupied lane carries a proposal of exactly this many bytes
+    // (unset: random payloads of at most 2 000 bytes); EVAL_PAYLOAD_BYTES
+    pub payload_bytes: Option<usize>,
+    // EVAL_OPERATORS: unset, zipf:<percent> or key counts
+    pub operators: Operators,
+    // the uplink of an operator with more than `operator_base_keys` keys,
+    // Mbit/s (the others have `uplink_mbps`); an operator's uplink is
+    // divided evenly among its keys. EVAL_OPERATOR_UPLINK_MBPS, default
+    // 10 000; EVAL_OPERATOR_BASE_KEYS, default 2
+    pub operator_uplink_mbps: u64,
+    pub operator_base_keys: u64,
+    // EVAL_CUTOFF: remote (default), operator, regions:<A+B>
+    pub cutoff: Cutoff,
+    // a `sample` checkpoint every this many ms of virtual time, with the
+    // bytes each validator sent so far: traffic over time and its peaks;
+    // EVAL_SAMPLE_MS (unset: none)
+    pub sample_ms: Option<u64>,
+}
+
+fn optional<T: FromStr>(name: &str) -> Option<T> {
+    let value = std::env::var(name).ok().filter(|value| !value.is_empty())?;
+    let parsed = value.trim().parse();
+    Some(parsed.unwrap_or_else(|_| panic!("{name}={value} does not parse")))
 }
 
 fn var<T: FromStr>(name: &str, default: T) -> T {
@@ -291,6 +417,29 @@ impl Params {
                 .ok()
                 .filter(|v| !v.is_empty())
                 .map(|v| v.trim().parse().expect("EVAL_CERT_RETENTION")),
+            payload_bytes: optional("EVAL_PAYLOAD_BYTES"),
+            operators: optional::<String>("EVAL_OPERATORS")
+                .map_or(Operators::Single, |value| Operators::parse(&value)),
+            operator_uplink_mbps: var("EVAL_OPERATOR_UPLINK_MBPS", 10_000),
+            operator_base_keys: var("EVAL_OPERATOR_BASE_KEYS", 2),
+            cutoff: optional::<String>("EVAL_CUTOFF")
+                .map_or(Cutoff::Remote, |value| Cutoff::parse(&value)),
+            sample_ms: optional("EVAL_SAMPLE_MS"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zipf_operators_cover_every_key() {
+        let sizes = Operators::Zipf(15).sizes(190);
+        assert_eq!(sizes[..6], [28, 14, 9, 7, 6, 5]);
+        assert_eq!(sizes.iter().sum::<u64>(), 190);
+        assert_eq!(sizes.iter().filter(|&&keys| keys == 1).count(), 90);
+        assert_eq!(Operators::Single.sizes(8), [1; 8]);
+        assert_eq!(Operators::Sizes(vec![2, 3]).sizes(8), [3, 2, 1, 1, 1]);
     }
 }
