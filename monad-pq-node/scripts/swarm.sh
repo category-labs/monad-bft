@@ -35,7 +35,7 @@ run_dir=$(cd "$run_dir" && pwd)
 
 ((build)) && build_bins validator
 bin=$(target_bin)
-[[ -x $bin/monad-pq-validator ]] || die "missing $bin/monad-pq-validator; run without --no-build"
+[[ -x $bin/monad-pq-node ]] || die "missing $bin/monad-pq-node; run without --no-build"
 
 finish() {
     local status=$?

@@ -49,7 +49,7 @@ run_dir=$(cd "$run_dir" && pwd)
 
 ((build)) && build_bins all
 bin=$(target_bin)
-for b in monad-pq-validator monad-mcp-rpc monad-mcp-explorer mcp-tx; do
+for b in monad-pq-node monad-mcp-rpc monad-mcp-explorer mcp-tx; do
     [[ -x $bin/$b ]] || die "missing $bin/$b; run without --no-build"
 done
 

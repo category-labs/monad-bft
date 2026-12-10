@@ -16,13 +16,13 @@
 use std::path::Path;
 
 use monad_mcp_node::init_logging;
-use monad_pq_validator::{RunError, config::Config, run_node};
+use monad_pq_node::{RunError, config::Config, run_node};
 
 #[tokio::main]
 async fn main() -> Result<(), RunError> {
     init_logging();
 
-    let usage = "usage: monad-pq-validator <config.toml>";
+    let usage = "usage: monad-pq-node <config.toml>";
     let path = std::env::args().nth(1).ok_or(usage)?;
     let config = Config::load(Path::new(&path))?;
 
