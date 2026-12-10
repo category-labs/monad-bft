@@ -7,7 +7,7 @@
 - `monad-pq-coda`: Coda (Alg. 2), signature-free view-based agreement, standalone.
 - The former `monad-pq-components` is split into one crate per component: `monad-pq-da` and `monad-pq-proposing` (adapters over mcp; Proposing adds tx forwarding), `monad-pq-sync` (Chain Sync, State Sync and the stake-weighted vote counting in `quorum.rs`), and the placeholders `monad-pq-translation`, `monad-pq-ledger`, `monad-pq-epoch` and `monad-pq-discovery`. `monad-pq-test-util` holds dev-only test helpers.
 - `monad-pq-net`: Network (ser/de, loopback, repeater, recipients) and the UDP Transport (mcp frame plus kind-7 fragments).
-- `monad-pq-validator`: the node (one router arm per edge, file stores, the mcp ledger dir, the binary). Exercised by 225 tests, including 22 sim scenarios, and by `scripts/e2e.sh` at n = 1, 4 and 8, with kill -9 restarts at n = 4 and 8 (§9).
+- `monad-pq-node`: the node (one router arm per edge, file stores, the mcp ledger dir, the binary). Exercised by 225 tests, including 22 sim scenarios, and by `scripts/e2e.sh` at n = 1, 4 and 8, with kill -9 restarts at n = 4 and 8 (§9).
 1. Certificates are local vote counts and cannot be transferred (F-cert-local). Only the counter can form one; a laggard accepts f+1 (P-cs-f1). Every quorum and f+1 is stake-weighted (stake > floor(2T/3) and > floor(T/3)); "2f+1" read as n − f is the equal-stake case, argued, not proved, for n ≠ 3f+1 (F-quorum, P-quorum, F-coda-stake).
 2. One `SlotLifecycle` stream carries four meanings, and each consumer maps it to a different cap (F-lifecycle-map, F-repeat). Ledger has no Lifecycle input (F-ledger-lifecycle).
 3. DA and Proposing have no Epoch input. By code reading, DA would panic at the next epoch, and forwarding also fixes its handle at construction (F-epoch-inputs).
@@ -18,7 +18,7 @@
 8. Transport jobs the page lists but does not specify are load-bearing for PQ: fragmentation (F-pq-datagram) and sender authentication (F-sender-auth, F-cadence-unsigned).
 9. The page has no place for tx routing policy. Before `ProposingOutput::Forward`, a laneless validator held direct-UDP txs for up to 2.86–2.98 s at n = 8; in the final runs the max is 385 ms (F-prop-forward, F-udp-laneless).
 
-Ids `F-*` (interface) and `P-*` (paper deviation) index `findings.md`; code carries `deviation(<id>)` tags. The interface under test is `notion-snapshot.md`. Paths are relative to the repository root; bare `router.rs:N` means `monad-pq-validator/src/router.rs`. Paper paths are relative to `~/tmp/mcp-paper/pq-cadence/`.
+Ids `F-*` (interface) and `P-*` (paper deviation) index `findings.md`; code carries `deviation(<id>)` tags. The interface under test is `notion-snapshot.md`. Paths are relative to the repository root; bare `router.rs:N` means `monad-pq-node/src/router.rs`. Paper paths are relative to `~/tmp/mcp-paper/pq-cadence/`.
 
 ## 2. Master table
 
@@ -39,7 +39,7 @@ Legend: ✓ worked as specified · + added · − missing · ∅ unused · Δ ch
 | Epoch | `Sealed` once | − slot-free membership (F-membership) | `Lifecycle`, `Executed` (F-epoch-static) | — | static staking |
 | RPC | Tx over the mcp frame (E18 = E6), incl. to its own validator (confirmed by run) | − own sender id (F-rpc-self-sender); − routing policy home (F-prop-forward) | E17 has no in-node consumer (F-e17) | — | separate mcp-rpc process (F-compat) |
 | Persistence | `Persist`/`Forget`, `recover(K,V)` | + `recovered(now)` (F-recover-done); − output gate in the trait (F-persist-gate); − serialization bound (F-cs-persist); − replay contract (F-recover-replay); − sync barrier (F-persist-log) | 7 of 10 components persist nothing | output gate per node step with group commit (F-persist-gate, F-persist-log); custom `PersistK` (F-persist-key) | append-only checksummed log per component with nonce sync markers (F-persist-log) |
-| Full node | — | − not built (`monad-pq-validator/src/node.rs:183-189`: "todo: a full node", and startup requires a validator); a full node cannot "receive" certs (inference from F-cert-local) | — | — | — |
+| Full node | — | − not built (`monad-pq-node/src/node.rs:183-189`: "todo: a full node", and startup requires a validator); a full node cannot "receive" certs (inference from F-cert-local) | — | — | — |
 | Hiding | — | − not built; no `dec_shares` in `BlockEntry` | — | — | — |
 
 ## 3. Edge table
@@ -172,7 +172,7 @@ pub enum ProposingOutput {
 }
 pub struct ForwardConfig { me, epoch: EpochHandle, lead, margin_slots, horizon, recent } // monad-pq-proposing/src/lib.rs:51-63
 ```
-- **Forwarding** is opt-in (`with_forwarding`, wired at `monad-pq-validator/src/node.rs:207-212`):
+- **Forwarding** is opt-in (`with_forwarding`, wired at `monad-pq-node/src/node.rs:207-212`):
   - A node holding any lane in the window [first unsealed slot, + `margin_slots`] admits the tx.
   - Otherwise it forwards to the proposer that holds a lane for the most consecutive slots within `horizon`.
   - A tx that has been forwarded before is admitted, never dropped (`monad-pq-proposing/src/lib.rs:165-189`).
@@ -192,7 +192,7 @@ pub struct ForwardConfig { me, epoch: EpochHandle, lead, margin_slots, horizon, 
   - A `Some` proposal is accepted when `ProposalResp`'s header is authentic and the bytes re-encode to its pid; only an `Unverifiable` (hollow) header falls back to identical answers of stake > floor(T/3). `None` needs the same stake of answers (F-cs-proposal-check, F-cs-none).
   - A vote-refresh timer (F-cs-repeat).
   - Only CapAgreed is read from Lifecycle (F-cs-lifecycle).
-- **Persisted** (also in the binary, `monad-pq-validator/src/lib.rs:57`):
+- **Persisted** (also in the binary, `monad-pq-node/src/lib.rs:57`):
   ```rust
   pub struct LogRecord { pub metablock: Metablock, pub via_sync: bool,
                          pub chain_hash: Option<ChainHash>, pub proposals: Option<Lanes<Emitted>> } // monad-pq-sync/src/chain_sync/mod.rs:109-119, F-cs-persist; Emitted: the lane's bytes with the proposer's header
@@ -226,7 +226,7 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
 - **Epoch:** static; `Sealed` once (F-epoch-static).
 - **RPC:** the mcp-rpc process over the Tx frame (F-compat, F-e17, F-rpc-self-sender).
 - **Persistence:** §5.14.
-- **Full node:** not built (`monad-pq-validator/src/node.rs:183-189` requires a validator).
+- **Full node:** not built (`monad-pq-node/src/node.rs:183-189` requires a validator).
 - **Hiding:** not built.
 
 ## 5. Cross-cutting ordering and ownership problems
@@ -363,9 +363,9 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
 |---|---|---|---|
 | Key shape | `K = Slot` default | `PersistKey{Slot, Conductor}`; Coda keeps one whole value per slot | F-persist-key, F-coda-persist |
 | End of recovery | per-entry `recover` | `recovered(now)`, called even with an empty store and before any input | F-recover-done, F-start, F-cs-recover-order, F-coda-recover |
-| Ordering gate | "blocked until fsync" (prose; not in the trait) | outputs staged until persists drain. The binary group-commits: `Node::poll` syncs every store once before it releases any output (`monad-pq-validator/src/node.rs:347-351, 375-379`), so the contract holds per node step, not per component call | F-persist-gate, F-persist-log |
-| Serializability | `De/Serialize` in the sketch, not in the trait | trait has `Ord + Clone` (`monad-pq-api/src/lib.rs:75-76`); `FileStore` needs `Encodable + Decodable` (`monad-pq-validator/src/persist.rs:102-103`); the driver's `Store` trait has `apply`/`sync`/`entries` (`monad-pq-validator/src/persist.rs:32-42`) | F-cs-persist |
-| Durability format | — | (1) Each record is `[len u32][rapidhash(len) u32][rapidhash(payload) u64][rlp command]`. (2) A sync marker follows every sync; its payload is a per-compaction random 16-byte nonce plus the marker's own byte offset. (3) A compacted log starts with an offset-0 marker; without it, `open` refuses the log. (4) Only a marker with the log's nonce at its own offset counts, so tx bytes in `chain_sync.log` cannot forge one. (5) Damage after the last marker is a torn tail and is dropped; damage before a marker makes `open` return `InvalidData` (`monad-pq-validator/src/persist.rs:105-150, 252-291`) | F-persist-log |
+| Ordering gate | "blocked until fsync" (prose; not in the trait) | outputs staged until persists drain. The binary group-commits: `Node::poll` syncs every store once before it releases any output (`monad-pq-node/src/node.rs:347-351, 375-379`), so the contract holds per node step, not per component call | F-persist-gate, F-persist-log |
+| Serializability | `De/Serialize` in the sketch, not in the trait | trait has `Ord + Clone` (`monad-pq-api/src/lib.rs:75-76`); `FileStore` needs `Encodable + Decodable` (`monad-pq-node/src/persist.rs:102-103`); the driver's `Store` trait has `apply`/`sync`/`entries` (`monad-pq-node/src/persist.rs:32-42`) | F-cs-persist |
+| Durability format | — | (1) Each record is `[len u32][rapidhash(len) u32][rapidhash(payload) u64][rlp command]`. (2) A sync marker follows every sync; its payload is a per-compaction random 16-byte nonce plus the marker's own byte offset. (3) A compacted log starts with an offset-0 marker; without it, `open` refuses the log. (4) Only a marker with the log's nonce at its own offset counts, so tx bytes in `chain_sync.log` cannot forge one. (5) Damage after the last marker is a torn tail and is dropped; damage before a marker makes `open` return `InvalidData` (`monad-pq-node/src/persist.rs:105-150, 252-291`) | F-persist-log |
 | Loss across a crash | — | `Decide` and `CapAgreed` are state-only; received messages are not persisted | F-coda-decide-lost, F-cap-not-replayed, P-persist-received |
 | Who persists | — | Cadence, Chain Sync, Ledger; DA and State Sync rely on peers; the binary refuses to start without `persist_dir` unless `ephemeral` | F-da-replay, F-ss-unused, F-binary-persist |
 
@@ -376,7 +376,7 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
 
 ### 5.16 Ledger metadata missing from BlockEntry / ExecutionBlock
 - The ledger dir needs per slot: deadline, finalization time, path, fast time, proposers and proof.
-- `lane_decoded_at_ns` has no source (`monad-pq-validator/src/ledger_sink.rs:181`). The node joins the rest in a side table (`monad-pq-validator/src/ledger_sink.rs:19-26`; F-ledger-meta).
+- `lane_decoded_at_ns` has no source (`monad-pq-node/src/ledger_sink.rs:181`). The node joins the rest in a side table (`monad-pq-node/src/ledger_sink.rs:19-26`; F-ledger-meta).
 - Paths are lost to Fast | Fallback (F-path, F-prop-path). SpeculativeCommit has no consumer (F-speculative-unused).
 - **Timing:** commits precede deadlines. In the final e2e runs, seal → finalize is ≤ 34 ms, so latency is mostly the wait for a lane (F-early-commit; §9).
 - **API should say:**
@@ -627,7 +627,7 @@ pub enum PersistCommand<K, V> { Persist(K, V), Forget { below: K } }   // K may 
 
 fmt, `cargo sort --grouped`, `cargo update --locked`, cargo shear and cargolint are clean. The whole sim suite runs in about 4.3 s.
 
-### Sim scenarios (`monad-pq-validator/tests/scenarios/`)
+### Sim scenarios (`monad-pq-node/tests/scenarios/`)
 What the 22 scenarios assert:
 
 | Check | Scenarios |
@@ -662,7 +662,7 @@ What the 22 scenarios assert:
 | catchup.rs | `a_late_validator_catches_up_by_chain_sync` | 4 | pass | boot at slot 130 (> Cadence window 100, < retention 256); slots 0..119 via ChainSync, using MetablockReq/Resp and ProposalReq/Resp |
 | catchup.rs | `eight_validators_late_one` | 8 | pass | as above |
 
-### Local e2e (`monad-pq-validator/scripts/e2e.sh`, final binary)
+### Local e2e (`monad-pq-node/scripts/e2e.sh`, final binary)
 - **Source:** runs in `target/pq-runs-final`; summaries in `docs/pq-node-api/e2e/e2e-{1,4,8}-summary.json` and `e2e-{4,8}-summary-restart.json`.
 - **Setup:** ext4, Δ 50 ms, 100 ms slots, 5 lanes, propose lead 200 ms, repeater interval 100 ms.
 - **Latency:** `finalized_at_ns` in the ledger dir − client `sent_at_ns`, at node 0, in ms as p50 / p95 / max. Tx counts are in brackets.

@@ -6208,6 +6208,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "monad-pq-node"
+version = "0.1.0"
+dependencies = [
+ "alloy-rlp",
+ "bytes",
+ "getrandom 0.2.16",
+ "monad-mcp-cadence",
+ "monad-mcp-common",
+ "monad-mcp-ledger",
+ "monad-mcp-node",
+ "monad-mcp-proposing",
+ "monad-pq-api",
+ "monad-pq-cadence",
+ "monad-pq-coda",
+ "monad-pq-da",
+ "monad-pq-discovery",
+ "monad-pq-epoch",
+ "monad-pq-ledger",
+ "monad-pq-net",
+ "monad-pq-proposing",
+ "monad-pq-sync",
+ "monad-pq-translation",
+ "monad-sim",
+ "monad-sim-swarm",
+ "rapidhash",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "monad-pq-proposing"
 version = "0.1.0"
 dependencies = [
@@ -6256,39 +6289,6 @@ dependencies = [
  "bytes",
  "monad-pq-api",
  "monad-pq-test-util",
-]
-
-[[package]]
-name = "monad-pq-validator"
-version = "0.1.0"
-dependencies = [
- "alloy-rlp",
- "bytes",
- "getrandom 0.2.16",
- "monad-mcp-cadence",
- "monad-mcp-common",
- "monad-mcp-ledger",
- "monad-mcp-node",
- "monad-mcp-proposing",
- "monad-pq-api",
- "monad-pq-cadence",
- "monad-pq-coda",
- "monad-pq-da",
- "monad-pq-discovery",
- "monad-pq-epoch",
- "monad-pq-ledger",
- "monad-pq-net",
- "monad-pq-proposing",
- "monad-pq-sync",
- "monad-pq-translation",
- "monad-sim",
- "monad-sim-swarm",
- "rapidhash",
- "serde",
- "tempfile",
- "tokio",
- "toml",
- "tracing",
 ]
 
 [[package]]

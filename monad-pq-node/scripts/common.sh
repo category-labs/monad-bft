@@ -30,7 +30,7 @@ die() {
 # builds the validator (and with "all" the rpc, explorer and mcp-tx)
 build_bins() {
     local what=${1:-validator} out="$run_dir/build.log"
-    local crates=(-p monad-pq-validator)
+    local crates=(-p monad-pq-node)
     [[ $what == all ]] && crates+=(-p monad-mcp-rpc -p monad-mcp-explorer)
     log "building ${crates[*]}"
     (cd "$repo" && cargo build "${crates[@]}" --bins > "$out" 2>&1) || {
@@ -126,7 +126,7 @@ start() {
 }
 
 start_node() {
-    start "node-$1" "$bin/monad-pq-validator" "$run_dir/node-$1.toml"
+    start "node-$1" "$bin/monad-pq-node" "$run_dir/node-$1.toml"
 }
 
 stop_all() {

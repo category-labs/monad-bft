@@ -36,7 +36,7 @@ use monad_pq_api::{
     proposing::ProposingOutput,
 };
 use monad_pq_da::Da;
-use monad_pq_validator::{
+use monad_pq_node::{
     Node,
     router::{Effect, NodeRouter, Routed, Router, Sink},
 };

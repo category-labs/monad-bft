@@ -51,7 +51,7 @@ use monad_pq_api::{
 use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_coda::{CodaMessage, View};
 use monad_pq_net::{network::node_ids, wire::WireMessage};
-use monad_pq_validator::{
+use monad_pq_node::{
     Node, NodeOutput, NodeStores,
     config::Config,
     ledger_sink::LedgerRecord,

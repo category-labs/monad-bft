@@ -1,10 +1,10 @@
 [package]
-name = "monad-pq-validator"
+name = "monad-pq-node"
 version = "0.1.0"
 edition = "2024"
 
 [[bin]]
-name = "monad-pq-validator"
+name = "monad-pq-node"
 path = "src/main.rs"
 
 [dependencies]
