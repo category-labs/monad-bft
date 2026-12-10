@@ -1,7 +1,7 @@
 # Flexible authentication, Level 1: consensus and txpool plan
 
 - **Branch:** `feat/flex-auth-l1`
-- **Base:** `feat/universal-tx-0x40-base` ([category-labs/monad-bft#3410](https://github.com/category-labs/monad-bft/pull/3410), `301106eb`)
+- **Base:** `feat/universal-tx-0x40-base` ([category-labs/monad-bft#3418](https://github.com/category-labs/monad-bft/pull/3418), `301106eb`)
 - **Depends on:** monad `feat/flex-auth-l1`. Its `docs/flex-auth-l1-plan.md` holds the Level 1 rules and the canonical decision log.
 - **Followed by:** monad-services `feat/flex-auth-l1`
 - **Status:** draft, opened 2026-12-10
