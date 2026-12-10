@@ -27,7 +27,7 @@ use monad_pq_api::{
 
 #[derive(Clone, Debug)]
 pub struct LedgerConfig {
-    // blocks held above the executed cap, waiting for a gap to close
+    // blocks held above the next slot to execute, waiting for a gap to close
     pub max_pending_blocks: usize,
 }
 
@@ -40,11 +40,13 @@ impl Default for LedgerConfig {
 }
 
 /// placeholder: trivial execution. The state is its root, and executing
-/// slot s gives root_s = keccak(root_{s-1} || chain_hash_s); payloads are
-/// not read. It does not write the on-disk ledger dir (the node does).
+/// slot s gives root_s = keccak(root_{s-1} || chain_hash_s), root_{-1} the
+/// default; payloads are not read. It does not write the on-disk ledger dir
+/// (the node does).
 pub struct Ledger {
     config: LedgerConfig,
-    state: ExecState,
+    // None until slot 0 executes or a state is applied
+    state: Option<ExecState>,
     pending: BTreeMap<Slot, ExecutionBlock>,
     outbox: VecDeque<LedgerOutput>,
     persists: Vec<PersistCommand<Slot, ExecState>>,
@@ -58,22 +60,26 @@ impl Ledger {
     pub fn new(config: LedgerConfig) -> Self {
         Self {
             config,
-            state: ExecState {
-                cap: Slot::FIRST,
-                state_root: StateRoot::default(),
-            },
+            state: None,
             pending: BTreeMap::new(),
             outbox: VecDeque::new(),
             persists: Vec::new(),
         }
     }
 
-    pub fn state(&self) -> ExecState {
+    pub fn state(&self) -> Option<ExecState> {
         self.state
     }
 
+    // the slot executed next
+    fn next_slot(&self) -> Slot {
+        self.state.map_or(Slot::FIRST, |state| {
+            state.slot.checked_next().expect("slot overflow")
+        })
+    }
+
     fn on_block(&mut self, block: ExecutionBlock) {
-        if block.slot < self.state.cap {
+        if block.slot < self.next_slot() {
             // executed already, or skipped by a state sync; a replay
             return;
         }
@@ -86,12 +92,17 @@ impl Ledger {
 
     fn drain(&mut self) {
         let mut executed = false;
-        while let Some(block) = self.pending.remove(&self.state.cap) {
-            self.state = ExecState {
-                cap: block.slot.checked_next().expect("slot overflow"),
-                state_root: execute(self.state.state_root, &block),
+        while let Some(block) = self.pending.remove(&self.next_slot()) {
+            let root = self
+                .state
+                .map_or_else(StateRoot::default, |state| state.state_root);
+            let state = ExecState {
+                slot: block.slot,
+                state_root: execute(root, &block),
+                chain_hash: block.chain_hash,
             };
-            self.outbox.push_back(LedgerOutput::Executed(self.state));
+            self.state = Some(state);
+            self.outbox.push_back(LedgerOutput::Executed(state));
             executed = true;
         }
         if executed {
@@ -100,20 +111,24 @@ impl Ledger {
     }
 
     fn apply(&mut self, data: ExecStateData) {
-        if data.state.cap <= self.state.cap {
+        if data.state.slot < self.next_slot() {
             return;
         }
-        self.state = data.state;
-        self.pending = self.pending.split_off(&self.state.cap);
-        self.outbox.push_back(LedgerOutput::Executed(self.state));
+        self.state = Some(data.state);
+        self.pending = self.pending.split_off(&self.next_slot());
+        self.outbox.push_back(LedgerOutput::Executed(data.state));
         self.persist();
         self.drain();
     }
 
     fn persist(&mut self) {
-        let cap = self.state.cap;
-        self.persists.push(PersistCommand::Persist(cap, self.state));
-        self.persists.push(PersistCommand::Forget { below: cap });
+        let Some(state) = self.state else {
+            return;
+        };
+        self.persists
+            .push(PersistCommand::Persist(state.slot, state));
+        self.persists
+            .push(PersistCommand::Forget { below: state.slot });
     }
 }
 
@@ -138,16 +153,17 @@ impl Component for Ledger {
         std::mem::take(&mut self.persists)
     }
 
-    fn recover(&mut self, _cap: Slot, state: ExecState) {
-        if state.cap >= self.state.cap {
-            self.state = state;
+    fn recover(&mut self, _slot: Slot, state: ExecState) {
+        if self.state.is_none_or(|current| state.slot >= current.slot) {
+            self.state = Some(state);
         }
     }
 
-    // re-announce the recovered state, for State Sync and the node
+    // re-announce the recovered state, for State Sync (which anchors Chain
+    // Sync with it) and the node
     fn recovered(&mut self, _now: Timestamp) {
-        if self.state.cap > Slot::FIRST {
-            self.outbox.push_back(LedgerOutput::Executed(self.state));
+        if let Some(state) = self.state {
+            self.outbox.push_back(LedgerOutput::Executed(state));
         }
     }
 }
@@ -184,7 +200,10 @@ mod tests {
     fn the_root_is_a_function_of_the_chain_hashes_in_order() {
         let in_order = run(&[0, 1, 2]);
         assert_eq!(in_order.len(), 3);
-        assert_eq!(in_order[2].cap, Slot(3));
+        // the last executed slot, inclusive, with its chain hash
+        assert_eq!(in_order[0].slot, Slot(0));
+        assert_eq!(in_order[2].slot, Slot(2));
+        assert_eq!(in_order[2].chain_hash, block(2).chain_hash);
         // a gap holds execution, a replay is ignored
         assert_eq!(run(&[1, 0, 0, 2]), in_order);
 
@@ -197,23 +216,45 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_executed_before_slot_zero() {
+        let mut ledger = Ledger::new(LedgerConfig::default());
+        assert_eq!(ledger.state(), None);
+        ledger.handle(Timestamp::GENESIS, LedgerInput::Block(block(1)));
+        assert!(executed(&mut ledger).is_empty());
+        assert!(ledger.poll_persists().is_empty());
+        ledger.recovered(Timestamp::GENESIS);
+        assert!(executed(&mut ledger).is_empty());
+    }
+
+    // State Sync's anchor: the applied state is at slot 5, execution goes on
+    // at slot 6 and drops what lies below
+    #[test]
     fn a_synced_state_skips_the_blocks_below_it() {
         let mut ledger = Ledger::new(LedgerConfig::default());
-        ledger.handle(Timestamp::GENESIS, LedgerInput::Block(block(6)));
+        for slot in [0, 3, 6] {
+            ledger.handle(Timestamp::GENESIS, LedgerInput::Block(block(slot)));
+        }
+        executed(&mut ledger);
         let synced = ExecState {
-            cap: Slot(6),
+            slot: Slot(5),
             state_root: StateRoot([9; 32]),
+            chain_hash: ChainHash([6; 32]),
         };
         let data = ExecStateData { state: synced };
         ledger.handle(Timestamp::GENESIS, LedgerInput::ApplyState(data.clone()));
         let states = executed(&mut ledger);
         assert_eq!(states[0], synced);
-        assert_eq!(states[1].cap, Slot(7));
+        assert_eq!(states[1].slot, Slot(6));
         assert_eq!(states[1].state_root, execute(synced.state_root, &block(6)));
-        // a stale state is ignored
+        assert_eq!(states.len(), 2);
+        // a stale state is ignored, and so are blocks at or below the anchor
         ledger.handle(Timestamp::GENESIS, LedgerInput::ApplyState(data));
-        ledger.handle(Timestamp::GENESIS, LedgerInput::Block(block(3)));
+        for slot in [3, 5] {
+            ledger.handle(Timestamp::GENESIS, LedgerInput::Block(block(slot)));
+        }
         assert!(executed(&mut ledger).is_empty());
+        ledger.handle(Timestamp::GENESIS, LedgerInput::Block(block(7)));
+        assert_eq!(executed(&mut ledger)[0].slot, Slot(7));
     }
 
     // the binary writes PersistK/PersistV as RLP
@@ -224,12 +265,12 @@ mod tests {
         let commands = ledger.poll_persists();
         assert!(!commands.is_empty());
         for command in commands {
-            let (cap, state) = match command {
-                PersistCommand::Persist(cap, state) => (cap, Some(state)),
+            let (slot, state) = match command {
+                PersistCommand::Persist(slot, state) => (slot, Some(state)),
                 PersistCommand::Forget { below } => (below, None),
             };
-            let key = alloy_rlp::encode(cap);
-            assert_eq!(alloy_rlp::decode_exact::<Slot>(&key).unwrap(), cap);
+            let key = alloy_rlp::encode(slot);
+            assert_eq!(alloy_rlp::decode_exact::<Slot>(&key).unwrap(), slot);
             if let Some(state) = state {
                 let value = alloy_rlp::encode(state);
                 assert_eq!(alloy_rlp::decode_exact::<ExecState>(&value).unwrap(), state);
@@ -247,16 +288,16 @@ mod tests {
                 store.apply(command);
             }
         }
-        let before = ledger.state();
+        let before = ledger.state().expect("executed");
         assert_eq!(store.len(), 1);
 
         let mut restarted = Ledger::new(LedgerConfig::default());
-        for (cap, state) in store.entries() {
-            restarted.recover(*cap, *state);
+        for (slot, state) in store.entries() {
+            restarted.recover(*slot, *state);
         }
         restarted.recovered(Timestamp::GENESIS);
         assert_eq!(executed(&mut restarted), vec![before]);
         restarted.handle(Timestamp::GENESIS, LedgerInput::Block(block(4)));
-        assert_eq!(restarted.state().cap, Slot(5));
+        assert_eq!(restarted.state().map(|state| state.slot), Some(Slot(4)));
     }
 }

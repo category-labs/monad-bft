@@ -63,6 +63,7 @@ impl Component for Epoch {
 mod tests {
     use monad_pq_api::{
         Slot,
+        chain_sync::ChainHash,
         ledger::{ExecState, StateRoot},
     };
     use monad_pq_test_util::epoch_of;
@@ -73,8 +74,9 @@ mod tests {
     fn the_static_epoch_is_sealed_once() {
         let mut epoch = Epoch::new(epoch_of(4));
         let executed = ExecState {
-            cap: Slot(3),
+            slot: Slot(2),
             state_root: StateRoot::default(),
+            chain_hash: ChainHash::default(),
         };
         epoch.handle(Timestamp::GENESIS, EpochInput::Executed(executed));
         let Some(EpochOutput::Sealed(handle)) = epoch.poll() else {

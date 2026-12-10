@@ -226,6 +226,17 @@ impl<H: Copy + Ord> VoteTally<H> {
         self.floor
     }
 
+    // withdraws `voter`'s votes at `from` and above, so it may vote them anew
+    pub(crate) fn forget(&mut self, voter: ValidatorIndex, from: Slot) {
+        let Some(votes) = self.by_validator.get_mut(&voter) else {
+            return;
+        };
+        let withdrawn = votes.split_off(&from);
+        for (cap, value) in withdrawn {
+            self.uncount(voter, cap, value);
+        }
+    }
+
     // every vote, the floor stays
     pub(crate) fn clear(&mut self) {
         self.by_validator.clear();
@@ -326,5 +337,20 @@ mod tests {
         assert_eq!(tally.insert(voter(2), Slot(5), 'a'), None);
         assert!(tally.voters(Slot(5), 'a').is_empty());
         assert_eq!(tally.voters_from(Slot(91)).len(), 1);
+    }
+
+    #[test]
+    fn a_forgotten_vote_may_be_cast_again() {
+        let mut tally = VoteTally::new(8);
+        for cap in [3, 5, 7] {
+            tally.insert(voter(0), Slot(cap), 'a');
+        }
+        tally.insert(voter(1), Slot(5), 'a');
+        tally.forget(voter(0), Slot(5));
+        assert_eq!(tally.voters(Slot(3), 'a'), set(&[0]));
+        assert_eq!(tally.voters(Slot(5), 'a'), set(&[1]));
+        assert!(tally.voters(Slot(7), 'a').is_empty());
+        // a different value for a withdrawn cap now counts
+        assert_eq!(tally.insert(voter(0), Slot(5), 'b'), Some(set(&[0])));
     }
 }

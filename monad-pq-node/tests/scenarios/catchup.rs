@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 //! Chain Sync catch-up: a validator boots after more slots than a Cadence
-//! window (100) and fewer than the peers' Chain Sync retention (256). Its
+//! window (100) and fewer than the peers' Chain Sync retention (4000). Its
 //! peers closed those slots long ago, so it cannot finalize them itself:
 //! it pulls their metablocks (and proposals) from the peers and emits the
 //! same BlockEntries, committed by Chain Sync.

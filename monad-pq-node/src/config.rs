@@ -95,6 +95,42 @@ impl Config {
         if chain_sync.retention == 0 || chain_sync.metablock_batch == 0 {
             return Err("[pq.chain_sync] retention and metablock_batch must be positive".into());
         }
+        let state_sync = self.state_sync();
+        if state_sync.statesync_to_live == 0
+            || state_sync.statesync_to_live >= state_sync.live_to_statesync
+        {
+            return Err(
+                "[pq.state_sync] statesync_to_live must be positive and below \
+                        live_to_statesync"
+                    .into(),
+            );
+        }
+        // after a hand-off Chain Sync pulls up to statesync_to_live slots,
+        // plus the head's move meanwhile
+        let reach = chain_sync.retention.min(chain_sync.max_catch_up);
+        let needed = state_sync
+            .statesync_to_live
+            .saturating_add(chain_sync.vote_window);
+        if reach < needed {
+            return Err(format!(
+                "[pq.chain_sync] retention and max_catch_up must be at least \
+                 [pq.state_sync] statesync_to_live + vote_window ({needed})"
+            )
+            .into());
+        }
+        if chain_sync.retention <= state_sync.live_to_statesync {
+            return Err("[pq.chain_sync] retention must exceed [pq.state_sync] \
+                        live_to_statesync, or a node just under it may need pruned slots"
+                .into());
+        }
+        if reach < state_sync.live_to_statesync {
+            tracing::warn!(
+                reach,
+                live_to_statesync = state_sync.live_to_statesync,
+                "a lag between Chain Sync's reach and live_to_statesync waits until it grows \
+                 into a state sync"
+            );
+        }
         let view_timeout = self.node.cadence.delta.checked_mul(5).expect("in range");
         if self.repeater().interval > view_timeout {
             tracing::warn!(
@@ -177,7 +213,8 @@ impl Config {
     pub fn state_sync(&self) -> StateSyncConfig {
         let section = &self.pq.state_sync;
         let mut config = StateSyncConfig::default();
-        set(&mut config.lag_threshold, section.lag_threshold);
+        set(&mut config.live_to_statesync, section.live_to_statesync);
+        set(&mut config.statesync_to_live, section.statesync_to_live);
         set_ms(&mut config.request_retry, section.request_retry_ms);
         set_ms(&mut config.vote_refresh, section.vote_refresh_ms);
         config
@@ -238,7 +275,10 @@ pub struct ChainSyncSection {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StateSyncSection {
-    pub lag_threshold: Option<u64>,
+    // slots of lag (agreed state past local execution) that start a state
+    // sync, and within which a synced state is handed to Chain Sync
+    pub live_to_statesync: Option<u64>,
+    pub statesync_to_live: Option<u64>,
     pub request_retry_ms: Option<u64>,
     pub vote_refresh_ms: Option<u64>,
 }
@@ -280,6 +320,7 @@ retention = 32
 
 [pq.state_sync]
 vote_refresh_ms = 700
+statesync_to_live = 1500
 "#;
 
     // the rpc reads this file with the mcp parser alone
@@ -300,6 +341,8 @@ vote_refresh_ms = 700
             config.state_sync().vote_refresh,
             TimestampDelta::from_millis(700)
         );
+        assert_eq!(config.state_sync().statesync_to_live, 1500);
+        assert_eq!(config.state_sync().live_to_statesync, 3000);
         assert_eq!(config.peers().len(), 2);
         config.cadence().expect("a valid conductor");
     }
@@ -335,5 +378,34 @@ vote_refresh_ms = 700
         assert_eq!(relative.pq.persist_dir, Some(dir.path().join("p")));
         let absolute = load("persist_dir = \"/abs/p\"").expect("loads");
         assert_eq!(absolute.pq.persist_dir, Some(PathBuf::from("/abs/p")));
+    }
+
+    // the defaults: sync past 3000 slots, hand off within 2000, Chain Sync
+    // reaches 3000; a hand-off Chain Sync cannot pull is refused
+    #[test]
+    fn the_sync_thresholds_are_checked() {
+        let without = CONFIG.split("[pq]").next().expect("a prefix");
+        let load = |pq: &str| {
+            let config = Config::from_toml(&format!("{without}\n[pq]\nephemeral = true\n{pq}\n"))?;
+            config.validate().map(|()| config)
+        };
+        let defaults = load("").expect("valid defaults");
+        let (chain_sync, state_sync) = (defaults.chain_sync(), defaults.state_sync());
+        assert_eq!(
+            (state_sync.live_to_statesync, state_sync.statesync_to_live),
+            (3000, 2000)
+        );
+        assert_eq!(
+            (chain_sync.max_catch_up, chain_sync.retention),
+            (3000, 4000)
+        );
+        assert!(load("[pq.state_sync]\nstatesync_to_live = 3000").is_err());
+        assert!(load("[pq.state_sync]\nstatesync_to_live = 0").is_err());
+        // the reach covers statesync_to_live + vote_window (64)
+        assert!(load("[pq.chain_sync]\nmax_catch_up = 2063").is_err());
+        load("[pq.chain_sync]\nmax_catch_up = 2064").expect("a reach gap only warns");
+        // retention must exceed live_to_statesync
+        assert!(load("[pq.chain_sync]\nretention = 3000").is_err());
+        load("[pq.chain_sync]\nretention = 3001").expect("valid");
     }
 }

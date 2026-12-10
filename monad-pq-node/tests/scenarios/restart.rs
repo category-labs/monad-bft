@@ -81,11 +81,12 @@ fn crashed(parallel: Option<Parallel<NodeId>>) -> u64 {
     swarm.run_until_time(at_deadline(20) + Duration::from_millis(1));
     let reemitted = swarm.with_node(&down, |node| node.reemitted());
     assert_eq!(reemitted, at_crash.0 + 1, "recovered from the stores");
-    // and the Ledger's first Executed is its pre-crash state (cap and root),
-    // recovered from its own store before any replayed block re-executes
+    // and the Ledger's first Executed is its pre-crash state (slot, root and
+    // chain hash), recovered from its own store before any replayed block
+    // re-executes
     swarm.with_node(&down, |node| {
         let before = node.executed_at_crash().expect("executed before the crash");
-        assert!(before.cap > Slot(0));
+        assert!(before.slot > Slot(0));
         assert_eq!(node.executed_at_boot(), Some(before), "ledger recovered");
     });
 

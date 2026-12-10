@@ -19,7 +19,8 @@
 //!
 //! The log is dense: the conductor opens every slot number from Slot(0) and
 //! every opened slot commits (an all-Excluded metablock if nothing was
-//! included), so slot s is emitted only after every slot below it.
+//! included), so slot s is emitted only after every slot below it, from
+//! Slot(0) or from State Sync's latest `Anchor` + 1 (F-cs-jump).
 //!
 //! Two frontiers: the metablock tip (every slot below has a known metablock,
 //! chained into R) drives chain votes, certificates, lag detection and
@@ -78,7 +79,8 @@ pub struct ChainSyncConfig {
     // the paper's cumulative FinalizedUpTo (§6). deviation(F-cs-repeat)
     pub vote_refresh: TimestampDelta,
     // emitted slots kept (and persisted) below the emit tip, for serving;
-    // also the most metablocks held above the emit tip
+    // also the most metablocks held above the emit tip. Memory: lanes ×
+    // proposal size × retention, twice in the binary (budget: F-cs-jump)
     pub retention: u64,
     // votes kept below the latest certificate's cap
     pub vote_window: u64,
@@ -90,13 +92,17 @@ impl Default for ChainSyncConfig {
         Self {
             lag_threshold: 4,
             metablock_batch: 6,
-            max_catch_up: 256,
+            // with `retention`, any lag under State Sync's live_to_statesync
+            // (3000 slots, 5 min at 100 ms) is pulled block by block
+            max_catch_up: 3_000,
             pull_retry: TimestampDelta::from_millis(200),
             responder_timeout: TimestampDelta::from_millis(1_000),
             proposal_timeout: TimestampDelta::from_millis(500),
             proposal_window: 64,
             vote_refresh: TimestampDelta::from_millis(1_000),
-            retention: 256,
+            // a margin over live_to_statesync: peers still serve the slots a
+            // node just under that lag needs next
+            retention: 4_000,
             vote_window: 64,
             max_votes_per_validator: 128,
         }
@@ -210,7 +216,7 @@ pub struct ChainSync {
     // chain votes
     pulled: BTreeMap<Slot, (Metablock, NodeId)>,
     // false after recovering a log whose first record is not chained: R is
-    // unknown, so nothing is chained or voted. deviation(F-cs-jump)
+    // unknown, so nothing is chained or voted until an Anchor. deviation(F-cs-anchor-lost)
     anchored: bool,
     pull: Option<Pull>,
 
@@ -284,8 +290,8 @@ impl ChainSync {
     }
 
     // deviation(F-cs-reach): the f+1 chain vote this node cannot pull up to,
-    // since it lies past `reach()`; only a state-sync jump (absent from the
-    // API, F-cs-jump) could bring the node back
+    // since it lies past `reach()`. State Sync takes over past its
+    // `live_to_statesync` and brings the node back with an Anchor (F-cs-jump)
     pub fn out_of_reach(&self) -> Option<ChainVote> {
         let electorate = self.electorate(self.meta_tip)?;
         let (cap, chain_hash) = self
@@ -329,6 +335,124 @@ impl ChainSync {
         if let SlotLifecycle::CapAgreed { cap } = event {
             self.prune_votes(cap);
         }
+    }
+
+    // whether R_slot is on our retained chain: None if neither R_slot nor
+    // R_{slot+1} is retained
+    fn on_our_chain(&self, slot: Slot, certified: ChainHash) -> Option<bool> {
+        if let Some(own) = self.hashes.get(&slot) {
+            return Some(*own == certified);
+        }
+        let start = Self::next(slot);
+        let next = self.hashes.get(&start)?;
+        let accepted = self.accepted.get(&start)?;
+        Some(chain_hash(certified, &accepted.metablock) == *next)
+    }
+
+    // deviation(F-cs-jump): emit from slot + 1. On our chain: re-emit the
+    // retained entries from there, or skip a stuck emission; else restart
+    fn anchor(&mut self, slot: Slot, chain_hash: ChainHash, certified: bool) {
+        let start = Self::next(slot);
+        let mut off_chain = false;
+        if self.anchored {
+            match self.on_our_chain(slot, chain_hash) {
+                // the Ledger may have dropped them (an empty Ledger store)
+                Some(true) if start < self.next_emit => return self.reemit_from(start),
+                Some(true) if start == self.next_emit => return,
+                // a known hash at slot or slot + 1: start <= meta_tip
+                Some(true) => return self.skip_emission_to(start),
+                Some(false) => {
+                    let source = match certified {
+                        true => "a quorum-certified state",
+                        false => "our Ledger's recovered state",
+                    };
+                    tracing::error!(
+                        ?slot,
+                        ?chain_hash,
+                        "chain sync: our chain disagrees with {source}; resetting"
+                    );
+                    off_chain = true;
+                }
+                None if start == self.next_emit => return,
+                None => {}
+            }
+        }
+        tracing::warn!(
+            emit_tip = self.next_emit.0,
+            metablock_tip = self.meta_tip.0,
+            anchored = self.anchored,
+            anchor = slot.0,
+            "chain sync: anchored by a state sync; slots up to the anchor are skipped"
+        );
+        self.meta_tip = start;
+        self.next_emit = start;
+        self.tip_hash = chain_hash;
+        self.anchored = true;
+        if off_chain {
+            // nothing of ours at or above it stands: pulled anew; our votes
+            // from start are withdrawn, also from the tally, and cast anew
+            self.accepted.clear();
+            drop(self.own_votes.split_off(&start));
+            self.latest_vote = self.latest_vote.filter(|vote| vote.cap < start);
+            if let Some(me) = self.electorate(slot).and_then(|electorate| electorate.me) {
+                self.votes.forget(me, start);
+            }
+        }
+        // Cadence commits at or above the anchor chain next
+        self.accepted = self.accepted.split_off(&start);
+        self.hashes.clear();
+        self.emitted.clear();
+        // unvalidated, and attributed to a pull that ends here
+        self.pulled.clear();
+        self.pull = None;
+        let below = (start, Lane::new_unchecked(0));
+        self.resolved = self.resolved.split_off(&below);
+        self.answers = self.answers.split_off(&below);
+        self.proposal_due = self.proposal_due.split_off(&start);
+        self.dirty = self.dirty.split_off(&start);
+        // the records at or above start are rewritten once chained; until
+        // then a restart is frozen and the boot anchor resolves it
+        self.forgotten_below = start;
+        // off our chain, the stored records above it go too
+        let below = if off_chain { Slot::MAX } else { start };
+        self.persists.push(PersistCommand::Forget { below });
+    }
+
+    // a stale anchor on our chain: the Ledger is at `start` - 1, so the
+    // retained entries from `start` go out again (it ignores what it has)
+    fn reemit_from(&mut self, start: Slot) {
+        let slots: Vec<Slot> = self.emitted.range(start..).map(|(slot, _)| *slot).collect();
+        tracing::info!(
+            from = start.0,
+            count = slots.len(),
+            "chain sync: re-emitting for a stale anchor"
+        );
+        for slot in slots {
+            self.outbox
+                .push_back(ChainSyncOutput::BlockEntry(self.block_entry(slot)));
+        }
+    }
+
+    // the anchor is on our chain but the emit tip is stuck below it (its
+    // proposals pruned at peers): emit from `start`, keep the chained log
+    fn skip_emission_to(&mut self, start: Slot) {
+        tracing::warn!(
+            emit_tip = self.next_emit.0,
+            metablock_tip = self.meta_tip.0,
+            anchor_next = start.0,
+            "chain sync: an anchor on our chain skips the stuck emission"
+        );
+        self.next_emit = start;
+        self.accepted = self.accepted.split_off(&start);
+        self.hashes = self.hashes.split_off(&start);
+        self.emitted = self.emitted.split_off(&start);
+        let below = (start, Lane::new_unchecked(0));
+        self.resolved = self.resolved.split_off(&below);
+        self.answers = self.answers.split_off(&below);
+        self.proposal_due = self.proposal_due.split_off(&start);
+        self.dirty = self.dirty.split_off(&start);
+        self.forgotten_below = start;
+        self.persists.push(PersistCommand::Forget { below: start });
     }
 
     fn commit(&mut self, slot: Slot, metablock: Metablock) {
@@ -1133,6 +1257,11 @@ impl Component for ChainSync {
             ChainSyncInput::Received(Inbound { sender, message }) => {
                 self.receive(now, sender, message)
             }
+            ChainSyncInput::Anchor {
+                slot,
+                chain_hash,
+                certified,
+            } => self.anchor(slot, chain_hash, certified),
         }
         self.progress(now);
     }
@@ -1223,8 +1352,8 @@ impl Component for ChainSync {
         }
         if tip == first && first != Slot::FIRST {
             // R_{first-1} is unknown: chaining from the default hash would
-            // vote a wrong chain, so the log stays frozen
-            tracing::error!(?first, "the log's first retained slot is not chained");
+            // vote a wrong chain, so the log stays frozen until an Anchor
+            tracing::warn!(?first, "the log's first retained slot is not chained");
             self.anchored = false;
         }
         if let Some(last) = Self::vote_slot(tip).filter(|_| tip > first) {

@@ -101,6 +101,8 @@ pub struct NodeRouter {
     proposal_scheme: ProposalScheme,
     // slots Cadence committed whose BlockEntry has not come yet
     committed: BTreeSet<Slot>,
+    // the last BlockEntry settled
+    settled_through: Option<Slot>,
 }
 
 impl NodeRouter {
@@ -108,12 +110,23 @@ impl NodeRouter {
         Self {
             proposal_scheme,
             committed: BTreeSet::new(),
+            settled_through: None,
         }
     }
 
     // deviation(F-cs-settle): E10 for a slot Chain Sync finalized without a
     // Cadence Commit (F-cs-path), so the mempool settles its lanes
-    fn settle_chain_sync<W>(&mut self, entry: &BlockEntry, sink: &mut impl Sink<Routed<W>>) {
+    // false for an entry Chain Sync emits again (a stale anchor): settled and
+    // recorded already. A downward reset leaves start..mark unsettled
+    fn settle_chain_sync<W>(
+        &mut self,
+        entry: &BlockEntry,
+        sink: &mut impl Sink<Routed<W>>,
+    ) -> bool {
+        if self.settled_through.is_some_and(|last| entry.slot <= last) {
+            return false;
+        }
+        self.settled_through = Some(entry.slot);
         let committed = self.committed.contains(&entry.slot);
         self.committed = match entry.slot.checked_next() {
             Some(next) => self.committed.split_off(&next),
@@ -124,6 +137,7 @@ impl NodeRouter {
             let finalized = ProposingInput::Finalized(entry.slot, included, CommitPath::ChainSync);
             sink.send(Routed::Proposing(finalized));
         }
+        true
     }
 }
 
@@ -142,14 +156,24 @@ impl<W> Router<W> for NodeRouter {
             Effect::Da(output) => route_da(output, sink),
             Effect::Proposing(output) => route_proposing(self.proposal_scheme, output, sink),
             Effect::ChainSync(output) => {
-                if let ChainSyncOutput::BlockEntry(entry) = &output {
-                    self.settle_chain_sync(entry, sink);
-                }
-                route_chain_sync(output, sink)
+                let fresh = match &output {
+                    ChainSyncOutput::BlockEntry(entry) => self.settle_chain_sync(entry, sink),
+                    _ => true,
+                };
+                route_chain_sync(output, fresh, sink)
             }
             Effect::Translation(output) => route_translation(output, sink),
             Effect::Ledger(output) => route_ledger(output, sink),
-            Effect::StateSync(output) => route_state_sync(output, sink),
+            Effect::StateSync(output) => {
+                // no BlockEntry comes for the slots up to an anchor
+                if let StateSyncOutput::Anchor { slot, .. } = &output {
+                    self.committed = match slot.checked_next() {
+                        Some(next) => self.committed.split_off(&next),
+                        None => BTreeSet::new(),
+                    };
+                }
+                route_state_sync(output, sink)
+            }
             Effect::Epoch(output) => route_epoch(output, sink),
         }
     }
@@ -339,7 +363,8 @@ fn route_proposing<W>(
     }
 }
 
-fn route_chain_sync<W>(output: ChainSyncOutput, sink: &mut impl Sink<Routed<W>>) {
+// `fresh`: a BlockEntry not emitted before, which the recorder logs
+fn route_chain_sync<W>(output: ChainSyncOutput, fresh: bool, sink: &mut impl Sink<Routed<W>>) {
     match output {
         // not drawn: diagram note, Chain Sync sends through the Network
         ChainSyncOutput::Send(outbound) => {
@@ -355,7 +380,9 @@ fn route_chain_sync<W>(output: ChainSyncOutput, sink: &mut impl Sink<Routed<W>>)
             let input = TranslationInput::BlockEntry(entry.clone());
             sink.send(Routed::Translation(input));
             // added: F-ledger-meta, the ledger dir (rpc, explorer) and log line
-            sink.send(Routed::Observer(Observation::BlockEntry(entry)));
+            if fresh {
+                sink.send(Routed::Observer(Observation::BlockEntry(entry)));
+            }
         }
     }
 }
@@ -398,6 +425,19 @@ fn route_state_sync<W>(output: StateSyncOutput, sink: &mut impl Sink<Routed<W>>)
         StateSyncOutput::ApplyState(data) => {
             sink.send(Routed::Ledger(LedgerInput::ApplyState(data)));
         }
+        // added: F-cs-jump, after the ApplyState it follows
+        StateSyncOutput::Anchor {
+            slot,
+            chain_hash,
+            certified,
+        } => {
+            let anchor = ChainSyncInput::Anchor {
+                slot,
+                chain_hash,
+                certified,
+            };
+            sink.send(Routed::ChainSync(anchor));
+        }
     }
 }
 
@@ -426,7 +466,9 @@ mod tests {
     use bytes::Bytes;
     use monad_mcp_node::config::NodeConfig;
     use monad_pq_api::{
-        Entry, Lane, Lanes, NodeId, Tx, chain_sync::ChainHash, ledger::StateRoot,
+        Entry, Lane, Lanes, NodeId, Tx,
+        chain_sync::ChainHash,
+        ledger::{ExecStateData, StateRoot},
         transport::PeerTable,
     };
     use monad_pq_net::wire::WireMessage;
@@ -497,8 +539,9 @@ mod tests {
     #[test]
     fn execution_reaches_state_sync_proposing_and_epoch() {
         let state = ExecState {
-            cap: Slot(4),
+            slot: Slot(3),
             state_root: StateRoot::default(),
+            chain_hash: ChainHash::default(),
         };
         assert_eq!(
             destinations(Effect::Ledger(LedgerOutput::Executed(state))),
@@ -556,6 +599,77 @@ mod tests {
             destinations(Effect::Discovery(DiscoveryOutput::Peers(peers))),
             ["transport"]
         );
+    }
+
+    // F-cs-jump: ApplyState then Anchor; commits up to the anchor are dropped
+    // and the first entry after it (no Commit here) settles
+    #[test]
+    fn a_state_sync_applies_then_anchors_and_settles_from_the_anchor() {
+        let mut router = NodeRouter::new(ProposalScheme::D33);
+        let mut sink: Vec<Routed<WireMessage>> = Vec::new();
+        for slot in [3, 10, 60] {
+            let commit = CadenceOutput::Commit(Slot(slot), metablock(), CommitPath::Fast);
+            router.route(Timestamp::GENESIS, Effect::Cadence(commit), &mut sink);
+        }
+        sink.clear();
+        let state = ExecState {
+            slot: Slot(49),
+            state_root: StateRoot([2; 32]),
+            chain_hash: ChainHash([3; 32]),
+        };
+        let data = ExecStateData { state };
+        router.route(
+            Timestamp::GENESIS,
+            Effect::StateSync(StateSyncOutput::ApplyState(data)),
+            &mut sink,
+        );
+        let anchor = StateSyncOutput::Anchor {
+            slot: state.slot,
+            chain_hash: state.chain_hash,
+            certified: true,
+        };
+        router.route(Timestamp::GENESIS, Effect::StateSync(anchor), &mut sink);
+        let [
+            Routed::Ledger(LedgerInput::ApplyState(applied)),
+            Routed::ChainSync(ChainSyncInput::Anchor {
+                slot,
+                chain_hash,
+                certified: true,
+            }),
+        ] = &sink[..]
+        else {
+            panic!("ApplyState to the Ledger, then Anchor to Chain Sync");
+        };
+        assert_eq!(applied.state, state);
+        assert_eq!((*slot, *chain_hash), (state.slot, state.chain_hash));
+        assert_eq!(router.committed, BTreeSet::from([Slot(60)]));
+
+        let entry = |slot| BlockEntry {
+            slot: Slot(slot),
+            entries: metablock(),
+            proposals: Lanes::from_vec(vec![None, None]).unwrap(),
+            chain_hash: ChainHash([1; 32]),
+        };
+        let settled = |sink: &[Routed<WireMessage>]| {
+            sink.iter()
+                .filter(|routed| matches!(routed, Routed::Proposing(_)))
+                .count()
+        };
+        sink.clear();
+        let first = Effect::ChainSync(ChainSyncOutput::BlockEntry(entry(50)));
+        router.route(Timestamp::GENESIS, first, &mut sink);
+        assert_eq!(settled(&sink), 1);
+        sink.clear();
+        let committed = Effect::ChainSync(ChainSyncOutput::BlockEntry(entry(60)));
+        router.route(Timestamp::GENESIS, committed, &mut sink);
+        assert_eq!(settled(&sink), 0);
+        assert!(router.committed.is_empty());
+        // re-emitted for a stale anchor: to execution only, not settled or
+        // recorded again
+        sink.clear();
+        let again = Effect::ChainSync(ChainSyncOutput::BlockEntry(entry(50)));
+        router.route(Timestamp::GENESIS, again, &mut sink);
+        assert!(matches!(&sink[..], [Routed::Translation(_)]));
     }
 
     #[test]

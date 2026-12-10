@@ -324,8 +324,9 @@ mod tests {
 
     fn state() -> ExecState {
         ExecState {
-            cap: Slot(11),
+            slot: Slot(11),
             state_root: StateRoot([4; 32]),
+            chain_hash: ChainHash([5; 32]),
         }
     }
 
@@ -422,22 +423,47 @@ mod tests {
 
     #[test]
     fn state_sync_messages_roundtrip() {
-        let vote = StateVote {
-            cap: Slot(11),
-            state_root: StateRoot([4; 32]),
-        };
         let response = StateSyncResponse {
             data: ExecStateData { state: state() },
         };
         roundtrip(&response);
         let messages = [
-            StateSyncMessage::StateVote(vote),
-            StateSyncMessage::StateReq(StateSyncRequest { cap: Slot(11) }),
+            StateSyncMessage::StateVote(state_vote()),
+            StateSyncMessage::StateReq(StateSyncRequest { slot: Slot(11) }),
             StateSyncMessage::StateResp(response),
         ];
         for message in messages {
             roundtrip(&message);
         }
+    }
+
+    // the inclusive slot, root and R_slot, in that order; slot 0 is a state
+    // (slot 0 executed), not "nothing executed"
+    #[test]
+    fn exec_state_and_state_vote_carry_the_inclusive_slot_and_chain_hash() {
+        for slot in [0, 11, u32::MAX as u64] {
+            let state = ExecState {
+                slot: Slot(slot),
+                ..state()
+            };
+            roundtrip(&state);
+            let vote = StateVote::from(state);
+            assert_eq!(
+                (vote.slot, vote.state_root, vote.chain_hash),
+                (state.slot, state.state_root, state.chain_hash)
+            );
+            roundtrip(&vote);
+            assert_eq!(alloy_rlp::encode(vote), alloy_rlp::encode(state));
+            assert_eq!(state.executed(), slot + 1);
+        }
+        let bytes = alloy_rlp::encode(state());
+        let mut fields = Vec::new();
+        put(&mut fields, &Slot(11));
+        put(&mut fields, &StateRoot([4; 32]));
+        put(&mut fields, &ChainHash([5; 32]));
+        let mut expected = Vec::new();
+        encode_list_of(&fields, &mut expected);
+        assert_eq!(bytes, expected);
     }
 
     #[test]
@@ -540,10 +566,7 @@ mod tests {
     }
 
     fn state_vote() -> StateVote {
-        StateVote {
-            cap: Slot(11),
-            state_root: StateRoot([4; 32]),
-        }
+        StateVote::from(state())
     }
 
     // a metablock response must fit one 1472-byte frame (the Transport has no

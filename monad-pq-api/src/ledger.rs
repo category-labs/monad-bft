@@ -15,7 +15,7 @@
 
 use alloy_rlp::{RlpDecodable, RlpEncodable};
 
-use crate::{Slot, translation::ExecutionBlock};
+use crate::{Slot, chain_sync::ChainHash, translation::ExecutionBlock};
 
 pub enum LedgerInput {
     Block(ExecutionBlock),
@@ -32,13 +32,20 @@ pub enum LedgerOutput {
 )]
 pub struct StateRoot(pub [u8; 32]);
 
-// "every slot strictly below cap is executed, giving state_root".
-// deviation(F-execstate-cap): the page's `slot` is ambiguous between the last
-// executed slot and the next one; a cap composes with CapAgreed/ExecAgreed.
+// deviation(F-execstate-cap): `slot` is the last executed slot (inclusive),
+// chain_hash is R_slot; before slot 0 executes there is no ExecState.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, RlpEncodable, RlpDecodable)]
 pub struct ExecState {
-    pub cap: Slot,
+    pub slot: Slot,
     pub state_root: StateRoot,
+    pub chain_hash: ChainHash,
+}
+
+impl ExecState {
+    // the slots executed, slot + 1: the cap of CapAgreed/ExecAgreed
+    pub fn executed(&self) -> u64 {
+        self.slot.get().saturating_add(1)
+    }
 }
 
 // placeholder: the trivial execution's whole state is its root, so a state
