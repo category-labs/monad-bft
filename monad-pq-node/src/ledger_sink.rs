@@ -193,6 +193,7 @@ pub fn log_record(record: &LedgerRecord) {
     tracing::info!(
         slot = record.entry.slot.0,
         block = %shape,
+        at = record.finalized_at.as_nanos(),
         path = ?record.path,
         "finalized"
     );
