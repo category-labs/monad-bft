@@ -16,14 +16,13 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use monad_mcp_common::spec::ProposalKeyPair as _;
 
 use super::{
     layout::ProposalLayout,
     message::Dissemination,
-    scheme::{Encoded, MerkleFrontier},
+    scheme::{self, Encoded, MerkleFrontier},
     types::{
-        NodeId, ProposalHeader, ProposalKeyPair, ProposalScope, ProposalSignature, Scheme,
+        NodeCredential, NodeId, ProposalHeader, ProposalScope, ProposalSignatureBytes, Scheme,
         SignedProposalHeader, ValidatorData,
     },
     wire::SignedHeaderMsg,
@@ -33,7 +32,7 @@ use super::{
 // message for every validator, and each chunk for the validator that owns it.
 pub struct FirstHopDissemination {
     layout: ProposalLayout,
-    sig: ProposalSignature,
+    sig: ProposalSignatureBytes,
     frontier: MerkleFrontier,
     encoded: Box<dyn Encoded + Send>,
 }
@@ -44,22 +43,21 @@ impl FirstHopDissemination {
         scheme: Scheme,
         scope: ProposalScope,
         message: &Bytes,
-        key: &ProposalKeyPair,
-        proposer: &NodeId,
+        proposer: &NodeCredential,
         validators: &ValidatorData,
     ) -> Option<Self> {
         let (layout, encoded) =
-            ProposalLayout::encode(message, scheme, scope, proposer, validators)?;
-        Some(Self::new(layout, encoded, key))
+            ProposalLayout::encode(message, scheme, scope, &proposer.node_id, validators)?;
+        Some(Self::new(layout, encoded, proposer))
     }
 
-    // signs the header over the encoding
+    // signs the header over the encoding, with the key of the header's scheme
     pub(crate) fn new(
         layout: ProposalLayout,
         encoded: Box<dyn Encoded + Send>,
-        key: &ProposalKeyPair,
+        proposer: &NodeCredential,
     ) -> Self {
-        let sig = key.sign(layout.pid().as_bytes());
+        let sig = scheme::signature::sign(&layout.pid(), layout.header().scheme, proposer);
         let frontier = encoded.frontier();
         Self {
             layout,
@@ -76,7 +74,7 @@ impl FirstHopDissemination {
     pub fn signed_header_msg(&self) -> SignedHeaderMsg {
         let signed_header = SignedProposalHeader {
             header: self.header().clone(),
-            sig: self.sig,
+            sig: self.sig.clone(),
         };
         SignedHeaderMsg {
             signed_header,
@@ -176,18 +174,11 @@ mod tests {
         assert_eq!(first_hop.signed_header_msg(), header);
         assert_eq!(first_hop.whole(), group(&chunks));
 
-        let key = ProposalKeyPair::dummy(author());
+        let proposer = NodeCredential::dummy(0);
         let validators = &context.validator_data;
         let build = |message: Vec<u8>| {
             let message = Bytes::from(message);
-            FirstHopDissemination::build(
-                Scheme::D33,
-                scope(),
-                &message,
-                &key,
-                &author(),
-                validators,
-            )
+            FirstHopDissemination::build(Scheme::D33Secp, scope(), &message, &proposer, validators)
         };
         assert!(build(vec![1; MESSAGE_LEN]).is_some());
         assert!(build(vec![]).is_none());
@@ -262,7 +253,7 @@ mod tests {
     fn a_hollow_first_hop_keeps_its_message_decodable() {
         let context = authoring();
         // a payload no other test publishes
-        let first_hop = first_hop_under(&context, Scheme::D33Hollow, scope(), 0, 0x51);
+        let first_hop = first_hop_under(&context, Scheme::D33HollowSecp, scope(), 0, 0x51);
 
         let resolved = resolve_from_author(&context, &first_hop);
         assert_eq!(resolved, [Ok(Bytes::from(vec![0x51u8; MESSAGE_LEN]))]);
@@ -277,7 +268,7 @@ mod tests {
 
         let context = authoring();
         // a payload no other test publishes
-        let first_hop = first_hop_under(&context, Scheme::D33Hollow, scope(), 0, 0x52);
+        let first_hop = first_hop_under(&context, Scheme::D33HollowSecp, scope(), 0, 0x52);
         hollow::taint(first_hop.header());
 
         let resolved = resolve_from_author(&context, &first_hop);

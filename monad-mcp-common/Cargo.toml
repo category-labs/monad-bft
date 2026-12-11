@@ -3,6 +3,10 @@ name = "monad-mcp-common"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# adds the hollow scheme to the stub, for the nodes of one process.
+enable_hollow = []
+
 [dependencies]
 alloy-rlp = { workspace = true, features = ["derive"] }
 blake3 = { workspace = true }

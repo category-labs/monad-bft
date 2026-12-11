@@ -14,8 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use bytes::Bytes;
-use monad_mcp_cadence::spec::ProposalHeader as _;
-use monad_mcp_common::spec::ValidatorData as _;
+use monad_mcp_common::spec::{ProposalHeader as _, ValidatorData as _};
 
 use super::{
     assignment::{ChunkAssignment, ChunkId, NodeIndex},
@@ -42,7 +41,7 @@ impl ProposalLayout {
         proposer: &NodeId,
         validators: &ValidatorData,
     ) -> Option<Self> {
-        let dimension = scheme::dimension(header.msg_len, validators.len())?;
+        let dimension = scheme::dimension(header.scheme, header.msg_len, validators.len())?;
         let seed = header.seed();
         let assignment = scheme::assignment(&seed, &dimension, proposer, validators);
         Some(Self {
@@ -65,7 +64,7 @@ impl ProposalLayout {
         validators: &ValidatorData,
     ) -> Option<(Self, Box<dyn Encoded + Send>)> {
         let msg_len = u32::try_from(message.len()).ok()?;
-        let dimension = scheme::dimension(msg_len, validators.len())?;
+        let dimension = scheme::dimension(scheme, msg_len, validators.len())?;
         let seed = Seed::new(scheme, scope, msg_len);
         let assignment = scheme::assignment(&seed, &dimension, proposer, validators);
 

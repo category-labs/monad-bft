@@ -16,16 +16,14 @@
 use std::sync::Arc;
 
 use alloy_rlp::{Decodable, Encodable};
-use monad_mcp_common::{
-    spec::{ProposalKeyPair as _, ProposalSignature as _},
-    stub::{ProposalKeyPair, ProposalSignature},
-};
+use bytes::Bytes;
 
 use super::{
     env::epoch::election::FixedProposerSchedule,
     slot::context::{ChorusConfig, ChorusContext},
     types::{EpochHandle, HeaderAuth, NodeCredential, NodeId, Slot, TimestampDelta, ValidatorData},
 };
+use crate::env::stub::{ProposalHeader, ProposalSignatureBytes, SignedProposalHeader};
 
 pub(crate) fn assert_roundtrip<T>(value: &T) -> T
 where
@@ -68,14 +66,17 @@ pub(crate) fn reject_each_header() -> Arc<HeaderAuth> {
     Arc::new(|_, _, _| false)
 }
 
-// the signature of `signer` over no data, for a header whose bytes no test signs
-pub(crate) fn dummy_signature(signer: NodeId) -> ProposalSignature {
-    ProposalKeyPair::dummy(signer).sign(&[])
+const VALID_MARK: &[u8] = b"valid";
+
+// a signed header that accept_valid_headers accepts
+pub(crate) fn valid_header(header: ProposalHeader) -> SignedProposalHeader {
+    let sig = ProposalSignatureBytes::new(Bytes::from_static(VALID_MARK));
+    SignedProposalHeader { header, sig }
 }
 
-// a header authenticates when the proposer of its lane made its dummy_signature
-pub(crate) fn accept_dummy_signature() -> Arc<HeaderAuth> {
-    Arc::new(|header, _, proposer| header.sig.recover_author(&[]).as_ref() == Some(proposer))
+// accepts exactly the headers of valid_header
+pub(crate) fn accept_valid_headers() -> Arc<HeaderAuth> {
+    Arc::new(|header, _, _| header.sig.as_bytes() == VALID_MARK)
 }
 
 // what the dummy validator `id` among 4 knows about the slot

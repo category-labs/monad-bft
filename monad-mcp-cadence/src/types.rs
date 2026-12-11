@@ -480,7 +480,7 @@ pub struct EquivCert(pub SignedProposalHeader, pub SignedProposalHeader);
 
 impl Decodable for EquivCert {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        use crate::spec::proposal::ProposalHeader as _;
+        use monad_mcp_common::spec::ProposalHeader as _;
 
         let mut payload = alloy_rlp::Header::decode_bytes(buf, true)?;
         let a = SignedProposalHeader::decode(&mut payload)?;

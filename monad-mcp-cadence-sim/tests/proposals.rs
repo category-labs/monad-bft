@@ -156,7 +156,7 @@ fn build_swarm(
 // The entry expected at (slot, lane): the pid of the scheduled proposer's
 // header, or Negative for a vacant lane.
 fn expected_entry(epoch_handle: &EpochHandle, slot: Slot, lane: Lane) -> Entry {
-    use monad_mcp_cadence::spec::ProposalHeader as _;
+    use monad_mcp_common::spec::ProposalHeader as _;
 
     let Some(proposer) = epoch_handle.proposers_at(slot).unwrap().proposer(lane) else {
         return Entry::Negative;

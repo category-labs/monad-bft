@@ -79,8 +79,7 @@ impl FirstHopEncoder {
             self.scheme,
             scope,
             &proposal.payload,
-            &self.credential.proposal_key,
-            &self.credential.node_id,
+            &self.credential,
             &validators,
         );
         if first_hop.is_none() {

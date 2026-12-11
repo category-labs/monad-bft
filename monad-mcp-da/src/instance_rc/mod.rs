@@ -31,8 +31,8 @@ use super::{
     scheme::{MerkleFrontier, ProposalChunks, Resolved},
     send_order::shuffle_sends,
     types::{
-        NodeId, ProposalHeader, ProposalId, ProposalSignature, SignedProposalHeader, Timestamp,
-        TimestampDelta,
+        NodeId, ProposalHeader, ProposalId, ProposalSignatureBytes, SignedProposalHeader,
+        Timestamp, TimestampDelta,
     },
     wire::SignedHeaderMsg,
 };
@@ -50,7 +50,7 @@ pub(crate) struct Missing {
 // relay of our owned chunks
 pub(crate) struct RaptorcastInstance {
     layout: ProposalLayout,
-    sig: ProposalSignature,
+    sig: ProposalSignatureBytes,
     frontier: MerkleFrontier,
     // None when this node is outside the assignment (e.g. a full node)
     self_index: Option<NodeIndex>,
@@ -68,7 +68,7 @@ impl RaptorcastInstance {
     // ensure the signed header message is valid (`validate_signed_header_msg`).
     pub(crate) fn new(
         pending: PendingChunkStore,
-        sig: ProposalSignature,
+        sig: ProposalSignatureBytes,
         frontier: MerkleFrontier,
         self_id: &NodeId,
         serve_window: TimestampDelta,
@@ -118,7 +118,7 @@ impl RaptorcastInstance {
     pub(crate) fn signed_header_msg(&self) -> SignedHeaderMsg {
         let signed_header = SignedProposalHeader {
             header: self.layout.header().clone(),
-            sig: self.sig,
+            sig: self.sig.clone(),
         };
         SignedHeaderMsg {
             signed_header,
@@ -306,7 +306,7 @@ mod tests {
         context: &DAContext,
         egress: &mut ChunkEgress,
     ) -> RaptorcastInstance {
-        let sig = msg.signed_header.sig;
+        let sig = msg.signed_header.sig.clone();
         let frontier = msg.frontier.clone();
         let serve_window = timing().serve_window;
         RaptorcastInstance::new(

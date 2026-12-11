@@ -156,15 +156,14 @@ impl FinalizationCollector {
 
 #[cfg(test)]
 mod tests {
-    use monad_mcp_cadence::spec::ProposalHeader as _;
-    use monad_mcp_common::ProposalScope;
+    use monad_mcp_common::{ProposalScope, spec::ProposalHeader as _};
 
     use super::*;
     use crate::cadence::env::{MerkleHash, MerkleRoot, ProposalHeader, Scheme};
 
     fn decode(collector: &mut FinalizationCollector, slot: u64) {
         let header = ProposalHeader {
-            scheme: Scheme::D33,
+            scheme: Scheme::D33Secp,
             scope: ProposalScope::new(Slot(slot), Lane::new_unchecked(0)),
             msg_len: 1,
             root: MerkleRoot(MerkleHash([slot as u8; 32])),

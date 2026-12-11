@@ -14,7 +14,6 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use monad_mcp_common::spec as common_spec;
-pub use proposal::{MerkleRoot, ProposalHeader, ProposalId, SignedProposalHeader};
 pub use vote::SignatureCollection;
 
 pub mod vote {
@@ -167,40 +166,6 @@ pub mod vote {
     }
 }
 
-pub mod proposal {
-    use monad_mcp_common::{Lane, ProposalScope, Slot};
-
-    // A commitment to a proposal's payload.
-    pub trait MerkleRoot: Copy + Eq + std::hash::Hash + std::fmt::Debug {}
-
-    // What consensus votes on: a commitment to the whole header, so one pid is one proposal.
-    pub trait ProposalId: Copy + Eq + std::hash::Hash + std::fmt::Debug {}
-
-    pub trait ProposalHeader: Clone + Eq + std::hash::Hash + std::fmt::Debug {
-        type Root: MerkleRoot;
-        type Pid: ProposalId;
-
-        fn scope(&self) -> ProposalScope;
-        fn root(&self) -> &Self::Root;
-        fn pid(&self) -> Self::Pid;
-
-        fn slot(&self) -> Slot {
-            self.scope().slot
-        }
-
-        fn lane(&self) -> Lane {
-            self.scope().lane
-        }
-    }
-
-    // A header with the proposer's signature over it.
-    pub trait SignedProposalHeader: ProposalHeader {
-        type Sig;
-
-        fn sig(&self) -> &Self::Sig;
-    }
-}
-
 // Statically checks a full env against the spec
 pub const fn assert_env<
     'a,
@@ -227,9 +192,9 @@ where
     SignatureCollection:
         vote::SignatureCollection<Signature = Signature, ValidatorData = ValidatorData>,
     VoteAggregation: vote::VoteAggregation<'a, Stake, SignatureCollection = SignatureCollection>,
-    MerkleRoot: proposal::MerkleRoot,
-    ProposalId: proposal::ProposalId,
-    ProposalHeader: proposal::ProposalHeader<Root = MerkleRoot, Pid = ProposalId>,
-    SignedProposalHeader: proposal::SignedProposalHeader,
+    MerkleRoot: common_spec::MerkleRoot,
+    ProposalId: common_spec::ProposalId,
+    ProposalHeader: common_spec::ProposalHeader<Root = MerkleRoot, Pid = ProposalId>,
+    SignedProposalHeader: common_spec::SignedProposalHeader,
 {
 }

@@ -14,8 +14,10 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 pub use crate::stub::{
-    KeyPair, NodeCredential, NodeId, ProposalKeyPair, ProposalSignature, PubKey, Signature, Stake,
-    ValidatorData,
+    KeyPair, LeanSigProposalKeyPair, LeanSigProposalPubKey, LeanSigProposalSignature, MerkleHash,
+    MerkleRoot, NodeCredential, NodeId, ProposalHeader, ProposalId, ProposalSignatureBytes, PubKey,
+    Scheme, SecpProposalKeyPair, SecpProposalPubKey, SecpProposalSignature, Seed, Signature,
+    SignedProposalHeader, Stake, ValidatorData,
 };
 
 // TODO: fill in the actual production implementation for above types

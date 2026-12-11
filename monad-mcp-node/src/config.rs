@@ -29,7 +29,10 @@ use crate::{
         slot::chorus::ChorusConfig,
         types::HeaderAuth,
     },
-    common::{KeyPair, NodeCredential, NodeId, ProposalKeyPair, PubKey, Stake, ValidatorData},
+    common::{
+        KeyPair, LeanSigProposalKeyPair, NodeCredential, NodeId, PubKey, SecpProposalKeyPair,
+        Stake, ValidatorData,
+    },
     da,
     election::{
         ProposerScheduleConfig, RotatingProposerSchedule, RoundRobinLeaderSchedule, ScheduleError,
@@ -47,8 +50,11 @@ pub type NodeProposerSchedule = RotatingProposerSchedule<RoundRobinLeaderSchedul
 pub struct NodeConfig {
     #[serde(deserialize_with = "de::node_id")]
     pub node_id: NodeId,
-    #[serde(deserialize_with = "de::proposal_key_pair")]
-    pub proposal_key_pair: ProposalKeyPair,
+    #[serde(
+        rename = "proposal_key_pair",
+        deserialize_with = "de::proposal_key_pairs"
+    )]
+    pub proposal_key_pairs: ProposalKeyPairs,
     #[serde(deserialize_with = "de::key_pair")]
     pub cadence_key_pair: KeyPair,
     pub validators: Vec<ValidatorConfig>,
@@ -87,7 +93,7 @@ impl NodeConfig {
         let id = 0;
         Self {
             node_id: NodeId::dummy(id),
-            proposal_key_pair: ProposalKeyPair::dummy(NodeId::dummy(id)),
+            proposal_key_pairs: ProposalKeyPairs::dummy(NodeId::dummy(id)),
             cadence_key_pair: KeyPair::dummy(id),
             validators: vec![ValidatorConfig {
                 node_id: NodeId::dummy(id),
@@ -158,7 +164,8 @@ impl NodeConfig {
         NodeCredential {
             node_id: self.node_id,
             vote_key: Arc::new(self.cadence_key_pair.clone()),
-            proposal_key: Arc::new(self.proposal_key_pair.clone()),
+            secp_proposal_key: Arc::new(self.proposal_key_pairs.secp.clone()),
+            leansig_proposal_key: Arc::new(self.proposal_key_pairs.leansig.clone()),
         }
     }
 
@@ -200,8 +207,24 @@ impl NodeConfig {
     }
 }
 
-// todo: the proposal pubkey. The stub proposal signature recovers the
-// author's NodeId, so it has no key to configure yet.
+// The proposal key pair of each signature scheme.
+// todo: one config value per scheme. The stub env derives both from one node id.
+pub struct ProposalKeyPairs {
+    pub secp: SecpProposalKeyPair,
+    pub leansig: LeanSigProposalKeyPair,
+}
+
+impl ProposalKeyPairs {
+    pub fn dummy(node_id: NodeId) -> Self {
+        Self {
+            secp: SecpProposalKeyPair::dummy(node_id),
+            leansig: LeanSigProposalKeyPair::dummy(node_id),
+        }
+    }
+}
+
+// todo: the proposal pubkeys. The stub env derives them from the NodeId, so
+// it has no key to configure yet.
 #[derive(Deserialize)]
 pub struct ValidatorConfig {
     #[serde(deserialize_with = "de::node_id")]
@@ -363,7 +386,8 @@ pub struct ProposalConfig {
     // proposal that cannot arrive before the deadline.
     #[serde(deserialize_with = "de::millis")]
     pub withhold_before_deadline: TimestampDelta,
-    // "d33". A node built with enable_hollow also takes "d33_hollow".
+    // "d33_secp" or "d33_leansig". A node built with enable_hollow also takes
+    // "d33_hollow_secp" and "d33_hollow_leansig".
     #[serde(deserialize_with = "de::proposal_scheme")]
     pub encoding_scheme: Scheme,
 }
@@ -438,7 +462,7 @@ impl Default for ProposalConfig {
             max_payload_bytes: None,
             propose_before_deadline: TimestampDelta::from_millis(500),
             withhold_before_deadline: TimestampDelta::ZERO,
-            encoding_scheme: Scheme::D33,
+            encoding_scheme: Scheme::D33Secp,
         }
     }
 }
@@ -497,9 +521,10 @@ mod de {
     use monad_mcp_common::{Timestamp, TimestampDelta, spec::KeyPair as _};
     use serde::{Deserialize, Deserializer};
 
+    use super::ProposalKeyPairs;
     use crate::{
         cadence::env::Scheme,
-        common::{KeyPair, NodeId, ProposalKeyPair, PubKey},
+        common::{KeyPair, NodeId, PubKey},
     };
 
     pub fn node_id<'de, D: Deserializer<'de>>(d: D) -> Result<NodeId, D::Error> {
@@ -515,8 +540,10 @@ mod de {
         Ok(key_pair.pubkey())
     }
 
-    pub fn proposal_key_pair<'de, D: Deserializer<'de>>(d: D) -> Result<ProposalKeyPair, D::Error> {
-        node_id(d).map(ProposalKeyPair::dummy)
+    pub fn proposal_key_pairs<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<ProposalKeyPairs, D::Error> {
+        node_id(d).map(ProposalKeyPairs::dummy)
     }
 
     pub fn millis<'de, D: Deserializer<'de>>(d: D) -> Result<TimestampDelta, D::Error> {
@@ -529,15 +556,21 @@ mod de {
 
     pub fn proposal_scheme<'de, D: Deserializer<'de>>(d: D) -> Result<Scheme, D::Error> {
         const NAMES: &[&str] = &[
-            "d33",
+            "d33_secp",
+            "d33_leansig",
             #[cfg(feature = "enable_hollow")]
-            "d33_hollow",
+            "d33_hollow_secp",
+            #[cfg(feature = "enable_hollow")]
+            "d33_hollow_leansig",
         ];
         let name = String::deserialize(d)?;
         match name.as_str() {
-            "d33" => Ok(Scheme::D33),
+            "d33_secp" => Ok(Scheme::D33Secp),
+            "d33_leansig" => Ok(Scheme::D33LeanSig),
             #[cfg(feature = "enable_hollow")]
-            "d33_hollow" => Ok(Scheme::D33Hollow),
+            "d33_hollow_secp" => Ok(Scheme::D33HollowSecp),
+            #[cfg(feature = "enable_hollow")]
+            "d33_hollow_leansig" => Ok(Scheme::D33HollowLeanSig),
             other => Err(serde::de::Error::unknown_variant(other, NAMES)),
         }
     }

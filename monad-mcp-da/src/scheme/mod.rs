@@ -20,6 +20,7 @@ pub mod hollow;
 mod merkle;
 mod proposal_chunks;
 mod reed_solomon;
+pub(crate) mod signature;
 
 use bytes::Bytes;
 
@@ -41,15 +42,20 @@ use super::{
     chunk::{ChunkData, InvalidChunk, PartiallyVerifiedChunk},
     types::{NodeId, ProposalHeader, Scheme, Seed, ValidatorData},
 };
-use crate::spec::FRONTIER_LAYER;
 
 // The scheme of a header specifies the symbol code, the tree over the
-// symbols and the chunk assignment. Every function here takes what the
-// header fixes: its seed and, among the validators, its dimension.
+// symbols, the chunk assignment and the signature of the header. Every
+// function here takes what the header fixes: its seed and, among the
+// validators, its dimension.
 
 // None: no tree fits a message of this length among the validators
-pub(crate) fn dimension(msg_len: u32, num_validators: usize) -> Option<ChunkingDimension> {
-    ChunkingDimension::of(msg_len, num_validators, FRONTIER_LAYER)
+pub(crate) fn dimension(
+    scheme: Scheme,
+    msg_len: u32,
+    num_validators: usize,
+) -> Option<ChunkingDimension> {
+    let max_frontier_layer = signature::frontier_layer(scheme);
+    ChunkingDimension::of(msg_len, num_validators, max_frontier_layer)
 }
 
 // who is assigned which chunk.
@@ -66,9 +72,9 @@ pub(crate) fn assignment(
 // the nodes that the signed header message of the scheme carries
 pub(crate) fn num_frontier_nodes(scheme: Scheme, dimension: &ChunkingDimension) -> usize {
     match scheme {
-        Scheme::D33 => dimension.num_frontier_nodes(),
+        Scheme::D33Secp | Scheme::D33LeanSig => dimension.num_frontier_nodes(),
         #[cfg(feature = "enable_hollow")]
-        Scheme::D33Hollow => 1,
+        Scheme::D33HollowSecp | Scheme::D33HollowLeanSig => 1,
     }
 }
 
@@ -81,9 +87,9 @@ pub(crate) fn check(
     dimension: &ChunkingDimension,
 ) -> Result<PartiallyVerifiedChunk, InvalidChunk> {
     match scheme {
-        Scheme::D33 => d33::check(chunk_id, data, seed, dimension),
+        Scheme::D33Secp | Scheme::D33LeanSig => d33::check(chunk_id, data, seed, dimension),
         #[cfg(feature = "enable_hollow")]
-        Scheme::D33Hollow => hollow::check(chunk_id, data),
+        Scheme::D33HollowSecp | Scheme::D33HollowLeanSig => hollow::check(chunk_id, data),
     }
 }
 
@@ -97,9 +103,11 @@ pub(crate) fn encode(
     num_chunks: usize,
 ) -> Box<dyn Encoded + Send> {
     match scheme {
-        Scheme::D33 => Box::new(D33Encoded::encode(message, seed, dimension, num_chunks)),
+        Scheme::D33Secp | Scheme::D33LeanSig => {
+            Box::new(D33Encoded::encode(message, seed, dimension, num_chunks))
+        }
         #[cfg(feature = "enable_hollow")]
-        Scheme::D33Hollow => Box::new(hollow::encode(message)),
+        Scheme::D33HollowSecp | Scheme::D33HollowLeanSig => Box::new(hollow::encode(message)),
     }
 }
 
@@ -111,13 +119,13 @@ pub(crate) fn decoder(
     num_chunks: usize,
 ) -> Box<dyn ProposalChunks> {
     match header.scheme {
-        Scheme::D33 => {
+        Scheme::D33Secp | Scheme::D33LeanSig => {
             let msg_len = header.msg_len as usize;
             let decoder = D33Decoder::new(seed, dimension, msg_len, num_chunks);
             decoding(decoder)
         }
         #[cfg(feature = "enable_hollow")]
-        Scheme::D33Hollow => {
+        Scheme::D33HollowSecp | Scheme::D33HollowLeanSig => {
             let num_source_chunks = dimension.num_source_chunks();
             let decoder = hollow::HollowDecoder::new(header.root, num_source_chunks, num_chunks);
             decoding(decoder)

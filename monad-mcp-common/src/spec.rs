@@ -13,7 +13,10 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-pub use proposal::{ProposalKeyPair, ProposalSignature};
+pub use proposal::{
+    MerkleRoot, ProposalHeader, ProposalId, ProposalKeyPair, ProposalSignature,
+    SignedProposalHeader,
+};
 pub use validator::{NodeId, Stake, ValidatorData};
 pub use vote::{KeyPair, PubKey, Signature};
 
@@ -54,6 +57,8 @@ pub mod validator {
     pub trait ValidatorData {
         type NodeId: NodeId;
         type PubKey: super::vote::PubKey;
+        type SecpProposalPubKey;
+        type LeanSigProposalPubKey;
         type Stake: Stake;
 
         fn len(&self) -> usize;
@@ -73,6 +78,14 @@ pub mod validator {
         // the caller must guarantee that the index came from this
         // validator data.
         fn vote_key(&self, index: ValidatorIndex) -> &Self::PubKey;
+
+        // the caller must guarantee that the index came from this
+        // validator data.
+        fn secp_proposal_key(&self, index: ValidatorIndex) -> &Self::SecpProposalPubKey;
+
+        // the caller must guarantee that the index came from this
+        // validator data.
+        fn leansig_proposal_key(&self, index: ValidatorIndex) -> &Self::LeanSigProposalPubKey;
 
         // the caller must guarantee that the index came from this
         // validator data.
@@ -121,6 +134,38 @@ pub mod vote {
 }
 
 pub mod proposal {
+    use crate::{Lane, ProposalScope, Slot};
+
+    // A commitment to a proposal's payload.
+    pub trait MerkleRoot: Copy + Eq + std::hash::Hash + std::fmt::Debug {}
+
+    // What consensus votes on: a commitment to the whole header, so one pid is one proposal.
+    pub trait ProposalId: Copy + Eq + std::hash::Hash + std::fmt::Debug {}
+
+    pub trait ProposalHeader: Clone + Eq + std::hash::Hash + std::fmt::Debug {
+        type Root: MerkleRoot;
+        type Pid: ProposalId;
+
+        fn scope(&self) -> ProposalScope;
+        fn root(&self) -> &Self::Root;
+        fn pid(&self) -> Self::Pid;
+
+        fn slot(&self) -> Slot {
+            self.scope().slot
+        }
+
+        fn lane(&self) -> Lane {
+            self.scope().lane
+        }
+    }
+
+    // A header with the proposer's signature over it.
+    pub trait SignedProposalHeader: ProposalHeader {
+        type Sig;
+
+        fn sig(&self) -> &Self::Sig;
+    }
+
     // Signs a proposal header. Its signatures are never aggregated.
     pub trait ProposalKeyPair {
         type Signature: ProposalSignature;
@@ -128,12 +173,11 @@ pub mod proposal {
         fn sign(&self, data: &[u8]) -> Self::Signature;
     }
 
-    // A signature on a proposal header by a ProposalKeyPair. The signer is
-    // recovered from it, so it needs no public key type.
+    // A signature on a proposal header by a ProposalKeyPair. No pubkey
+    // recovery is assumed.
     pub trait ProposalSignature: Clone + Eq {
-        type NodeId: super::validator::NodeId;
+        type PubKey;
 
-        // None unless the signature authenticates data
-        fn recover_author(&self, data: &[u8]) -> Option<Self::NodeId>;
+        fn verify(&self, data: &[u8], signer: &Self::PubKey) -> bool;
     }
 }

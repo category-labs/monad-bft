@@ -19,7 +19,7 @@ use alloy_rlp::{
     Decodable, Encodable, RlpDecodable, RlpDecodableWrapper, RlpEncodable, RlpEncodableWrapper,
 };
 use arrayvec::ArrayVec;
-use monad_mcp_common::spec::{Stake as _, ValidatorData as _};
+use monad_mcp_common::spec::{ProposalHeader as _, Stake as _, ValidatorData as _};
 
 #[cfg(any(test, feature = "test-utils"))]
 use super::types::KeyPair;
@@ -34,10 +34,7 @@ use super::{
         VotePool, WeakQc,
     },
 };
-use crate::spec::{
-    proposal::ProposalHeader as _,
-    vote::{SignatureCollection as _, SigningDomain, assert_signing_prefix},
-};
+use crate::spec::vote::{SignatureCollection as _, SigningDomain, assert_signing_prefix};
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 enum Phase {
@@ -1309,8 +1306,8 @@ mod tests {
     use super::{
         super::{
             super::test_utils::{
-                accept_dummy_signature, chorus_context, chorus_context_with, dummy_index,
-                dummy_signature,
+                accept_valid_headers, chorus_context, chorus_context_with, dummy_index,
+                valid_header,
             },
             chorus::ProposalDAEvent,
             types::{NodeId, ValidatorData},
@@ -1329,18 +1326,14 @@ mod tests {
         header(byte).pid()
     }
 
-    // signed by validator 0, the only proposer
     fn header(byte: u8) -> SignedProposalHeader {
-        SignedProposalHeader {
-            header: ProposalHeader::dummy(SLOT, root(byte)),
-            sig: dummy_signature(NodeId::dummy(0)),
-        }
+        valid_header(ProposalHeader::dummy(SLOT, root(byte)))
     }
 
     // the local node is validator 1 among 4, and validator 0 proposes at the
     // only lane
     fn fast_path() -> FastPath {
-        let context = chorus_context_with(1, SLOT, 1, accept_dummy_signature());
+        let context = chorus_context_with(1, SLOT, 1, accept_valid_headers());
         FastPath::new(Arc::new(context))
     }
 
@@ -1845,7 +1838,7 @@ mod rlp_tests {
             super::{
                 conductor::{CadenceConductor, acs::median::MedianAcs},
                 message::CadenceWireMsg,
-                test_utils::{assert_roundtrip, chorus_context, dummy_signature},
+                test_utils::{assert_roundtrip, chorus_context, valid_header},
             },
             chorus::{Chorus, ChorusMessage},
         },
@@ -1923,10 +1916,7 @@ mod rlp_tests {
         let header_at = |lane: u8, root: u8| {
             let scope = ProposalScope::new(slot, Lane::new_unchecked(lane));
             let root = MerkleRoot(MerkleHash([root; 32]));
-            SignedProposalHeader {
-                header: ProposalHeader::dummy_at(scope, root),
-                sig: dummy_signature(NodeId::dummy(1)),
-            }
+            valid_header(ProposalHeader::dummy_at(scope, root))
         };
         // Cover every certificate variant and signed fallback entries with/without a header.
         let evidence = vec![

@@ -5706,11 +5706,9 @@ version = "0.1.0"
 dependencies = [
  "alloy-rlp",
  "arrayvec",
- "blake3",
  "bytes",
  "criterion",
  "derive_more",
- "hex",
  "monad-mcp-common",
  "monad-mcp-epoch",
  "rand 0.8.5",

@@ -34,9 +34,10 @@ use cadence::{
     slot::chorus::{BatchVoteMsg, ChorusMessage, Entry},
     types::ProposalId,
 };
-use monad_mcp_cadence::{spec::proposal::ProposalHeader as _, stub as cadence};
+use monad_mcp_cadence::stub as cadence;
 use monad_mcp_common::{
     Lane, Slot, SlotLifecycle, Timestamp,
+    spec::ProposalHeader as _,
     stub::{KeyPair, NodeCredential, NodeId},
 };
 use monad_mcp_epoch::stub::EpochHandle;

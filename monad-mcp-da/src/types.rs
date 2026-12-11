@@ -17,12 +17,14 @@ pub(crate) use monad_mcp_common::{
     Lane, Lanes, Outbound, ProposalScope, Slot, Timestamp, TimestampDelta, WirePriority,
 };
 
-pub(crate) use super::common::{NodeId, ProposalKeyPair, ProposalSignature, Stake, ValidatorData};
+pub(crate) use super::common::{
+    LeanSigProposalSignature, NodeCredential, NodeId, SecpProposalSignature, Stake, ValidatorData,
+};
 // re-export cadence types
 pub use super::{
     cadence::{
         SlotLifecycle,
-        env::{MerkleHash, Scheme, Seed},
+        env::{MerkleHash, ProposalSignatureBytes, Scheme, Seed},
         slot::chorus::{ChorusDACommand, ChorusDAEvent, InvalidEncoding, ProposalDAEvent},
         types::{MerkleRoot, ProposalHeader, ProposalId, SignedProposalHeader},
     },

@@ -15,11 +15,12 @@
 
 use std::collections::{HashMap, HashSet};
 
+use monad_mcp_common::spec::ProposalHeader as _;
+
 use super::{
     chorus::{InvalidEncoding, ProposalDAEvent},
     types::{EquivCert, ProposalId, SignedProposalHeader},
 };
-use crate::spec::ProposalHeader as _;
 
 // (slot, j)-scoped proposal availability state, built from DA events.
 #[derive(Clone, Default)]
@@ -104,8 +105,8 @@ impl ProposalAvailability {
 mod tests {
     use bytes::Bytes;
 
-    use super::{super::super::test_utils::dummy_signature, *};
-    use crate::env::stub::{MerkleHash, MerkleRoot, NodeId, ProposalHeader};
+    use super::{super::super::test_utils::valid_header, *};
+    use crate::env::stub::{MerkleHash, MerkleRoot, ProposalHeader};
 
     fn root(byte: u8) -> MerkleRoot {
         MerkleRoot(MerkleHash([byte; 32]))
@@ -116,10 +117,10 @@ mod tests {
     }
 
     fn header(byte: u8) -> SignedProposalHeader {
-        SignedProposalHeader {
-            header: ProposalHeader::dummy(crate::stub::types::Slot(1), root(byte)),
-            sig: dummy_signature(NodeId::dummy(0)),
-        }
+        valid_header(ProposalHeader::dummy(
+            crate::stub::types::Slot(1),
+            root(byte),
+        ))
     }
 
     #[test]

@@ -94,19 +94,19 @@ fn check_records(swarm: &Swarm<SimNode>) {
 
 #[test]
 fn records_are_consistent_and_change_nothing() {
-    let recorded = run(Scheme::D33, true);
+    let recorded = run(Scheme::D33Secp, true);
     check_records(&recorded);
     for id in recorded.node_ids() {
         let paths = recorded.with_node(&id, |node| node.paths().len());
         assert!(paths as u64 >= SLOTS / 2);
     }
-    let plain = run(Scheme::D33, false);
+    let plain = run(Scheme::D33Secp, false);
     assert_eq!(run_digest(&recorded), run_digest(&plain));
 }
 
 #[test]
 fn hollow_runs_record_the_same_way() {
-    check_records(&run(Scheme::D33Hollow, true));
+    check_records(&run(Scheme::D33HollowSecp, true));
 }
 
 #[test]

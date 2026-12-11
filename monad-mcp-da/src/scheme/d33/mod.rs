@@ -212,7 +212,9 @@ mod tests {
         },
         *,
     };
-    use crate::spec::FRONTIER_LAYER;
+    use crate::{spec::DAProposalSignature as _, stub::types::SecpProposalSignature};
+
+    const FRONTIER_LAYER: u8 = SecpProposalSignature::FRONTIER_LAYER;
 
     fn dimension_for(msg_len: usize, num_validators: usize) -> Option<ChunkingDimension> {
         ChunkingDimension::of(msg_len as u32, num_validators, FRONTIER_LAYER)

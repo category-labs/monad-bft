@@ -215,7 +215,9 @@ mod tests {
         },
         *,
     };
-    use crate::spec::FRONTIER_LAYER;
+    use crate::{spec::DAProposalSignature as _, stub::types::SecpProposalSignature};
+
+    const FRONTIER_LAYER: u8 = SecpProposalSignature::FRONTIER_LAYER;
 
     // the default fixture's dimension: 2 source chunks
     fn dimension() -> ChunkingDimension {

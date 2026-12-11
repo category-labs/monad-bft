@@ -91,7 +91,7 @@ fn totals(swarm: &Swarm<SimNode>) -> BTreeMap<&'static str, (Traffic, Traffic, T
 // stop.
 #[test]
 fn every_message_sent_is_delivered_or_discarded_by_kind() {
-    let swarm = run(Scheme::D33);
+    let swarm = run(Scheme::D33Secp);
     assert_consistent_progress(&swarm, Slot(STOP - 5));
     let totals = totals(&swarm);
     for kind in ["batch-vote", CHUNK_KIND, "fast-block", "cap-advance"] {
@@ -121,7 +121,7 @@ fn every_message_sent_is_delivered_or_discarded_by_kind() {
 // a hollow chunk is charged as its d33 chunk, and costs fewer wire bytes
 #[test]
 fn hollow_chunks_are_charged_as_full_chunks() {
-    let swarm = run(Scheme::D33Hollow);
+    let swarm = run(Scheme::D33HollowSecp);
     let (sent, _, _) = totals(&swarm)[CHUNK_KIND];
     assert!(sent.wire < sent.charged, "{sent:?}");
 }

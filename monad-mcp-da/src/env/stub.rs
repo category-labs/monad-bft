@@ -13,32 +13,66 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use alloy_rlp::{Decodable, Encodable};
 use bytes::BufMut;
 pub(crate) use monad_mcp_cadence::stub as cadence;
 pub(crate) use monad_mcp_common::stub as common;
 pub(crate) use monad_mcp_epoch::stub as epoch;
 
-use self::cadence::env::{MerkleHash, MerkleRoot, ProposalHeader, Scheme, SignedProposalHeader};
-pub(crate) use self::common::{NodeId, ProposalKeyPair, ProposalSignature};
-use crate::spec::{DAMerkleRoot, DAProposalHeader, DAProposalSignature, SIGNATURE_LEN};
+use self::{
+    cadence::env::{MerkleHash, MerkleRoot, ProposalHeader, Scheme, SignedProposalHeader},
+    common::{
+        LeanSigProposalKeyPair, LeanSigProposalSignature, NodeId, ProposalSignatureOf,
+        SecpProposalKeyPair, SecpProposalSignature, ValidatorData,
+    },
+};
+use crate::spec::{DAMerkleRoot, DAProposalHeader, DAProposalSignature};
 
-// the rlp form, zero padded to the field
-impl DAProposalSignature for ProposalSignature {
+impl DAProposalSignature for SecpProposalSignature {
+    const LEN: usize = 65;
+    // its 32 nodes and the signature fit in one frame
+    const FRONTIER_LAYER: u8 = 5;
+
     fn to_bytes(&self, out: &mut impl BufMut) {
-        let padding = SIGNATURE_LEN - self.length();
-        self.encode(out);
-        out.put_bytes(0, padding);
+        write_padded(self, Self::LEN, out);
     }
 
     fn from_bytes(field: &[u8]) -> Option<Self> {
-        let mut padding = field;
-        let signature = Self::decode(&mut padding).ok()?;
-        if padding.iter().any(|byte| *byte != 0) {
-            return None;
-        }
-        Some(signature)
+        read_padded(field, Self::LEN)
     }
+}
+
+impl DAProposalSignature for LeanSigProposalSignature {
+    const LEN: usize = 2464;
+    // its 8 nodes and the signature fit in two frames
+    const FRONTIER_LAYER: u8 = 3;
+
+    fn to_bytes(&self, out: &mut impl BufMut) {
+        write_padded(self, Self::LEN, out);
+    }
+
+    fn from_bytes(field: &[u8]) -> Option<Self> {
+        read_padded(field, Self::LEN)
+    }
+}
+
+const CHECKSUM_LEN: usize = 8;
+
+// the checksum of the stub signature, zero padded to a field of len bytes
+fn write_padded<Family>(sig: &ProposalSignatureOf<Family>, len: usize, out: &mut impl BufMut) {
+    out.put_u64_le(sig.checksum());
+    out.put_bytes(0, len - CHECKSUM_LEN);
+}
+
+fn read_padded<Family>(field: &[u8], len: usize) -> Option<ProposalSignatureOf<Family>> {
+    if field.len() != len {
+        return None;
+    }
+    let (checksum, padding) = field.split_first_chunk::<CHECKSUM_LEN>()?;
+    if padding.iter().any(|byte| *byte != 0) {
+        return None;
+    }
+    let checksum = u64::from_le_bytes(*checksum);
+    Some(ProposalSignatureOf::from_checksum(checksum))
 }
 
 impl DAMerkleRoot for MerkleRoot {
@@ -74,6 +108,7 @@ const _: () = crate::spec::assert_env::<
     Scheme,
     ProposalHeader,
     SignedProposalHeader,
-    ProposalSignature,
-    ProposalKeyPair,
+    ValidatorData,
+    SecpProposalKeyPair,
+    LeanSigProposalKeyPair,
 >();

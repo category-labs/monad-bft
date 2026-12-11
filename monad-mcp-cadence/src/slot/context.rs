@@ -15,6 +15,8 @@
 
 use std::sync::Arc;
 
+use monad_mcp_common::spec::ProposalHeader as _;
+
 use super::{
     fast::Entry,
     types::{
@@ -23,7 +25,6 @@ use super::{
         VoteMsg, VotePool,
     },
 };
-use crate::spec::ProposalHeader as _;
 
 /// What each slot instance of this node shares.
 #[derive(Clone)]

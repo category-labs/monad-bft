@@ -292,7 +292,7 @@ mod tests {
     fn a_message_of_a_lane_without_a_proposer_is_dropped() {
         let (context, mut raptorcast) = slot_raptorcast();
         let scope = ProposalScope::new(SLOT, Lane::new_unchecked(1));
-        let (header, chunks) = proposal_chunks_under(&context, Scheme::D33, scope, 0, 1);
+        let (header, chunks) = proposal_chunks_under(&context, Scheme::D33Secp, scope, 0, 1);
 
         admit(&mut raptorcast, &header);
         assert!(ingest(&mut raptorcast, group(&chunks[2..3])).is_empty());
@@ -307,7 +307,7 @@ mod tests {
         let mut raptorcast =
             SlotRaptorcast::new(context.clone(), SLOT, NOW, &proposer_set, timing());
         let scope = ProposalScope::new(SLOT, Lane::new_unchecked(1));
-        let (header, _) = proposal_chunks_under(&context, Scheme::D33, scope, 2, 1);
+        let (header, _) = proposal_chunks_under(&context, Scheme::D33Secp, scope, 2, 1);
 
         // the signed header of a lane comes from the proposer of that lane
         admit(&mut raptorcast, &header);

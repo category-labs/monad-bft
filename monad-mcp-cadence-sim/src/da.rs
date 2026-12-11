@@ -44,15 +44,13 @@ use std::{
 
 use bytes::Bytes;
 use cadence::{
-    env::{MerkleHash, Scheme},
+    env::{MerkleHash, ProposalSignatureBytes},
     slot::chorus::{ChorusDAEvent, ProposalDAEvent},
     types::{HeaderAuth, MerkleRoot, ProposalHeader, ProposalId, SignedProposalHeader},
 };
-use monad_mcp_cadence::{spec::proposal::ProposalHeader as _, stub as cadence};
+use monad_mcp_cadence::stub as cadence;
 use monad_mcp_common::{
-    Lane, Proposal, ProposalScope, Slot,
-    spec::{ProposalKeyPair as _, ProposalSignature as _},
-    stub::{NodeId, ProposalKeyPair},
+    Lane, Proposal, ProposalScope, Slot, spec::ProposalHeader as _, stub::NodeId,
 };
 use monad_mcp_epoch::stub::EpochHandle;
 
@@ -212,7 +210,13 @@ impl MockDa {
 /// header carries for it -- the encoding scheme is the canonical one for
 /// the validator set, and the signature covers the header.
 pub fn header_auth() -> Arc<HeaderAuth> {
-    Arc::new(|header, _, proposer| header.sig.recover_author(&[]).as_ref() == Some(proposer))
+    Arc::new(|header, _, proposer| header.sig == mock_signature(*proposer))
+}
+
+// the mock signs no data: the field only names the signer
+fn mock_signature(signer: NodeId) -> ProposalSignatureBytes {
+    let signer = u64::from(signer).to_le_bytes();
+    ProposalSignatureBytes::new(Bytes::copy_from_slice(&signer))
 }
 
 /// The canonical mock payload of `proposer` for `(slot, lane)`. Tests
@@ -235,15 +239,11 @@ pub fn mock_header(
     lane: Lane,
     payload: &Bytes,
 ) -> SignedProposalHeader {
+    let scope = ProposalScope::new(slot, lane);
+    let msg_len = u32::try_from(payload.len()).expect("mock payload fits in u32");
     SignedProposalHeader {
-        header: ProposalHeader {
-            scheme: Scheme::D33,
-            scope: ProposalScope::new(slot, lane),
-            msg_len: u32::try_from(payload.len()).expect("mock payload fits in u32"),
-            root: mock_root(payload),
-        },
-        // the mock signs no data: only the signer is read
-        sig: ProposalKeyPair::dummy(proposer).sign(&[]),
+        header: ProposalHeader::dummy_with_len(scope, msg_len, mock_root(payload)),
+        sig: mock_signature(proposer),
     }
 }
 

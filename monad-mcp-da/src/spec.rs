@@ -14,37 +14,34 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use bytes::BufMut;
-use monad_mcp_cadence::spec as cadence_spec;
 use monad_mcp_common::spec as common_spec;
-
-// the signature field of a signed header message
-pub const SIGNATURE_LEN: usize = 65;
-
-// The deepest tree layer that a signed header message carries under this
-// signature: its 32 nodes and the signature fit in one frame.
-pub const FRONTIER_LAYER: u8 = 5;
 
 // the bytes a merkle root serializes to
 pub const ROOT_LEN: usize = 32;
 
-pub trait DAMerkleRoot: cadence_spec::MerkleRoot {
+pub trait DAMerkleRoot: common_spec::MerkleRoot {
     // writes exactly ROOT_LEN bytes
     fn to_bytes(&self, out: &mut impl BufMut);
     fn from_bytes(field: &[u8]) -> Option<Self>;
 }
 
-pub trait DAProposalHeader: cadence_spec::ProposalHeader {
+pub trait DAProposalHeader: common_spec::ProposalHeader {
     type Scheme;
 
     fn scheme(&self) -> &Self::Scheme;
 }
 
-// the signature field of a signed header message, which only DA writes
-pub trait DAProposalSignature:
-    common_spec::ProposalSignature + std::hash::Hash + std::fmt::Debug
-{
-    // writes exactly SIGNATURE_LEN bytes
+// The S of D33<S>: a proposal signature, with what it fixes in a signed
+// header message.
+pub trait DAProposalSignature: common_spec::ProposalSignature {
+    // the bytes of the signature field
+    const LEN: usize;
+    // the deepest tree layer that a signed header message carries
+    const FRONTIER_LAYER: u8;
+
+    // writes exactly LEN bytes
     fn to_bytes(&self, out: &mut impl BufMut);
+    // None unless the field is LEN bytes of a signature
     fn from_bytes(field: &[u8]) -> Option<Self>;
 }
 
@@ -55,16 +52,21 @@ pub const fn assert_env<
     Scheme,
     ProposalHeader,
     SignedProposalHeader,
-    ProposalSignature,
-    ProposalKeyPair,
+    ValidatorData,
+    SecpProposalKeyPair,
+    LeanSigProposalKeyPair,
 >()
 where
     NodeId: common_spec::NodeId,
     MerkleRoot: DAMerkleRoot,
     ProposalHeader: DAProposalHeader<Root = MerkleRoot, Scheme = Scheme>,
-    SignedProposalHeader: DAProposalHeader<Root = MerkleRoot, Scheme = Scheme>
-        + cadence_spec::SignedProposalHeader<Sig = ProposalSignature>,
-    ProposalSignature: DAProposalSignature<NodeId = NodeId>,
-    ProposalKeyPair: common_spec::ProposalKeyPair<Signature = ProposalSignature>,
+    SignedProposalHeader:
+        DAProposalHeader<Root = MerkleRoot, Scheme = Scheme> + common_spec::SignedProposalHeader,
+    ValidatorData: common_spec::ValidatorData<NodeId = NodeId>,
+    SecpProposalKeyPair: common_spec::ProposalKeyPair,
+    SecpProposalKeyPair::Signature: DAProposalSignature<PubKey = ValidatorData::SecpProposalPubKey>,
+    LeanSigProposalKeyPair: common_spec::ProposalKeyPair,
+    LeanSigProposalKeyPair::Signature:
+        DAProposalSignature<PubKey = ValidatorData::LeanSigProposalPubKey>,
 {
 }

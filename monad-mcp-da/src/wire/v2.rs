@@ -18,28 +18,29 @@
 //! scheme(1) slot(8) lane(1) msg_len(3) root(32) chunk_id(2) proof_count(1)
 //! zero(17) version(1) proof(32 * proof_count) symbol
 //!
-//! A signed header message is one frame:
+//! A signed header message is:
 //!
 //! scheme(1) slot(8) lane(1) msg_len(3) root(32) zero(20) version(1)
-//! signature(SIGNATURE_LEN) frontier(32 * nodes)
+//! signature frontier(32 * nodes)
+//!
+//! The signature scheme of the header fixes the length of the signature. A
+//! leanSig message is longer than FRAME_LEN, so the transport must fragment it.
 //!
 //! Integers are little-endian. The version byte is where a v1 packet has
 //! its version, so a v1 reader rejects both frames.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use monad_mcp_cadence::spec::ProposalHeader as _;
+use monad_mcp_common::spec::ProposalHeader as _;
 
 use super::super::{
     chunk::{ChunkData, WireChunkId},
-    scheme::{MerkleFrontier, d33::MAX_MESSAGE_LEN},
+    scheme::{MerkleFrontier, d33::MAX_MESSAGE_LEN, signature},
     types::{
-        Lane, MerkleHash, MerkleRoot, ProposalHeader, ProposalId, ProposalScope, ProposalSignature,
-        Scheme, SignedProposalHeader, Slot,
+        Lane, MerkleHash, MerkleRoot, ProposalHeader, ProposalId, ProposalScope,
+        ProposalSignatureBytes, Scheme, SignedProposalHeader, Slot,
     },
 };
-use crate::spec::{
-    DAMerkleRoot as _, DAProposalSignature as _, FRONTIER_LAYER, ROOT_LEN, SIGNATURE_LEN,
-};
+use crate::spec::{DAMerkleRoot as _, ROOT_LEN};
 
 pub const VERSION: u8 = 2;
 
@@ -73,7 +74,6 @@ pub enum MalformedPacket {
     NonZeroPadding,
     // the proof does not fit the frame, or the scheme has another count
     BadProofCount(u8),
-    BadSignature,
     BadRoot,
     // the nodes after the signature are not one layer of a tree
     BadFrontier(usize),
@@ -119,9 +119,11 @@ impl Chunk {
         let proof = hashes(&body[..proof_len]).into_boxed_slice();
 
         let well_formed = match header.scheme {
-            Scheme::D33 => bytes.len() == FRAME_LEN && !symbol.is_empty(),
+            Scheme::D33Secp | Scheme::D33LeanSig => bytes.len() == FRAME_LEN && !symbol.is_empty(),
             #[cfg(feature = "enable_hollow")]
-            Scheme::D33Hollow => proof_count == 1 && symbol.is_empty(),
+            Scheme::D33HollowSecp | Scheme::D33HollowLeanSig => {
+                proof_count == 1 && symbol.is_empty()
+            }
         };
         if !well_formed {
             return Err(MalformedPacket::BadLength(bytes.len()));
@@ -164,12 +166,12 @@ impl SignedHeaderMsg {
     pub fn write(&self) -> Bytes {
         let SignedProposalHeader { header, sig } = &self.signed_header;
         let nodes = self.frontier.nodes();
-        let len = BODY_OFFSET + SIGNATURE_LEN + nodes.len() * HASH_LEN;
+        let len = BODY_OFFSET + sig.as_bytes().len() + nodes.len() * HASH_LEN;
         let mut out = BytesMut::with_capacity(len);
         write_header(header, &mut out);
         out.put_bytes(0, SIGNED_HEADER_PADDING);
         out.put_u8(VERSION);
-        sig.to_bytes(&mut out);
+        out.put_slice(sig.as_bytes());
         for node in nodes {
             out.put_slice(&node.0);
         }
@@ -184,11 +186,13 @@ impl SignedHeaderMsg {
         let header = read_header(&mut fields)?;
         check_padding(fields)?;
 
-        let body = &bytes[BODY_OFFSET..];
-        let Some((sig, nodes)) = body.split_at_checked(SIGNATURE_LEN) else {
+        let body = bytes.slice(BODY_OFFSET..);
+        let signature_len = signature::field_len(header.scheme);
+        if body.len() < signature_len {
             return Err(MalformedPacket::BadLength(bytes.len()));
-        };
-        let sig = ProposalSignature::from_bytes(sig).ok_or(MalformedPacket::BadSignature)?;
+        }
+        let sig = ProposalSignatureBytes::new(body.slice(..signature_len));
+        let nodes = &body[signature_len..];
 
         let bad_frontier = MalformedPacket::BadFrontier(nodes.len());
         if !nodes.len().is_multiple_of(HASH_LEN) {
@@ -196,9 +200,9 @@ impl SignedHeaderMsg {
         }
         let nodes = hashes(nodes);
         let max_nodes = match header.scheme {
-            Scheme::D33 => 1 << FRONTIER_LAYER,
+            Scheme::D33Secp | Scheme::D33LeanSig => 1 << signature::frontier_layer(header.scheme),
             #[cfg(feature = "enable_hollow")]
-            Scheme::D33Hollow => 1,
+            Scheme::D33HollowSecp | Scheme::D33HollowLeanSig => 1,
         };
         if nodes.len() > max_nodes {
             return Err(bad_frontier);
@@ -218,19 +222,23 @@ impl SignedHeaderMsg {
 #[cfg(feature = "enable_hollow")]
 pub fn nominal_chunk_len(frame: &Bytes) -> usize {
     match frame.first().copied().and_then(Scheme::from_u8) {
-        Some(Scheme::D33Hollow) => FRAME_LEN,
+        Some(Scheme::D33HollowSecp | Scheme::D33HollowLeanSig) => FRAME_LEN,
         _ => frame.len(),
     }
 }
 
-// the bytes a signed header frame stands for on a real network: a hollow
-// one stands for the largest d33 one, which all but small proposals have
+// The bytes a signed header frame stands for on a real network: a hollow
+// one stands for the largest d33 one under its signature scheme, which all
+// but small proposals have.
 #[cfg(feature = "enable_hollow")]
 pub fn nominal_signed_header_len(frame: &Bytes) -> usize {
-    match frame.first().copied().and_then(Scheme::from_u8) {
-        Some(Scheme::D33Hollow) => BODY_OFFSET + SIGNATURE_LEN + (HASH_LEN << FRONTIER_LAYER),
-        _ => frame.len(),
-    }
+    let scheme = match frame.first().copied().and_then(Scheme::from_u8) {
+        Some(scheme @ (Scheme::D33HollowSecp | Scheme::D33HollowLeanSig)) => scheme,
+        _ => return frame.len(),
+    };
+    let signature_len = signature::field_len(scheme);
+    let frontier_layer = signature::frontier_layer(scheme);
+    BODY_OFFSET + signature_len + (HASH_LEN << frontier_layer)
 }
 
 // the version first, so a v1 packet is told apart before any field is read
@@ -301,19 +309,21 @@ const _: () = {
     assert!(SIGNED_HEADER_PADDING == 20);
     assert!(BODY_LEN == 1374);
     assert!(HASH_LEN == ROOT_LEN);
-    // the largest signed header message is one frame
-    assert!(BODY_OFFSET + SIGNATURE_LEN + (HASH_LEN << FRONTIER_LAYER) == 1155);
 };
 
 #[cfg(test)]
 mod tests {
     use super::{
         super::super::{
-            test_util::{SLOT, context, context_for, proposal_chunks},
+            test_util::{SLOT, context, context_for, proposal_chunks, proposal_chunks_under},
             types::NodeId,
         },
         *,
     };
+
+    fn scope() -> ProposalScope {
+        ProposalScope::new(SLOT, Lane::new_unchecked(0))
+    }
 
     fn corrupted<T>(
         frame: Bytes,
@@ -336,7 +346,7 @@ mod tests {
 
         let bytes = chunk.write();
         assert_eq!(bytes.len(), FRAME_LEN);
-        assert_eq!(bytes[0], 0x01);
+        assert_eq!(bytes[0], 0x00);
         assert_eq!(bytes[1..9], SLOT.get().to_le_bytes());
         assert_eq!(bytes[9], 0);
         assert_eq!(bytes[10..13], header.msg_len.to_le_bytes()[..3]);
@@ -353,21 +363,38 @@ mod tests {
     fn a_signed_header_message_is_at_the_v2_offsets() {
         let (msg, _) = proposal_chunks(&context(), 1);
         let header = msg.signed_header.header.clone();
-        let mut signature = Vec::new();
-        msg.signed_header.sig.to_bytes(&mut signature);
+        let signature = msg.signed_header.sig.as_bytes();
 
         let bytes = msg.write();
         // 16 leaves: the frontier is the leaf layer
         assert_eq!(bytes.len(), 66 + 65 + 16 * 32);
-        assert_eq!(bytes[0], 0x01);
+        assert_eq!(bytes[0], 0x00);
         assert_eq!(bytes[1..9], SLOT.get().to_le_bytes());
         assert_eq!(bytes[9], 0);
         assert_eq!(bytes[10..13], header.msg_len.to_le_bytes()[..3]);
         assert_eq!(bytes[13..45], header.root.0.0);
         assert_eq!(bytes[45..65], [0; 20]);
         assert_eq!(bytes[65], VERSION);
-        assert_eq!(bytes[66..131], signature);
+        assert_eq!(bytes[66..131], *signature);
         assert_eq!(bytes[131..163], msg.frontier.nodes()[0].0);
+    }
+
+    #[test]
+    fn a_leansig_header_has_a_longer_signature_and_a_higher_frontier() {
+        let (msg, chunks) = proposal_chunks_under(&context(), Scheme::D33LeanSig, scope(), 0, 1);
+
+        let bytes = msg.write();
+        // 16 leaves under layer 3: the frontier has 8 nodes, a chunk one proof hash
+        assert_eq!(bytes.len(), 66 + 2464 + 8 * 32);
+        assert_eq!(bytes[0], 0x01);
+        assert_eq!(bytes[66..2530], *msg.signed_header.sig.as_bytes());
+        assert_eq!(bytes[2530..2562], msg.frontier.nodes()[0].0);
+        assert_eq!(SignedHeaderMsg::read(bytes), Ok(msg));
+
+        let chunk = &chunks[0];
+        assert_eq!(chunk.data.proof.len(), 1);
+        assert_eq!(chunk.write().len(), FRAME_LEN);
+        assert_eq!(Chunk::read(chunk.write()).as_ref(), Ok(chunk));
     }
 
     #[test]
@@ -432,8 +459,6 @@ mod tests {
         assert_eq!(padding, Err(MalformedPacket::NonZeroPadding));
         let no_signature = read(|b| b.truncate(100));
         assert_eq!(no_signature, Err(MalformedPacket::BadLength(100)));
-        let signature = read(|b| b[66..131].fill(0xff));
-        assert_eq!(signature, Err(MalformedPacket::BadSignature));
 
         // 16 nodes are a layer. 15 nodes and a half are not, nor are 12
         // or none, and 64 are more than the signature permits.
@@ -463,6 +488,12 @@ mod tests {
         assert_eq!(header.len(), 66 + 65 + 32);
         assert_eq!(SignedHeaderMsg::read(header.clone()), Ok(msg));
         assert_eq!(nominal_signed_header_len(&header), 1155);
+
+        let scheme = Scheme::D33HollowLeanSig;
+        let (leansig_msg, _) = proposal_chunks_under(&context, scheme, scope(), 0, 1);
+        let leansig_header = leansig_msg.write();
+        assert_eq!(leansig_header.len(), 66 + 2464 + 32);
+        assert_eq!(nominal_signed_header_len(&leansig_header), 2786);
 
         let (d33_msg, d33_chunks) = proposal_chunks(&context, 1);
         assert_eq!(nominal_chunk_len(&d33_chunks[0].write()), FRAME_LEN);

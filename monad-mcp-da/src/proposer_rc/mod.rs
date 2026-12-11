@@ -16,8 +16,10 @@
 mod recovery;
 mod unverified;
 
-use monad_mcp_cadence::spec::ProposalHeader as _;
-use monad_mcp_common::{ValidatorSet, spec::ValidatorData as _};
+use monad_mcp_common::{
+    ValidatorSet,
+    spec::{ProposalHeader as _, ValidatorData as _},
+};
 use recovery::{Recovery, everything_missing};
 use unverified::UnverifiedChunkStores;
 

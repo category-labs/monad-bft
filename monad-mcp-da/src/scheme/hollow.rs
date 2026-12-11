@@ -272,7 +272,9 @@ mod tests {
         },
         *,
     };
-    use crate::spec::FRONTIER_LAYER;
+    use crate::{spec::DAProposalSignature as _, stub::types::SecpProposalSignature};
+
+    const FRONTIER_LAYER: u8 = SecpProposalSignature::FRONTIER_LAYER;
 
     type HollowChunks = Chunks<HollowDecoder>;
     type RealChunks = Chunks<D33Decoder>;

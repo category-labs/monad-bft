@@ -776,14 +776,13 @@ mod tests {
 
     #[test]
     fn commit_certificate_pins_before_finalizing() {
+        use monad_mcp_common::spec::ProposalHeader as _;
+
         use super::super::{
             fast::{Entry, FastCommitVote},
             types::{Lanes, VoteMsg, VotePool},
         };
-        use crate::{
-            env::stub::{MerkleHash, MerkleRoot, ProposalHeader},
-            spec::ProposalHeader as _,
-        };
+        use crate::env::stub::{MerkleHash, MerkleRoot, ProposalHeader};
 
         let mut chorus = Chorus::new(chorus_context(1, Slot(1), 1));
 

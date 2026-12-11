@@ -38,7 +38,7 @@ mod fixtures {
     use std::sync::Arc;
 
     use cadence::{
-        env::{MerkleHash, MerkleRoot, ProposalHeader as Header, Scheme},
+        env::{MerkleHash, MerkleRoot, ProposalHeader as Header},
         slot::{
             context::ChorusConfig,
             fallback::{
@@ -48,11 +48,11 @@ mod fixtures {
         },
         types::{IsVote, ProposalId, StrongQc, VoteMsg, VotePool, WeakQc},
     };
-    use monad_mcp_cadence::{spec::ProposalHeader as _, stub as cadence};
+    use monad_mcp_cadence::stub as cadence;
     use monad_mcp_cadence_sim::MonadMvba;
     use monad_mcp_common::{
         Lane, Lanes, ProposalScope, Slot, TimestampDelta,
-        spec::ValidatorData as _,
+        spec::{ProposalHeader as _, ValidatorData as _},
         stub::{NodeCredential, NodeId, ValidatorData},
     };
     use monad_mcp_epoch::stub::{EpochHandle, election::FixedProposerSchedule};
@@ -63,13 +63,8 @@ mod fixtures {
     fn pid(n: u64) -> ProposalId {
         let mut hash = [0u8; 32];
         hash[..8].copy_from_slice(&n.to_le_bytes());
-        let header = Header {
-            scheme: Scheme::D33,
-            scope: ProposalScope::new(SLOT, Lane::new_unchecked(0)),
-            msg_len: 1,
-            root: MerkleRoot(MerkleHash(hash)),
-        };
-        header.pid()
+        let scope = ProposalScope::new(SLOT, Lane::new_unchecked(0));
+        Header::dummy_at(scope, MerkleRoot(MerkleHash(hash))).pid()
     }
     const NUM_LANES: usize = 2;
     const SLOT: Slot = Slot(0);

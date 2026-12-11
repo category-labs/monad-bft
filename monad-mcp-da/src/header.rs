@@ -26,15 +26,17 @@ pub fn validate_header(
     validators: &ValidatorData,
     proposer: &NodeId,
 ) -> bool {
-    use monad_mcp_cadence::spec::ProposalHeader as _;
-    use monad_mcp_common::spec::{ProposalSignature as _, ValidatorData as _};
+    use monad_mcp_common::spec::{ProposalHeader as _, ValidatorData as _};
 
     let header = &signed.header;
-    if scheme::dimension(header.msg_len, validators.len()).is_none() {
+    if scheme::dimension(header.scheme, header.msg_len, validators.len()).is_none() {
         return false;
     }
+    let Some(proposer) = validators.index_of(proposer) else {
+        return false;
+    };
     let pid = header.pid();
-    signed.sig.recover_author(pid.as_bytes()).as_ref() == Some(proposer)
+    scheme::signature::verify(&signed.sig, header.scheme, &pid, validators, proposer)
 }
 
 // A signed header message is valid when its header is, and its frontier is
@@ -47,7 +49,7 @@ pub(crate) fn validate_signed_header_msg(
     use monad_mcp_common::spec::ValidatorData as _;
 
     let header = &message.signed_header.header;
-    let Some(dimension) = scheme::dimension(header.msg_len, validators.len()) else {
+    let Some(dimension) = scheme::dimension(header.scheme, header.msg_len, validators.len()) else {
         return false;
     };
     let frontier = &message.frontier;
@@ -66,7 +68,7 @@ mod tests {
             test_util::{
                 SLOT, author, context, proposal_chunks, proposal_chunks_from, signed_header,
             },
-            types::{MerkleHash, MerkleRoot, SignedProposalHeader},
+            types::{MerkleHash, MerkleRoot, ProposalSignatureBytes, SignedProposalHeader},
             wire::SignedHeaderMsg,
         },
         validate_header, validate_signed_header_msg,
@@ -120,6 +122,11 @@ mod tests {
         let mut longer = header.clone();
         longer.header.msg_len += 1;
         assert!(!auth(&longer));
+
+        // a field of the scheme's length that holds no signature
+        let mut forged = header.clone();
+        forged.sig = ProposalSignatureBytes::new(vec![0xff; 65].into());
+        assert!(!auth(&forged));
 
         // validly signed, but no tree fits the message
         let mut oversized = header.header;

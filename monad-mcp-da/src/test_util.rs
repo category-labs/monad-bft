@@ -33,7 +33,7 @@ use super::{
     runtime::{DAConfig, DAContext, Timing},
     scheme::{self, ChunkingDimension, Encoded, Resolved, d33::D33Encoded},
     types::{
-        EpochHandle, Lane, MerkleHash, MerkleRoot, NodeId, ProposalHeader, ProposalKeyPair,
+        EpochHandle, Lane, MerkleHash, MerkleRoot, NodeCredential, NodeId, ProposalHeader,
         ProposalScope, ProposerSet, Scheme, SignedProposalHeader, Slot, Stake, Timestamp,
         TimestampDelta, ValidatorData,
     },
@@ -56,7 +56,7 @@ pub(crate) fn timing() -> Timing {
 }
 // two source chunks, and a length whose seed deals the default fixture in
 // the order that `proposal_chunks_from` states
-pub(crate) const MESSAGE_LEN: usize = 1488;
+pub(crate) const MESSAGE_LEN: usize = 1506;
 pub(crate) const PACKET_LOSS_RESISTANCE: PacketLossResistance = PacketLossResistance::new(11, 10);
 
 pub(crate) fn author() -> NodeId {
@@ -109,7 +109,7 @@ pub(crate) fn epoch_handle(num_validators: u64, proposers: Vec<NodeId>) -> Epoch
 // a d33 header of a MESSAGE_LEN message, with no encoding under its root
 pub(crate) fn header_at(slot: Slot, lane: Lane) -> ProposalHeader {
     ProposalHeader {
-        scheme: Scheme::D33,
+        scheme: Scheme::D33Secp,
         scope: ProposalScope::new(slot, lane),
         msg_len: MESSAGE_LEN as u32,
         root: MerkleRoot(MerkleHash([0; 32])),
@@ -121,7 +121,7 @@ pub(crate) fn dimension(context: &DAContext) -> ChunkingDimension {
     use monad_mcp_common::spec::ValidatorData as _;
 
     let num_validators = context.validator_data.len();
-    scheme::dimension(MESSAGE_LEN as u32, num_validators).expect("fits a depth")
+    scheme::dimension(Scheme::D33Secp, MESSAGE_LEN as u32, num_validators).expect("fits a depth")
 }
 
 // the default fixture's assignment: of the author's proposal at lane 0
@@ -137,11 +137,10 @@ pub(crate) fn assignment(context: &DAContext) -> ChunkAssignment {
 
 // the header as validator `author_id` signs it
 pub(crate) fn signed_header(header: ProposalHeader, author_id: u64) -> SignedProposalHeader {
-    use monad_mcp_cadence::spec::ProposalHeader as _;
-    use monad_mcp_common::spec::ProposalKeyPair as _;
+    use monad_mcp_common::spec::ProposalHeader as _;
 
-    let key_pair = ProposalKeyPair::dummy(NodeId::dummy(author_id));
-    let sig = key_pair.sign(header.pid().as_bytes());
+    let author = NodeCredential::dummy(author_id);
+    let sig = scheme::signature::sign(&header.pid(), header.scheme, &author);
     SignedProposalHeader { header, sig }
 }
 
@@ -170,18 +169,16 @@ pub(crate) fn first_hop_under(
     payload: u8,
 ) -> FirstHopDissemination {
     let message = Bytes::from(vec![payload; MESSAGE_LEN]);
-    let proposer = NodeId::dummy(author_id);
-    let key = ProposalKeyPair::dummy(proposer);
+    let proposer = NodeCredential::dummy(author_id);
     let validators = &context.validator_data;
-    let first_hop =
-        FirstHopDissemination::build(scheme, scope, &message, &key, &proposer, validators);
+    let first_hop = FirstHopDissemination::build(scheme, scope, &message, &proposer, validators);
     first_hop.expect("the fixture's message fits")
 }
 
 // the default fixture's first hop: of the author's proposal at lane 0
 pub(crate) fn first_hop(context: &DAContext, payload: u8) -> FirstHopDissemination {
     let scope = ProposalScope::new(SLOT, Lane::new_unchecked(0));
-    first_hop_under(context, Scheme::D33, scope, 0, payload)
+    first_hop_under(context, Scheme::D33Secp, scope, 0, payload)
 }
 
 // encode a distinct proposal per payload byte, authored by validator
@@ -198,7 +195,7 @@ pub(crate) fn proposal_chunks_from(
     payload: u8,
 ) -> (SignedHeaderMsg, Vec<Chunk>) {
     let scope = ProposalScope::new(slot, Lane::new_unchecked(0));
-    proposal_chunks_under(context, Scheme::D33, scope, author_id, payload)
+    proposal_chunks_under(context, Scheme::D33Secp, scope, author_id, payload)
 }
 
 // the proposal of a MESSAGE_LEN message under a given scheme and scope
@@ -223,7 +220,7 @@ pub(crate) fn hollow_proposal_chunks(
     payload: u8,
 ) -> (SignedHeaderMsg, Vec<Chunk>) {
     let scope = ProposalScope::new(SLOT, Lane::new_unchecked(0));
-    proposal_chunks_under(context, Scheme::D33Hollow, scope, 0, payload)
+    proposal_chunks_under(context, Scheme::D33HollowSecp, scope, 0, payload)
 }
 
 // a proposal whose chunks all verify under its root but do not decode
@@ -245,8 +242,8 @@ pub(crate) fn inconsistent_proposal_chunks(context: &DAContext) -> (SignedHeader
 
     let layout = ProposalLayout::new(header, &author(), &context.validator_data);
     let layout = layout.expect("the fixture's message fits");
-    let key = ProposalKeyPair::dummy(author());
-    let first_hop = FirstHopDissemination::new(layout, Box::new(encoded), &key);
+    let proposer = NodeCredential::dummy(0);
+    let first_hop = FirstHopDissemination::new(layout, Box::new(encoded), &proposer);
     chunks_of(&first_hop)
 }
 

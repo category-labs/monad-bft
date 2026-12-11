@@ -27,11 +27,11 @@ use monad_mcp_node::{
         CadenceMessage, conductor::ConductorMessage, env::Scheme, slot::chorus::ChorusMessage,
         types::ProposalId,
     },
-    common::{NodeId, ProposalKeyPair},
+    common::NodeId,
     component::CadenceWireMsg,
     config::{
         CadenceConfig, DAConfig, LedgerConfig, NetworkConfig, NodeConfig, ProposalConfig,
-        RepeaterSection, ValidatorConfig,
+        ProposalKeyPairs, RepeaterSection, ValidatorConfig,
     },
     da,
     network::{WireAppMessage, WireInbound, WireOutbound, node_ids},
@@ -566,7 +566,7 @@ pub fn node_config(seed: u64, id: u64, validators: u64) -> NodeConfig {
         .collect();
     NodeConfig {
         node_id,
-        proposal_key_pair: ProposalKeyPair::dummy(node_id),
+        proposal_key_pairs: ProposalKeyPairs::dummy(node_id),
         cadence_key_pair: node_id.keypair(),
         validators,
         genesis_deadline: GENESIS_DEADLINE,
@@ -758,13 +758,16 @@ pub fn topology_json(geo: &Geo, clock_offsets: &[ClockDiff]) -> serde_json::Valu
     })
 }
 
-// the chunk data of a scenario's proposals from the environment variable
-// `var`: `d33` (default, real chunks) or `d33_hollow` (the same messages
-// and sizes without the data; see docs/simulation-data.md)
+// the scheme of a scenario's proposals from the environment variable `var`:
+// `d33_secp` (default) or `d33_leansig` with real chunks, `d33_hollow_secp`
+// or `d33_hollow_leansig` for the same messages and sizes without the data
+// (see docs/simulation-data.md)
 pub fn scheme_from_env(var: &str) -> Scheme {
     match std::env::var(var).as_deref() {
-        Err(_) | Ok("d33") => Scheme::D33,
-        Ok("d33_hollow") => Scheme::D33Hollow,
-        Ok(other) => panic!("{var} is d33 or d33_hollow, not {other}"),
+        Err(_) | Ok("d33_secp") => Scheme::D33Secp,
+        Ok("d33_leansig") => Scheme::D33LeanSig,
+        Ok("d33_hollow_secp") => Scheme::D33HollowSecp,
+        Ok("d33_hollow_leansig") => Scheme::D33HollowLeanSig,
+        Ok(other) => panic!("{var} names no scheme: {other}"),
     }
 }

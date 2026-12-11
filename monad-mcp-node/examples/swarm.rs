@@ -25,8 +25,8 @@ use std::{
 use monad_mcp_common::{Timestamp, TimestampDelta};
 use monad_mcp_node::{
     RunError,
-    common::{KeyPair, NodeId, ProposalKeyPair},
-    config::{LedgerConfig, NetworkConfig, NodeConfig, ValidatorConfig},
+    common::{KeyPair, NodeId},
+    config::{LedgerConfig, NetworkConfig, NodeConfig, ProposalKeyPairs, ValidatorConfig},
     init_logging, run_node,
 };
 
@@ -51,7 +51,7 @@ fn validators(nodes: u64) -> Vec<ValidatorConfig> {
 fn config(i: u64, nodes: u64, genesis_deadline: Timestamp, ledgers: &Path) -> NodeConfig {
     NodeConfig {
         node_id: NodeId::dummy(i),
-        proposal_key_pair: ProposalKeyPair::dummy(NodeId::dummy(i)),
+        proposal_key_pairs: ProposalKeyPairs::dummy(NodeId::dummy(i)),
         cadence_key_pair: KeyPair::dummy(i),
         validators: validators(nodes),
         genesis_deadline,

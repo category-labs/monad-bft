@@ -93,8 +93,8 @@ pub fn node_config(self_id: u64, addresses: &[SocketAddr], genesis: Timestamp) -
         })
         .collect();
     config.node_id = NodeId::dummy(self_id);
-    config.proposal_key_pair =
-        monad_mcp_node::common::ProposalKeyPair::dummy(NodeId::dummy(self_id));
+    config.proposal_key_pairs =
+        monad_mcp_node::config::ProposalKeyPairs::dummy(NodeId::dummy(self_id));
     config.cadence_key_pair = KeyPair::dummy(self_id);
     config
 }

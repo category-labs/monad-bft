@@ -11,17 +11,15 @@ bench = false
 # exposes the stub instantiation (crate::stub).
 enable_stub = ["monad-mcp-epoch/enable_stub"]
 # adds the hollow scheme to the stub, for the nodes of one process.
-enable_hollow = ["enable_stub"]
+enable_hollow = ["enable_stub", "monad-mcp-common/enable_hollow"]
 # constructors that bypass the honest code paths, for Byzantine simulation
 test-utils = []
 
 [dependencies]
 alloy-rlp = { workspace = true, features = ["derive"] }
 arrayvec = { workspace = true }
-blake3 = { workspace = true }
 bytes = { workspace = true }
 derive_more = { workspace = true, features = ["from", "sum", "add", "into"] }
-hex = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

@@ -139,7 +139,10 @@ mod validator {
     // Into implemented for testing purpose only.
     use derive_more::Into;
 
-    use super::vote::{KeyPair, PubKey};
+    use super::{
+        proposal::{LeanSigProposalPubKey, SecpProposalPubKey},
+        vote::{KeyPair, PubKey},
+    };
     use crate::{
         MAX_VALIDATORS, OrderKey, ValidatorIndex, ValidatorSet, ValidatorVec,
         spec::{self, Stake as _},
@@ -212,7 +215,7 @@ mod validator {
         }
     }
 
-    // invariant: indices, nodes, stakes and vote_keys cover the same
+    // invariant: indices, nodes, stakes and the keys cover the same
     // validators, in index order. The valset is non-empty and at most
     // MAX_VALIDATORS large, all stakes are nonzero, and total_stake is their
     // sum.
@@ -221,6 +224,9 @@ mod validator {
         nodes: ValidatorVec<NodeId>,
         stakes: ValidatorVec<Stake>,
         vote_keys: ValidatorVec<PubKey>,
+        // todo: configured keys. The stub derives both from the node id.
+        secp_proposal_keys: ValidatorVec<SecpProposalPubKey>,
+        leansig_proposal_keys: ValidatorVec<LeanSigProposalPubKey>,
         total_stake: Stake,
     }
 
@@ -277,6 +283,10 @@ mod validator {
                 .collect();
             let stakes = nodes.as_ref().map(|node_id| valset[node_id]);
             let vote_keys = nodes.as_ref().map(|node_id| mapping[node_id]);
+            let secp_key = |node_id: &NodeId| SecpProposalPubKey::dummy(*node_id);
+            let leansig_key = |node_id: &NodeId| LeanSigProposalPubKey::dummy(*node_id);
+            let secp_proposal_keys = nodes.as_ref().map(secp_key);
+            let leansig_proposal_keys = nodes.as_ref().map(leansig_key);
             let total_stake = stakes.iter().copied().sum();
 
             Self {
@@ -284,6 +294,8 @@ mod validator {
                 nodes,
                 stakes,
                 vote_keys,
+                secp_proposal_keys,
+                leansig_proposal_keys,
                 total_stake,
             }
         }
@@ -297,6 +309,8 @@ mod validator {
     impl spec::validator::ValidatorData for ValidatorData {
         type NodeId = NodeId;
         type PubKey = PubKey;
+        type SecpProposalPubKey = SecpProposalPubKey;
+        type LeanSigProposalPubKey = LeanSigProposalPubKey;
         type Stake = Stake;
 
         fn len(&self) -> usize {
@@ -313,6 +327,14 @@ mod validator {
 
         fn vote_key(&self, index: ValidatorIndex) -> &PubKey {
             &self.vote_keys[index]
+        }
+
+        fn secp_proposal_key(&self, index: ValidatorIndex) -> &SecpProposalPubKey {
+            &self.secp_proposal_keys[index]
+        }
+
+        fn leansig_proposal_key(&self, index: ValidatorIndex) -> &LeanSigProposalPubKey {
+            &self.leansig_proposal_keys[index]
         }
 
         fn stake(&self, index: ValidatorIndex) -> &Stake {
@@ -479,45 +501,399 @@ mod vote {
 }
 
 mod proposal {
-    use alloy_rlp::{RlpDecodable, RlpEncodable};
+    use std::{fmt, marker::PhantomData};
+
+    use alloy_rlp::{
+        Decodable, Encodable, RlpDecodable, RlpDecodableWrapper, RlpEncodable, RlpEncodableWrapper,
+    };
+    use bytes::Bytes;
 
     use super::validator::NodeId;
-    use crate::spec;
+    use crate::{Lane, ProposalScope, Slot, spec};
 
+    const SEED_TAG: &[u8] = b"\x1Emonad/raptorcast/seed/1";
+    const PROPOSAL_TAG: &[u8] = b"\x1Emonad/raptorcast/proposal/1";
+
+    // the bytes of a message length on the wire
+    const MSG_LEN_LEN: usize = 3;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, RlpEncodableWrapper, RlpDecodableWrapper)]
+    pub struct MerkleHash(pub [u8; 32]);
+
+    impl fmt::Debug for MerkleHash {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            for byte in self.0 {
+                write!(f, "{byte:02x}")?;
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, RlpEncodableWrapper, RlpDecodableWrapper)]
+    pub struct MerkleRoot(pub MerkleHash);
+
+    impl fmt::Debug for MerkleRoot {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "root:{:?}", self.0)
+        }
+    }
+
+    impl spec::MerkleRoot for MerkleRoot {}
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, RlpEncodableWrapper, RlpDecodableWrapper)]
+    pub struct ProposalId([u8; 32]);
+
+    impl ProposalId {
+        pub fn as_bytes(&self) -> &[u8; 32] {
+            &self.0
+        }
+    }
+
+    impl spec::ProposalId for ProposalId {}
+
+    impl fmt::Debug for ProposalId {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "pid:")?;
+            for byte in &self.0[..8] {
+                write!(f, "{byte:02x}")?;
+            }
+            Ok(())
+        }
+    }
+
+    // How DA encodes a proposal, assigns its chunks and signs its header.
+    // Opaque to consensus.
+    #[repr(u8)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum Scheme {
+        D33Secp = 0x00,
+        D33LeanSig = 0x01,
+        // d33 without chunk data on the wire, for simulations
+        #[cfg(feature = "enable_hollow")]
+        D33HollowSecp = 0x08,
+        #[cfg(feature = "enable_hollow")]
+        D33HollowLeanSig = 0x09,
+    }
+
+    impl Scheme {
+        pub fn from_u8(byte: u8) -> Option<Self> {
+            match byte {
+                0x00 => Some(Self::D33Secp),
+                0x01 => Some(Self::D33LeanSig),
+                #[cfg(feature = "enable_hollow")]
+                0x08 => Some(Self::D33HollowSecp),
+                #[cfg(feature = "enable_hollow")]
+                0x09 => Some(Self::D33HollowLeanSig),
+                _ => None,
+            }
+        }
+    }
+
+    impl Encodable for Scheme {
+        fn encode(&self, out: &mut dyn bytes::BufMut) {
+            (*self as u8).encode(out);
+        }
+
+        fn length(&self) -> usize {
+            (*self as u8).length()
+        }
+    }
+
+    impl Decodable for Scheme {
+        fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+            let byte = u8::decode(buf)?;
+            Self::from_u8(byte).ok_or(alloy_rlp::Error::Custom("unknown scheme"))
+        }
+    }
+
+    // What fixes the encoding of a proposal and the assignment of its chunks.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub struct Seed([u8; 32]);
+
+    impl Seed {
+        pub fn new(scheme: Scheme, scope: ProposalScope, msg_len: u32) -> Self {
+            let lane = usize::from(scope.lane) as u8;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(SEED_TAG);
+            hasher.update(&[scheme as u8]);
+            hasher.update(&scope.slot.get().to_le_bytes());
+            hasher.update(&[lane]);
+            hasher.update(&msg_len.to_le_bytes()[..MSG_LEN_LEN]);
+            Self(hasher.finalize().into())
+        }
+
+        pub fn as_bytes(&self) -> &[u8; 32] {
+            &self.0
+        }
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash, Debug, RlpEncodable)]
+    pub struct ProposalHeader {
+        pub scheme: Scheme,
+        pub scope: ProposalScope,
+        // below 2^24, and not zero
+        pub msg_len: u32,
+        pub root: MerkleRoot,
+    }
+
+    impl ProposalHeader {
+        pub fn seed(&self) -> Seed {
+            Seed::new(self.scheme, self.scope, self.msg_len)
+        }
+
+        pub fn is_well_formed(&self) -> bool {
+            self.msg_len != 0 && self.msg_len < 1 << (8 * MSG_LEN_LEN)
+        }
+
+        // a header at lane 0 that only its root tells apart
+        pub fn dummy(slot: Slot, root: MerkleRoot) -> Self {
+            let lane = Lane::new_unchecked(0);
+            Self::dummy_at(ProposalScope::new(slot, lane), root)
+        }
+
+        pub fn dummy_at(scope: ProposalScope, root: MerkleRoot) -> Self {
+            Self::dummy_with_len(scope, 1, root)
+        }
+
+        // a header that only its scope, its length and its root tell apart
+        pub fn dummy_with_len(scope: ProposalScope, msg_len: u32, root: MerkleRoot) -> Self {
+            Self {
+                scheme: Scheme::D33Secp,
+                scope,
+                msg_len,
+                root,
+            }
+        }
+    }
+
+    impl Decodable for ProposalHeader {
+        fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+            let mut payload = alloy_rlp::Header::decode_bytes(buf, true)?;
+            let header = Self {
+                scheme: Scheme::decode(&mut payload)?,
+                scope: ProposalScope::decode(&mut payload)?,
+                msg_len: u32::decode(&mut payload)?,
+                root: MerkleRoot::decode(&mut payload)?,
+            };
+            if !payload.is_empty() {
+                return Err(alloy_rlp::Error::UnexpectedLength);
+            }
+            if !header.is_well_formed() {
+                return Err(alloy_rlp::Error::Custom("message length out of range"));
+            }
+            Ok(header)
+        }
+    }
+
+    // The signature field of a signed header: the bytes of a signature that
+    // only the header's scheme reads. Cheap to clone.
+    #[derive(Clone, PartialEq, Eq, Hash, RlpEncodableWrapper, RlpDecodableWrapper)]
+    pub struct ProposalSignatureBytes(Bytes);
+
+    impl ProposalSignatureBytes {
+        pub fn new(bytes: Bytes) -> Self {
+            Self(bytes)
+        }
+
+        pub fn as_bytes(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl fmt::Debug for ProposalSignatureBytes {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "sig:{} bytes", self.0.len())
+        }
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash, Debug, RlpEncodable, RlpDecodable)]
+    pub struct SignedProposalHeader {
+        pub header: ProposalHeader,
+
+        // DA-owned fields. defined here rather than in DA because we
+        // don't want chorus to depend on DA.
+        // todo: we may extract a monad-mcp-da-types crate and depend
+        // on it from monad-mcp-cadence and monad-mcp-da.
+        pub sig: ProposalSignatureBytes,
+    }
+
+    impl spec::ProposalHeader for ProposalHeader {
+        type Root = MerkleRoot;
+        type Pid = ProposalId;
+
+        fn scope(&self) -> ProposalScope {
+            self.scope
+        }
+
+        fn root(&self) -> &MerkleRoot {
+            &self.root
+        }
+
+        fn pid(&self) -> ProposalId {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(PROPOSAL_TAG);
+            hasher.update(self.seed().as_bytes());
+            hasher.update(&self.root.0.0);
+            ProposalId(hasher.finalize().into())
+        }
+    }
+
+    impl spec::ProposalHeader for SignedProposalHeader {
+        type Root = MerkleRoot;
+        type Pid = ProposalId;
+
+        fn scope(&self) -> ProposalScope {
+            self.header.scope
+        }
+
+        fn root(&self) -> &MerkleRoot {
+            &self.header.root
+        }
+
+        fn pid(&self) -> ProposalId {
+            spec::ProposalHeader::pid(&self.header)
+        }
+    }
+
+    impl spec::SignedProposalHeader for SignedProposalHeader {
+        type Sig = ProposalSignatureBytes;
+
+        fn sig(&self) -> &ProposalSignatureBytes {
+            &self.sig
+        }
+    }
+
+    // the family of the secp proposal keys
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum Secp {}
+
+    // the family of the leanSig proposal keys
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum LeanSig {}
+
+    pub type SecpProposalKeyPair = ProposalKeyPairOf<Secp>;
+    pub type SecpProposalPubKey = ProposalPubKeyOf<Secp>;
+    pub type SecpProposalSignature = ProposalSignatureOf<Secp>;
+
+    pub type LeanSigProposalKeyPair = ProposalKeyPairOf<LeanSig>;
+    pub type LeanSigProposalPubKey = ProposalPubKeyOf<LeanSig>;
+    pub type LeanSigProposalSignature = ProposalSignatureOf<LeanSig>;
+
+    // One stub for both families. The types keep the families apart.
     #[derive(Clone)]
-    pub struct ProposalKeyPair(NodeId);
+    pub struct ProposalKeyPairOf<Family>(NodeId, PhantomData<Family>);
 
-    impl ProposalKeyPair {
-        pub fn dummy(node_id: NodeId) -> Self {
-            Self(node_id)
-        }
-    }
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub struct ProposalPubKeyOf<Family>(NodeId, PhantomData<Family>);
 
-    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, RlpEncodable, RlpDecodable)]
-    pub struct ProposalSignature {
-        signer: NodeId,
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub struct ProposalSignatureOf<Family> {
         checksum: u64,
+        family: PhantomData<Family>,
     }
 
-    impl spec::ProposalKeyPair for ProposalKeyPair {
-        type Signature = ProposalSignature;
-
-        fn sign(&self, data: &[u8]) -> ProposalSignature {
-            ProposalSignature {
-                signer: self.0,
-                checksum: super::noncrypto_digest(data),
-            }
+    impl<Family> ProposalKeyPairOf<Family> {
+        pub fn dummy(node_id: NodeId) -> Self {
+            Self(node_id, PhantomData)
         }
     }
 
-    impl spec::ProposalSignature for ProposalSignature {
-        type NodeId = NodeId;
+    impl<Family> ProposalPubKeyOf<Family> {
+        pub fn dummy(node_id: NodeId) -> Self {
+            Self(node_id, PhantomData)
+        }
+    }
 
-        fn recover_author(&self, data: &[u8]) -> Option<NodeId> {
-            if super::noncrypto_digest(data) != self.checksum {
-                return None;
+    impl<Family> ProposalSignatureOf<Family> {
+        pub fn from_checksum(checksum: u64) -> Self {
+            Self {
+                checksum,
+                family: PhantomData,
             }
-            Some(self.signer)
+        }
+
+        pub fn checksum(&self) -> u64 {
+            self.checksum
+        }
+    }
+
+    // what the key of signer gives for data
+    fn checksum(signer: NodeId, data: &[u8]) -> u64 {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&u64::from(signer).to_le_bytes());
+        bytes[8..].copy_from_slice(&super::noncrypto_digest(data).to_le_bytes());
+        super::noncrypto_digest(&bytes)
+    }
+
+    impl<Family: Copy + Eq> spec::ProposalKeyPair for ProposalKeyPairOf<Family> {
+        type Signature = ProposalSignatureOf<Family>;
+
+        fn sign(&self, data: &[u8]) -> ProposalSignatureOf<Family> {
+            ProposalSignatureOf::from_checksum(checksum(self.0, data))
+        }
+    }
+
+    impl<Family: Copy + Eq> spec::ProposalSignature for ProposalSignatureOf<Family> {
+        type PubKey = ProposalPubKeyOf<Family>;
+
+        fn verify(&self, data: &[u8], signer: &ProposalPubKeyOf<Family>) -> bool {
+            self.checksum == checksum(signer.0, data)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::spec::{ProposalKeyPair as _, ProposalSignature as _};
+
+        #[test]
+        fn a_signature_verifies_only_for_its_signer_and_its_data() {
+            let signer = NodeId::dummy(3);
+            let sig = SecpProposalKeyPair::dummy(signer).sign(b"data");
+
+            assert!(sig.verify(b"data", &SecpProposalPubKey::dummy(signer)));
+            assert!(!sig.verify(b"other", &SecpProposalPubKey::dummy(signer)));
+            assert!(!sig.verify(b"data", &SecpProposalPubKey::dummy(NodeId::dummy(4))));
+        }
+
+        fn header(root: u8, lane: u8) -> ProposalHeader {
+            let scope = ProposalScope::new(Slot(1), Lane::new_unchecked(lane));
+            ProposalHeader::dummy_at(scope, MerkleRoot(MerkleHash([root; 32])))
+        }
+
+        #[test]
+        fn an_id_covers_the_header_and_its_scheme() {
+            let pid = |header: &ProposalHeader| spec::ProposalHeader::pid(header);
+            let header = header(1, 0);
+            assert_eq!(pid(&header), pid(&self::header(1, 0)));
+            assert_ne!(pid(&header), pid(&self::header(1, 1)));
+            assert_ne!(pid(&header), pid(&self::header(2, 0)));
+            let longer = ProposalHeader {
+                msg_len: 2,
+                ..header
+            };
+            assert_ne!(pid(&header), pid(&longer));
+            assert_eq!(header.seed(), self::header(2, 0).seed());
+            assert_ne!(header.seed(), longer.seed());
+
+            let leansig = ProposalHeader {
+                scheme: Scheme::D33LeanSig,
+                ..header
+            };
+            assert_ne!(pid(&header), pid(&leansig));
+        }
+
+        #[test]
+        fn a_scheme_is_one_of_the_listed_bytes() {
+            for byte in 0..=u8::MAX {
+                let Some(scheme) = Scheme::from_u8(byte) else {
+                    continue;
+                };
+                assert_eq!(scheme as u8, byte);
+            }
+            assert_eq!(Scheme::D33Secp as u8, 0x00);
+            assert_eq!(Scheme::D33LeanSig as u8, 0x01);
+            assert_eq!(Scheme::from_u8(0x02), None);
         }
     }
 }
@@ -525,14 +901,19 @@ mod proposal {
 mod credential {
     use std::sync::Arc;
 
-    use super::{proposal::ProposalKeyPair, validator::NodeId, vote::KeyPair};
+    use super::{
+        proposal::{LeanSigProposalKeyPair, SecpProposalKeyPair},
+        validator::NodeId,
+        vote::KeyPair,
+    };
 
-    // What this node proves itself with: its id and its two secret keys.
+    // What this node proves itself with: its id and its secret keys.
     #[derive(Clone)]
     pub struct NodeCredential {
         pub node_id: NodeId,
         pub vote_key: Arc<KeyPair>,
-        pub proposal_key: Arc<ProposalKeyPair>,
+        pub secp_proposal_key: Arc<SecpProposalKeyPair>,
+        pub leansig_proposal_key: Arc<LeanSigProposalKeyPair>,
     }
 
     impl NodeCredential {
@@ -542,7 +923,8 @@ mod credential {
             Self {
                 node_id,
                 vote_key: Arc::new(KeyPair::dummy(id)),
-                proposal_key: Arc::new(ProposalKeyPair::dummy(node_id)),
+                secp_proposal_key: Arc::new(SecpProposalKeyPair::dummy(node_id)),
+                leansig_proposal_key: Arc::new(LeanSigProposalKeyPair::dummy(node_id)),
             }
         }
     }

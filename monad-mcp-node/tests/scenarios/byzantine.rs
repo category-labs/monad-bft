@@ -58,7 +58,7 @@ fn the_lanes_of_an_inconsistent_proposer_resolve_invalid_on_every_node() {
         let node_id = NodeId::dummy(id);
         let mut config = node_config(SEED, id, VALIDATORS);
         config.proposal.max_payload_bytes = Some(MAX_PROPOSAL_LEN);
-        config.proposal.encoding_scheme = Scheme::D33Hollow;
+        config.proposal.encoding_scheme = Scheme::D33HollowSecp;
         let node = Node::new(&config).expect("config builds");
         let node = if id == BYZANTINE {
             let tainting = |router| Tampered::from(router).tamper_pre(taint_proposals);

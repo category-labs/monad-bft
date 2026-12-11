@@ -28,13 +28,13 @@ use crate::harness::{
 // probability: the live 6 keep finalizing
 #[test]
 fn six_of_eight_finalize_through_ten_percent_loss() {
-    six_of_eight_finalize_under(Scheme::D33);
+    six_of_eight_finalize_under(Scheme::D33Secp);
 }
 
 // recovery from loss works the same without chunk data on the wire
 #[test]
 fn six_of_eight_finalize_hollow_chunks_through_ten_percent_loss() {
-    six_of_eight_finalize_under(Scheme::D33Hollow);
+    six_of_eight_finalize_under(Scheme::D33HollowSecp);
 }
 
 fn six_of_eight_finalize_under(scheme: Scheme) {

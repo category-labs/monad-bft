@@ -48,10 +48,11 @@ source = "random"
 # proposal size limit in bytes, at most 1 MiB; absent: 1 MiB for random,
 # 64 KiB for mempool
 # max_payload_bytes = 65536
-# "d33" (the default). A node built with the enable_hollow feature also
-# takes "d33_hollow": chunks carry no data on the wire and decode from a
-# store that the nodes of one process share.
-encoding_scheme = "d33"
+# "d33_secp" (the default) or "d33_leansig", which names the signature of
+# the proposal header. A node built with the enable_hollow feature also
+# takes "d33_hollow_secp" and "d33_hollow_leansig": chunks carry no data on
+# the wire and decode from a store that the nodes of one process share.
+encoding_scheme = "d33_secp"
 
 # must match on every validator; absent: rotation_slack = 3
 [leader_election]

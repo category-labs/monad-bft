@@ -33,7 +33,7 @@
 //! random payloads at it, `slot_cost` fixes them to it); for `slot_cost`,
 //! `BENCH_DOMAINS` (`node`, the default, or `region`), `BENCH_GROUPS` (the
 //! target group count with one domain per node) and `BENCH_SEQUENTIAL=0` to
-//! skip the sequential run. `BENCH_SCHEME=d33_hollow` runs either bench
+//! skip the sequential run. `BENCH_SCHEME=d33_hollow_secp` runs either bench
 //! without chunk data on the wire.
 
 use std::time::{Duration, Instant};
