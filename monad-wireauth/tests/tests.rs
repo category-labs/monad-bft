@@ -789,7 +789,7 @@ fn test_reordered_data_packet_after_reinit() {
     let mut plaintext_a = b"packet A".to_vec();
     let packet_a = encrypt(&mut peer1, &peer2_pubkey, &mut plaintext_a);
 
-    // 3. peer1 initiates a new session (e.g., due to rekey or reconnect)
+    // 3. peer1 initiates a new session (e.g., after reconnecting)
     peer1_ctx.advance_time(Duration::from_secs(1));
     peer2_ctx.advance_time(Duration::from_secs(1));
     peer1
@@ -1651,104 +1651,36 @@ impl LimitPeer {
 }
 
 #[test]
-fn test_rekey_retries_after_lost_initiation() {
-    let rekey_interval = Duration::from_secs(4);
-    let initiation_timeout = Duration::from_secs(1);
-    let config = Config {
-        rekey_interval,
-        rekey_jitter: Duration::ZERO,
-        initiation_timeout,
-        session_timeout: Duration::from_secs(60),
-        session_timeout_jitter: Duration::ZERO,
-        keepalive_interval: Duration::from_secs(30),
-        ..Config::default()
-    };
-    let mut initiator = LimitPeer::new("10.0.0.1:9000", config.clone());
-    let mut responder = LimitPeer::new("10.0.0.2:9000", config);
-    initiator
-        .api
-        .connect(responder.public_key, responder.addr, 0)
-        .unwrap();
-    initiator.finish(&mut responder).unwrap();
+fn test_active_session_survives_the_old_lifetime_limit() {
+    let mut initiator = LimitPeer::new("10.0.0.1:9000", Config::default());
+    let mut responder = LimitPeer::new("10.0.0.2:9000", Config::default());
+    initiator.establish(&mut responder).unwrap();
 
-    initiator.context.advance_time(rekey_interval);
-    responder.context.advance_time(rekey_interval);
-    initiator.api.tick();
-    // Lose the first scheduled renewal. The established session still carries traffic.
-    collect::<HandshakeInitiation>(&mut initiator.api);
-    let packet = encrypt(
-        &mut initiator.api,
-        &responder.public_key,
-        &mut b"request".to_owned(),
-    );
-    let old_header = <&DataPacketHeader>::try_from(packet.as_slice()).unwrap();
-    assert_eq!(
-        decrypt(&mut responder.api, &packet, initiator.addr),
-        b"request"
-    );
-    let reply = encrypt(
-        &mut responder.api,
-        &initiator.public_key,
-        &mut b"reply".to_owned(),
-    );
-    assert_eq!(
-        decrypt(&mut initiator.api, &reply, responder.addr),
-        b"reply"
-    );
+    let interval = Duration::from_secs(2);
+    let active_duration = Duration::from_secs(6 * 60 * 60 + 10 * 60);
+    for _ in 0..active_duration.as_secs() / interval.as_secs() {
+        initiator.context.advance_time(interval);
+        responder.context.advance_time(interval);
 
-    initiator.context.advance_time(initiation_timeout);
-    responder.context.advance_time(initiation_timeout);
-    initiator.api.tick();
-    assert!(!initiator
-        .api
-        .has_initiator_session_by_public_key(&responder.public_key));
-    assert!(initiator.api.next_packet().is_none());
+        let packet = encrypt(&mut initiator.api, &responder.public_key, &mut [1]);
+        assert_eq!(decrypt(&mut responder.api, &packet, initiator.addr), [1]);
+        let packet = encrypt(&mut responder.api, &initiator.public_key, &mut [2]);
+        assert_eq!(decrypt(&mut initiator.api, &packet, responder.addr), [2]);
 
-    let until_next_rekey = rekey_interval - initiation_timeout;
-    initiator.context.advance_time(until_next_rekey);
-    responder.context.advance_time(until_next_rekey);
-    initiator.api.tick();
-    assert!(
-        initiator
-            .api
-            .has_initiator_session_by_public_key(&responder.public_key),
-        "the established session should retry renewal at the next rekey interval"
-    );
-    // Delay the handshake to stagger the two transports' rekey deadlines.
-    let handshake_delay = Duration::from_millis(100);
-    initiator.context.advance_time(handshake_delay);
-    responder.context.advance_time(handshake_delay);
-    initiator.finish(&mut responder).unwrap();
-
-    let renewed = encrypt(
-        &mut initiator.api,
-        &responder.public_key,
-        &mut b"renewed".to_owned(),
-    );
-    let new_header = <&DataPacketHeader>::try_from(renewed.as_slice()).unwrap();
-    assert_ne!(new_header.receiver_index, old_header.receiver_index);
-    assert_eq!(
-        decrypt(&mut responder.api, &renewed, initiator.addr),
-        b"renewed"
-    );
+        initiator.api.tick();
+        responder.api.tick();
+        assert!(initiator.api.next_packet().is_none());
+        assert!(responder.api.next_packet().is_none());
+    }
 
     assert_eq!(
         initiator.metric(DEFAULT_METRICS.state_transport_sessions),
-        2
+        1
     );
-    initiator
-        .context
-        .advance_time(rekey_interval - handshake_delay);
-    initiator.api.tick();
-    assert!(
-        initiator.api.next_packet().is_none(),
-        "the previous transport must not initiate a renewal at its deadline"
+    assert_eq!(
+        responder.metric(DEFAULT_METRICS.state_transport_sessions),
+        1
     );
-
-    initiator.context.advance_time(handshake_delay);
-    initiator.api.tick();
-    collect::<HandshakeInitiation>(&mut initiator.api);
-    assert!(initiator.api.next_packet().is_none());
 }
 
 #[rstest::rstest]
@@ -1824,9 +1756,12 @@ fn test_existing_peer_exception_bounds_established_sessions(
         let packet = encrypt(
             &mut victim.api,
             &peer.public_key,
-            &mut b"after rekey".to_vec(),
+            &mut b"after reconnect".to_vec(),
         );
-        assert_eq!(decrypt(&mut peer.api, &packet, victim.addr), b"after rekey");
+        assert_eq!(
+            decrypt(&mut peer.api, &packet, victim.addr),
+            b"after reconnect"
+        );
     }
     let decrypt_errors = victim.metric(DEFAULT_METRICS.error_decrypt);
 
@@ -1871,7 +1806,7 @@ fn test_peer_allowance_survives_old_session_expiry(#[case] victim_initiates: boo
         session_timeout: Duration::from_secs(1000),
         session_timeout_jitter: Duration::ZERO,
         keepalive_interval: Duration::from_secs(1000),
-        max_session_duration: Duration::from_secs(5),
+        gc_idle_timeout: Duration::from_secs(5),
         ..Config::default()
     };
     let mut victim = LimitPeer::new("10.0.0.1:9000", config.clone());
