@@ -12,6 +12,12 @@ bench = false
 name = "monad-keystore"
 bench = false
 
+[features]
+# Enables writing v3 keystores (`monad-keystore merge`, and `create` writing
+# v3). Off by default: released binaries only read v3, so a node can still be
+# rolled back to a release without v3 support.
+v3-write = []
+
 [dependencies]
 monad-bls = { workspace = true }
 monad-crypto = { workspace = true }
@@ -19,9 +25,11 @@ monad-secp = { workspace = true }
 monad-version = { workspace = true }
 
 aes = { workspace = true }
+aes-siv = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 ctr = { workspace = true }
 hex = { workspace = true }
+hkdf = { workspace = true }
 pbkdf2 = { workspace = true, features = ["simple"] }
 rand = { workspace = true }
 scrypt = { workspace = true }

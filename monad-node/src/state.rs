@@ -28,7 +28,7 @@ use monad_bls::BlsKeyPair;
 use monad_chain_config::MonadChainConfig;
 use monad_consensus_types::validator_data::ValidatorsConfigFile;
 use monad_control_panel::TracingReload;
-use monad_keystore::keystore::Keystore;
+use monad_keystore::keystore::{Keystore, KeystoreError};
 use monad_node_config::{
     ForkpointConfig, MetricsConfig as NodeMetricsConfig, MonadNodeConfig, ValidatorsConfigType,
 };
@@ -96,6 +96,7 @@ pub struct NodeState {
 impl NodeState {
     pub fn setup(cmd: &mut clap::Command) -> Result<Self, NodeSetupError> {
         let Cli {
+            identity,
             bls_identity,
             secp_identity,
             node_config: node_config_path,
@@ -135,7 +136,12 @@ impl NodeState {
 
         let keystore_password = keystore_password.as_deref().unwrap_or("");
 
-        let secp_key = load_secp256k1_keypair(&secp_identity, keystore_password)?;
+        let identity = Identity::from_cli(identity, secp_identity, bls_identity)?;
+        let NodeKeys {
+            secp: secp_key,
+            router: router_key,
+            bls: bls_key,
+        } = identity.load_keys(keystore_password)?;
         let node_config: MonadNodeConfig =
             toml::from_str(&std::fs::read_to_string(&node_config_path)?)?;
         let config = &node_config.peer_discovery;
@@ -154,20 +160,17 @@ impl NodeState {
         let secp_pubkey = secp_key.pubkey();
         info!(
             "Loaded secp256k1 key from {:?}, pubkey=0x{}",
-            &secp_identity,
+            identity.secp_path(),
             hex::encode(secp_pubkey.bytes_compressed())
         );
-        // FIXME this is somewhat jank.. is there a better way?
-        let router_key = load_secp256k1_keypair(&secp_identity, keystore_password)?;
         info!(
             "Loaded router key from {:?}, pubkey=0x{}",
-            &secp_identity,
+            identity.secp_path(),
             hex::encode(router_key.pubkey().bytes_compressed())
         );
-        let bls_key = load_bls12_381_keypair(&bls_identity, keystore_password)?;
         info!(
             "Loaded bls12_381 key from {:?}, pubkey=0x{}",
-            &bls_identity,
+            identity.bls_path(),
             hex::encode(bls_key.pubkey().compress())
         );
 
@@ -514,19 +517,97 @@ fn get_latest_configs(
     }
 }
 
-fn load_secp256k1_keypair(path: &Path, keystore_password: &str) -> Result<KeyPair, NodeSetupError> {
-    Keystore::load_secp_key(path, keystore_password).map_err(|_| NodeSetupError::Custom {
-        kind: ErrorKind::ValueValidation,
-        msg: "secp secret must be encoded in keystore json".to_owned(),
-    })
+/// Where the node's keys come from: `--identity`, or `--secp-identity` and
+/// `--bls-identity`.
+enum Identity {
+    /// A v3 keystore, holding all of the node's secrets.
+    Bundle(PathBuf),
+    /// A v1 or v2 keystore for each key.
+    Separate { secp: PathBuf, bls: PathBuf },
 }
 
-fn load_bls12_381_keypair(
-    path: &Path,
-    keystore_password: &str,
-) -> Result<BlsKeyPair, NodeSetupError> {
-    Keystore::load_bls_key(path, keystore_password).map_err(|_| NodeSetupError::Custom {
+/// The node's keys. The router key is a second copy of the secp256k1 key.
+struct NodeKeys {
+    secp: KeyPair,
+    router: KeyPair,
+    bls: BlsKeyPair,
+}
+
+impl Identity {
+    fn from_cli(
+        identity: Option<PathBuf>,
+        secp_identity: Option<PathBuf>,
+        bls_identity: Option<PathBuf>,
+    ) -> Result<Self, NodeSetupError> {
+        // clap already allows only these two combinations
+        match (identity, secp_identity, bls_identity) {
+            (Some(bundle), None, None) => Ok(Self::Bundle(bundle)),
+            (None, Some(secp), Some(bls)) => Ok(Self::Separate { secp, bls }),
+            _ => Err(NodeSetupError::Custom {
+                kind: ErrorKind::ArgumentConflict,
+                msg: "pass either --identity, or both --secp-identity and --bls-identity"
+                    .to_owned(),
+            }),
+        }
+    }
+
+    fn secp_path(&self) -> &Path {
+        match self {
+            Self::Bundle(path) => path,
+            Self::Separate { secp, .. } => secp,
+        }
+    }
+
+    fn bls_path(&self) -> &Path {
+        match self {
+            Self::Bundle(path) => path,
+            Self::Separate { bls, .. } => bls,
+        }
+    }
+
+    /// Decrypts each keystore once.
+    fn load_keys(&self, keystore_password: &str) -> Result<NodeKeys, NodeSetupError> {
+        match self {
+            Self::Bundle(path) => {
+                let error = |err| keystore_error("--identity", err);
+                let bundle = Keystore::load_bundle(path, keystore_password).map_err(error)?;
+                // No post-quantum keys are used yet, so nothing is derived from
+                // the post-quantum root; dropping the bundle zeroizes it.
+                Ok(NodeKeys {
+                    secp: bundle.secp_keypair().map_err(error)?,
+                    router: bundle.secp_keypair().map_err(error)?,
+                    bls: bundle.bls_keypair().map_err(error)?,
+                })
+            }
+            Self::Separate { secp, bls } => {
+                let secp_error = |err| keystore_error("--secp-identity", err);
+                let (secp_secret, version) =
+                    Keystore::load_key_with_version(secp, keystore_password).map_err(secp_error)?;
+                Ok(NodeKeys {
+                    secp: secp_secret.clone().to_secp(version).map_err(secp_error)?,
+                    router: secp_secret.to_secp(version).map_err(secp_error)?,
+                    bls: Keystore::load_bls_key(bls, keystore_password)
+                        .map_err(|err| keystore_error("--bls-identity", err))?,
+                })
+            }
+        }
+    }
+}
+
+fn keystore_error(flag: &str, err: KeystoreError) -> NodeSetupError {
+    let msg = match err {
+        KeystoreError::UnexpectedBundle => format!(
+            "{flag} is a v3 keystore, which holds all of the node's keys: pass it with \
+             --identity instead of --secp-identity and --bls-identity"
+        ),
+        KeystoreError::NotABundle => format!(
+            "{flag} must be a v3 keystore: pass v1 or v2 keystores with --secp-identity and \
+             --bls-identity"
+        ),
+        err => format!("unable to load the keystore given by {flag}: {err:?}"),
+    };
+    NodeSetupError::Custom {
         kind: ErrorKind::ValueValidation,
-        msg: "bls secret secret must be encoded in keystore json".to_owned(),
-    })
+        msg,
+    }
 }

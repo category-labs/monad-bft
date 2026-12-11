@@ -27,13 +27,23 @@ const DEFAULT_WAL_CHUNK_SIZE_BYTES: u64 = 1024 * 1024 * 1024;
 #[derive(Debug, Parser)]
 #[command(name = "monad-node", about, long_about = None, version = monad_version::version!())]
 pub struct Cli {
-    /// Set the bls12_381 secret key path
-    #[arg(long)]
-    pub bls_identity: PathBuf,
+    /// Set the path of the v3 keystore holding all of the node's secrets, in
+    /// place of --secp-identity and --bls-identity
+    #[arg(
+        long,
+        conflicts_with_all = ["secp_identity", "bls_identity"],
+        required_unless_present_all = ["secp_identity", "bls_identity"]
+    )]
+    pub identity: Option<PathBuf>,
 
-    /// Set the secp256k1 key path
-    #[arg(long)]
-    pub secp_identity: PathBuf,
+    /// Set the bls12_381 secret key path: a v1 or v2 keystore. Needs
+    /// --secp-identity.
+    #[arg(long, requires = "secp_identity")]
+    pub bls_identity: Option<PathBuf>,
+
+    /// Set the secp256k1 key path: a v1 or v2 keystore. Needs --bls-identity.
+    #[arg(long, requires = "bls_identity")]
+    pub secp_identity: Option<PathBuf>,
 
     /// Set the node config path
     #[arg(long)]
@@ -150,4 +160,71 @@ fn persisted_peers_path_parser() -> impl TypedValueParser<Value = PathBuf> {
         }
         Ok(path)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use clap::Parser;
+
+    use super::Cli;
+
+    const REQUIRED: &[&str] = &[
+        "--node-config",
+        "node.toml",
+        "--forkpoint-config",
+        "forkpoint.toml",
+        "--validators-path",
+        "validators.toml",
+        "--wal-path",
+        "wal",
+        "--ledger-path",
+        "ledger",
+        "--mempool-ipc-path",
+        "mempool.sock",
+        "--triedb-path",
+        "triedb",
+        "--control-panel-ipc-path",
+        "controlpanel.sock",
+        "--statesync-ipc-path",
+        "statesync.sock",
+        "--persisted-peers-path",
+        "peers.toml",
+    ];
+
+    fn parse(identity_flags: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(["monad-node"].iter().chain(REQUIRED).chain(identity_flags))
+    }
+
+    #[test]
+    fn test_identity_flags() {
+        let cli = parse(&["--identity", "id"]).unwrap();
+        assert_eq!(cli.identity.as_deref(), Some(Path::new("id")));
+        assert!(cli.secp_identity.is_none());
+        assert!(cli.bls_identity.is_none());
+
+        let cli = parse(&["--secp-identity", "id-secp", "--bls-identity", "id-bls"]).unwrap();
+        assert!(cli.identity.is_none());
+        assert_eq!(cli.secp_identity.as_deref(), Some(Path::new("id-secp")));
+        assert_eq!(cli.bls_identity.as_deref(), Some(Path::new("id-bls")));
+
+        let invalid: [&[&str]; 5] = [
+            &[],
+            &["--secp-identity", "id-secp"],
+            &["--bls-identity", "id-bls"],
+            &["--identity", "id", "--secp-identity", "id-secp"],
+            &[
+                "--identity",
+                "id",
+                "--secp-identity",
+                "id-secp",
+                "--bls-identity",
+                "id-bls",
+            ],
+        ];
+        for flags in invalid {
+            assert!(parse(flags).is_err(), "{flags:?} parsed");
+        }
+    }
 }
