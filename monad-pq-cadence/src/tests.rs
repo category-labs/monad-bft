@@ -21,22 +21,17 @@ use std::{
     num::NonZeroU64,
 };
 
-use monad_mcp_cadence::{
-    spec::ProposalHeader as _,
-    stub::env::{
-        D33, EncodingScheme, MerkleHash, MerkleRoot, ProposalHeader, SignedProposalHeader,
-    },
-};
 use monad_mcp_common::{
     SlotScoped,
-    spec::{ProposalKeyPair as _, ValidatorData as _},
-    stub::{NodeCredential, ProposalKeyPair, ValidatorData},
+    spec::{ProposalHeader as _, ValidatorData as _},
+    stub::{NodeCredential, ValidatorData},
 };
 use monad_mcp_epoch::stub::election::FixedProposerSchedule;
 use monad_pq_api::{
     ChorusDACommand, ChorusDAEvent, CommitPath, Component, Entry, EpochHandle, Inbound, Lane,
-    Lanes, Metablock, NodeId, ProposalDAEvent, ProposalId, Recipients, RepeatUntil, Slot,
-    SlotLifecycle, Timestamp, TimestampDelta, ValidatorSet,
+    Lanes, Metablock, NodeId, ProposalDAEvent, ProposalId, Recipients, RepeatUntil,
+    SignedProposalHeader, Slot, SlotLifecycle, Timestamp, TimestampDelta, ValidatorIndex,
+    ValidatorSet,
     cadence::{CadenceInput, CadenceOutput},
     chain_sync::{ChainCert, ChainHash, ChainVote},
     persist::PersistStore,
@@ -46,6 +41,7 @@ use super::{
     Cadence, CadenceConfig, CadenceWireMsg,
     conductor::ConductorConfig,
     persist::{PersistKey, PersistValue},
+    slot::chorus::tests::{decoded, invalid, proposal_header},
 };
 
 const DELTA: TimestampDelta = TimestampDelta::from_millis(50);
@@ -63,21 +59,7 @@ fn at(millis: u64) -> Timestamp {
 }
 
 fn header(slot: u64, lane: u8, variant: u8) -> SignedProposalHeader {
-    let scheme = EncodingScheme::D33(D33 {
-        slot: Slot(slot),
-        lane: Lane::new_unchecked(lane),
-        depth: 1,
-        msg_len: 100 + u32::from(variant),
-        unix_ts: 0,
-    });
-    let root = MerkleRoot(MerkleHash([
-        slot as u8, lane, variant, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7,
-    ]));
-    let proposer = NodeId::dummy(u64::from(lane));
-    SignedProposalHeader {
-        header: ProposalHeader { root, scheme },
-        sig: ProposalKeyPair::dummy(proposer).sign(&[]),
-    }
+    proposal_header(slot, lane, variant)
 }
 
 // one root a proposer disseminated, to the validators in `reach` before
@@ -144,9 +126,8 @@ struct Sim {
     epoch: EpochHandle,
     // per (slot, lane) the disseminated roots; absent: everyone, valid
     plans: BTreeMap<(u64, u8), Vec<Root>>,
-    released: BTreeMap<u64, BTreeSet<u64>>,
-    // (slot, lane, pid) DA resolved, with its validity
-    resolved: Vec<(u64, u8, ProposalId, bool)>,
+    // (node, slot, lane, pid) DA resolved, with its validity
+    resolved: Vec<(u64, u64, u8, ProposalId, bool)>,
     // roots whose holders never relay (a Byzantine positive claim)
     unrelayed: Vec<ProposalId>,
     drop: DropRule,
@@ -168,7 +149,6 @@ impl Sim {
             nodes: Vec::new(),
             epoch,
             plans: BTreeMap::new(),
-            released: BTreeMap::new(),
             resolved: Vec::new(),
             unrelayed: Vec::new(),
             drop: Box::new(|_, _, _| false),
@@ -390,8 +370,12 @@ impl Sim {
                 }
             }
             CadenceOutput::DACommand(slot, command) => {
-                if command == ChorusDACommand::ReleaseChunks {
-                    self.da_release(id, slot);
+                let ChorusDACommand::Pin { j, pid, holders } = command;
+                let lane = usize::from(j) as u8;
+                // outside the reach, DA pulls the signed header from a holder
+                let reach = self.reach_of(slot.get(), lane, pid);
+                if reach.contains(&id) || reach.iter().any(|r| holders.contains(self.index(*r))) {
+                    self.da_decode(id, slot.get(), lane, pid, now + LATENCY);
                 }
                 self.nodes[id as usize].trace.da.push((slot, command));
             }
@@ -433,8 +417,20 @@ impl Sim {
     // deviation(F-da-replay): a restarted node's DA reports again what it
     // resolved, on the slot's Opened
     fn da_opened(&mut self, id: u64, slot: Slot, deadline: Timestamp) {
+        let now = self.now;
+        let resolved: Vec<_> = self
+            .resolved
+            .iter()
+            .filter(|(node, s, ..)| *node == id && *s == slot.get())
+            .copied()
+            .collect();
+        for (_, s, lane, pid, valid) in resolved {
+            self.da_resolve_to(id, s, lane, pid, valid, now + LATENCY);
+        }
+
         let when = deadline.saturating_sub_delta(TimestampDelta::from_millis(25));
         for lane in 0..self.num_lanes {
+            let mut admitted = false;
             for root in self.roots(slot.get(), lane) {
                 if !root.reach.contains(&id) {
                     continue;
@@ -442,8 +438,8 @@ impl Sim {
                 let pid = root.header.pid();
                 let j = Lane::new_unchecked(lane);
                 for event in [
-                    ProposalDAEvent::HeaderSeen(root.header.clone()),
-                    ProposalDAEvent::ProposerObligationFulfilled(pid),
+                    ProposalDAEvent::HeaderReceived(root.header.clone()),
+                    ProposalDAEvent::ObligationFulfilled(pid),
                 ] {
                     let event = ChorusDAEvent { j, event };
                     self.schedule_at(
@@ -455,46 +451,58 @@ impl Sim {
                         },
                     );
                 }
+                // DA admits the first signed header and decodes it from relays
+                if !admitted {
+                    admitted = true;
+                    self.da_decode(id, slot.get(), lane, pid, when + LATENCY);
+                }
             }
         }
-        let resolved: Vec<_> = self
+    }
+
+    fn index(&self, id: u64) -> ValidatorIndex {
+        let validators = self.epoch.validators_at(Slot(0)).unwrap();
+        validators
+            .index_of(&NodeId::dummy(id))
+            .expect("a validator")
+    }
+
+    fn reach_of(&self, slot: u64, lane: u8, pid: ProposalId) -> Vec<u64> {
+        let mut roots = self.roots(slot, lane).into_iter();
+        let root = roots.find(|root| root.header.pid() == pid);
+        root.map_or_else(Vec::new, |root| root.reach)
+    }
+
+    // DA relays on arrival, so a root that reached f+1 holders decodes at a
+    // node that admitted or pinned it, unless its holders never relay
+    fn da_decode(&mut self, to: u64, slot: u64, lane: u8, pid: ProposalId, time: Timestamp) {
+        let Some(root) = self
+            .roots(slot, lane)
+            .into_iter()
+            .find(|root| root.header.pid() == pid)
+        else {
+            return;
+        };
+        let seen = self
             .resolved
             .iter()
-            .filter(|(s, ..)| *s == slot.get())
-            .copied()
-            .collect();
-        for (s, lane, pid, valid) in resolved {
-            self.da_resolve_to(id, s, lane, pid, valid);
+            .any(|(n, s, l, p, _)| (*n, *s, *l, *p) == (to, slot, lane, pid));
+        if root.reach.len() <= self.f() || self.unrelayed.contains(&pid) || seen {
+            return;
         }
+        self.resolved.push((to, slot, lane, pid, root.valid));
+        self.da_resolve_to(to, slot, lane, pid, root.valid, time);
     }
 
-    // relays: a root decodes everywhere once f+1 of its holders released
-    fn da_release(&mut self, id: u64, slot: Slot) {
-        let released = self.released.entry(slot.get()).or_default();
-        released.insert(id);
-        let released = released.clone();
-        for lane in 0..self.num_lanes {
-            for root in self.roots(slot.get(), lane) {
-                let pid = root.header.pid();
-                let holders = root.reach.iter().filter(|r| released.contains(r)).count();
-                if holders < self.f() + 1
-                    || self.unrelayed.contains(&pid)
-                    || self
-                        .resolved
-                        .iter()
-                        .any(|(s, l, p, _)| *s == slot.get() && *l == lane && *p == pid)
-                {
-                    continue;
-                }
-                self.resolved.push((slot.get(), lane, pid, root.valid));
-                for to in 0..self.n {
-                    self.da_resolve_to(to, slot.get(), lane, pid, root.valid);
-                }
-            }
-        }
-    }
-
-    fn da_resolve_to(&mut self, to: u64, slot: u64, lane: u8, pid: ProposalId, valid: bool) {
+    fn da_resolve_to(
+        &mut self,
+        to: u64,
+        slot: u64,
+        lane: u8,
+        pid: ProposalId,
+        valid: bool,
+        time: Timestamp,
+    ) {
         let header = self
             .roots(slot, lane)
             .into_iter()
@@ -502,15 +510,11 @@ impl Sim {
             .expect("a planned root")
             .header;
         let j = Lane::new_unchecked(lane);
-        let outcome = if valid {
-            ProposalDAEvent::Decoded(pid)
-        } else {
-            ProposalDAEvent::DecodingFailed(pid)
-        };
-        for event in [ProposalDAEvent::HeaderSeen(header), outcome] {
+        let outcome = if valid { decoded(pid) } else { invalid(pid) };
+        for event in [ProposalDAEvent::HeaderReceived(header), outcome] {
             let event = ChorusDAEvent { j, event };
             let slot = Slot(slot);
-            self.schedule(LATENCY, Ev::Da { to, slot, event });
+            self.schedule_at(time, Ev::Da { to, slot, event });
         }
     }
 
@@ -665,12 +669,24 @@ fn fast_path_commits_every_lane_after_speculating() {
             .unwrap()
             .0;
         assert!(first < deadline(0));
-        let commands = &sim.trace(id).da;
-        let pins = commands
-            .iter()
-            .filter(|(s, c)| *s == Slot(0) && matches!(c, ChorusDACommand::PinFinal { .. }))
-            .count();
-        assert_eq!(pins, 3);
+        // the last pin of each lane names its committed root, with the
+        // three other positive voters as holders
+        let full = sim.full_metablock(0);
+        for (j, entry) in full.indexed_iter() {
+            let last = sim.trace(id).da.iter().rev().find_map(
+                |(
+                    slot,
+                    ChorusDACommand::Pin {
+                        j: lane,
+                        pid,
+                        holders,
+                    },
+                )| { (*slot == Slot(0) && *lane == j).then_some((*pid, *holders)) },
+            );
+            let (pid, holders) = last.expect("a pin for every lane");
+            assert_eq!(Entry::Included(pid), *entry);
+            assert_eq!(holders.len(), 3, "node {id}");
+        }
     }
 }
 
@@ -749,13 +765,53 @@ fn an_undecodable_f_plus_one_root_falls_back_to_bottom_after_the_bound() {
             crate::PathEntry::Fallback(Entry::Excluded)
         );
     }
-    // validators that never saw the header ask DA to pull it
+    // validators that never saw the header pin the root, naming its positive
+    // voters as holders, so DA pulls the header and chunks from them
+    let voters = ValidatorSet::from_iter([0, 1].map(|id| sim.index(id)));
     for id in [2, 3] {
-        let pulled = sim.trace(id).da.iter().any(|(slot, command)| {
+        let pinned = sim.trace(id).da.iter().any(|(slot, command)| {
+            let ChorusDACommand::Pin { j, pid, holders } = command;
             *slot == Slot(0)
-                && matches!(command, ChorusDACommand::PullHeader { missing, .. } if missing[0].0 == root.pid())
+                && *j == Lane::new_unchecked(1)
+                && *pid == root.pid()
+                && voters.is_subset(holders)
         });
-        assert!(pulled, "node {id}");
+        assert!(pinned, "node {id}");
+    }
+}
+
+// Proposer 0 is Byzantine: root A reaches node 1, root B nodes 2 and 3, and
+// only node 2 gets its vote for B. Node 1 keeps its pin on A, which never
+// decodes, so it cannot accept node 2's Fast(B) and never starts Coda.
+#[test]
+#[ignore = "F-pin stall: one pin per lane; see the port report"]
+fn a_voter_pinned_to_a_rival_root_accepts_a_fast_entry() {
+    let mut sim = Sim::new(4, 1);
+    sim.drop = Box::new(|from, _, _| from == 0);
+    let (a, b) = (header(0, 0, 1), header(0, 0, 2));
+    let roots = vec![
+        Root {
+            header: a,
+            reach: vec![1],
+            valid: true,
+        },
+        Root {
+            header: b.clone(),
+            reach: vec![2, 3],
+            valid: true,
+        },
+    ];
+    sim.plan(0, 0, roots);
+    let entries = Lanes::from_vec(vec![Entry::Included(b.pid())]).unwrap();
+    let key = monad_mcp_common::stub::KeyPair::dummy(0);
+    let vote = CadenceWireMsg::signed_vote(Slot(0), entries, &key);
+    let early = deadline(0).saturating_sub_delta(TimestampDelta::from_millis(20));
+    sim.inject_at(early, 0, &[2], vote);
+    sim.start();
+    sim.run_until(deadline(5));
+    sim.check_invariants();
+    for id in 1..4 {
+        assert!(sim.commit(id, 0).is_some(), "node {id}");
     }
 }
 
@@ -782,15 +838,32 @@ fn an_equivocating_proposer_does_not_split_the_validators() {
     sim.run_until(deadline(5));
     sim.check_invariants();
     let reference = sim.commit(0, 0).expect("committed").2.clone();
-    // both roots decode with f+1 votes each: the tie goes to the lower pid,
-    // every validator adopts it, and Coda's strong unanimity keeps it
+    // DA decodes one pinned root per lane, and each node keeps the root it
+    // voted for, so each side decodes only its own: Coda picks one of them
+    let lane = Lane::new_unchecked(0);
     let (a, b) = (header(0, 0, 1).pid(), header(0, 0, 2).pid());
-    let lower = if a.as_bytes() < b.as_bytes() { a } else { b };
-    assert_eq!(reference[Lane::new_unchecked(0)], Entry::Included(lower));
+    let committed = reference[lane];
+    assert!(
+        [Entry::Included(a), Entry::Included(b)].contains(&committed),
+        "{committed:?}"
+    );
     for id in 0..4 {
         let (_, _, metablock, path) = sim.commit(id, 0).expect("committed");
         assert_eq!(*metablock, reference);
         assert_ne!(*path, CommitPath::Fast);
+        // the pins of lane 0: the own root until the final pin of the committed one
+        let ours = if id < 2 { a } else { b };
+        let mut pinned: Vec<ProposalId> = Vec::new();
+        for (slot, ChorusDACommand::Pin { j, pid, .. }) in &sim.trace(id).da {
+            if *slot == Slot(0) && *j == lane && pinned.last() != Some(pid) {
+                pinned.push(*pid);
+            }
+        }
+        let mut expected = vec![ours];
+        if committed != Entry::Included(ours) {
+            expected.extend(committed.pid());
+        }
+        assert_eq!(pinned, expected, "node {id}");
     }
 }
 

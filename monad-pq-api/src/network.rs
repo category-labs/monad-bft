@@ -16,7 +16,7 @@
 use crate::{
     EpochHandle, Inbound, NodeId, Outbound, Recipients, SlotLifecycle, Tx, WirePriority,
     chain_sync::ChainSyncMessage,
-    da::{ChunkPull, ProposalEnvelope},
+    da::{Dissemination, Pull, SignedHeaderMsg},
     state_sync::StateSyncMessage,
 };
 
@@ -38,13 +38,14 @@ pub enum NetworkOutput<M, W> {
     Received(Inbound<M, NodeId>),
 }
 
-// C is the Cadence wire message. deviation(F-da-merge): Chunk carries a
-// ProposalEnvelope (header and chunks), so there is no ChunkHeader variant.
+// C is the Cadence wire message. deviation(F-da-v2): the DA messages are
+// mcp-da's v2 signed header, chunks (one 1440-byte packet each) and pull.
 #[derive(Clone, PartialEq, Debug)]
 pub enum AppMessage<C> {
     Cadence(C),
-    Chunk(ProposalEnvelope),
-    ChunkPull(ChunkPull),
+    SignedHeader(SignedHeaderMsg),
+    Chunk(Dissemination),
+    Pull(Pull),
     Tx(Tx),
     ChainSync(ChainSyncMessage),
     StateSync(StateSyncMessage),

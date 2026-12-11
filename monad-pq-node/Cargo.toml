@@ -38,8 +38,6 @@ monad-pq-translation = { path = "../monad-pq-translation" }
 [dev-dependencies]
 tempfile = { workspace = true }
 
-# the header trait, to read a proposal envelope's scope
-monad-mcp-cadence = { workspace = true, features = ["enable_stub"] }
 # enable_hollow, for scenarios that opt into the hollow scheme
 monad-mcp-node = { path = "../monad-mcp-node", features = ["enable_stub", "enable_hollow"] }
 # Coda's messages, to name and inspect them on the wire

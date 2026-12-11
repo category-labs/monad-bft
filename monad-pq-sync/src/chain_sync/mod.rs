@@ -40,7 +40,7 @@ use std::{
 
 use alloy_rlp::RlpEncodable;
 use bytes::Bytes;
-use monad_mcp_cadence::spec::ProposalHeader as _;
+use monad_mcp_common::spec::ProposalHeader as _;
 use monad_pq_api::{
     Component, Entry, EpochHandle, Inbound, Lane, Lanes, Metablock, NodeId, Outbound,
     PersistCommand, ProposalId, ProposalScope, Qos, Recipients, RepeatUntil, SignedProposalHeader,

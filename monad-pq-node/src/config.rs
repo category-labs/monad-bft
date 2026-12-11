@@ -28,7 +28,7 @@ use std::{
 };
 
 use monad_mcp_node::config::NodeConfig;
-use monad_pq_api::{EpochHandle, NodeId, TimestampDelta, transport::PeerTable};
+use monad_pq_api::{EpochHandle, NodeId, TimestampDelta, da::Scheme, transport::PeerTable};
 use monad_pq_cadence::{
     CadenceConfig,
     conductor::{ConductorConfig, InvalidConductorConfig},
@@ -40,6 +40,9 @@ use monad_pq_sync::{chain_sync::ChainSyncConfig, state_sync::StateSyncConfig};
 use serde::Deserialize;
 
 pub type ConfigError = Box<dyn std::error::Error + Send + Sync>;
+
+// [proposal].encoding_scheme when the toml has none; "d33_secp" selects secp
+pub const DEFAULT_SCHEME: Scheme = Scheme::D33LeanSig;
 
 pub struct Config {
     pub node: NodeConfig,
@@ -53,10 +56,21 @@ impl Config {
         struct Top {
             #[serde(default)]
             pq: PqSection,
+            #[serde(default)]
+            proposal: ProposalProbe,
         }
 
-        let node: NodeConfig = toml::from_str(text)?;
-        let Top { pq } = toml::from_str(text)?;
+        #[derive(Default, Deserialize)]
+        struct ProposalProbe {
+            encoding_scheme: Option<String>,
+        }
+
+        let mut node: NodeConfig = toml::from_str(text)?;
+        let Top { pq, proposal } = toml::from_str(text)?;
+        // the mcp default is d33_secp; a PQ node proposes under leanSig unless set
+        if proposal.encoding_scheme.is_none() {
+            node.proposal.encoding_scheme = DEFAULT_SCHEME;
+        }
         Ok(Self { node, pq })
     }
 
@@ -141,6 +155,7 @@ impl Config {
         Ok(())
     }
 
+    // keeps `node`'s scheme as given; only `from_toml` defaults it to leanSig
     pub fn new(node: NodeConfig) -> Self {
         Self {
             node,
@@ -357,6 +372,22 @@ statesync_to_live = 1500
 
         let typo = format!("{without}\n[pq]\nrepeater_interval = 5\n");
         assert!(Config::from_toml(&typo).is_err());
+    }
+
+    // leanSig unless [proposal].encoding_scheme names a scheme
+    #[test]
+    fn the_proposal_scheme_defaults_to_leansig() {
+        let config = Config::from_toml(CONFIG).expect("parses");
+        assert_eq!(config.node.proposal.encoding_scheme, Scheme::D33LeanSig);
+
+        let without = CONFIG.split("[pq]").next().expect("a prefix");
+        let with = |scheme: &str| {
+            let text = format!("{without}\n[proposal]\nencoding_scheme = \"{scheme}\"\n");
+            Config::from_toml(&text).map(|config| config.node.proposal.encoding_scheme)
+        };
+        assert_eq!(with("d33_secp").expect("parses"), Scheme::D33Secp);
+        assert_eq!(with("d33_leansig").expect("parses"), Scheme::D33LeanSig);
+        assert!(with("d33").is_err());
     }
 
     // the binary runs only with persistence, or with it disowned explicitly

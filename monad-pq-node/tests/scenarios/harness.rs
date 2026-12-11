@@ -30,20 +30,19 @@ use std::{
 };
 
 use alloy_rlp::Decodable as _;
-use monad_mcp_cadence::spec::ProposalHeader as _;
-use monad_mcp_common::spec::KeyPair as _;
+use monad_mcp_common::spec::{KeyPair as _, ProposalHeader as _};
 use monad_mcp_node::{
-    common::ProposalKeyPair,
     config::{
         CadenceConfig, DAConfig, LedgerConfig, NetworkConfig, NodeConfig, ProposalConfig,
-        ValidatorConfig,
+        ProposalKeyPairs, ValidatorConfig,
     },
-    da::{self, ProposalScheme},
+    da,
 };
 use monad_pq_api::{
     CommitPath, Component, Entry, EpochHandle, Metablock, NodeId, Slot, SlotLifecycle, Timestamp,
     TimestampDelta, WirePriority,
     chain_sync::{BlockEntry, ChainSyncMessage},
+    da::Scheme,
     ledger::ExecState,
     network::{WireInbound, WireOutbound},
     persist::PersistStore,
@@ -174,8 +173,9 @@ pub fn wire_kind(message: &WireMessage) -> &'static str {
             },
             Err(_) => "cadence-malformed",
         },
+        WireMessage::SignedHeader(_) => "da-signed-header",
         WireMessage::Chunk(_) => "da-chunk",
-        WireMessage::ChunkPull(_) => "da-chunk-pull",
+        WireMessage::Pull(_) => "da-pull",
         WireMessage::Tx(_) => "tx",
         WireMessage::ChainSync(bytes) => match ChainSyncMessage::decode(&mut &bytes[..]) {
             Ok(ChainSyncMessage::ChainVote(_)) => "chain-vote",
@@ -216,10 +216,12 @@ impl SimMessage {
 }
 
 // what wire size a message has on the network: frame header, IPv4 and UDP
-// headers; a hollow chunk costs its d33 chunk
+// headers; a hollow chunk costs its d33 chunk, and a hollow signed header
+// the largest d33 one
 pub fn sim_wire_size(message: &SimMessage) -> usize {
     let payload = match &message.message {
-        WireMessage::Chunk(bytes) => da::nominal_len(bytes),
+        WireMessage::Chunk(bytes) => da::nominal_chunk_len(bytes),
+        WireMessage::SignedHeader(bytes) => da::nominal_signed_header_len(bytes),
         message => message.payload().len(),
     };
     9 + payload + 20 + 8
@@ -761,11 +763,11 @@ impl SimNode {
                 }
             }
             WireMessage::Chunk(bytes) => {
-                let Ok(envelope) = da::read_envelope(bytes.clone()) else {
+                let Ok(dissemination) = da::Dissemination::read(bytes.clone()) else {
                     return;
                 };
-                let header = envelope.header();
-                let scope = header.scope();
+                let header = &dissemination.header;
+                let scope = header.scope;
                 let pid = *header.pid().as_bytes();
                 let key = (scope.slot, usize::from(scope.lane));
                 self.chunk_pids.entry(key).or_default().insert(pid);
@@ -848,7 +850,7 @@ pub fn node_config(seed: u64, id: u64, validators: u64) -> Config {
         .collect();
     let node = NodeConfig {
         node_id,
-        proposal_key_pair: ProposalKeyPair::dummy(node_id),
+        proposal_key_pairs: ProposalKeyPairs::dummy(node_id),
         cadence_key_pair: node_id.keypair(),
         validators,
         genesis_deadline: GENESIS_DEADLINE,
@@ -883,13 +885,16 @@ pub fn validator(seed: u64, id: u64, validators: u64) -> SimNode {
     )
 }
 
-// the chunk data from the environment variable `var`: `d33` (default) or
-// `d33_hollow` (the same messages and sizes without the data)
-pub fn scheme_from_env(var: &str) -> ProposalScheme {
+// the scheme from the environment variable `var`: `d33` (default, leanSig) or
+// `d33_secp`; `d33_hollow` and `d33_hollow_secp` send the same sizes without the
+// data. The config spellings (`d33_leansig`, `d33_hollow_leansig`) work too.
+pub fn scheme_from_env(var: &str) -> Scheme {
     match std::env::var(var).as_deref() {
-        Err(_) | Ok("d33") => ProposalScheme::D33,
-        Ok("d33_hollow") => ProposalScheme::D33Hollow,
-        Ok(other) => panic!("{var} is d33 or d33_hollow, not {other}"),
+        Err(_) | Ok("d33") | Ok("d33_leansig") => Scheme::D33LeanSig,
+        Ok("d33_secp") => Scheme::D33Secp,
+        Ok("d33_hollow") | Ok("d33_hollow_leansig") => Scheme::D33HollowLeanSig,
+        Ok("d33_hollow_secp") => Scheme::D33HollowSecp,
+        Ok(other) => panic!("{var} names no scheme: {other}"),
     }
 }
 

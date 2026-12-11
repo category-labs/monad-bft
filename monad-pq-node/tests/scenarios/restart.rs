@@ -176,9 +176,9 @@ fn a_crash_between_vote_and_path_vote_does_not_change_the_votes() {
     assert_parallel_matches(crash_after_vote);
 }
 
-// a Coda run (see coda.rs): validator 0's chunks never reach 2 and 3 in a
-// window, and, if `mute`, every view-1 VOTE-1 is dropped so Coda reaches
-// view 2; validator 3 crashes right after its first Coda message of `kind`
+// a Coda run (see coda.rs): validator 0's signed headers and chunks never
+// reach 2 and 3 in a window, and, if `mute`, every view-1 VOTE-1 is dropped
+// so Coda reaches view 2; validator 3 crashes right after its first Coda message of `kind`
 fn crash_mid_coda(
     kind: &'static str,
     mute: bool,
@@ -187,8 +187,10 @@ fn crash_mid_coda(
     let (start, end) = (at_deadline(10), at_deadline(20));
     let starved = [NodeId::dummy(2), NodeId::dummy(3)];
     let mut rules: Vec<DropRule> = vec![Box::new(move |link, message| {
-        matches!(message.message, WireMessage::Chunk(_))
-            && link.from == NodeId::dummy(0)
+        matches!(
+            message.message,
+            WireMessage::SignedHeader(_) | WireMessage::Chunk(_)
+        ) && link.from == NodeId::dummy(0)
             && starved.contains(&link.to)
             && (start..end).contains(&link.now)
     })];

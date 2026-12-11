@@ -17,30 +17,40 @@
 //! is the one of monad-mcp-node's udp transport, so the rpc's `mcp-tx` and
 //! the rpc send Tx frames unchanged: sender node id (8 bytes, little
 //! endian), kind (1 byte), payload; one frame per datagram, a fragment of a
-//! larger message included. Kinds 1 to 6 of a message that fits one frame
-//! are byte-identical to mcp's.
+//! larger message included.
+//!
+//! Kinds: 1 Cadence, 2 Chunk (one 1440-byte v2 chunk packet), 3 Pull, 4 Tx,
+//! 5 ChainSync, 6 StateSync, 7 Fragment, 8 SignedHeader. Kinds 1 to 4 are
+//! mcp's, byte-identical for a message that fits one frame. deviation
+//! (F-pq-kinds): mcp's kind 5 is its SignedHeader; pq keeps 5 and 6 for
+//! Chain Sync and State Sync, so its SignedHeader is 8, and mcp has no 6 to 8.
 //!
 //! deviation(F-pq-datagram): a message over [`MAX_FRAME_LEN`] (a ML-DSA vote
-//! of 2420 B, a `ProposalResp`) is split into frames of kind 7, a
-//! [`Fragment`], and reassembled by the receiving transport. The rpc never
-//! sends kind 7.
+//! of 2420 B, a leanSig signed header, a `ProposalResp`) is split into
+//! frames of kind 7, a [`Fragment`], and reassembled by the receiving
+//! transport. The rpc never sends kind 7.
 
 use std::{convert::Infallible, fmt::Debug};
 
 use alloy_rlp::{Decodable, Encodable};
 use bytes::{BufMut, Bytes, BytesMut};
-use monad_mcp_da::stub::{MalformedPacket, read_envelope, write_envelope};
+use monad_mcp_da::stub::MalformedPacket;
 use monad_mcp_ledger::TxError;
-use monad_pq_api::{NodeId, Tx, network::AppMessage};
+use monad_pq_api::{
+    NodeId, Tx,
+    da::{Dissemination, SignedHeaderMsg},
+    network::AppMessage,
+};
 
 // the packet kinds of the frame header
 pub const CADENCE: u8 = 1;
 pub const CHUNK: u8 = 2;
-pub const CHUNK_PULL: u8 = 3;
+pub const PULL: u8 = 3;
 pub const TX: u8 = 4;
 pub const CHAIN_SYNC: u8 = 5;
 pub const STATE_SYNC: u8 = 6;
 pub const FRAGMENT: u8 = 7;
+pub const SIGNED_HEADER: u8 = 8;
 
 const SENDER_LEN: usize = 8;
 pub const HEADER_LEN: usize = SENDER_LEN + 1;
@@ -88,9 +98,11 @@ pub trait Wire<M>: Clone + PartialEq + Sized + Datagram {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum WireMessage {
     Cadence(Bytes),
-    // a packet of an envelope in the packet layout of DA
+    // a signed header in the v2 layout of DA
+    SignedHeader(Bytes),
+    // one chunk packet in the v2 layout of DA
     Chunk(Bytes),
-    ChunkPull(Bytes),
+    Pull(Bytes),
     Tx(Bytes),
     ChainSync(Bytes),
     StateSync(Bytes),
@@ -100,8 +112,9 @@ impl WireMessage {
     pub fn kind(&self) -> u8 {
         match self {
             Self::Cadence(_) => CADENCE,
+            Self::SignedHeader(_) => SIGNED_HEADER,
             Self::Chunk(_) => CHUNK,
-            Self::ChunkPull(_) => CHUNK_PULL,
+            Self::Pull(_) => PULL,
             Self::Tx(_) => TX,
             Self::ChainSync(_) => CHAIN_SYNC,
             Self::StateSync(_) => STATE_SYNC,
@@ -111,8 +124,9 @@ impl WireMessage {
     pub fn payload(&self) -> &Bytes {
         match self {
             Self::Cadence(payload)
+            | Self::SignedHeader(payload)
             | Self::Chunk(payload)
-            | Self::ChunkPull(payload)
+            | Self::Pull(payload)
             | Self::Tx(payload)
             | Self::ChainSync(payload)
             | Self::StateSync(payload) => payload,
@@ -123,8 +137,9 @@ impl WireMessage {
     pub fn from_parts(kind: u8, payload: Bytes) -> Option<Self> {
         let message = match kind {
             CADENCE => Self::Cadence(payload),
+            SIGNED_HEADER => Self::SignedHeader(payload),
             CHUNK => Self::Chunk(payload),
-            CHUNK_PULL => Self::ChunkPull(payload),
+            PULL => Self::Pull(payload),
             TX => Self::Tx(payload),
             CHAIN_SYNC => Self::ChainSync(payload),
             STATE_SYNC => Self::StateSync(payload),
@@ -224,15 +239,16 @@ pub fn frames_of(sender: NodeId, msg_id: u64, message: &WireMessage) -> Option<V
 #[derive(Debug)]
 pub enum Malformed {
     Cadence(alloy_rlp::Error),
+    SignedHeader(MalformedPacket),
     Chunk(MalformedPacket),
-    ChunkPull(alloy_rlp::Error),
+    Pull(alloy_rlp::Error),
     Tx(TxError),
     ChainSync(alloy_rlp::Error),
     StateSync(alloy_rlp::Error),
 }
 
-// rlp, except a chunk, which has the packet layout of DA. An envelope is one
-// packet for each chunk, or its header alone.
+// rlp, except a signed header and a chunk (the v2 layout of DA). A dissemination
+// is one packet per chunk; a received packet is a one-chunk dissemination.
 impl<C> Wire<AppMessage<C>> for WireMessage
 where
     C: Encodable + Decodable,
@@ -245,10 +261,13 @@ where
                 let bytes = alloy_rlp::encode(message).into();
                 (Some(Self::Cadence(bytes)), Vec::new())
             }
-            AppMessage::Chunk(envelope) => (None, write_envelope(envelope)),
-            AppMessage::ChunkPull(pull) => {
+            AppMessage::SignedHeader(message) => {
+                (Some(Self::SignedHeader(message.write())), Vec::new())
+            }
+            AppMessage::Chunk(dissemination) => (None, dissemination.write()),
+            AppMessage::Pull(pull) => {
                 let bytes = alloy_rlp::encode(pull).into();
-                (Some(Self::ChunkPull(bytes)), Vec::new())
+                (Some(Self::Pull(bytes)), Vec::new())
             }
             AppMessage::Tx(tx) => (Some(Self::Tx(tx.to_rlp())), Vec::new()),
             AppMessage::ChainSync(message) => {
@@ -269,13 +288,17 @@ where
                 let message = alloy_rlp::decode_exact(&bytes).map_err(Malformed::Cadence)?;
                 AppMessage::Cadence(message)
             }
-            Self::Chunk(bytes) => {
-                let envelope = read_envelope(bytes).map_err(Malformed::Chunk)?;
-                AppMessage::Chunk(envelope)
+            Self::SignedHeader(bytes) => {
+                let message = SignedHeaderMsg::read(bytes).map_err(Malformed::SignedHeader)?;
+                AppMessage::SignedHeader(message)
             }
-            Self::ChunkPull(bytes) => {
-                let pull = alloy_rlp::decode_exact(&bytes).map_err(Malformed::ChunkPull)?;
-                AppMessage::ChunkPull(pull)
+            Self::Chunk(bytes) => {
+                let dissemination = Dissemination::read(bytes).map_err(Malformed::Chunk)?;
+                AppMessage::Chunk(dissemination)
+            }
+            Self::Pull(bytes) => {
+                let pull = alloy_rlp::decode_exact(&bytes).map_err(Malformed::Pull)?;
+                AppMessage::Pull(pull)
             }
             Self::Tx(bytes) => {
                 let tx = Tx::decode_exact(&bytes).map_err(Malformed::Tx)?;
@@ -310,37 +333,43 @@ impl<C: Clone + PartialEq> Wire<AppMessage<C>> for AppMessage<C> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use alloy_rlp::Decodable as _;
+    use monad_mcp_da::stub::ChunksSubset;
     use monad_pq_api::{
         Lane, ProposalId, ProposalScope, Slot,
         chain_sync::{ChainHash, ChainSyncMessage, ChainVote},
-        da::{ChunkPull, ProposalEnvelope},
+        da::{Pull, Scheme},
         ledger::{ExecState, ExecStateData, StateRoot},
         state_sync::{StateSyncMessage, StateSyncResponse},
     };
 
     use super::*;
-    use crate::test_util::{Dummy, envelope, node, tx};
+    use crate::test_util::{Dummy, dissemination, node, signed_header, tx};
 
     type Msg = AppMessage<Dummy>;
 
-    // the messages of the wire kinds that are one packet
+    // a v2 chunk packet fills one udp segment
+    const CHUNK_PACKET_LEN: usize = 1440;
+
+    // the messages of the wire kinds that are one wire message
     fn pid() -> ProposalId {
         let bytes = alloy_rlp::encode([3u8; 32]);
         ProposalId::decode(&mut bytes.as_slice()).expect("32 bytes")
     }
 
-    fn pull() -> ChunkPull {
-        // slot 5, lane 1, pid, MyChunks, all chunks
-        let pid = pid();
-        let fields: [&dyn alloy_rlp::Encodable; 5] =
-            [&Slot(5), &Lane::new_unchecked(1), &pid, &1u8, &vec![0u8]];
-        let mut bytes = Vec::new();
-        alloy_rlp::encode_list::<_, dyn alloy_rlp::Encodable>(&fields, &mut bytes);
-        ChunkPull::decode(&mut bytes.as_slice()).expect("a chunk pull")
+    fn pull() -> Pull {
+        Pull {
+            scope: ProposalScope::new(Slot(5), Lane::new_unchecked(1)),
+            pid: pid(),
+            signed_header: true,
+            mine: ChunksSubset::All,
+            yours: ChunksSubset::Narrowed(BTreeSet::from([2, 9, 300])),
+        }
     }
 
-    fn one_packet_messages() -> Vec<(u8, Msg)> {
+    fn one_wire_messages() -> Vec<(u8, Msg)> {
         let vote = ChainVote {
             cap: Slot(8),
             chain_hash: ChainHash([1; 32]),
@@ -356,7 +385,15 @@ mod tests {
         let scope = ProposalScope::new(Slot(5), Lane::new_unchecked(1));
         vec![
             (CADENCE, AppMessage::Cadence(Dummy { value: 77 })),
-            (CHUNK_PULL, AppMessage::ChunkPull(pull())),
+            (PULL, AppMessage::Pull(pull())),
+            (
+                SIGNED_HEADER,
+                AppMessage::SignedHeader(signed_header(Scheme::D33Secp)),
+            ),
+            (
+                SIGNED_HEADER,
+                AppMessage::SignedHeader(signed_header(Scheme::D33LeanSig)),
+            ),
             (TX, AppMessage::Tx(tx(3))),
             (
                 CHAIN_SYNC,
@@ -391,7 +428,7 @@ mod tests {
 
     #[test]
     fn every_kind_survives_the_frame() {
-        for (kind, message) in one_packet_messages() {
+        for (kind, message) in one_wire_messages() {
             let wires: Vec<WireMessage> = WireMessage::to_wire(&message).collect();
             assert_eq!(wires[0].kind(), kind);
             assert_eq!(roundtrip(&message), message);
@@ -399,39 +436,39 @@ mod tests {
     }
 
     #[test]
-    fn an_envelope_crosses_as_one_packet_per_chunk() {
-        let envelope = envelope(3000);
-        assert!(envelope.num_chunks() > 1);
-        let message: Msg = AppMessage::Chunk(envelope.clone());
+    fn a_dissemination_crosses_as_one_frame_per_chunk() {
+        let dissemination = dissemination(3000);
+        assert!(dissemination.chunks.len() > 1);
+        let message: Msg = AppMessage::Chunk(dissemination.clone());
         let wires: Vec<WireMessage> = WireMessage::to_wire(&message).collect();
-        assert_eq!(wires.len(), envelope.num_chunks());
+        assert_eq!(wires.len(), dissemination.chunks.len());
 
-        let mut chunks = std::collections::BTreeMap::new();
-        for wire in wires {
+        for (wire, chunk) in wires.into_iter().zip(&dissemination.chunks) {
             assert_eq!(wire.kind(), CHUNK);
-            let packet = roundtrip_frame(&wire);
-            let AppMessage::Chunk(received) =
-                <WireMessage as Wire<Msg>>::from_wire(packet).expect("a packet")
-            else {
-                panic!("a chunk");
+            let frame = encode_frame(node(2), &wire);
+            assert_eq!(frame.len(), HEADER_LEN + CHUNK_PACKET_LEN);
+            assert!(frame.len() <= MAX_FRAME_LEN);
+            let (_, packet) = decode_frame(&frame).expect("a frame");
+            let received = <WireMessage as Wire<Msg>>::from_wire(packet).expect("a packet");
+            let single = Dissemination {
+                header: dissemination.header.clone(),
+                chunks: vec![chunk.clone()],
             };
-            assert_eq!(received.header(), envelope.header());
-            chunks.extend(received.chunk_data().clone());
+            assert_eq!(received, AppMessage::Chunk(single));
         }
-        assert_eq!(&chunks, envelope.chunk_data());
     }
 
-    fn roundtrip_frame(wire: &WireMessage) -> WireMessage {
-        let frame = encode_frame(node(2), wire);
-        assert!(frame.len() <= MAX_FRAME_LEN);
-        decode_frame(&frame).expect("a frame").1
-    }
-
+    // a leanSig header needs fragments (the transport tests reassemble one)
     #[test]
-    fn a_header_alone_crosses_as_one_packet() {
-        let header = envelope(3000).header().clone();
-        let message: Msg = AppMessage::Chunk(ProposalEnvelope::from_header(header));
-        assert_eq!(roundtrip(&message), message);
+    fn a_secp_signed_header_fits_a_frame_and_a_leansig_one_does_not() {
+        let frame_of = |scheme| {
+            let message: Msg = AppMessage::SignedHeader(signed_header(scheme));
+            let wires: Vec<WireMessage> = WireMessage::to_wire(&message).collect();
+            assert_eq!(wires.len(), 1);
+            encode_frame(node(2), &wires[0]).len()
+        };
+        assert!(frame_of(Scheme::D33Secp) <= MAX_FRAME_LEN);
+        assert!(frame_of(Scheme::D33LeanSig) > MAX_FRAME_LEN);
     }
 
     #[test]
@@ -447,15 +484,40 @@ mod tests {
         let junk = Bytes::from_static(b"junk");
         for wire in [
             WireMessage::Cadence(junk.clone()),
+            WireMessage::SignedHeader(junk.clone()),
             WireMessage::Chunk(junk.clone()),
-            WireMessage::ChunkPull(junk.clone()),
+            WireMessage::Pull(junk.clone()),
             WireMessage::Tx(junk.clone()),
             WireMessage::ChainSync(junk.clone()),
             WireMessage::StateSync(junk),
         ] {
             let decoded = <WireMessage as Wire<Msg>>::from_wire(wire.clone());
-            assert!(decoded.is_err(), "{wire:?}");
+            let kind = match decoded {
+                Err(Malformed::Cadence(_)) => CADENCE,
+                Err(Malformed::SignedHeader(_)) => SIGNED_HEADER,
+                Err(Malformed::Chunk(_)) => CHUNK,
+                Err(Malformed::Pull(_)) => PULL,
+                Err(Malformed::Tx(_)) => TX,
+                Err(Malformed::ChainSync(_)) => CHAIN_SYNC,
+                Err(Malformed::StateSync(_)) => STATE_SYNC,
+                Ok(_) => panic!("{wire:?} decoded"),
+            };
+            assert_eq!(kind, wire.kind(), "{wire:?}");
         }
+        // a DA packet of the right length but a bad version is malformed
+        let mut chunk = dissemination(3000).write()[0].to_vec();
+        // v2: the version byte follows scheme (1) and data_1 (64)
+        chunk[65] = 0xff;
+        let decoded = <WireMessage as Wire<Msg>>::from_wire(WireMessage::Chunk(chunk.into()));
+        assert!(matches!(
+            decoded,
+            Err(Malformed::Chunk(MalformedPacket::UnknownVersion(0xff)))
+        ));
+        let mut header = signed_header(Scheme::D33LeanSig).write().to_vec();
+        header.truncate(header.len() - 1);
+        let decoded =
+            <WireMessage as Wire<Msg>>::from_wire(WireMessage::SignedHeader(header.into()));
+        assert!(matches!(decoded, Err(Malformed::SignedHeader(_))));
         // a trailing byte is an error too
         let mut tx = tx(1).to_rlp().to_vec();
         tx.push(0);

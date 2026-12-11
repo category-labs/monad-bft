@@ -24,7 +24,7 @@ use alloy_rlp::{
     BufMut, Decodable, EMPTY_LIST_CODE, Encodable, Error, Header, Result, RlpDecodable,
 };
 use bytes::Bytes;
-use monad_mcp_cadence::spec::ProposalHeader as _;
+use monad_mcp_common::spec::ProposalHeader as _;
 use monad_pq_api::{Entry, Lanes, Metablock, SignedProposalHeader, chain_sync::ChainHash};
 
 use super::{Emitted, LogRecord};

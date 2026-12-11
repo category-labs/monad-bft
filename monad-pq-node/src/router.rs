@@ -22,11 +22,11 @@
 use std::collections::BTreeSet;
 
 use monad_pq_api::{
-    CommitPath, Entry, Inbound, Metablock, Outbound, Proposal, ProposalScope, Recipients, Slot,
-    SlotLifecycle, Timestamp,
+    CommitPath, Entry, Inbound, Metablock, NodeId, Outbound, Proposal, ProposalScope, Recipients,
+    Slot, SlotLifecycle, Timestamp,
     cadence::{CadenceInput, CadenceOutput},
     chain_sync::{BlockEntry, ChainSyncInput, ChainSyncOutput},
-    da::{DAInput, DAOutput, ProposalScheme},
+    da::{DAInput, DAMessage, DAOutput, Scheme},
     discovery::{DiscoveryInput, DiscoveryOutput},
     epoch::{EpochInput, EpochOutput},
     ledger::{ExecState, LedgerInput, LedgerOutput},
@@ -98,7 +98,7 @@ pub trait Router<W> {
 
 pub struct NodeRouter {
     // the scheme our proposals go to DA under
-    proposal_scheme: ProposalScheme,
+    proposal_scheme: Scheme,
     // slots Cadence committed whose BlockEntry has not come yet
     committed: BTreeSet<Slot>,
     // the last BlockEntry settled
@@ -106,7 +106,7 @@ pub struct NodeRouter {
 }
 
 impl NodeRouter {
-    pub fn new(proposal_scheme: ProposalScheme) -> Self {
+    pub fn new(proposal_scheme: Scheme) -> Self {
         Self {
             proposal_scheme,
             committed: BTreeSet::new(),
@@ -222,12 +222,16 @@ fn route_network<W>(
             sink.send(Routed::Cadence(input));
         }
         // E5
-        AppMessage::Chunk(message) => {
-            sink.send(Routed::Da(DAInput::Chunk(Inbound { sender, message })));
+        AppMessage::SignedHeader(message) => {
+            send_to_da(sender, DAMessage::SignedHeader(message), sink);
         }
         // E5
-        AppMessage::ChunkPull(message) => {
-            sink.send(Routed::Da(DAInput::ChunkPull(Inbound { sender, message })));
+        AppMessage::Chunk(message) => {
+            send_to_da(sender, DAMessage::Dissemination(message), sink);
+        }
+        // E5
+        AppMessage::Pull(message) => {
+            send_to_da(sender, DAMessage::Pull(message), sink);
         }
         // E6, and E18 (RPC Tx) arrives this way; Proposing forwards a tx it
         // has no lane for soon (ProposingOutput::Forward). deviation(F-e17)
@@ -250,6 +254,11 @@ fn route_network<W>(
             sink.send(Routed::StateSync(input));
         }
     }
+}
+
+fn send_to_da<W>(sender: NodeId, message: DAMessage, sink: &mut impl Sink<Routed<W>>) {
+    let input = DAInput::Message(Inbound { sender, message });
+    sink.send(Routed::Da(input));
 }
 
 fn route_cadence<W>(output: CadenceOutput<CadenceWireMsg>, sink: &mut impl Sink<Routed<W>>) {
@@ -319,29 +328,21 @@ fn route_da<W>(output: DAOutput, sink: &mut impl Sink<Routed<W>>) {
         }
         // not drawn: diagram note, DA sends through the Network; DA names
         // its recipients by node id
-        DAOutput::Chunks(dissemination) => {
-            let Outbound { to, message, qos } = dissemination;
+        DAOutput::Send(outbound) => {
+            let Outbound { to, message, qos } = outbound;
             let to = Recipients::Nodes(to);
-            let message = AppMessage::Chunk(message);
-            let outbound = Outbound { to, message, qos };
-            sink.send(Routed::Network(NetworkInput::Send(outbound)));
-        }
-        // not drawn: diagram note, DA sends through the Network
-        DAOutput::Pull(pull) => {
-            let Outbound { to, message, qos } = pull;
-            let to = Recipients::Node(to);
-            let message = AppMessage::ChunkPull(message);
+            let message = match message {
+                DAMessage::SignedHeader(message) => AppMessage::SignedHeader(message),
+                DAMessage::Dissemination(message) => AppMessage::Chunk(message),
+                DAMessage::Pull(message) => AppMessage::Pull(message),
+            };
             let outbound = Outbound { to, message, qos };
             sink.send(Routed::Network(NetworkInput::Send(outbound)));
         }
     }
 }
 
-fn route_proposing<W>(
-    scheme: ProposalScheme,
-    output: ProposingOutput,
-    sink: &mut impl Sink<Routed<W>>,
-) {
+fn route_proposing<W>(scheme: Scheme, output: ProposingOutput, sink: &mut impl Sink<Routed<W>>) {
     match output {
         // E7; the scheme is the router's, ProposingOutput has none (F-prop-unused)
         ProposingOutput::Propose(scope, payload) => {
@@ -476,7 +477,7 @@ mod tests {
     use super::*;
 
     fn destinations(effect: Effect<WireMessage>) -> Vec<&'static str> {
-        let mut router = NodeRouter::new(ProposalScheme::D33);
+        let mut router = NodeRouter::new(Scheme::D33LeanSig);
         let mut sink = Vec::new();
         router.route(Timestamp::from_millis(1_000), effect, &mut sink);
         sink.iter()
@@ -521,7 +522,7 @@ mod tests {
     #[test]
     fn a_commit_goes_to_proposing_and_chain_sync() {
         let commit = CadenceOutput::Commit(Slot(2), metablock(), CommitPath::Fast);
-        let mut router = NodeRouter::new(ProposalScheme::D33);
+        let mut router = NodeRouter::new(Scheme::D33LeanSig);
         let mut sink: Vec<Routed<WireMessage>> = Vec::new();
         router.route(Timestamp::GENESIS, Effect::Cadence(commit), &mut sink);
         let [
@@ -582,7 +583,7 @@ mod tests {
             ["proposing", "translation", "observer"]
         );
         // after Cadence's Commit the entry does not settle again
-        let mut router = NodeRouter::new(ProposalScheme::D33);
+        let mut router = NodeRouter::new(Scheme::D33LeanSig);
         let mut sink: Vec<Routed<WireMessage>> = Vec::new();
         let commit = CadenceOutput::Commit(Slot(1), metablock(), CommitPath::Fast);
         router.route(Timestamp::GENESIS, Effect::Cadence(commit), &mut sink);
@@ -605,7 +606,7 @@ mod tests {
     // and the first entry after it (no Commit here) settles
     #[test]
     fn a_state_sync_applies_then_anchors_and_settles_from_the_anchor() {
-        let mut router = NodeRouter::new(ProposalScheme::D33);
+        let mut router = NodeRouter::new(Scheme::D33LeanSig);
         let mut sink: Vec<Routed<WireMessage>> = Vec::new();
         for slot in [3, 10, 60] {
             let commit = CadenceOutput::Commit(Slot(slot), metablock(), CommitPath::Fast);

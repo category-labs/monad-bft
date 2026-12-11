@@ -8,7 +8,6 @@ alloy-rlp = { workspace = true, features = ["derive"] }
 bytes = { workspace = true }
 tracing = { workspace = true }
 
-monad-mcp-cadence = { workspace = true, features = ["enable_stub"] }
 monad-mcp-common = { workspace = true }
 monad-mcp-ledger = { workspace = true }
 monad-pq-api = { path = "../monad-pq-api" }

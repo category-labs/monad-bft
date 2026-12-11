@@ -15,15 +15,14 @@
 
 use alloy_rlp::{RlpDecodable, RlpEncodable};
 use bytes::Bytes;
-use monad_mcp_common::{
-    SlotLifecycle as McpLifecycle,
-    stub::{NodeCredential, ValidatorData},
-};
-use monad_mcp_da::stub::{DAConfig, DAOutput, DARuntime, ProposalScheme};
+use monad_mcp_common::stub::ValidatorData;
+use monad_mcp_da::stub::FirstHopDissemination;
 use monad_mcp_epoch::stub::election::FixedProposerSchedule;
 use monad_pq_api::{
-    EpochHandle, Lane, NodeId, Proposal, Slot, Timestamp, TimestampDelta, Tx, da::ProposalEnvelope,
+    EpochHandle, Lane, NodeId, ProposalScope, Slot, Tx,
+    da::{Dissemination, Scheme, SignedHeaderMsg},
 };
+use monad_pq_test_util::credential;
 
 // a tiny Cadence wire message
 #[derive(Clone, PartialEq, Eq, Debug, RlpEncodable, RlpDecodable)]
@@ -52,41 +51,21 @@ pub fn tx(nonce: u64) -> Tx {
     }
 }
 
-// a proposal of `len` bytes of validator 0 in slot 1: the envelope of all the
-// chunks of its first hop
-pub fn envelope(len: usize) -> ProposalEnvelope {
-    let config = DAConfig {
-        completed_slot_retention: 2,
-        delta: TimestampDelta::from_millis(100),
-    };
-    let credential = NodeCredential::dummy(0);
-    let mut runtime = DARuntime::new(config, &credential, epoch(4));
-    let slot = Slot(1);
-    let opened = McpLifecycle::Opened {
-        slot,
-        deadline: Timestamp::from_millis(1_000),
-    };
-    runtime.handle_slot_lifecycle(opened);
-    let proposal = Proposal {
-        slot,
-        lane: Lane::new_unchecked(0),
-        payload: Bytes::from(vec![7; len]),
-    };
-    runtime.propose(
-        ProposalScheme::D33,
-        proposal,
-        None,
-        Timestamp::from_millis(0),
-    );
-    let mut envelopes = Vec::new();
-    while let Some(output) = runtime.poll() {
-        if let DAOutput::Send(dissemination) = output {
-            envelopes.push(dissemination.message);
-        }
-    }
-    // every chunk of the first hop in one envelope
-    let chunks = envelopes.iter().flat_map(ProposalEnvelope::chunks);
-    ProposalEnvelope::group(chunks)
-        .next()
-        .expect("a dissemination")
+// the first hop of validator 0's proposal of `len` bytes in slot 1, lane 0
+fn first_hop(scheme: Scheme, len: usize) -> FirstHopDissemination {
+    let scope = ProposalScope::new(Slot(1), Lane::new_unchecked(0));
+    let validators = epoch(4).validators_at(scope.slot).expect("in the epoch");
+    let payload = Bytes::from(vec![7; len]);
+    FirstHopDissemination::build(scheme, scope, &payload, &credential(node(0)), &validators)
+        .expect("fits d33")
+}
+
+// every chunk of that proposal under its unsigned header
+pub fn dissemination(len: usize) -> Dissemination {
+    first_hop(Scheme::D33LeanSig, len).whole()
+}
+
+// the proposer's signed header of that proposal
+pub fn signed_header(scheme: Scheme) -> SignedHeaderMsg {
+    first_hop(scheme, 3000).signed_header_msg()
 }

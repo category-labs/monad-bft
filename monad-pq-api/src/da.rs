@@ -14,24 +14,23 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use bytes::Bytes;
-pub use monad_mcp_da::stub::{ChunkPull, Dissemination, ProposalEnvelope, ProposalScheme};
+pub use monad_mcp_common::stub::Scheme;
+pub use monad_mcp_da::stub::{DAMessage, DAOutbound, Dissemination, Pull, SignedHeaderMsg};
 
 use crate::{
-    ChorusDACommand, ChorusDAEvent, Inbound, NodeId, Outbound, Proposal, ProposalScope,
-    SignedProposalHeader, Slot, SlotLifecycle,
+    ChorusDACommand, ChorusDAEvent, Inbound, NodeId, Proposal, ProposalScope, SignedProposalHeader,
+    Slot, SlotLifecycle,
 };
 
-// deviation(F-da-merge): the page's Chunk + ChunkHeader inputs are one
-// `ProposalEnvelope` in mcp-da (a header with zero or more chunks), so the
-// "todo: merge these da message types" is already done there.
+// deviation(F-da-v2): the page's Chunk, ChunkHeader and ChunkPull inputs are
+// mcp-da's v2 messages: a signed header, chunks under an unsigned header, a pull.
 pub enum DAInput {
-    Chunk(Inbound<ProposalEnvelope, NodeId>),
-    ChunkPull(Inbound<ChunkPull, NodeId>),
+    Message(Inbound<DAMessage, NodeId>),
     Lifecycle(SlotLifecycle),
     Command(Slot, ChorusDACommand),
     // from Proposing (option 1): DA owns encoding and first-hop dissemination
     Propose {
-        scheme: ProposalScheme,
+        scheme: Scheme,
         proposal: Proposal<Bytes>,
     },
 }
@@ -45,7 +44,6 @@ pub enum DAOutput {
         header: SignedProposalHeader,
         message: Option<Bytes>,
     },
-    // chunks and/or headers, addressed by node id
-    Chunks(Dissemination),
-    Pull(Outbound<ChunkPull, NodeId>),
+    // signed headers, chunks and pulls, addressed by node id
+    Send(DAOutbound),
 }

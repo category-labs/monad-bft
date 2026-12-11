@@ -7,7 +7,6 @@ edition = "2024"
 bytes = { workspace = true }
 tracing = { workspace = true }
 
-monad-mcp-cadence = { workspace = true, features = ["enable_stub"] }
 monad-mcp-common = { workspace = true }
 monad-mcp-da = { workspace = true, features = ["enable_stub"] }
 monad-pq-api = { path = "../monad-pq-api" }

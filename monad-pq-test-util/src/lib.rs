@@ -21,14 +21,17 @@ use std::sync::Arc;
 use bytes::Bytes;
 use monad_mcp_cadence::stub::types::{ProposalId, SignedProposalHeader};
 use monad_mcp_common::{
-    Proposal, ProposalScope,
-    stub::{NodeId, ProposalKeyPair, Stake, ValidatorData},
+    ProposalScope,
+    stub::{
+        KeyPair, LeanSigProposalKeyPair, NodeCredential, NodeId, Scheme, SecpProposalKeyPair,
+        Stake, ValidatorData,
+    },
 };
-use monad_mcp_da::stub::{AuthoredProposal, DAContext, ProposalScheme};
+use monad_mcp_da::stub::FirstHopDissemination;
 use monad_mcp_epoch::stub::{EpochHandle, election::FixedProposerSchedule};
 
-// the unix seconds in every header built here
-pub const HEADER_TS: u64 = 1_000;
+// the scheme of every header built here, the PQ node's default
+pub const SCHEME: Scheme = Scheme::D33LeanSig;
 
 pub fn pid(byte: u8) -> ProposalId {
     alloy_rlp::decode_exact(alloy_rlp::encode([byte; 32])).expect("32 bytes")
@@ -71,6 +74,17 @@ pub fn single_proposer_epoch(n: u64) -> EpochHandle {
     epoch_with(n, 1)
 }
 
+// the stub credential of `node`: its proposal keys derive from the node id
+pub fn credential(node: NodeId) -> NodeCredential {
+    NodeCredential {
+        node_id: node,
+        // unused by proposals
+        vote_key: Arc::new(KeyPair::dummy(0)),
+        secp_proposal_key: Arc::new(SecpProposalKeyPair::dummy(node)),
+        leansig_proposal_key: Arc::new(LeanSigProposalKeyPair::dummy(node)),
+    }
+}
+
 // the d33 header `author` signs over `payload` at `scope`, as its DA builds it
 pub fn header_by(
     author: NodeId,
@@ -78,20 +92,11 @@ pub fn header_by(
     scope: ProposalScope,
     payload: &Bytes,
 ) -> SignedProposalHeader {
-    let context = DAContext {
-        self_id: author,
-        key_pair: Arc::new(ProposalKeyPair::dummy(author)),
-        validator_data: epoch.validators_at(scope.slot).expect("in the epoch"),
-    };
-    let proposal = Proposal {
-        slot: scope.slot,
-        lane: scope.lane,
-        payload: payload.clone(),
-    };
-    AuthoredProposal::build(ProposalScheme::D33, &context, &proposal, HEADER_TS)
+    let validators = epoch.validators_at(scope.slot).expect("in the epoch");
+    FirstHopDissemination::build(SCHEME, scope, payload, &credential(author), &validators)
         .expect("fits d33")
-        .header()
-        .clone()
+        .signed_header_msg()
+        .signed_header
 }
 
 // the header of the lane's proposer

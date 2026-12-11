@@ -219,12 +219,14 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use monad_pq_api::{Outbound, Recipients, Slot, ValidatorSet, WirePriority};
+    use monad_pq_api::{
+        Outbound, Recipients, Slot, ValidatorSet, WirePriority, da::Scheme, network::AppMessage,
+    };
 
     use super::*;
     use crate::{
-        test_util::{epoch, node},
-        wire::encode_frame,
+        test_util::{Dummy, epoch, node, signed_header},
+        wire::{FRAGMENT, SIGNED_HEADER, Wire, encode_frame},
     };
 
     fn address(port: u16) -> SocketAddr {
@@ -314,8 +316,9 @@ mod tests {
 
         let others = [
             WireMessage::Cadence(payload.clone()),
+            WireMessage::SignedHeader(payload.clone()),
             WireMessage::Chunk(payload.clone()),
-            WireMessage::ChunkPull(payload.clone()),
+            WireMessage::Pull(payload.clone()),
             WireMessage::ChainSync(payload.clone()),
             WireMessage::StateSync(payload),
         ];
@@ -380,6 +383,31 @@ mod tests {
         assert_eq!(frames, vec![encode_frame(node(0), &small)]);
         // a message past the maximum is dropped
         assert!(datagrams(&mut sender, big(crate::wire::MAX_MESSAGE_LEN + 1)).is_empty());
+    }
+
+    #[test]
+    fn a_leansig_signed_header_is_fragmented_and_reassembled() {
+        let (mut sender, mut receiver) = pair();
+        let message: AppMessage<Dummy> =
+            AppMessage::SignedHeader(signed_header(Scheme::D33LeanSig));
+        let wires: Vec<WireMessage> = WireMessage::to_wire(&message).collect();
+        assert_eq!(wires.len(), 1);
+        assert_eq!(wires[0].kind(), SIGNED_HEADER);
+        let frames = datagrams(&mut sender, wires[0].clone());
+        assert!(frames.len() > 1);
+        assert!(frames.iter().all(|frame| frame.len() <= MAX_FRAME_LEN));
+        assert!(frames.iter().all(|frame| frame[8] == FRAGMENT));
+
+        let now = Timestamp::from_millis(0);
+        let mut done = None;
+        for frame in &frames {
+            assert!(done.is_none());
+            done = receiver.receive(now, frame, address(1));
+        }
+        let inbound = done.expect("whole");
+        assert_eq!(inbound.sender, node(0));
+        let received = <WireMessage as Wire<AppMessage<Dummy>>>::from_wire(inbound.message);
+        assert_eq!(received.expect("decodes"), message);
     }
 
     #[test]

@@ -13,9 +13,9 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! Coda, the fallback of Quantum Chorus. A proposer's chunks reach only
-//! some validators by the deadline (the network drops its chunks to the
-//! others for a window of slots): the proposer and one more at n = 4 (f+1
+//! Coda, the fallback of Quantum Chorus. A proposer's signed header and
+//! chunks reach only some validators by the deadline (the network drops them
+//! to the others for a window of slots): the proposer and one more at n = 4 (f+1
 //! holders), the proposer and three more at n = 8 (2f holders). Its lane
 //! is then positive at fewer than n - f, too few for the fast path, and the
 //! slot goes to Coda. Dropping every view-1 VOTE-1
@@ -44,7 +44,7 @@ const WINDOW: (u64, u64) = (10, 20);
 
 struct Run {
     validators: u64,
-    // validators that never get the proposer's chunks in the window
+    // validators that never get the proposer's signed header or chunks in the window
     withheld: u64,
     // drop every view-1 VOTE-1, so view 1 cannot lock or decide
     mute_view_one: bool,
@@ -58,8 +58,10 @@ impl Run {
             .collect();
         let (start, end) = (at_deadline(WINDOW.0), at_deadline(WINDOW.1));
         let mut rules: Vec<DropRule> = vec![Box::new(move |link, message| {
-            matches!(message.message, WireMessage::Chunk(_))
-                && link.from == proposer
+            matches!(
+                message.message,
+                WireMessage::SignedHeader(_) | WireMessage::Chunk(_)
+            ) && link.from == proposer
                 && starved.contains(&link.to)
                 && (start..end).contains(&link.now)
         })];

@@ -193,7 +193,7 @@ impl<W> Node<NodeRouter, W> {
             .map_err(|_| "cadence.sync_boundary_slots exceeds slots_per_window")?;
         let cadence = Cadence::new(cadence_config, epoch_handle.clone());
         let da_config = node_config.da.runtime(node_config.cadence.delta);
-        let da = Da::new(da_config, &credential, epoch_handle.clone());
+        let da = Da::new(da_config, credential, epoch_handle.clone());
 
         let planner = node_config.planner(epoch_handle.clone());
         let limit = node_config.proposal.proposal_size_limit();

@@ -408,17 +408,20 @@ mod tests {
         assert_ne!(alloy_rlp::encode(&none), alloy_rlp::encode(&empty));
     }
 
-    // the header a response carries: its share of a 1472-byte frame
+    // the header a response carries: the signature dominates (2464 B under
+    // leanSig), so a response spans kind-7 fragments (F-pq-datagram)
     #[test]
-    fn a_proposal_response_carries_a_small_header() {
-        let header_len = alloy_rlp::encode(header()).len();
-        assert!(header_len < 128, "{header_len}");
+    fn a_proposal_response_carries_only_the_signed_header() {
+        let header = header();
+        let sig_len = header.sig.as_bytes().len();
+        let header_len = alloy_rlp::encode(&header).len();
+        assert!(header_len < sig_len + 128, "{header_len}");
         let none = ChainSyncMessage::ProposalResp {
             scope: scope(),
-            header: header(),
+            header,
             bytes: None,
         };
-        assert!(alloy_rlp::encode(&none).len() < 160);
+        assert!(alloy_rlp::encode(&none).len() < header_len + 32);
     }
 
     #[test]

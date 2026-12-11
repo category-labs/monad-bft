@@ -6156,7 +6156,6 @@ name = "monad-pq-da"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "monad-mcp-cadence",
  "monad-mcp-common",
  "monad-mcp-da",
  "monad-pq-api",
@@ -6212,7 +6211,6 @@ dependencies = [
  "alloy-rlp",
  "bytes",
  "getrandom 0.2.16",
- "monad-mcp-cadence",
  "monad-mcp-common",
  "monad-mcp-ledger",
  "monad-mcp-node",
@@ -6259,7 +6257,6 @@ version = "0.1.0"
 dependencies = [
  "alloy-rlp",
  "bytes",
- "monad-mcp-cadence",
  "monad-mcp-common",
  "monad-mcp-ledger",
  "monad-pq-api",

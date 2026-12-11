@@ -18,7 +18,7 @@
 //! certificate (Quantum Chorus has none) and with the deadline cut-off of
 //! Alg. 1's chunk rule.
 
-use monad_mcp_cadence::spec::ProposalHeader as _;
+use monad_mcp_common::spec::ProposalHeader as _;
 use monad_pq_api::{ProposalDAEvent, ProposalId, SignedProposalHeader};
 
 #[derive(Clone)]
@@ -51,7 +51,7 @@ impl Availability {
     pub fn ingest(&mut self, event: ProposalDAEvent, in_time: bool) {
         let cap = self.cap;
         match event {
-            ProposalDAEvent::HeaderSeen(header) => {
+            ProposalDAEvent::HeaderReceived(header) => {
                 let pid = header.pid();
                 let len = self.headers.len();
                 match self.headers.iter_mut().find(|(seen, _)| seen.pid() == pid) {
@@ -60,19 +60,19 @@ impl Availability {
                     None => {}
                 }
             }
-            ProposalDAEvent::ProposerObligationFulfilled(pid) => {
+            ProposalDAEvent::ObligationFulfilled(pid) => {
                 if in_time {
                     push_unique(&mut self.fulfilled, pid, cap);
                 }
             }
-            ProposalDAEvent::Decoded(pid) => {
+            ProposalDAEvent::Resolved(pid, Ok(_)) => {
                 // decoding implies our own chunks are held
                 if in_time {
                     push_unique(&mut self.fulfilled, pid, cap);
                 }
                 push_unique(&mut self.decoded, pid, usize::MAX);
             }
-            ProposalDAEvent::DecodingFailed(pid) => {
+            ProposalDAEvent::Resolved(pid, Err(_)) => {
                 push_unique(&mut self.failed, pid, usize::MAX);
             }
         }
@@ -91,6 +91,12 @@ impl Availability {
             .copied()
     }
 
+    // the first root DA reported, which an unpinned DA lane keeps
+    pub fn admitted(&self) -> Option<ProposalId> {
+        self.headers.first().map(|(header, _)| header.pid())
+    }
+
+    #[cfg(test)]
     pub fn header_for(&self, pid: &ProposalId) -> Option<&SignedProposalHeader> {
         self.headers
             .iter()
@@ -120,21 +126,21 @@ fn push_unique(pids: &mut Vec<ProposalId>, pid: ProposalId, cap: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slot::chorus::tests::proposal_header;
+    use crate::slot::chorus::tests::{decoded, proposal_header};
 
     #[test]
     fn a_header_after_the_deadline_makes_no_vote_target() {
         let header = proposal_header(0, 0, 0);
         let pid = header.pid();
         let mut late = Availability::new(5);
-        late.ingest(ProposalDAEvent::ProposerObligationFulfilled(pid), true);
-        late.ingest(ProposalDAEvent::HeaderSeen(header.clone()), false);
+        late.ingest(ProposalDAEvent::ObligationFulfilled(pid), true);
+        late.ingest(ProposalDAEvent::HeaderReceived(header.clone()), false);
         assert_eq!(late.vote_target(), None);
         assert!(late.header_for(&pid).is_some());
 
         let mut reordered = Availability::new(5);
-        reordered.ingest(ProposalDAEvent::ProposerObligationFulfilled(pid), true);
-        reordered.ingest(ProposalDAEvent::HeaderSeen(header), true);
+        reordered.ingest(ProposalDAEvent::ObligationFulfilled(pid), true);
+        reordered.ingest(ProposalDAEvent::HeaderReceived(header), true);
         assert_eq!(reordered.vote_target(), Some(pid));
     }
 
@@ -143,8 +149,8 @@ mod tests {
         let mut availability = Availability::new(2);
         for variant in 0..4 {
             let header = proposal_header(0, 0, variant);
-            availability.ingest(ProposalDAEvent::HeaderSeen(header.clone()), true);
-            availability.ingest(ProposalDAEvent::Decoded(header.pid()), true);
+            availability.ingest(ProposalDAEvent::HeaderReceived(header.clone()), true);
+            availability.ingest(decoded(header.pid()), true);
         }
         assert_eq!(availability.headers.len(), 2);
         assert_eq!(availability.fulfilled.len(), 2);

@@ -17,11 +17,11 @@
 //!
 //! deviation(P-no-chunks): votes carry no chunks (paper §7); DA relays them.
 //! Every "decode from f+1 chunks and re-encode" of Alg. 1 is a wait for DA's
-//! Decoded(pid) / DecodingFailed(pid), the latter read as ⊥.
+//! Resolved(pid, Ok) / Resolved(pid, Err), the latter read as ⊥.
 //! deviation(P-quorum, F-quorum): thresholds weigh stake as mcp-cadence's
 //! QCs: "2f+1" is more than 2/3 of it, "f+1" more than 1/3. Tags of the other
 //! deviations here: P-fallback-wait, P-tie, P-clean, P-speculate-wait,
-//! P-self-direct, F-da-wait, F-pullheader, F-da-release, F-cadence-abandon.
+//! P-self-direct, F-da-wait, F-pin, F-cadence-abandon.
 
 use std::{collections::VecDeque, mem, sync::Arc};
 
@@ -126,7 +126,8 @@ pub struct QuantumChorus {
     // Step 4: the first clean set obtained per lane, frozen
     clean: Lanes<Option<Vec<(ValidatorIndex, PathEntry)>>>,
     speculated: bool,
-    pulled: Vec<ProposalId>,
+    // the proposal pinned under each lane, with the holders last named
+    pinned: Lanes<Option<(ProposalId, ValidatorSet)>>,
 
     coda: Coda,
     coda_wake: Option<Timestamp>,
@@ -181,7 +182,7 @@ impl PqSlotConsensus for QuantumChorus {
             finalized: Vec::new(),
             clean: Lanes::new_default(num_lanes),
             speculated: false,
-            pulled: Vec::new(),
+            pinned: Lanes::new_default(num_lanes),
             coda,
             coda_wake: None,
             outputs: VecDeque::new(),
@@ -212,12 +213,13 @@ impl PqSlotConsensus for QuantumChorus {
             self.coda = Coda::recover(self.ctx.coda_config(), coda, now);
         }
         if let Some(entries) = self.record.vote.clone() {
+            // a restarted DA holds no pin: keep what this node voted for
+            self.pin_vote(&entries);
             self.broadcast(CadenceWireMsg::signed_vote(
                 self.ctx.slot,
                 entries,
                 &self.ctx.key,
             ));
-            self.command_da(ChorusDACommand::ReleaseChunks);
         }
         if let Some(entries) = self.record.path_vote.clone() {
             let message = CadenceWireMsg::signed_path_vote(self.ctx.slot, entries, &self.ctx.key);
@@ -228,6 +230,7 @@ impl PqSlotConsensus for QuantumChorus {
             self.announce_finalized(metablock, path);
         }
         if self.record.halted {
+            // the final pins keep no holders here; Chain Sync's proposal pull is the backstop
             // Coda's own messages too stay alive until CapAgreed
             self.drain_coda(now);
             self.flush();
@@ -247,10 +250,6 @@ impl PqSlotConsensus for QuantumChorus {
             return;
         }
         self.deadline_reached = true;
-        // deviation(F-da-release): relay our chunks from D on, also after an
-        // early vote, as mcp Chorus;
-        // a relay before D would make others' decodes count as own chunks
-        self.command_da(ChorusDACommand::ReleaseChunks);
         let delta = self.ctx.delta;
         self.push(PqSlotOutput::ScheduleAt(
             self.deadline + delta,
@@ -324,15 +323,9 @@ impl PqSlotConsensus for QuantumChorus {
                     self.coda.handle_due(now);
                 }
             }
-            // deviation(F-pullheader): pulls of still unseen headers are
-            // repeated every Δ from D + Δ on, as mcp Chorus retries per Δ
-            ChorusTimer::PathVote | ChorusTimer::Adopt => {
-                self.pulled.clear();
-                if self.pull_missing_headers() && timer == ChorusTimer::Adopt {
-                    let retry = now + self.ctx.delta;
-                    self.push(PqSlotOutput::ScheduleAt(retry, ChorusTimer::Adopt));
-                }
-            }
+            // DA retries its own pulls for a pin, so the timers only wake
+            // the time-bound rules
+            ChorusTimer::PathVote | ChorusTimer::Adopt => {}
         }
         self.progress(now);
         self.flush();
@@ -381,36 +374,122 @@ impl QuantumChorus {
             return;
         }
         self.votes.push((sender, entries));
-        self.pull_missing_headers();
     }
 
-    // a root with f+1 positive votes whose header DA never reported: DA can
-    // resolve nothing without it, so every wait below needs this pull.
-    // Returns whether any such header is still missing.
-    fn pull_missing_headers(&mut self) -> bool {
-        let mut missing_any = false;
-        for lane in self.lanes() {
-            for (entry, voters) in self.vote_tally(lane) {
-                let Entry::Included(pid) = entry else {
-                    continue;
-                };
-                // a resolved pid needs no header (it may lie past the cap)
-                if !self.ctx.is_small(&voters)
-                    || self.availability[lane].header_for(&pid).is_some()
-                    || self.resolution(lane, pid).is_some()
-                {
-                    continue;
-                }
-                missing_any = true;
-                if self.pulled.contains(&pid) {
-                    continue;
-                }
-                self.pulled.push(pid);
-                let missing = vec![(pid, voters)];
-                self.command_da(ChorusDACommand::PullHeader { j: lane, missing });
+    fn pin(&mut self, j: Lane, pid: ProposalId, holders: ValidatorSet) {
+        self.pinned[j] = Some((pid, holders));
+        self.command_da(ChorusDACommand::Pin { j, pid, holders });
+    }
+
+    // the own positive entries: a node keeps and serves what it voted for
+    fn pin_vote(&mut self, entries: &Metablock) {
+        if self.record.finalized.is_some() {
+            return;
+        }
+        for (j, entry) in entries.indexed_iter() {
+            if let Entry::Included(pid) = entry {
+                self.pin(j, *pid, ValidatorSet::new());
             }
         }
-        missing_any
+    }
+
+    // deviation(F-pin): one DA pin per lane, kept until the final one. An unpinned lane takes
+    // the root of its own path entry, else an f+1 root that drops no resolved own-entry root.
+    fn pin_undecided(&mut self) {
+        if self.record.vote.is_none() || self.record.finalized.is_some() {
+            return;
+        }
+        for lane in self.lanes() {
+            let target = match self.pinned[lane] {
+                Some((pid, _)) => Some(pid),
+                None => self.derived_pin(lane),
+            };
+            let Some(pid) = target else {
+                continue;
+            };
+            if self.resolution(lane, pid).is_some() {
+                continue;
+            }
+            let mut holders = self.positive_votes(lane, pid);
+            holders.remove(self.ctx.me);
+            if self.pinned[lane] != Some((pid, holders)) {
+                self.pin(lane, pid, holders);
+            }
+        }
+    }
+
+    fn derived_pin(&self, lane: Lane) -> Option<ProposalId> {
+        let named = self
+            .record
+            .path_vote
+            .as_ref()
+            .and_then(|path_vote| path_vote[lane].value().pid());
+        if let Some(pid) = named {
+            // a resolved named root is the copy this node serves as its entry
+            return self.resolution(lane, pid).is_none().then_some(pid);
+        }
+        // an admitted root that decoded with f+1 may become the own fallback entry
+        let admitted_entry = self.availability[lane].admitted().is_some_and(|admitted| {
+            self.resolution(lane, admitted) == Some(true)
+                && self.ctx.is_small(&self.positive_votes(lane, admitted))
+        });
+        if admitted_entry {
+            return None;
+        }
+        self.unresolved_weak_quorum(lane)
+    }
+
+    // the unresolved f+1 root with the most stake, asked only while the lane is
+    // unpinned: the pin then holds the first root to cross f+1
+    fn unresolved_weak_quorum(&self, lane: Lane) -> Option<ProposalId> {
+        let mut candidates: Vec<(ProposalId, Stake)> = self
+            .vote_tally(lane)
+            .iter()
+            .filter(|(_, voters)| self.ctx.is_small(voters))
+            .filter_map(|(value, voters)| value.pid().map(|pid| (pid, self.ctx.stake(voters))))
+            .filter(|(pid, _)| self.resolution(lane, *pid).is_none())
+            .collect();
+        candidates.sort_by(|(a, ca), (b, cb)| cb.cmp(ca).then(a.as_bytes().cmp(b.as_bytes())));
+        candidates.first().map(|(pid, _)| *pid)
+    }
+
+    // Validators to pull a finalized proposal from: its positive voters, the
+    // path voters that named it, and the senders of the same Finalized.
+    fn final_holders(&self, lane: Lane, pid: ProposalId, metablock: &Metablock) -> ValidatorSet {
+        let mut holders = self.positive_votes(lane, pid);
+        let named = self
+            .path_votes
+            .iter()
+            .filter(|(_, entries)| entries[lane].value() == Entry::Included(pid))
+            .map(|(voter, _)| *voter);
+        holders.extend(named);
+        let finalized = self
+            .finalized
+            .iter()
+            .filter(|(_, finalized)| finalized == metablock)
+            .map(|(voter, _)| *voter);
+        holders.extend(finalized);
+        holders.remove(self.ctx.me);
+        holders
+    }
+
+    // the final pin of each unresolved included lane, re-sent as its holders grow
+    fn pin_final(&mut self) {
+        let Some((metablock, _)) = self.record.finalized.clone() else {
+            return;
+        };
+        for (j, entry) in metablock.indexed_iter() {
+            let Entry::Included(pid) = *entry else {
+                continue;
+            };
+            if self.resolution(j, pid).is_some() {
+                continue;
+            }
+            let holders = self.final_holders(j, pid, &metablock);
+            if self.pinned[j] != Some((pid, holders)) {
+                self.pin(j, pid, holders);
+            }
+        }
     }
 
     fn lanes(&self) -> Vec<Lane> {
@@ -458,6 +537,8 @@ impl QuantumChorus {
     // every rule fires as soon as its condition holds, to a fixpoint
     fn progress(&mut self, now: Timestamp) {
         while !self.record.halted {
+            // before try_path_vote, which may fire right after the own vote
+            self.pin_undecided();
             let fired = self.try_vote(now)
                 || self.try_path_vote(now)
                 || self.try_speculate()
@@ -470,6 +551,8 @@ impl QuantumChorus {
                 break;
             }
         }
+        // outside the loop, so the message that halts still adds holders
+        self.pin_final();
         self.rearm_coda();
     }
 
@@ -492,12 +575,12 @@ impl QuantumChorus {
         self.dirty = true;
         // deviation(P-self-direct): own messages count when sent
         self.votes.push((self.ctx.me, entries.clone()));
+        self.pin_vote(&entries);
         self.broadcast(CadenceWireMsg::signed_vote(
             self.ctx.slot,
             entries,
             &self.ctx.key,
         ));
-        self.pull_missing_headers();
         true
     }
 
@@ -821,11 +904,12 @@ impl QuantumChorus {
             slot,
             metablock: metablock.clone(),
         });
+        // the last pin of each included lane, before the commit
         for (j, entry) in metablock.indexed_iter() {
-            self.command_da(ChorusDACommand::PinFinal {
-                j,
-                pid: entry.pid(),
-            });
+            if let Entry::Included(pid) = *entry {
+                let holders = self.final_holders(j, pid, &metablock);
+                self.pin(j, pid, holders);
+            }
         }
         self.push(PqSlotOutput::Commit(metablock, path));
     }
@@ -855,38 +939,43 @@ impl QuantumChorus {
 // Guards against hostile input, on one instance fed raw messages.
 #[cfg(test)]
 pub(crate) mod tests {
-    use monad_mcp_cadence::{
-        spec::ProposalHeader as _,
-        stub::env::{D33, EncodingScheme, MerkleHash, MerkleRoot, ProposalHeader},
-    };
+    use bytes::Bytes;
+    use monad_mcp_cadence::stub::slot::chorus::InvalidEncoding;
     use monad_mcp_common::{
-        spec::ProposalKeyPair as _,
-        stub::{KeyPair, ProposalKeyPair},
+        ProposalScope,
+        spec::ProposalHeader as _,
+        stub::{KeyPair, MerkleHash, MerkleRoot, ProposalHeader, ProposalSignatureBytes},
     };
     use monad_mcp_epoch::stub::election::{
         FixedProposerSchedule, ProposerScheduleConfig, RotatingProposerSchedule,
         RoundRobinLeaderSchedule,
     };
     use monad_pq_api::{ProposalDAEvent, SignedProposalHeader};
+    use monad_pq_test_util::SCHEME;
 
     use super::*;
 
+    // consensus never checks the proposer's signature: DA does
     pub(crate) fn proposal_header(slot: u64, lane: u8, variant: u8) -> SignedProposalHeader {
-        let scheme = EncodingScheme::D33(D33 {
-            slot: Slot(slot),
-            lane: Lane::new_unchecked(lane),
-            depth: 1,
-            msg_len: 100 + u32::from(variant),
-            unix_ts: 0,
-        });
-        let mut root = [0; 20];
+        let mut root = [0; 32];
         root[..4].copy_from_slice(&[slot as u8, lane, variant, 7]);
-        let root = MerkleRoot(MerkleHash(root));
-        let proposer = NodeId::dummy(u64::from(lane));
         SignedProposalHeader {
-            header: ProposalHeader { root, scheme },
-            sig: ProposalKeyPair::dummy(proposer).sign(&[]),
+            header: ProposalHeader {
+                scheme: SCHEME,
+                scope: ProposalScope::new(Slot(slot), Lane::new_unchecked(lane)),
+                msg_len: 100 + u32::from(variant),
+                root: MerkleRoot(MerkleHash(root)),
+            },
+            sig: ProposalSignatureBytes::new(Bytes::new()),
         }
+    }
+
+    pub(crate) fn decoded(pid: ProposalId) -> ProposalDAEvent {
+        ProposalDAEvent::Resolved(pid, Ok(Bytes::new()))
+    }
+
+    pub(crate) fn invalid(pid: ProposalId) -> ProposalDAEvent {
+        ProposalDAEvent::Resolved(pid, Err(InvalidEncoding))
     }
 
     const DEADLINE: Timestamp = Timestamp::from_millis(100);
@@ -1052,8 +1141,8 @@ pub(crate) mod tests {
         let lane = Lane::new_unchecked(0);
         for (variant, pid) in [(1, a), (2, b)] {
             for event in [
-                ProposalDAEvent::HeaderSeen(proposal_header(0, 0, variant)),
-                ProposalDAEvent::Decoded(pid),
+                ProposalDAEvent::HeaderReceived(proposal_header(0, 0, variant)),
+                decoded(pid),
             ] {
                 chorus.handle_input(now, ChorusDAEvent { j: lane, event });
             }
@@ -1151,8 +1240,8 @@ pub(crate) mod tests {
         for variant in 1..=7 {
             let header = proposal_header(0, 0, variant);
             for event in [
-                ProposalDAEvent::HeaderSeen(header.clone()),
-                ProposalDAEvent::Decoded(header.pid()),
+                ProposalDAEvent::HeaderReceived(header.clone()),
+                decoded(header.pid()),
             ] {
                 chorus.handle_input(before, ChorusDAEvent { j: lane, event });
             }
@@ -1160,8 +1249,8 @@ pub(crate) mod tests {
         let root = pid(0, 0);
         let after = DEADLINE + TimestampDelta::from_millis(5);
         for event in [
-            ProposalDAEvent::HeaderSeen(proposal_header(0, 0, 0)),
-            ProposalDAEvent::Decoded(root),
+            ProposalDAEvent::HeaderReceived(proposal_header(0, 0, 0)),
+            decoded(root),
         ] {
             chorus.handle_input(after, ChorusDAEvent { j: lane, event });
         }
@@ -1192,8 +1281,8 @@ pub(crate) mod tests {
         let root = pid(0, 0);
         // decoded before the deadline: this validator votes the root
         for event in [
-            ProposalDAEvent::HeaderSeen(proposal_header(0, 0, 0)),
-            ProposalDAEvent::Decoded(root),
+            ProposalDAEvent::HeaderReceived(proposal_header(0, 0, 0)),
+            decoded(root),
         ] {
             let before = Timestamp::from_millis(1);
             chorus.handle_input(before, ChorusDAEvent { j: lane, event });
@@ -1221,8 +1310,8 @@ pub(crate) mod tests {
         let root = pid(0, 0);
         // decoded before the deadline: this validator votes the root
         for event in [
-            ProposalDAEvent::HeaderSeen(proposal_header(0, 0, 0)),
-            ProposalDAEvent::Decoded(root),
+            ProposalDAEvent::HeaderReceived(proposal_header(0, 0, 0)),
+            decoded(root),
         ] {
             let before = Timestamp::from_millis(1);
             chorus.handle_input(before, ChorusDAEvent { j: lane, event });
@@ -1246,9 +1335,9 @@ pub(crate) mod tests {
         let j = Lane::new_unchecked(4);
         let now = Timestamp::from_millis(1);
         for event in [
-            ProposalDAEvent::HeaderSeen(header.clone()),
-            ProposalDAEvent::ProposerObligationFulfilled(header.pid()),
-            ProposalDAEvent::Decoded(header.pid()),
+            ProposalDAEvent::HeaderReceived(header.clone()),
+            ProposalDAEvent::ObligationFulfilled(header.pid()),
+            decoded(header.pid()),
         ] {
             chorus.handle_input(now, ChorusDAEvent { j, event });
         }
@@ -1258,5 +1347,316 @@ pub(crate) mod tests {
                 .iter()
                 .all(|lane| lane.vote_target().is_none())
         );
+    }
+
+    fn drain_pins(chorus: &mut QuantumChorus) -> Vec<ChorusDACommand> {
+        let mut pins = Vec::new();
+        while let Some(output) = chorus.poll() {
+            if let PqSlotOutput::Local(command) = output {
+                pins.push(command);
+            }
+        }
+        pins
+    }
+
+    fn pin<const N: usize>(lane: u8, pid: ProposalId, holders: [usize; N]) -> ChorusDACommand {
+        ChorusDACommand::Pin {
+            j: Lane::new_unchecked(lane),
+            pid,
+            holders: holders
+                .map(ValidatorIndex::new_unchecked)
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    fn available(chorus: &mut QuantumChorus, header: SignedProposalHeader) {
+        let (j, pid) = (header.header.scope.lane, header.pid());
+        let now = Timestamp::from_millis(1);
+        for event in [
+            ProposalDAEvent::HeaderReceived(header),
+            ProposalDAEvent::ObligationFulfilled(pid),
+        ] {
+            chorus.handle_input(now, ChorusDAEvent { j, event });
+        }
+    }
+
+    #[test]
+    fn the_vote_pins_its_positive_roots_without_holders() {
+        let mut chorus = instance(&fixed_epoch(4, 2));
+        available(&mut chorus, proposal_header(0, 0, 0));
+        // lane 1 is unavailable: no early vote, and nothing pinned before it
+        assert!(drain_pins(&mut chorus).is_empty());
+
+        chorus.handle_deadline(DEADLINE);
+        assert_eq!(drain_pins(&mut chorus), vec![pin(0, pid(0, 0), [])]);
+    }
+
+    // An equivocating proposer gets f+1 votes for another root. A node that
+    // voted for one root keeps it, to serve it; its voters become holders.
+    #[test]
+    fn a_positive_voter_keeps_its_pin_when_another_root_has_f_plus_one() {
+        let mut chorus = instance(&fixed_epoch(4, 1));
+        let now = DEADLINE + TimestampDelta::from_millis(10);
+        let (ours, other) = (pid(0, 0), pid(0, 1));
+        available(&mut chorus, proposal_header(0, 0, 0));
+        chorus.handle_deadline(DEADLINE);
+        assert_eq!(drain_pins(&mut chorus), vec![pin(0, ours, [])]);
+
+        chorus.handle_message(now, NodeId::dummy(1), vote(1, vec![Some(ours)]));
+        assert_eq!(drain_pins(&mut chorus), vec![pin(0, ours, [1])]);
+        for from in [2, 3] {
+            chorus.handle_message(now, NodeId::dummy(from), vote(from, vec![Some(other)]));
+        }
+        assert!(drain_pins(&mut chorus).is_empty());
+    }
+
+    // n = 11: f+1 is 4 votes
+    #[test]
+    fn an_undecided_lane_pins_the_first_root_with_f_plus_one_and_keeps_it() {
+        let mut chorus = instance(&fixed_epoch(11, 1));
+        let now = DEADLINE + TimestampDelta::from_millis(10);
+        let (first, second) = (pid(0, 1), pid(0, 2));
+        chorus.handle_deadline(DEADLINE);
+        assert!(drain_pins(&mut chorus).is_empty(), "a negative vote");
+
+        let mut send = |from: u64, root| {
+            chorus.handle_message(now, NodeId::dummy(from), vote(from, vec![Some(root)]));
+            drain_pins(&mut chorus)
+        };
+        for from in 1..4 {
+            assert!(send(from, first).is_empty(), "below f+1");
+        }
+        assert_eq!(send(4, first), vec![pin(0, first, [1, 2, 3, 4])]);
+        assert_eq!(send(5, first), vec![pin(0, first, [1, 2, 3, 4, 5])]);
+        // a second root with f+1 does not move the pin
+        for from in 6..10 {
+            assert!(send(from, second).is_empty());
+        }
+
+        // once DA resolved it, a new voter is not added to the pin
+        let lane = Lane::new_unchecked(0);
+        chorus.handle_input(
+            now,
+            ChorusDAEvent {
+                j: lane,
+                event: invalid(first),
+            },
+        );
+        assert!(drain_pins(&mut chorus).is_empty());
+        chorus.handle_message(now, NodeId::dummy(10), vote(10, vec![Some(first)]));
+        assert!(drain_pins(&mut chorus).is_empty());
+    }
+
+    // n = 7: the halting gadget finalizes on f+1 = 3 Finalized, short of a
+    // halt. Their senders are the holders, and a lane of ⊥ is not pinned.
+    #[test]
+    fn finalization_pins_each_included_lane_before_the_commit() {
+        let mut chorus = instance(&fixed_epoch(7, 2));
+        let finalized = CadenceWireMsg::Finalized {
+            slot: Slot(0),
+            metablock: metablock_of(vec![Some(pid(0, 0)), None]),
+        };
+        for from in 1..4 {
+            deliver(&mut chorus, from, finalized.clone());
+        }
+        assert!(!chorus.record.halted);
+
+        let mut order = Vec::new();
+        while let Some(output) = chorus.poll() {
+            match output {
+                PqSlotOutput::Local(command) => order.push(Ok(command)),
+                PqSlotOutput::Commit(_, path) => order.push(Err(path)),
+                _ => {}
+            }
+        }
+        let pinned = pin(0, pid(0, 0), [1, 2, 3]);
+        assert_eq!(order, vec![Ok(pinned), Err(CommitPath::HaltingGadget)]);
+
+        // a vote after finalization does not replace the final pin
+        available(&mut chorus, proposal_header(0, 1, 0));
+        chorus.handle_deadline(DEADLINE);
+        assert!(drain_pins(&mut chorus).is_empty());
+    }
+
+    fn resolve(chorus: &mut QuantumChorus, now: Timestamp, variant: u8) {
+        let header = proposal_header(0, 0, variant);
+        let j = Lane::new_unchecked(0);
+        for event in [
+            ProposalDAEvent::HeaderReceived(header.clone()),
+            decoded(header.pid()),
+        ] {
+            chorus.handle_input(now, ChorusDAEvent { j, event });
+        }
+    }
+
+    // n = 7: this node voted ⊥, decoded A and path-voted Fallback(A). A rival B
+    // reaching f+1 is not pinned: DA would drop A, which it serves.
+    #[test]
+    fn after_the_path_vote_a_new_f_plus_one_root_is_not_pinned_over_the_named_resolved_root() {
+        let mut chorus = instance(&fixed_epoch(7, 1));
+        let now = DEADLINE + TimestampDelta::from_millis(60);
+        let (a, b) = (pid(0, 1), pid(0, 2));
+        chorus.handle_deadline(DEADLINE);
+        assert!(drain_pins(&mut chorus).is_empty(), "a negative vote");
+        resolve(&mut chorus, now, 1);
+        for (from, root) in [(1, a), (2, a), (3, a), (4, b)] {
+            chorus.handle_message(now, NodeId::dummy(from), vote(from, vec![Some(root)]));
+        }
+        assert_eq!(
+            chorus.record.path_vote,
+            Some(lanes(vec![fallback(Some(a))]))
+        );
+        assert!(drain_pins(&mut chorus).is_empty());
+        for from in [5, 6] {
+            chorus.handle_message(now, NodeId::dummy(from), vote(from, vec![Some(b)]));
+        }
+        assert!(drain_pins(&mut chorus).is_empty());
+    }
+
+    // n = 7, before the path vote: a decoded admitted A with f+1 may become the
+    // own fallback entry, so a rival B with f+1 does not replace it
+    #[test]
+    fn a_decoded_admitted_root_with_f_plus_one_is_not_replaced() {
+        let mut chorus = instance(&fixed_epoch(7, 1));
+        let now = DEADLINE + TimestampDelta::from_millis(10);
+        let (a, b) = (pid(0, 1), pid(0, 2));
+        chorus.handle_deadline(DEADLINE);
+        resolve(&mut chorus, now, 1);
+        for (from, root) in [(1, a), (2, a), (3, a), (4, b), (5, b), (6, b)] {
+            chorus.handle_message(now, NodeId::dummy(from), vote(from, vec![Some(root)]));
+        }
+        assert!(chorus.record.path_vote.is_none());
+        assert!(drain_pins(&mut chorus).is_empty());
+    }
+
+    // the I-1 stall: a decoded admitted A without f+1 is no fallback entry, so a
+    // rival B with f+1 is pinned, to accept a Fast(B) entry
+    #[test]
+    fn a_decoded_admitted_root_without_f_plus_one_gives_way_to_a_rival() {
+        let mut chorus = instance(&fixed_epoch(7, 1));
+        let now = DEADLINE + TimestampDelta::from_millis(10);
+        let b = pid(0, 2);
+        chorus.handle_deadline(DEADLINE);
+        resolve(&mut chorus, now, 1);
+        for from in 1..3 {
+            chorus.handle_message(now, NodeId::dummy(from), vote(from, vec![Some(b)]));
+        }
+        assert!(drain_pins(&mut chorus).is_empty(), "below f+1");
+        chorus.handle_message(now, NodeId::dummy(3), vote(3, vec![Some(b)]));
+        assert_eq!(drain_pins(&mut chorus), vec![pin(0, b, [1, 2, 3])]);
+    }
+
+    // an admitted A that decoded invalid is ⊥, even with f+1: a rival B is pinned
+    #[test]
+    fn an_invalid_admitted_root_gives_way_to_a_rival() {
+        let mut chorus = instance(&fixed_epoch(7, 1));
+        let now = DEADLINE + TimestampDelta::from_millis(10);
+        let (a, b) = (pid(0, 1), pid(0, 2));
+        let j = Lane::new_unchecked(0);
+        chorus.handle_deadline(DEADLINE);
+        for event in [
+            ProposalDAEvent::HeaderReceived(proposal_header(0, 0, 1)),
+            invalid(a),
+        ] {
+            chorus.handle_input(now, ChorusDAEvent { j, event });
+        }
+        for (from, root) in [(1, a), (2, a), (3, a), (4, b), (5, b)] {
+            chorus.handle_message(now, NodeId::dummy(from), vote(from, vec![Some(root)]));
+        }
+        assert!(drain_pins(&mut chorus).is_empty());
+        chorus.handle_message(now, NodeId::dummy(6), vote(6, vec![Some(b)]));
+        assert_eq!(drain_pins(&mut chorus), vec![pin(0, b, [4, 5, 6])]);
+    }
+
+    // the I-2 stall: the own path entry is ⊥ before B reaches f+1, so B is
+    // pinned after the path vote, to accept another node's Fast(B)
+    #[test]
+    fn after_a_negative_path_entry_a_new_f_plus_one_root_is_pinned() {
+        let mut chorus = instance(&fixed_epoch(7, 1));
+        let now = DEADLINE + TimestampDelta::from_millis(60);
+        let b = pid(0, 2);
+        chorus.handle_deadline(DEADLINE);
+        for (from, root) in [(1, Some(b)), (2, Some(b)), (3, None), (4, None)] {
+            chorus.handle_message(now, NodeId::dummy(from), vote(from, vec![root]));
+        }
+        assert_eq!(chorus.record.path_vote, Some(lanes(vec![fallback(None)])));
+        assert!(drain_pins(&mut chorus).is_empty());
+        chorus.handle_message(now, NodeId::dummy(5), vote(5, vec![Some(b)]));
+        assert_eq!(drain_pins(&mut chorus), vec![pin(0, b, [1, 2, 5])]);
+    }
+
+    // a fast path vote sent before the own ⊥ vote: the own vote pins the root
+    // it names, so DA can resolve it for the fast path
+    #[test]
+    fn a_path_vote_before_the_own_vote_pins_its_fast_root() {
+        let mut chorus = instance(&fixed_epoch(4, 1));
+        let root = pid(0, 0);
+        for from in 1..4 {
+            deliver(&mut chorus, from, vote(from, vec![Some(root)]));
+        }
+        assert_eq!(chorus.record.path_vote, Some(lanes(vec![fast(Some(root))])));
+        assert!(chorus.record.vote.is_none());
+        assert!(drain_pins(&mut chorus).is_empty());
+        chorus.handle_deadline(DEADLINE);
+        assert_eq!(drain_pins(&mut chorus), vec![pin(0, root, [1, 2, 3])]);
+    }
+
+    // n = 7: finalized on f+1 = 3 Finalized. Later votes, path votes and
+    // Finalized naming the root join the final pin's holders until it resolves.
+    #[test]
+    fn the_final_pin_gains_holders_until_the_lane_resolves() {
+        let mut chorus = instance(&fixed_epoch(7, 1));
+        let root = pid(0, 0);
+        let finalized = CadenceWireMsg::Finalized {
+            slot: Slot(0),
+            metablock: metablock_of(vec![Some(root)]),
+        };
+        for from in 1..4 {
+            deliver(&mut chorus, from, finalized.clone());
+        }
+        assert_eq!(drain_pins(&mut chorus), vec![pin(0, root, [1, 2, 3])]);
+
+        deliver(&mut chorus, 4, vote(4, vec![Some(root)]));
+        assert_eq!(drain_pins(&mut chorus), vec![pin(0, root, [1, 2, 3, 4])]);
+        deliver(&mut chorus, 5, path_vote(5, vec![fallback(Some(root))]));
+        assert_eq!(drain_pins(&mut chorus), vec![pin(0, root, [1, 2, 3, 4, 5])]);
+        // a holder already named adds nothing
+        deliver(&mut chorus, 4, path_vote(4, vec![fast(Some(root))]));
+        assert!(drain_pins(&mut chorus).is_empty());
+
+        resolve(&mut chorus, Timestamp::from_millis(1), 0);
+        deliver(&mut chorus, 6, vote(6, vec![Some(root)]));
+        assert!(drain_pins(&mut chorus).is_empty());
+    }
+
+    // a restarted finalized slot knows only its own messages: its final pin
+    // names no holder, then gains each validator that names the root
+    #[test]
+    fn a_resumed_finalized_slot_re_pins_as_holders_arrive() {
+        let epoch = fixed_epoch(7, 1);
+        let config = ChorusConfig {
+            delta: TimestampDelta::from_millis(50),
+            credential: NodeCredential::dummy(0),
+        };
+        let ctx = QuantumChorus::context_at(&config, Slot(0), &epoch).unwrap();
+        let root = pid(0, 0);
+        let metablock = metablock_of(vec![Some(root)]);
+        let record = SlotPersist {
+            finalized: Some((metablock.clone(), CommitPath::HaltingGadget)),
+            ..SlotPersist::default()
+        };
+        let mut chorus = QuantumChorus::recover(ctx, DEADLINE, record);
+        chorus.resume(Timestamp::from_millis(1));
+        assert_eq!(drain_pins(&mut chorus), vec![pin(0, root, [])]);
+
+        let finalized = CadenceWireMsg::Finalized {
+            slot: Slot(0),
+            metablock,
+        };
+        deliver(&mut chorus, 1, finalized);
+        assert_eq!(drain_pins(&mut chorus), vec![pin(0, root, [1])]);
+        deliver(&mut chorus, 2, vote(2, vec![Some(root)]));
+        assert_eq!(drain_pins(&mut chorus), vec![pin(0, root, [1, 2])]);
     }
 }

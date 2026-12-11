@@ -16,22 +16,37 @@
 //! Random message loss: every node keeps committing and agrees, and the
 //! repeater's retransmissions carry the slots through.
 
-use monad_pq_api::{NodeId, Slot};
+use std::ops::Range;
+
+use monad_pq_api::{CommitPath, NodeId, Slot};
 use monad_sim_swarm::Parallel;
 
 use crate::harness::{
-    assert_blocks_agree, assert_commits_agree, assert_no_equivocation, assert_parallel_matches,
-    end_of, reliable, run_digest, start_swarm, summarize, validator,
+    SimMessage, assert_blocks_agree, assert_commits_agree, assert_no_equivocation,
+    assert_parallel_matches, cadence_of, cadence_slot, end_of, reliable, run_digest, start_swarm,
+    summarize, validator,
 };
 
 const SEED: u64 = 0x1055;
 const SLOTS: u64 = 60;
+// Random loss alone rarely stalls a slot past the repeat interval (2 delta),
+// so the first copy of every Cadence message of these slots is lost too.
+const FIRST_COPIES_LOST: Range<u64> = 20..22;
+
+fn first_copy_lost(message: &SimMessage) -> bool {
+    let Some(cadence) = cadence_of(&message.message) else {
+        return false;
+    };
+    !message.resend && FIRST_COPIES_LOST.contains(&cadence_slot(&cadence).0)
+}
 
 fn run(validators: u64, loss: f64, parallel: Option<Parallel<NodeId>>) -> u64 {
     let nodes = (0..validators)
         .map(|id| validator(SEED, id, validators))
         .collect();
-    let network = reliable().loss(loss);
+    let network = reliable()
+        .loss(loss)
+        .drop_if(|_, message| first_copy_lost(message));
     let mut swarm = start_swarm(SEED, network, nodes, parallel);
     swarm.run_until_time(end_of(SLOTS));
     let summary = summarize(&format!("loss {validators} {loss}"), &swarm);
@@ -59,6 +74,25 @@ fn run(validators: u64, loss: f64, parallel: Option<Parallel<NodeId>>) -> u64 {
             let committed = node.commits().range(..Slot(SLOTS)).count() as u64;
             assert!(committed >= SLOTS * 9 / 10, "{id:?}\n{summary}");
         });
+    }
+    // the slots whose first copies were all lost: repeats carried a quorum
+    // to commit them in Cadence (a node left out catches up as at any slot)
+    for slot in FIRST_COPIES_LOST.map(Slot) {
+        let carried = swarm
+            .node_ids()
+            .iter()
+            .filter(|id| {
+                swarm.with_node(id, |node| {
+                    let path = node.commits().get(&slot).map(|(_, path)| *path);
+                    node.carried().contains(&slot)
+                        && path.is_some_and(|path| path != CommitPath::ChainSync)
+                })
+            })
+            .count() as u64;
+        assert!(
+            3 * carried > 2 * validators,
+            "{slot:?} {carried}\n{summary}"
+        );
     }
     run_digest(&swarm)
 }
