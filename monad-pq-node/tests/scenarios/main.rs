@@ -25,4 +25,5 @@ mod loss;
 mod partition;
 mod restart;
 mod statesync;
+mod sweep;
 mod wan;

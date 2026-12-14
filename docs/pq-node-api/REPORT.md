@@ -388,6 +388,7 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
 - Peers serve `retention` (now 4000) slots below their emit tip; a node further behind is State Sync's (F-cs-reach). `out_of_reach()` still has no caller.
 - The catch-up scenario stays inside Chain Sync's reach (boot at slot 130). The `statesync` scenarios boot 3050 slots late, empty or from 40-slot-old stores (§9).
 - `MetablockResp` has no anchor (F-cs-anchor, F-cs-lag-trigger). A frozen log (F-cs-anchor-lost) now takes an `Anchor`, which State Sync sends from the recovered Ledger state at boot.
+- Open: a validator that crashes before it chained its first slot recovers a log that looks the same and stays frozen, with no Ledger state to anchor from (F-cs-unchained-restart).
 - **API still could say:** `MetablockResp` carries R_{start−1}.
 
 ### 5.18 Tx routing policy has no home
@@ -665,6 +666,16 @@ What the 22 scenarios assert:
 | statesync.rs | `a_validator_starting_3000_slots_late_state_syncs` | 4 | pass | empty node boots at slot 3050: StateReq/Resp, ApplyState and Anchor at 3050, slots 3051..3084 pulled by Chain Sync (Cadence deaf for 30 slots), every slot after the anchor equal to the peers' (F-cs-jump) |
 | statesync.rs | `a_validator_down_for_3000_slots_state_syncs_from_its_old_stores` | 4 | pass | as above, crashed at slot 40 and restarted from its kept stores at 3050 |
 
+### Adversarial scenarios (`monad-pq-node/tests/scenarios/`)
+Added after the table above; the counts above do not include them. Each asserts cross-node BlockEntry and Cadence-commit agreement and no own-vote equivocation unless it says otherwise. "ignored" tests state the wanted behaviour and fail today.
+
+| File | Test | n | Result | What it shows |
+|---|---|---|---|---|
+| sweep.rs | `a_randomized_adversarial_sweep` | 4..8 | pass | 48 seeded runs with up to f faulty validators (mute, silent proposer, liar, equivocator), loss, a partition, a crash and restart and skewed clocks before a GST: agreement always, every correct validator live after it; each run equal on the parallel engine (F-node-sweep) |
+| sweep.rs | `a_long_randomized_adversarial_sweep` | 4..8 | ignored (long) | the same for 2000 seeds, or `SWEEP_SEEDS`; 0..10000 pass |
+| sweep.rs | `the_unchained_restart_runs_are_live` | 4..8 | ignored (fails) | the seeds in which the crashed validator never emits a block (F-cs-unchained-restart) |
+| restart.rs | `a_validator_crashing_before_its_first_chained_slot_catches_up` | 4 | ignored (fails) | a late validator that crashes before its first pull lands recovers a frozen Chain Sync log: 0 blocks (F-cs-unchained-restart) |
+
 ### Local e2e (`monad-pq-node/scripts/e2e.sh`, final binary)
 - **Source:** runs in `target/pq-runs-final`; summaries in `docs/pq-node-api/e2e/e2e-{1,4,8}-summary.json` and `e2e-{4,8}-summary-restart.json`.
 - **Setup:** ext4, Δ 50 ms, 100 ms slots, 5 lanes, propose lead 200 ms, repeater interval 100 ms.
@@ -734,6 +745,7 @@ What the 22 scenarios assert:
 | F-cs-recover-order | `recovered` must precede any input | 5.14 |
 | F-cs-repeat | per-cap repeats stop; latest-vote refresh timer | 5.10 |
 | F-cs-settle | router derives Finalized(.., ChainSync) from BlockEntry | 5.6 |
+| F-cs-unchained-restart | a log recovered without a chained slot and without slot 0 stays frozen: no block, ever (open) | 5.17, 9 |
 | F-cs-vote-point | votes at the metablock tip | 4 Chain Sync |
 | F-da-adapter | DA adapter mapping; no send order | 5.3 |
 | F-da-cap | resolutions cannot be bounded without a re-query | 5.11 |
@@ -764,6 +776,7 @@ What the 22 scenarios assert:
 | F-net-recipients | WireOutbound should be node ids only | 4 Network |
 | F-no-conductor-msg | no conductor wire message | 4 Cadence |
 | F-node-input | node input is FromWire only | 3 |
+| F-node-sweep | randomized adversarial sweep of the node swarm; 10000 seeds safe | 9 |
 | F-path | one CommitPath for all consumers | 4 Cadence |
 | F-path-sync | `CommitPath::ChainSync` added | 5.6 |
 | F-persist-gate | outputs staged until persists drain | 5.14 |

@@ -25,12 +25,12 @@ use monad_pq_api::{CommitPath, NodeId, Slot};
 use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_coda::CodaMessage;
 use monad_pq_net::wire::WireMessage;
-use monad_sim_swarm::{Parallel, Swarm};
+use monad_sim_swarm::{Network, Parallel, Swarm};
 
 use crate::harness::{
-    DropRule, SimNode, assert_blocks_agree, assert_no_equivocation, assert_parallel_matches,
-    at_deadline, cadence_of, coda_of, crash_at, drop_any, end_of, reliable, restart_at, run_digest,
-    start_swarm, summarize, validator,
+    DropRule, SimMessage, SimNode, assert_blocks_agree, assert_no_equivocation,
+    assert_parallel_matches, at_deadline, cadence_of, coda_of, crash_at, drop_any, end_of,
+    reliable, restart_at, run_digest, start_swarm, summarize, validator,
 };
 
 const VALIDATORS: u64 = 4;
@@ -39,6 +39,14 @@ const SEED: u64 = 0x2E57;
 const NODE: u64 = 3;
 
 fn swarm(late: bool, parallel: Option<Parallel<NodeId>>) -> Swarm<SimNode> {
+    swarm_on(reliable(), late, parallel)
+}
+
+fn swarm_on(
+    network: Network<NodeId, SimMessage>,
+    late: bool,
+    parallel: Option<Parallel<NodeId>>,
+) -> Swarm<SimNode> {
     let nodes = (0..VALIDATORS)
         .map(|id| {
             let node = validator(SEED, id, VALIDATORS);
@@ -49,7 +57,7 @@ fn swarm(late: bool, parallel: Option<Parallel<NodeId>>) -> Swarm<SimNode> {
             }
         })
         .collect();
-    start_swarm(SEED, reliable(), nodes, parallel)
+    start_swarm(SEED, network, nodes, parallel)
 }
 
 fn last_block(swarm: &Swarm<SimNode>, id: u64) -> Option<Slot> {
@@ -260,4 +268,42 @@ fn a_crash_after_a_coda_vote1_does_not_change_the_votes() {
 #[test]
 fn a_crash_after_a_coda_vote2_before_a_view_change() {
     assert_parallel_matches(|parallel| check_mid_coda("coda-vote2", true, parallel));
+}
+
+// A validator that crashes before it chained its first slot. Validator 3
+// starts late with empty stores, as in `a_late_validator_catches_up`, and
+// crashes 300 ms later, before a pulled metablock reached it: its Chain
+// Sync log holds the slots Cadence committed since its boot, none of them
+// chained, and not slot 0. It boots again from that log and every message
+// arrives. It should pull the chain from slot 0 and emit it as the others
+// do. It emits nothing, ever: recovery takes a log whose first record is
+// neither chained nor slot 0 for one pruned below an anchor that was lost,
+// and keeps it frozen until an anchor from State Sync, which never comes
+// (the Ledger has no state to report, and the validator is not far enough
+// behind to state sync), deviation(F-cs-unchained-restart).
+fn crash_before_the_first_chained_slot() -> Swarm<SimNode> {
+    let (boot, crash, restart) = (at_deadline(15), at_deadline(18), at_deadline(25));
+    let unanswered: DropRule = Box::new(move |link, message| {
+        link.to == NodeId::dummy(NODE) && link.now < crash && message.kind == "metablock-resp"
+    });
+    let mut swarm = swarm_on(drop_any(reliable(), vec![unanswered]), true, None);
+    let late = NodeId::dummy(NODE);
+    restart_at(&mut swarm, late, boot);
+    crash_at(&mut swarm, late, crash);
+    restart_at(&mut swarm, late, restart);
+    swarm.run_until_time(end_of(SLOTS));
+    swarm
+}
+
+#[test]
+#[ignore = "F-cs-unchained-restart: a Chain Sync log recovered without slot 0 and without a chained slot stays frozen, so the validator never emits a block"]
+fn a_validator_crashing_before_its_first_chained_slot_catches_up() {
+    let swarm = crash_before_the_first_chained_slot();
+    let summary = summarize("crash before the first chained slot", &swarm);
+    swarm.with_node(&NodeId::dummy(NODE), |node| {
+        assert_eq!(node.incarnation(), 2, "{summary}");
+        assert!(!node.commits().is_empty(), "{summary}");
+        assert!(!node.blocks().is_empty(), "no block emitted\n{summary}");
+    });
+    assert_blocks_agree(&swarm, Slot(SLOTS));
 }
