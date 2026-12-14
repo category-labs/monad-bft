@@ -675,6 +675,11 @@ Added after the table above; the counts above do not include them. Each asserts 
 | sweep.rs | `a_long_randomized_adversarial_sweep` | 4..8 | ignored (long) | the same for 2000 seeds, or `SWEEP_SEEDS`; 0..10000 pass |
 | sweep.rs | `the_unchained_restart_runs_are_live` | 4..8 | ignored (fails) | the seeds in which the crashed validator never emits a block (F-cs-unchained-restart) |
 | restart.rs | `a_validator_crashing_before_its_first_chained_slot_catches_up` | 4 | ignored (fails) | a late validator that crashes before its first pull lands recovers a frozen Chain Sync log: 0 blocks (F-cs-unchained-restart) |
+| skew.rs | `clocks_within_delta_keep_every_slot_fast_and_full` | 4, 7 | pass | offsets within ±delta in four patterns: every slot Fast, every proposal included (F-skew) |
+| skew.rs | `skewed_clocks_run_the_same_on_the_parallel_engine` | 4 | pass | digests equal sequential, 1 and 4 threads |
+| skew.rs | `the_fast_path_ends_where_the_proposal_lead_does` | 4, 7 | pass | halves 400 ms apart lose nothing after slot 10; 600 ms apart most slots leave the fast path and the lanes are lost |
+| skew.rs | `f_clocks_off_by_seconds_cost_their_own_lanes_only` | 4, 7 | pass | f clocks ±1 s and ±5 s: all Fast, the others' lanes all included, theirs none |
+| skew.rs | `clocks_apart_by_more_than_the_lead_stay_safe_and_live` | 4, 7 | pass | more than f clocks 1 s apart: Coda, every slot emitted everywhere |
 
 ### Local e2e (`monad-pq-node/scripts/e2e.sh`, final binary)
 - **Source:** runs in `target/pq-runs-final`; summaries in `docs/pq-node-api/e2e/e2e-{1,4,8}-summary.json` and `e2e-{4,8}-summary-restart.json`.
@@ -796,6 +801,7 @@ Added after the table above; the counts above do not include them. Each asserts 
 | F-repeat-minority | partitioned minority recovers only by Chain Sync (S: its "UDP needs fragmentation" is now met) | 5.10 |
 | F-rpc-self-sender | rpc stamps its validator's id (R: Tx exemption, confirmed by run; three entries) | 5.13 |
 | F-sender-auth | sender is claimed, not authenticated | 5.13 |
+| F-skew | clocks: nothing lost within ±delta; the proposal lead bounds the fast path; f clocks off cost their lanes only | 9 |
 | F-speculative-unused | SpeculativeCommit has no consumer | 5.16 |
 | F-ss-gate | StateCert gated on own root | 5.1 |
 | F-ss-repeat | no ExecAgreed repeat | 5.10 |

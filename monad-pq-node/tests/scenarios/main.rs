@@ -24,6 +24,7 @@ mod harness;
 mod loss;
 mod partition;
 mod restart;
+mod skew;
 mod statesync;
 mod sweep;
 mod wan;
