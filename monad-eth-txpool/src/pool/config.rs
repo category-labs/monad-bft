@@ -13,9 +13,13 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+use monad_secp::SharedFlexVerifier;
+
 use super::TrackedTxLimitsConfig;
 
 #[derive(Clone, Debug)]
 pub struct EthTxPoolConfig {
     pub limits: TrackedTxLimitsConfig,
+    /// Verifies FLEX_AUTH signatures before transactions enter the pool.
+    pub flex_verifier: SharedFlexVerifier,
 }

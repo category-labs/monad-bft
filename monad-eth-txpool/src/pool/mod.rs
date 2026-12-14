@@ -13,12 +13,15 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
 
 use alloy_consensus::{
     constants::EMPTY_WITHDRAWALS, transaction::Recovered, EMPTY_OMMER_ROOT_HASH,
 };
-use alloy_primitives::Address;
+use alloy_primitives::{Address, TxHash};
 use alloy_rlp::Encodable;
 use itertools::{Either, Itertools};
 use monad_chain_config::{
@@ -40,11 +43,12 @@ use monad_eth_block_policy::{
 use monad_eth_txpool_types::{EthTxPoolDropReason, EthTxPoolInternalDropReason, EthTxPoolSnapshot};
 use monad_eth_types::{EthBlockBody, EthExecutionProtocol, ExtractEthAddress, ProposedEthHeader};
 use monad_execution_state_read::{ExecutionStateRead, ExecutionStateReadError};
+use monad_secp::{RecoverableAddress, SharedFlexVerifier};
 use monad_system_calls::{SystemTransactionGenerator, SYSTEM_SENDER_ETH_ADDRESS};
 use monad_transaction::TxEnvelope;
 use monad_types::{DropTimer, Epoch, NodeId, Round, SeqNum};
 use monad_validator::signature_collection::SignatureCollection;
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use tracing::{debug, error, info, warn};
 
 pub use self::{
@@ -89,6 +93,8 @@ where
     chain_id: u64,
     chain_revision: CRT,
     execution_revision: MonadExecutionRevision,
+
+    flex_verifier: SharedFlexVerifier,
 }
 
 impl<ST, SCT, ESRT, CCT, CRT> EthTxPool<ST, SCT, ESRT, CCT, CRT>
@@ -108,6 +114,7 @@ where
     ) -> Self {
         let EthTxPoolConfig {
             limits: config_limits,
+            flex_verifier,
         } = config;
 
         Self {
@@ -118,6 +125,8 @@ where
             chain_id,
             chain_revision,
             execution_revision,
+
+            flex_verifier,
         }
     }
 
@@ -248,6 +257,9 @@ where
             }
         };
 
+        let now = event_tracker.now;
+        let mut insertable = Vec::with_capacity(txs.len());
+
         for (address, txs) in txs {
             let Some(account_nonce) = account_nonces.remove(&address) else {
                 event_tracker.drop_all(
@@ -258,6 +270,55 @@ where
                 );
                 continue;
             };
+
+            let txs = txs
+                .into_iter()
+                .filter(|tx| {
+                    match self.tracked.insert_rejection(
+                        &address,
+                        tx,
+                        account_nonce,
+                        &now,
+                        last_commit_base_fee,
+                    ) {
+                        Some(drop_reason) => {
+                            event_tracker.drop(tx.hash(), drop_reason);
+                            false
+                        }
+                        None => true,
+                    }
+                })
+                .collect_vec();
+
+            insertable.push((address, account_nonce, txs));
+        }
+
+        // Verify FLEX_AUTH signatures last, so that only transactions which can pay and could
+        // enter the pool cost a verification, and before any of them changes the pool.
+        let flex_verifier = &self.flex_verifier;
+        let invalid_flex_auth: HashSet<TxHash> = insertable
+            .par_iter()
+            .flat_map(|(_, _, txs)| txs.par_iter())
+            .filter(|tx| tx.raw().flex_auth().is_some())
+            .filter(|tx| tx.raw().verify_flex_auth(flex_verifier).is_err())
+            .map(PoolTx::hash)
+            .collect();
+
+        for (address, account_nonce, txs) in insertable {
+            let txs = txs
+                .into_iter()
+                .filter(|tx| {
+                    if invalid_flex_auth.contains(tx.hash_ref()) {
+                        event_tracker.drop(tx.hash(), EthTxPoolDropReason::InvalidSignature);
+                        return false;
+                    }
+                    true
+                })
+                .collect_vec();
+
+            if txs.is_empty() {
+                continue;
+            }
 
             self.tracked.try_insert_txs(
                 event_tracker,
@@ -756,6 +817,7 @@ where
                     Duration::from_secs(60),
                     Duration::from_secs(60),
                 ),
+                flex_verifier: SharedFlexVerifier::reject_all(),
             },
             MockChainConfig::DEFAULT.chain_id(),
             MockChainRevision::DEFAULT,

@@ -41,6 +41,7 @@ use monad_eth_types::{EthExecutionProtocol, ExtractEthAddress};
 use monad_execution_state_read::ExecutionStateRead;
 use monad_executor::{Executor, ExecutorMetrics, ExecutorMetricsChain};
 use monad_executor_glue::{MempoolEvent, MonadEvent, TxPoolCommand};
+use monad_secp::RecoverableAddress;
 use monad_transaction::TxEnvelope;
 use monad_types::{ExecutionProtocol, LimitedVec, SeqNum};
 use monad_validator::signature_collection::SignatureCollection;
@@ -460,7 +461,8 @@ where
                         txs.into_iter()
                             .filter_map(|raw_tx| {
                                 let tx = TxEnvelope::decode_2718_exact(raw_tx.as_ref()).ok()?;
-                                let signer = tx.recover_signer().ok()?;
+                                // The pool verifies a FLEX_AUTH signature before inserting
+                                let signer = tx.presumed_sender().ok()?;
                                 Some((
                                     Recovered::new_unchecked(tx, signer),
                                     PoolTxKind::Forwarded { sender },
@@ -598,7 +600,8 @@ where
             panic!("MockableTxPool received invalid tx bytes!");
         };
 
-        let Ok(signer) = tx.recover_signer() else {
+        // The pool verifies a FLEX_AUTH signature before inserting
+        let Ok(signer) = tx.presumed_sender() else {
             panic!("MockableTxPool received tx with invalid signer");
         };
 

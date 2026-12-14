@@ -532,6 +532,7 @@ fn create_test_txpool(chain_config: &MonadChainConfig) -> TestTxPool {
                 std::time::Duration::from_secs(60),
                 std::time::Duration::from_secs(60),
             ),
+            flex_verifier: monad_secp::SharedFlexVerifier::reject_all(),
         },
         chain_config.chain_id(),
         chain_config.get_chain_revision(GENESIS_ROUND),

@@ -158,7 +158,8 @@ impl IndexDataStorageRepr {
 
                 TxIndexedData {
                     tx: TxEnvelopeWithSender {
-                        sender: inline_v0.tx.recover_signer()?,
+                        // An indexed transaction comes from an authenticated block
+                        sender: inline_v0.tx.committed_sender()?,
                         tx: inline_v0.tx,
                     },
                     trace: inline_v0.trace,

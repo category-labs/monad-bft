@@ -45,6 +45,23 @@ pub struct ExecutionChainParams {
     pub prague_enabled: bool,
     pub monad_tx_enabled: bool,
     pub validate_system_txs: bool,
+    /// Whether universal transactions (0x40) may declare SENDER and authenticate with
+    /// FLEX_AUTH. Execution's `flex_auth_active()`.
+    pub flex_auth_enabled: bool,
+    /// The active FLEX_AUTH schemes, one bit per `scheme_id`. Execution's
+    /// `flex_auth_schemes()`.
+    pub flex_auth_schemes: u32,
+}
+
+/// ML-DSA-65 (`0x01`) and SLH-DSA-SHA2-128s (`0x02`), the schemes of flexible authentication
+/// Level 1.
+pub const FLEX_AUTH_SCHEMES_LEVEL_1: u32 = (1 << 0x01) | (1 << 0x02);
+
+impl ExecutionChainParams {
+    /// Whether FLEX_AUTH may use `scheme_id`.
+    pub const fn flex_auth_scheme_active(&self, scheme_id: u8) -> bool {
+        self.flex_auth_enabled && scheme_id < 32 && self.flex_auth_schemes & (1 << scheme_id) != 0
+    }
 }
 
 const EXECUTION_CHAIN_PARAMS_V_ZERO: ExecutionChainParams = ExecutionChainParams {
@@ -52,6 +69,8 @@ const EXECUTION_CHAIN_PARAMS_V_ZERO: ExecutionChainParams = ExecutionChainParams
     monad_tx_enabled: false,
     prague_enabled: false,
     validate_system_txs: false,
+    flex_auth_enabled: false,
+    flex_auth_schemes: 0,
 };
 
 const EXECUTION_CHAIN_PARAMS_V_ONE: ExecutionChainParams = ExecutionChainParams {
@@ -59,6 +78,8 @@ const EXECUTION_CHAIN_PARAMS_V_ONE: ExecutionChainParams = ExecutionChainParams 
     monad_tx_enabled: false,
     prague_enabled: false,
     validate_system_txs: false,
+    flex_auth_enabled: false,
+    flex_auth_schemes: 0,
 };
 
 const EXECUTION_CHAIN_PARAMS_V_TWO: ExecutionChainParams = ExecutionChainParams {
@@ -66,6 +87,8 @@ const EXECUTION_CHAIN_PARAMS_V_TWO: ExecutionChainParams = ExecutionChainParams 
     monad_tx_enabled: false,
     prague_enabled: false,
     validate_system_txs: false,
+    flex_auth_enabled: false,
+    flex_auth_schemes: 0,
 };
 
 const EXECUTION_CHAIN_PARAMS_V_FOUR: ExecutionChainParams = ExecutionChainParams {
@@ -73,9 +96,13 @@ const EXECUTION_CHAIN_PARAMS_V_FOUR: ExecutionChainParams = ExecutionChainParams
     monad_tx_enabled: false,
     prague_enabled: true,
     validate_system_txs: true,
+    flex_auth_enabled: false,
+    flex_auth_schemes: 0,
 };
 
 const EXECUTION_CHAIN_PARAMS_V_NEXT: ExecutionChainParams = ExecutionChainParams {
     monad_tx_enabled: true,
+    flex_auth_enabled: true,
+    flex_auth_schemes: FLEX_AUTH_SCHEMES_LEVEL_1,
     ..EXECUTION_CHAIN_PARAMS_V_FOUR
 };

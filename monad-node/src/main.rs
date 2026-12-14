@@ -58,6 +58,7 @@ use monad_raptorcast::{
     config::{RaptorCastConfig, RaptorCastConfigPrimary},
 };
 use monad_router_multi::MultiRouter;
+use monad_secp::SharedFlexVerifier;
 use monad_state::{MonadMessage, MonadStateBuilder, VerifiedMonadMessage};
 use monad_statesync_executor::StateSyncExecutor;
 use monad_triedb_utils::TriedbReader;
@@ -292,6 +293,7 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
             0,
             score_provider,
             score_reader,
+            SharedFlexVerifier::new(monad_flex_auth::Verifier),
         )
         .expect("txpool ipc succeeds"),
         control_panel: ControlPanelIpcReceiver::new(
@@ -385,7 +387,7 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
     let builder = MonadStateBuilder {
         validator_set_factory: ValidatorSetFactory::default(),
         leader_election,
-        block_validator: EthBlockValidator::default(),
+        block_validator: EthBlockValidator::new(SharedFlexVerifier::new(monad_flex_auth::Verifier)),
         block_policy: create_block_policy(),
         state_read,
         key: node_state.secp256k1_identity,

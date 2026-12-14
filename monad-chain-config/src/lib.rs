@@ -435,6 +435,27 @@ mod tests {
     }
 
     #[test]
+    fn flex_auth_activates_with_native_transactions() {
+        use super::execution_revision::MonadExecutionRevision;
+        for revision in [
+            MonadExecutionRevision::V_ZERO,
+            MonadExecutionRevision::V_ONE,
+            MonadExecutionRevision::V_TWO,
+            MonadExecutionRevision::V_FOUR,
+        ] {
+            let params = revision.execution_chain_params();
+            assert!(!params.flex_auth_enabled);
+            assert!((0..=u8::MAX).all(|scheme_id| !params.flex_auth_scheme_active(scheme_id)));
+        }
+        let next = MonadExecutionRevision::V_NEXT.execution_chain_params();
+        assert!(next.monad_tx_enabled && next.flex_auth_enabled);
+        let active: Vec<u8> = (0..=u8::MAX)
+            .filter(|&scheme_id| next.flex_auth_scheme_active(scheme_id))
+            .collect();
+        assert_eq!(active, [0x01, 0x02]);
+    }
+
+    #[test]
     fn new_accepts_supported_chain_ids() {
         assert_eq!(
             MonadChainConfig::new(MONAD_MAINNET_CHAIN_ID, None)

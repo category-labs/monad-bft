@@ -54,6 +54,12 @@ pub enum StaticValidationError {
     AuthorizationListEmpty,
     AuthorizationListLengthLimitExceeded,
     NonceExceedsMax,
+    /// SENDER or FLEX_AUTH before flexible authentication is active.
+    FeatureNotActive,
+    /// A FLEX_AUTH scheme that is not active.
+    UnknownAuthScheme,
+    /// A FLEX_AUTH key or signature whose length differs from the scheme's.
+    InvalidAuthLength,
 }
 
 /// Stateless helper function to check validity of an Ethereum transaction
@@ -74,6 +80,7 @@ pub fn static_validate_transaction(
         if tx.nonce() == u64::MAX {
             return Err(StaticValidationError::NonceExceedsMax);
         }
+        static_validate_native_authentication(tx, execution_chain_params)?;
     }
 
     TfmValidator::validate(tx, chain_params)?;
@@ -97,6 +104,44 @@ pub fn static_validate_transaction(
     // includes EIP-7623 validation
     EthPragueForkValidation::validate(tx, execution_chain_params)?;
 
+    Ok(())
+}
+
+/// The checks of a universal transaction (0x40) that authentication needs and that need no
+/// signature verification: the type must be active, SENDER and FLEX_AUTH need flexible
+/// authentication to be active, and FLEX_AUTH an active scheme and that scheme's key and
+/// signature lengths. Execution's static validation applies the same checks, so the pool and
+/// the block validator run them before verifying any FLEX_AUTH signature.
+pub fn static_validate_native_authentication(
+    tx: &TxEnvelope,
+    execution_chain_params: &ExecutionChainParams,
+) -> Result<(), StaticValidationError> {
+    let Some(native) = tx.as_monad() else {
+        return Ok(());
+    };
+    if !execution_chain_params.monad_tx_enabled {
+        return Err(StaticValidationError::UnsupportedTransactionType);
+    }
+    let flex_auth = native.signature().as_flex();
+    if (native.tx().sender.is_some() || flex_auth.is_some())
+        && !execution_chain_params.flex_auth_enabled
+    {
+        return Err(StaticValidationError::FeatureNotActive);
+    }
+    let Some(flex_auth) = flex_auth else {
+        return Ok(());
+    };
+    if !execution_chain_params.flex_auth_scheme_active(flex_auth.scheme_id) {
+        return Err(StaticValidationError::UnknownAuthScheme);
+    }
+    let Some((pp_length, auth_data_length)) =
+        monad_transaction::flex::scheme_lengths(flex_auth.scheme_id)
+    else {
+        return Err(StaticValidationError::UnknownAuthScheme);
+    };
+    if flex_auth.pp.len() != pp_length || flex_auth.auth_data.len() != auth_data_length {
+        return Err(StaticValidationError::InvalidAuthLength);
+    }
     Ok(())
 }
 
@@ -151,8 +196,11 @@ impl EthHomesteadForkValidation {
     }
 
     fn eip_2(tx: &TxEnvelope) -> Result<(), StaticValidationError> {
-        // verify that s is in the lower half of the curve
-        if tx.signature().normalize_s().is_some() {
+        // verify that s is in the lower half of the curve; FLEX_AUTH carries no ECDSA signature
+        if tx
+            .signature()
+            .is_some_and(|signature| signature.normalize_s().is_some())
+        {
             return Err(StaticValidationError::InvalidSignature);
         }
         Ok(())
@@ -721,5 +769,106 @@ mod test {
 
         let result_2_auth = compute_intrinsic_gas(&tx_2_auth);
         assert_eq!(result_2_auth, 71000);
+    }
+
+    fn flex_tx(scheme_id: u8) -> TxEnvelope {
+        monad_eth_testutil::flex::make_flex_tx(scheme_id, 0x5a, native_tx())
+    }
+
+    fn with_flex_auth(
+        tx: TxEnvelope,
+        change: impl FnOnce(&mut monad_transaction::FlexAuth),
+    ) -> TxEnvelope {
+        let TxEnvelope::Monad(signed) = tx else {
+            panic!("native transaction");
+        };
+        let mut flex_auth = signed
+            .signature()
+            .as_flex()
+            .expect("flexible authentication")
+            .clone();
+        change(&mut flex_auth);
+        signed.tx().clone().into_flex_signed(flex_auth).into()
+    }
+
+    fn validate_at(
+        tx: &TxEnvelope,
+        execution_chain_params: &ExecutionChainParams,
+    ) -> Result<(), StaticValidationError> {
+        static_validate_transaction(
+            tx,
+            monad_transaction::MONAD_DEVNET_CHAIN_ID,
+            &chain_params_with_gas_limit(TFM_MAX_GAS_LIMIT),
+            execution_chain_params,
+        )
+    }
+
+    #[test]
+    fn flex_auth_and_sender_need_flexible_authentication() {
+        let next = *MonadExecutionRevision::V_NEXT.execution_chain_params();
+        let mut flex_off = next;
+        flex_off.flex_auth_enabled = false;
+        let mut with_sender = native_tx();
+        with_sender.sender = Some(secret_to_eth_address(B256::repeat_byte(0xA)));
+        let signature = sign_tx(&with_sender.signature_hash());
+        let with_sender: TxEnvelope = with_sender.into_signed(signature).into();
+
+        for tx in [flex_tx(0x01), flex_tx(0x02), with_sender] {
+            // EIP-2 applies only to an ECDSA signature
+            assert_eq!(validate_at(&tx, &next), Ok(()));
+            assert_eq!(
+                validate_at(&tx, &flex_off),
+                Err(StaticValidationError::FeatureNotActive)
+            );
+            assert_eq!(
+                validate_at(&tx, MonadExecutionRevision::V_FOUR.execution_chain_params()),
+                Err(StaticValidationError::UnsupportedTransactionType)
+            );
+        }
+    }
+
+    #[test]
+    fn flex_auth_needs_an_active_scheme_and_its_lengths() {
+        let next = *MonadExecutionRevision::V_NEXT.execution_chain_params();
+        let mut ml_dsa_only = next;
+        ml_dsa_only.flex_auth_schemes = 1 << 0x01;
+        assert_eq!(validate_at(&flex_tx(0x01), &ml_dsa_only), Ok(()));
+        assert_eq!(
+            validate_at(&flex_tx(0x02), &ml_dsa_only),
+            Err(StaticValidationError::UnknownAuthScheme)
+        );
+        let unknown = with_flex_auth(flex_tx(0x01), |flex_auth| flex_auth.scheme_id = 0x03);
+        assert_eq!(
+            validate_at(&unknown, &next),
+            Err(StaticValidationError::UnknownAuthScheme)
+        );
+        let short_key = with_flex_auth(flex_tx(0x01), |flex_auth| {
+            flex_auth.pp = flex_auth.pp.slice(..32)
+        });
+        let long_signature = with_flex_auth(flex_tx(0x02), |flex_auth| {
+            flex_auth.auth_data = [flex_auth.auth_data.as_ref(), &[0]].concat().into()
+        });
+        for tx in [short_key, long_signature] {
+            assert_eq!(
+                validate_at(&tx, &next),
+                Err(StaticValidationError::InvalidAuthLength)
+            );
+        }
+    }
+
+    #[test]
+    fn flex_auth_costs_what_ecdsa_costs() {
+        let tx = native_tx();
+        let signature = sign_tx(&tx.signature_hash());
+        let ecdsa: TxEnvelope = tx.into_signed(signature).into();
+        for scheme_id in [0x01, 0x02] {
+            let flex = flex_tx(scheme_id);
+            assert_eq!(compute_intrinsic_gas(&flex), 21_000);
+            assert_eq!(compute_intrinsic_gas(&flex), compute_intrinsic_gas(&ecdsa));
+            assert_eq!(
+                compute_floor_data_gas(&flex),
+                compute_floor_data_gas(&ecdsa)
+            );
+        }
     }
 }

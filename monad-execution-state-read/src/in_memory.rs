@@ -267,7 +267,8 @@ where
         let mut block_senders_and_authorities: HashSet<Address> = HashSet::new();
 
         for tx in txns.iter() {
-            let addr = tx.recover_signer().expect("invalid eth tx in block");
+            // The block was already authenticated
+            let addr = tx.committed_sender().expect("invalid eth tx in block");
 
             // recover 7702 authorities of current block
             let txn_authorities: Vec<Address> = if self.validate_reserve_balance && tx.is_eip7702()

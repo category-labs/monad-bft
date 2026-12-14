@@ -85,10 +85,16 @@ pub enum EthTxPoolDropReason {
     FeeTooLow,
     InsufficientBalance,
     ExistingHigherPriority,
-    ReplacedByHigherPriority { replacement: TxHash },
+    ReplacedByHigherPriority {
+        replacement: TxHash,
+    },
     PoolFull,
     PoolNotReady,
     Internal(EthTxPoolInternalDropReason),
+    /// A universal transaction (0x40) whose SENDER is not its ECDSA signer.
+    SenderMismatch,
+    /// A universal transaction (0x40) whose SENDER is not the address of its FLEX_AUTH key.
+    AuthAddressMismatch,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +130,11 @@ impl EthTxPoolDropReason {
                 StaticValidationError::AuthorizationListLengthLimitExceeded => {
                     "EIP7702 authorization list length limit exceeded"
                 }
+                StaticValidationError::FeatureNotActive => "Transaction feature not active",
+                StaticValidationError::UnknownAuthScheme => "Authentication scheme not active",
+                StaticValidationError::InvalidAuthLength => {
+                    "Authentication key or signature length does not match its scheme"
+                }
             },
             EthTxPoolDropReason::InvalidSignature => "Transaction signature is invalid",
             EthTxPoolDropReason::NonceTooLow => "Transaction nonce too low",
@@ -138,6 +149,10 @@ impl EthTxPoolDropReason {
             }
             EthTxPoolDropReason::PoolNotReady => "Transaction pool is not ready",
             EthTxPoolDropReason::Internal(_) => "Internal error",
+            EthTxPoolDropReason::SenderMismatch => "Transaction sender does not match its signer",
+            EthTxPoolDropReason::AuthAddressMismatch => {
+                "Transaction sender is not the address of its authentication key"
+            }
         }
         .to_owned()
     }
@@ -292,6 +307,62 @@ mod tests {
         );
         for bytes in malformed_frames(&tx) {
             assert!(bincode::deserialize::<EthTxPoolEventType>(&serialize(bytes)).is_err());
+        }
+    }
+
+    #[test]
+    fn appended_drop_reasons_keep_the_existing_wire_indices() {
+        use monad_eth_block_policy::validation::StaticValidationError;
+
+        use super::{EthTxPoolDropReason, EthTxPoolEvent, EthTxPoolInternalDropReason};
+
+        // bincode encodes an enum by variant index, so appending variants keeps the old ones
+        let index = |reason: &EthTxPoolDropReason| {
+            u32::from_le_bytes(bincode::serialize(reason).unwrap()[..4].try_into().unwrap())
+        };
+        let not_well_formed = |error| EthTxPoolDropReason::NotWellFormed(error);
+        let static_index = |reason: &EthTxPoolDropReason| {
+            u32::from_le_bytes(
+                bincode::serialize(reason).unwrap()[4..8]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            index(&EthTxPoolDropReason::Internal(
+                EthTxPoolInternalDropReason::NotReady
+            )),
+            9
+        );
+        assert_eq!(index(&EthTxPoolDropReason::SenderMismatch), 10);
+        assert_eq!(index(&EthTxPoolDropReason::AuthAddressMismatch), 11);
+        assert_eq!(
+            static_index(&not_well_formed(StaticValidationError::NonceExceedsMax)),
+            12
+        );
+        for (error, expected) in [
+            (StaticValidationError::FeatureNotActive, 13),
+            (StaticValidationError::UnknownAuthScheme, 14),
+            (StaticValidationError::InvalidAuthLength, 15),
+        ] {
+            assert_eq!(static_index(&not_well_formed(error)), expected);
+        }
+
+        for reason in [
+            EthTxPoolDropReason::SenderMismatch,
+            EthTxPoolDropReason::AuthAddressMismatch,
+            not_well_formed(StaticValidationError::FeatureNotActive),
+            not_well_formed(StaticValidationError::UnknownAuthScheme),
+            not_well_formed(StaticValidationError::InvalidAuthLength),
+        ] {
+            let event = EthTxPoolEvent {
+                tx_hash: Default::default(),
+                action: EthTxPoolEventType::Drop { reason },
+            };
+            let decoded: EthTxPoolEvent =
+                bincode::deserialize(&bincode::serialize(&event).unwrap()).unwrap();
+            assert_eq!(decoded.action, event.action);
+            assert!(!reason.as_user_string().is_empty());
         }
     }
 }

@@ -104,8 +104,11 @@ impl SystemTransactionValidator {
             return Err(SystemTransactionError::InvalidChainId);
         }
 
-        // EIP-2
-        if txn.signature().normalize_s().is_some() {
+        // EIP-2; a legacy transaction always carries an ECDSA signature
+        if txn
+            .signature()
+            .is_none_or(|signature| signature.normalize_s().is_some())
+        {
             return Err(SystemTransactionError::InvalidTxSignature);
         }
 

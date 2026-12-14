@@ -72,6 +72,7 @@ monad-wal-derive = { path = "./monad-wal-derive" }
 monad-wireauth = { path = "./monad-wireauth" }
 
 monad-cxx = { path = "./monad-execution/rust/crates/monad-cxx" }
+monad-flex-auth = { path = "./monad-execution/rust/crates/monad-flex-auth" }
 monad-statesync = { path = "./monad-execution/rust/crates/monad-statesync" }
 monad-statesync-version = { path = "./monad-execution/rust/crates/monad-statesync-version" }
 monad-triedb = { path = "./monad-execution/rust/crates/monad-triedb" }

@@ -85,6 +85,7 @@ async fn setup_txpool_executor_with_client() -> (
         GENESIS_TIMESTAMP as u64,
         score_provider,
         score_reader,
+        monad_secp::SharedFlexVerifier::reject_all(),
     )
     .unwrap();
 

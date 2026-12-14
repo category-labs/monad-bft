@@ -44,16 +44,16 @@ use monad_eth_block_policy::{
     compute_txn_max_gas_cost,
     nonce_usage::{NonceUsage, NonceUsageMap},
     timestamp_ns_to_secs,
-    validation::static_validate_transaction,
+    validation::{static_validate_native_authentication, static_validate_transaction},
     EthBlockPolicy, EthValidatedBlock,
 };
 use monad_eth_types::{
     EthBlockBody, EthExecutionProtocol, ExtractEthAddress, ProposedEthHeader, ValidatedTx,
 };
 use monad_execution_state_read::ExecutionStateRead;
-use monad_secp::RecoverableAddress;
+use monad_secp::{RecoverableAddress, SenderError, SharedFlexVerifier};
 use monad_system_calls::{validator::SystemTransactionValidator, SYSTEM_SENDER_ETH_ADDRESS};
-use monad_transaction::TxEnvelope;
+use monad_transaction::{FlexVerifier, TxEnvelope};
 use monad_types::Balance;
 use monad_validator::signature_collection::{SignatureCollection, SignatureCollectionPubKeyType};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
@@ -66,18 +66,39 @@ type ValidatedTxns = Vec<ValidatedTx>;
 
 /// Validates transactions as valid Ethereum transactions and also validates that
 /// the list of transactions will create a valid Ethereum block
-pub struct EthBlockValidator<ST, SCT>(PhantomData<(ST, SCT)>)
+pub struct EthBlockValidator<ST, SCT>
 where
     ST: CertificateSignatureRecoverable,
-    SCT: SignatureCollection<NodeIdPubKey = CertificateSignaturePubKey<ST>>;
+    SCT: SignatureCollection<NodeIdPubKey = CertificateSignaturePubKey<ST>>,
+{
+    flex_verifier: SharedFlexVerifier,
+    _phantom: PhantomData<(ST, SCT)>,
+}
 
+impl<ST, SCT> EthBlockValidator<ST, SCT>
+where
+    ST: CertificateSignatureRecoverable,
+    SCT: SignatureCollection<NodeIdPubKey = CertificateSignaturePubKey<ST>>,
+{
+    /// A validator that verifies FLEX_AUTH signatures with `flex_verifier`. Nodes pass the shared
+    /// verifier, `monad_flex_auth::Verifier`.
+    pub fn new(flex_verifier: SharedFlexVerifier) -> Self {
+        Self {
+            flex_verifier,
+            _phantom: PhantomData,
+        }
+    }
+}
+
+/// A validator that rejects every FLEX_AUTH transaction, for tests and mocks without the shared
+/// verifier. Nodes use [`EthBlockValidator::new`].
 impl<ST, SCT> Default for EthBlockValidator<ST, SCT>
 where
     ST: CertificateSignatureRecoverable,
     SCT: SignatureCollection<NodeIdPubKey = CertificateSignaturePubKey<ST>>,
 {
     fn default() -> Self {
-        Self(PhantomData)
+        Self::new(SharedFlexVerifier::reject_all())
     }
 }
 
@@ -143,7 +164,7 @@ where
             return Err(EthBlockValidationError::HeaderError(header_error));
         }
 
-        match Self::validate_block_body(&header, &body, chain_config) {
+        match Self::validate_block_body(&header, &body, chain_config, &self.flex_verifier) {
             Ok((system_txns, validated_txns, nonce_usages, txn_fees)) => {
                 let block = ConsensusFullBlock::new(header, body).expect("verified block body id");
 
@@ -321,6 +342,7 @@ where
         header: &ConsensusBlockHeader<ST, SCT, EthExecutionProtocol>,
         body: &ConsensusBlockBody<EthExecutionProtocol>,
         chain_config: &CCT,
+        flex_verifier: &(impl FlexVerifier + Sync + ?Sized),
     ) -> Result<(SystemTransactions, ValidatedTxns, NonceUsageMap, TxnFees), EthBlockValidationError>
     where
         CCT: ChainConfig<CRT>,
@@ -374,16 +396,42 @@ where
             return Err(PayloadError::ExceededBlockGasLimit { total_gas }.into());
         }
 
-        // recovering the signers verifies that these are valid signatures
+        // early return if proposal size exceed limit, before any signature is checked
+        let proposal_size: usize = transactions.iter().map(|tx| tx.length()).sum();
+        if proposal_size as u64 > chain_params.proposal_byte_limit {
+            return Err(PayloadError::ExceededBlockSizeLimit {
+                txs_size: proposal_size,
+            }
+            .into());
+        }
+
+        // the authentication checks that need no signature verification, so that a block with an
+        // inactive feature or scheme costs no FLEX_AUTH verification
+        for tx in transactions.iter() {
+            if let Err(txn_err) = static_validate_native_authentication(tx, execution_chain_params)
+            {
+                debug!(
+                    ?tx,
+                    ?txn_err,
+                    "transaction authentication static validation failed"
+                );
+                return Err(TxnError::StaticValidationError(txn_err).into());
+            }
+        }
+
+        // authenticating the senders verifies every ECDSA and FLEX_AUTH signature
         let recovered_txns: VecDeque<Recovered<TxEnvelope>> = transactions
             .par_iter()
             .map(|tx| {
-                let _span = trace_span!("validator: recover signer").entered();
-                let signer = tx.secp256k1_recover()?;
+                let _span = trace_span!("validator: authenticate sender").entered();
+                let signer = tx.authenticate_sender(flex_verifier)?;
                 Ok(Recovered::new_unchecked(tx.clone(), signer))
             })
-            .collect::<Result<_, monad_secp::Error>>()
-            .map_err(TxnError::SignerRecoveryError)?;
+            .collect::<Result<_, SenderError>>()
+            .map_err(|sender_error| match sender_error {
+                SenderError::Recovery(error) => TxnError::SignerRecoveryError(error),
+                SenderError::Auth(error) => TxnError::AuthenticationError(error),
+            })?;
 
         let (system_txns, eth_txns) = match SystemTransactionValidator::extract_system_transactions(
             header,
@@ -400,23 +448,12 @@ where
             }
         };
 
-        // early return if proposal size exceed limit
-        let system_txns_size: usize = system_txns.iter().map(|tx| tx.length()).sum();
-        let user_txns_size: usize = eth_txns.iter().map(|tx| tx.length()).sum();
-        let proposal_size = system_txns_size + user_txns_size;
         debug!(
             total_gas,
             proposal_size,
             txs = eth_txns.len(),
             "proposal stats"
         );
-
-        if proposal_size as u64 > chain_params.proposal_byte_limit {
-            return Err(PayloadError::ExceededBlockSizeLimit {
-                txs_size: proposal_size,
-            }
-            .into());
-        }
 
         let mut nonce_usages = NonceUsageMap::default();
 
@@ -716,7 +753,10 @@ mod test {
             header.timestamp_ns = u128::from(time) * 1_000_000_000;
             header.execution_inputs.timestamp = time;
             EthBlockValidator::<NopSignature, MockSignatures<NopSignature>>::validate_block_body(
-                &header, &body, &config,
+                &header,
+                &body,
+                &config,
+                &SharedFlexVerifier::reject_all(),
             )
         };
         assert!(matches!(
@@ -844,6 +884,7 @@ mod test {
                 &header,
                 &payload,
                 &MockChainConfig::DEFAULT,
+                &SharedFlexVerifier::reject_all(),
             );
         assert!(result.is_ok());
 
@@ -895,6 +936,7 @@ mod test {
                 &header,
                 &payload,
                 &MockChainConfig::DEFAULT,
+                &SharedFlexVerifier::reject_all(),
             );
         assert!(result.is_ok());
 
@@ -937,6 +979,7 @@ mod test {
                 &header,
                 &payload,
                 &MockChainConfig::DEFAULT,
+                &SharedFlexVerifier::reject_all(),
             );
         assert!(matches!(
             result,
@@ -981,6 +1024,7 @@ mod test {
                 &header,
                 &payload,
                 &MockChainConfig::DEFAULT,
+                &SharedFlexVerifier::reject_all(),
             );
         assert!(matches!(
             result,
@@ -1029,6 +1073,7 @@ mod test {
                 &header,
                 &payload,
                 &MockChainConfig::DEFAULT,
+                &SharedFlexVerifier::reject_all(),
             );
         assert!(matches!(
             result,
@@ -1067,6 +1112,7 @@ mod test {
                     max_reserve_balance: MAX_RESERVE_BALANCE,
                     vote_pace: Duration::ZERO,
                 }),
+                &SharedFlexVerifier::reject_all(),
             );
         assert!(matches!(
             result,
@@ -1104,6 +1150,7 @@ mod test {
                 &header,
                 &payload,
                 &MockChainConfig::DEFAULT,
+                &SharedFlexVerifier::reject_all(),
             );
         assert!(matches!(
             result,
@@ -1134,12 +1181,13 @@ mod test {
                 &header,
                 &payload,
                 &MockChainConfig::DEFAULT,
+                &SharedFlexVerifier::reject_all(),
             );
         assert!(result.is_ok());
 
         // ECDSA signature is malleable
         // given a signature, we can form a second signature by computing additive inverse of s and flips v
-        let original_signature = valid_txn.signature();
+        let original_signature = valid_txn.signature().expect("legacy transaction");
         let secp256k1_n = U256::from_str_radix(
             "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141",
             16,
@@ -1180,6 +1228,7 @@ mod test {
                 &header,
                 &payload,
                 &MockChainConfig::DEFAULT,
+                &SharedFlexVerifier::reject_all(),
             );
         assert!(matches!(
             result,
@@ -1233,6 +1282,7 @@ mod test {
                 &header,
                 &payload,
                 &MockChainConfig::DEFAULT,
+                &SharedFlexVerifier::reject_all(),
             );
         assert!(result.is_err());
     }
@@ -1279,6 +1329,7 @@ mod test {
                 &header,
                 &payload,
                 &MockChainConfig::DEFAULT,
+                &SharedFlexVerifier::reject_all(),
             );
         assert!(result.is_ok());
     }
@@ -1325,6 +1376,7 @@ mod test {
                 &header,
                 &payload,
                 &MockChainConfig::DEFAULT,
+                &SharedFlexVerifier::reject_all(),
             );
         assert!(result.is_ok());
     }
@@ -1373,6 +1425,7 @@ mod test {
                 &header,
                 &payload,
                 &MockChainConfig::DEFAULT,
+                &SharedFlexVerifier::reject_all(),
             );
         assert!(result.is_err());
     }
@@ -1426,6 +1479,7 @@ mod test {
                 &header,
                 &payload,
                 &MockChainConfig::DEFAULT,
+                &SharedFlexVerifier::reject_all(),
             );
         assert!(result.is_err());
     }
@@ -1647,5 +1701,157 @@ mod test {
                 }
             }
         }
+    }
+
+    /// The devnet with V_NEXT, and so flexible authentication, from this timestamp.
+    const FLEX_FORK: u64 = 100;
+
+    fn validate_flex_body(
+        txs: Vec<TxEnvelope>,
+        time: u64,
+        flex_verifier: &SharedFlexVerifier,
+    ) -> Result<ValidatedTxns, EthBlockValidationError> {
+        use alloy_consensus::Transaction;
+        use monad_chain_config::{MonadChainConfig, MONAD_DEVNET_CHAIN_ID};
+
+        let mut config = MonadChainConfig::new(MONAD_DEVNET_CHAIN_ID, None).unwrap();
+        config.execution_v_next_activation = Some(FLEX_FORK);
+        assert_eq!(
+            config.chain_id(),
+            monad_eth_testutil::flex::flex_vector_chain_id()
+        );
+        // The vectors bid below the test header's base fee
+        let base_fee = txs
+            .iter()
+            .map(|tx| tx.max_fee_per_gas())
+            .min()
+            .unwrap_or_default();
+        let body = ConsensusBlockBody::new(ConsensusBlockBodyInner {
+            execution_body: EthBlockBody {
+                transactions: txs.into(),
+                ..Default::default()
+            },
+        });
+        let mut header = get_header(body.get_id());
+        header.timestamp_ns = u128::from(time) * 1_000_000_000;
+        header.execution_inputs.timestamp = time;
+        header.base_fee = base_fee.try_into().unwrap();
+        EthBlockValidator::<NopSignature, MockSignatures<NopSignature>>::validate_block_body(
+            &header,
+            &body,
+            &config,
+            flex_verifier,
+        )
+        .map(|(_, validated_txns, _, _)| validated_txns)
+    }
+
+    #[test]
+    fn flex_block_body_authenticates_every_sender() {
+        use monad_eth_testutil::flex::{flex_vector_verifier, flex_vectors, native_vector};
+
+        let vectors = flex_vectors();
+        let ecdsa_with_sender = native_vector("sender-transfer");
+        let txs: Vec<TxEnvelope> = vectors
+            .iter()
+            .chain([&ecdsa_with_sender])
+            .map(|vector| vector.tx())
+            .collect();
+        let expected: Vec<Address> = vectors
+            .iter()
+            .chain([&ecdsa_with_sender])
+            .map(|vector| vector.sender.unwrap())
+            .collect();
+
+        let validated =
+            validate_flex_body(txs.clone(), FLEX_FORK, &flex_vector_verifier()).unwrap();
+        assert_eq!(
+            validated.iter().map(|tx| tx.tx.signer()).collect_vec(),
+            expected
+        );
+        assert!(matches!(
+            validate_flex_body(txs, FLEX_FORK, &SharedFlexVerifier::reject_all()),
+            Err(EthBlockValidationError::TxnError(
+                TxnError::AuthenticationError(monad_transaction::AuthError::InvalidSignature)
+            ))
+        ));
+    }
+
+    #[test]
+    fn flex_block_body_checks_size_and_activation_before_verifying() {
+        use std::sync::atomic::Ordering;
+
+        use monad_eth_block_policy::validation::StaticValidationError;
+        use monad_eth_testutil::flex::{counting_verifier, flex_vector, flex_vector_verifier};
+
+        let (verifier, verifications) = counting_verifier(flex_vector_verifier());
+        let tx = flex_vector("slh-dsa-sha2-128s-transfer").tx();
+
+        assert!(matches!(
+            validate_flex_body(vec![tx.clone()], FLEX_FORK - 1, &verifier),
+            Err(EthBlockValidationError::TxnError(
+                TxnError::StaticValidationError(StaticValidationError::UnsupportedTransactionType)
+            ))
+        ));
+        // About 2 MB of SLH-DSA transactions, over the 1.5 MB proposal limit
+        assert!(matches!(
+            validate_flex_body(vec![tx.clone(); 250], FLEX_FORK, &verifier),
+            Err(EthBlockValidationError::PayloadError(
+                PayloadError::ExceededBlockSizeLimit { .. }
+            ))
+        ));
+        for (name, expected) in [
+            ("inactive-scheme", StaticValidationError::UnknownAuthScheme),
+            (
+                "scheme-key-mismatch",
+                StaticValidationError::InvalidAuthLength,
+            ),
+        ] {
+            let result = validate_flex_body(vec![flex_vector(name).tx()], FLEX_FORK, &verifier);
+            assert!(
+                matches!(
+                    result,
+                    Err(EthBlockValidationError::TxnError(
+                        TxnError::StaticValidationError(error)
+                    )) if error == expected
+                ),
+                "{name}: {result:?}"
+            );
+        }
+        assert_eq!(verifications.load(Ordering::SeqCst), 0);
+
+        assert!(validate_flex_body(vec![tx], FLEX_FORK, &verifier).is_ok());
+        assert_eq!(verifications.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn flex_block_body_rejects_unauthenticated_senders() {
+        use monad_eth_testutil::flex::{flex_vector, flex_vector_verifier, native_vector};
+        use monad_transaction::AuthError;
+
+        let verifier = flex_vector_verifier();
+        let authentication_error =
+            |tx: TxEnvelope| match validate_flex_body(vec![tx], FLEX_FORK, &verifier) {
+                Err(EthBlockValidationError::TxnError(TxnError::AuthenticationError(error))) => {
+                    error
+                }
+                other => panic!("expected an authentication error: {other:?}"),
+            };
+        // SENDER is not the key's address, including the system sender
+        for name in ["wrong-sender", "system-sender"] {
+            assert!(matches!(
+                authentication_error(flex_vector(name).tx()),
+                AuthError::AddressMismatch { .. }
+            ));
+        }
+        // A signature over another chain's digest
+        assert_eq!(
+            authentication_error(flex_vector("other-chain").tx()),
+            AuthError::InvalidSignature
+        );
+        // SENDER next to an ECDSA signature names another account
+        assert!(matches!(
+            authentication_error(native_vector("sender-mismatch").tx()),
+            AuthError::SenderMismatch { .. }
+        ));
     }
 }

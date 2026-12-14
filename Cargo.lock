@@ -5301,6 +5301,7 @@ dependencies = [
  "monad-execution-state-read",
  "monad-executor",
  "monad-perf-util",
+ "monad-secp",
  "monad-system-calls",
  "monad-testutil",
  "monad-tfm",
@@ -5479,6 +5480,15 @@ dependencies = [
  "proptest",
  "thiserror 1.0.69",
  "tracing",
+]
+
+[[package]]
+name = "monad-flex-auth"
+version = "0.1.0"
+dependencies = [
+ "monad-build",
+ "monad-cxx",
+ "monad-transaction",
 ]
 
 [[package]]
@@ -5697,6 +5707,7 @@ dependencies = [
  "monad-execution-state-read-cache",
  "monad-executor",
  "monad-executor-glue",
+ "monad-flex-auth",
  "monad-keystore",
  "monad-ledger",
  "monad-node-config",

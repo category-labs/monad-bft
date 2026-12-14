@@ -39,7 +39,7 @@ use monad_consensus_types::{
 use monad_crypto::certificate_signature::{
     CertificateSignaturePubKey, CertificateSignatureRecoverable,
 };
-use monad_eth_block_policy::EthBlockPolicy;
+use monad_eth_block_policy::{validation::StaticValidationError, EthBlockPolicy};
 use monad_eth_txpool::{
     EthTxPool, EthTxPoolConfig, EthTxPoolEventTracker, PoolTxKind, ProposalWithSenderGas,
     TrackedTxLimitsConfig,
@@ -51,8 +51,8 @@ use monad_eth_types::{EthExecutionProtocol, ExtractEthAddress};
 use monad_execution_state_read::ExecutionStateRead;
 use monad_executor::{Executor, ExecutorMetrics, ExecutorMetricsChain};
 use monad_peer_score::{ema, StdClock};
-use monad_secp::RecoverableAddress;
-use monad_transaction::TxEnvelope;
+use monad_secp::{RecoverableAddress, SenderError, SharedFlexVerifier};
+use monad_transaction::{AuthError, TxEnvelope};
 use monad_types::{
     DropTimer, Epoch, ExecutionProtocol, LimitedVec, NodeId, Round, SeqNum,
     MAX_FORWARDED_TXS_PER_MESSAGE,
@@ -204,6 +204,7 @@ where
         execution_timestamp_s: u64,
         score_provider: ema::ScoreProvider<NodeId<CertificateSignaturePubKey<ST>>, StdClock>,
         score_reader: ema::ScoreReader<NodeId<CertificateSignaturePubKey<ST>>, StdClock>,
+        flex_verifier: SharedFlexVerifier,
     ) -> io::Result<EthTxPoolExecutorClient<ST, SCT, ESRT, CCT, CRT>> {
         let ipc = Box::pin(EthTxPoolIpcServer::new(ipc_config)?);
 
@@ -228,6 +229,7 @@ where
                                 soft_tx_expiry,
                                 hard_tx_expiry,
                             ),
+                            flex_verifier,
                         },
                         chain_config.chain_id(),
                         chain_config.get_chain_revision(round),
@@ -646,7 +648,9 @@ where
                              extra_data,
                          }| {
                             let _span = trace_span!("txpool: ipc tx recover signer").entered();
-                            match tx.secp256k1_recover() {
+                            // A FLEX_AUTH signature is verified by the pool, once the sender
+                            // can pay and the transaction could enter it
+                            match tx.presumed_sender() {
                                 Ok(signer) => rayon::iter::Either::Left((
                                     Recovered::new_unchecked(tx, signer),
                                     PoolTxKind::Owned {
@@ -654,10 +658,10 @@ where
                                         extra_data,
                                     },
                                 )),
-                                Err(_) => rayon::iter::Either::Right((
+                                Err(sender_error) => rayon::iter::Either::Right((
                                     *tx.tx_hash(),
                                     EthTxPoolEventType::Drop {
-                                        reason: EthTxPoolDropReason::InvalidSignature,
+                                        reason: sender_drop_reason(&sender_error),
                                     },
                                 )),
                             }
@@ -713,15 +717,15 @@ where
                 let (recovered_txs, dropped_txs): (Vec<_>, Vec<_>) =
                     forwarded_txs.into_par_iter().partition_map(|(sender, tx)| {
                         let _span = trace_span!("txpool: forwarded tx recover signer").entered();
-                        match tx.secp256k1_recover() {
+                        match tx.presumed_sender() {
                             Ok(signer) => rayon::iter::Either::Left((
                                 Recovered::new_unchecked(tx, signer),
                                 PoolTxKind::Forwarded { sender },
                             )),
-                            Err(_) => rayon::iter::Either::Right((
+                            Err(sender_error) => rayon::iter::Either::Right((
                                 *tx.tx_hash(),
                                 EthTxPoolEventType::Drop {
-                                    reason: EthTxPoolDropReason::InvalidSignature,
+                                    reason: sender_drop_reason(&sender_error),
                                 },
                             )),
                         }
@@ -781,6 +785,25 @@ where
         tx_input_stream.as_mut().broadcast_tx_events(ipc_events);
 
         Poll::Pending
+    }
+}
+
+/// The drop reason for a transaction whose sender fails the checks before the pool: ECDSA
+/// recovery and the universal transaction rules that need no FLEX_AUTH verification.
+fn sender_drop_reason(sender_error: &SenderError) -> EthTxPoolDropReason {
+    match sender_error {
+        SenderError::Recovery(_) => EthTxPoolDropReason::InvalidSignature,
+        SenderError::Auth(auth_error) => match auth_error {
+            AuthError::SenderMismatch { .. } => EthTxPoolDropReason::SenderMismatch,
+            AuthError::AddressMismatch { .. } => EthTxPoolDropReason::AuthAddressMismatch,
+            AuthError::UnknownScheme(_) => {
+                EthTxPoolDropReason::NotWellFormed(StaticValidationError::UnknownAuthScheme)
+            }
+            AuthError::InvalidAuthLength { .. } => {
+                EthTxPoolDropReason::NotWellFormed(StaticValidationError::InvalidAuthLength)
+            }
+            _ => EthTxPoolDropReason::InvalidSignature,
+        },
     }
 }
 
@@ -1005,6 +1028,7 @@ mod test {
                     TEST_TX_EXPIRY,
                     TEST_TX_EXPIRY,
                 ),
+                flex_verifier: monad_secp::SharedFlexVerifier::reject_all(),
             },
             chain_config.chain_id(),
             chain_config.get_chain_revision(round),
@@ -1083,8 +1107,8 @@ mod test {
         let (executor_metrics, metrics) = EthTxPoolExecutorMetrics::new();
         let mut executor = test_executor(Arc::new(executor_metrics), Arc::new(metrics));
         let native = TxMonad::default().into_signed(Signature::test_signature());
-        let submission = native.tx().encode_submission(native.signature());
-        let tx = TxEnvelope::Monad(native);
+        let submission = native.tx().encode_submission(&(*native.signature()).into());
+        let tx = TxEnvelope::from(native);
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         executor
             .forwarding_manager
@@ -1302,5 +1326,44 @@ mod test {
                 let _ = driver.await;
             })
             .await;
+    }
+
+    #[test]
+    fn senders_failing_before_the_pool_keep_specific_drop_reasons() {
+        use monad_eth_block_policy::validation::StaticValidationError;
+        use monad_eth_testutil::flex::{flex_vector, native_vector};
+        use monad_eth_txpool_types::EthTxPoolDropReason;
+        use monad_secp::RecoverableAddress;
+        use monad_transaction::TxEnvelope;
+
+        use crate::sender_drop_reason;
+
+        let reason = |tx: TxEnvelope| {
+            sender_drop_reason(&tx.presumed_sender().expect_err("sender check fails"))
+        };
+        assert_eq!(
+            reason(native_vector("sender-mismatch").tx()),
+            EthTxPoolDropReason::SenderMismatch
+        );
+        for name in ["wrong-sender", "system-sender"] {
+            assert_eq!(
+                reason(flex_vector(name).tx()),
+                EthTxPoolDropReason::AuthAddressMismatch
+            );
+        }
+        assert_eq!(
+            reason(flex_vector("inactive-scheme").tx()),
+            EthTxPoolDropReason::NotWellFormed(StaticValidationError::UnknownAuthScheme)
+        );
+        assert_eq!(
+            reason(flex_vector("scheme-key-mismatch").tx()),
+            EthTxPoolDropReason::NotWellFormed(StaticValidationError::InvalidAuthLength)
+        );
+        // A signature over another chain's digest checks out until the pool verifies it
+        let other_chain = flex_vector("other-chain");
+        assert_eq!(
+            other_chain.tx().presumed_sender().unwrap(),
+            other_chain.sender.unwrap()
+        );
     }
 }

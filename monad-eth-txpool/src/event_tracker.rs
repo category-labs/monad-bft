@@ -86,7 +86,9 @@ impl<'a> EthTxPoolEventTracker<'a> {
             EthTxPoolDropReason::NotWellFormed(_) => {
                 self.metrics.drop_not_well_formed.inc();
             }
-            EthTxPoolDropReason::InvalidSignature => {
+            EthTxPoolDropReason::InvalidSignature
+            | EthTxPoolDropReason::SenderMismatch
+            | EthTxPoolDropReason::AuthAddressMismatch => {
                 self.metrics.drop_invalid_signature.inc();
             }
             EthTxPoolDropReason::NonceTooLow => {
@@ -125,6 +127,8 @@ impl<'a> EthTxPoolEventTracker<'a> {
             BTreeMapEntry::Occupied(mut o) => match &reason {
                 EthTxPoolDropReason::NotWellFormed(_)
                 | EthTxPoolDropReason::InvalidSignature
+                | EthTxPoolDropReason::SenderMismatch
+                | EthTxPoolDropReason::AuthAddressMismatch
                 | EthTxPoolDropReason::NonceTooLow
                 | EthTxPoolDropReason::FeeTooLow
                 | EthTxPoolDropReason::InsufficientBalance
