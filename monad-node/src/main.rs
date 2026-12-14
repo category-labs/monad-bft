@@ -35,7 +35,7 @@ use monad_crypto::certificate_signature::{
     CertificateSignaturePubKey, CertificateSignatureRecoverable, PubKey,
 };
 use monad_dataplane::{DataplaneBuilder, TcpSocketId, UdpSocketId};
-use monad_eth_block_policy::EthBlockPolicy;
+use monad_eth_block_policy::{flex::SharedFlexVerifier, EthBlockPolicy};
 use monad_eth_block_validator::EthBlockValidator;
 use monad_eth_txpool_executor::{EthTxPoolExecutor, EthTxPoolIpcConfig};
 use monad_execution_state_read::ExecutionStateReadThreadClient;
@@ -292,6 +292,7 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
             0,
             score_provider,
             score_reader,
+            SharedFlexVerifier::new(monad_flex_auth::Verifier),
         )
         .expect("txpool ipc succeeds"),
         control_panel: ControlPanelIpcReceiver::new(
@@ -385,7 +386,7 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
     let builder = MonadStateBuilder {
         validator_set_factory: ValidatorSetFactory::default(),
         leader_election,
-        block_validator: EthBlockValidator::default(),
+        block_validator: EthBlockValidator::new(SharedFlexVerifier::new(monad_flex_auth::Verifier)),
         block_policy: create_block_policy(),
         state_read,
         key: node_state.secp256k1_identity,

@@ -37,7 +37,9 @@ use monad_consensus_types::{
 use monad_crypto::{
     certificate_signature::CertificateKeyPair, NopKeyPair, NopPubKey, NopSignature,
 };
-use monad_eth_block_policy::{validation::TFM_MAX_GAS_LIMIT, EthBlockPolicy};
+use monad_eth_block_policy::{
+    flex::SharedFlexVerifier, validation::TFM_MAX_GAS_LIMIT, EthBlockPolicy,
+};
 use monad_eth_block_validator::EthBlockValidator;
 use monad_eth_testutil::{
     generate_block_with_txs, make_eip1559_tx, make_eip7702_tx, make_legacy_tx,
@@ -1842,6 +1844,7 @@ fn test_eviction_policy() {
                             Duration::from_secs(60),
                             Duration::from_secs(60),
                         ),
+                        flex_verifier: SharedFlexVerifier::reject_all(),
                     },
                     MockChainConfig::DEFAULT.chain_id(),
                     MockChainConfig::DEFAULT.get_chain_revision(GENESIS_ROUND),
@@ -2456,6 +2459,7 @@ fn reset_and_proposal_use_the_native_activation_timestamp() {
                 Duration::from_secs(60),
                 Duration::from_secs(60),
             ),
+            flex_verifier: SharedFlexVerifier::reject_all(),
         },
         config.chain_id(),
         config.get_chain_revision(GENESIS_ROUND),
@@ -2569,7 +2573,7 @@ fn native_submission_survives_pool_proposal_and_block_validation() {
         ..Default::default()
     };
     let signature = signer.sign_hash_sync(&native.signature_hash()).unwrap();
-    let submission = native.encode_submission(&signature);
+    let submission = native.encode_submission(&signature.into());
     let tx = TxEnvelope::decode_submission(&submission).unwrap();
     let canonical = tx.encoded_2718();
     assert_ne!(*tx.hash(), alloy_primitives::keccak256(&submission));
@@ -2603,6 +2607,7 @@ fn native_submission_survives_pool_proposal_and_block_validation() {
                     Duration::from_secs(60),
                     Duration::from_secs(60),
                 ),
+                flex_verifier: SharedFlexVerifier::reject_all(),
             },
             MONAD_DEVNET_CHAIN_ID,
             MockChainRevision::DEFAULT,
@@ -2668,7 +2673,7 @@ fn native_submission_survives_pool_proposal_and_block_validation() {
     let signature = signer
         .sign_hash_sync(&invalid_bid.signature_hash())
         .unwrap();
-    let invalid_bid = TxEnvelope::Monad(invalid_bid.into_signed(signature));
+    let invalid_bid = TxEnvelope::from(invalid_bid.into_signed(signature));
     run_custom_iter_with_chain(
         make_pool(revision),
         make_test_block_policy(),

@@ -13,8 +13,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use alloy_primitives::{keccak256, Address};
-use monad_transaction::TxEnvelope;
+use alloy_primitives::{keccak256, Address, Signature, B256};
+use monad_transaction::{AuthError, FlexVerifier, TxEnvelope};
 use secp256k1::{
     ecdsa::{RecoverableSignature, RecoveryId},
     Message, Secp256k1,
@@ -22,33 +22,115 @@ use secp256k1::{
 
 use crate::Error;
 
+/// Why a transaction has no authenticated sender.
+#[derive(Clone, Debug)]
+pub enum SenderError {
+    /// The ECDSA signature does not recover to a public key.
+    Recovery(Error),
+    /// The transaction breaks an authentication rule of universal transactions (0x40): a
+    /// high-`s` ECDSA signature, a SENDER that differs from the signer or from the address of
+    /// the FLEX_AUTH key, an unknown scheme, a wrong key or signature length, or a FLEX_AUTH
+    /// signature that does not verify.
+    Auth(AuthError),
+}
+
+impl From<Error> for SenderError {
+    fn from(value: Error) -> Self {
+        Self::Recovery(value)
+    }
+}
+
+impl From<secp256k1::Error> for SenderError {
+    fn from(value: secp256k1::Error) -> Self {
+        Self::Recovery(value.into())
+    }
+}
+
+impl From<AuthError> for SenderError {
+    fn from(value: AuthError) -> Self {
+        Self::Auth(value)
+    }
+}
+
+impl std::fmt::Display for SenderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Recovery(error) => write!(f, "signer recovery failed: {error}"),
+            Self::Auth(error) => write!(f, "authentication failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for SenderError {}
+
+/// Sender authentication for consensus: ECDSA signers are recovered with libsecp256k1, and
+/// FLEX_AUTH signatures are verified by a verifier the caller supplies.
 pub trait RecoverableAddress {
-    fn secp256k1_recover(&self) -> Result<Address, Error>;
+    /// The sender, pending verification of a FLEX_AUTH signature.
+    ///
+    /// An ECDSA signature is recovered with libsecp256k1, which verifies it. A universal
+    /// transaction (0x40) also needs a low-`s` signature (EIP-2), and a SENDER it declares
+    /// must be the recovered signer. A FLEX_AUTH transaction yields its SENDER once its scheme
+    /// is known, its key and signature have that scheme's lengths and SENDER is the key's
+    /// address, but its signature is not verified: the pool verifies it before inserting the
+    /// transaction, and [`Self::authenticate_sender`] verifies it.
+    fn presumed_sender(&self) -> Result<Address, SenderError>;
+
+    /// The authenticated sender: [`Self::presumed_sender`] for an ECDSA signature, and for
+    /// FLEX_AUTH the same checks followed by the signature, verified through `verifier`.
+    fn authenticate_sender<V: FlexVerifier + ?Sized>(
+        &self,
+        verifier: &V,
+    ) -> Result<Address, SenderError>;
+}
+
+fn secp256k1_recover(signature: &Signature, signature_hash: B256) -> Result<Address, Error> {
+    let secp_message = Message::from_digest(*signature_hash.as_ref());
+
+    let secp = Secp256k1::new();
+
+    let signature_bytes = signature.as_bytes();
+    let recid = signature.recid().to_byte();
+
+    let recoverable_sig = RecoverableSignature::from_compact(
+        &signature_bytes[0..64],
+        RecoveryId::try_from(recid as i32)?,
+    )?;
+
+    let recovered_pubkey = secp.recover_ecdsa(secp_message, &recoverable_sig)?;
+    let recovered_pubkey_bytes = recovered_pubkey.serialize_uncompressed();
+    let recovered_hash = keccak256(&recovered_pubkey_bytes[1..]);
+    Ok(Address::from_slice(&recovered_hash[12..]))
 }
 
 impl RecoverableAddress for TxEnvelope {
-    fn secp256k1_recover(&self) -> Result<Address, Error> {
-        // A recoverable high-s signature is still invalid for native transactions under EIP-2.
-        if matches!(self, TxEnvelope::Monad(_)) && self.signature().normalize_s().is_some() {
-            return Err(secp256k1::Error::InvalidSignature.into());
+    fn presumed_sender(&self) -> Result<Address, SenderError> {
+        if let Some(native) = self.as_monad() {
+            if let Some(flex_auth) = native.signature().as_flex() {
+                return Ok(native.tx().check_flex_sender(flex_auth)?);
+            }
         }
-        let signature_hash = self.signature_hash();
-        let secp_message = Message::from_digest(*signature_hash.as_ref());
+        // Only a projected transaction from eth-namespace JSON has neither signature
+        let signature = self.signature().ok_or(AuthError::MissingAuthData)?;
+        // A recoverable high-s signature is still invalid for native transactions under EIP-2.
+        if self.is_monad() && signature.normalize_s().is_some() {
+            return Err(AuthError::InvalidSignature.into());
+        }
+        let recovered = secp256k1_recover(signature, self.signature_hash())?;
+        Ok(self.authenticate_recovered(recovered)?)
+    }
 
-        let secp = Secp256k1::new();
-
-        let signature = self.signature().as_bytes();
-        let recid = self.signature().recid().to_byte();
-
-        let recoverable_sig = RecoverableSignature::from_compact(
-            &signature[0..64],
-            RecoveryId::try_from(recid as i32)?,
-        )?;
-
-        let recovered_pubkey = secp.recover_ecdsa(secp_message, &recoverable_sig)?;
-        let recovered_pubkey_bytes = recovered_pubkey.serialize_uncompressed();
-        let recovered_hash = keccak256(&recovered_pubkey_bytes[1..]);
-        Ok(Address::from_slice(&recovered_hash[12..]))
+    fn authenticate_sender<V: FlexVerifier + ?Sized>(
+        &self,
+        verifier: &V,
+    ) -> Result<Address, SenderError> {
+        if let Some(native) = self.as_monad() {
+            if let Some(flex_auth) = native.signature().as_flex() {
+                // One pass derives the key's address once and verifies the signature
+                return Ok(native.tx().authenticate_flex(flex_auth, verifier)?);
+            }
+        }
+        self.presumed_sender()
     }
 }
 
@@ -206,7 +288,7 @@ mod tests {
 
         let signed_tx = test_tx.sign(&signer);
 
-        let recovered_address = signed_tx.secp256k1_recover().unwrap();
+        let recovered_address = signed_tx.presumed_sender().unwrap();
         assert_eq!(recovered_address, expected_address);
     }
 
@@ -221,7 +303,7 @@ mod tests {
         };
         let sig = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
         let recover =
-            |signature| TxEnvelope::from(tx.clone().into_signed(signature)).secp256k1_recover();
+            |signature| TxEnvelope::from(tx.clone().into_signed(signature)).presumed_sender();
         assert_eq!(recover(sig).unwrap(), signer.address());
 
         let order = U256::from_be_bytes(secp256k1::constants::CURVE_ORDER);
@@ -255,6 +337,6 @@ mod tests {
 
         let invalid_sig = Signature::new(invalid_r, invalid_s, false);
         let signed_tx: TxEnvelope = Signed::new_unchecked(tx, invalid_sig, signature_hash).into();
-        assert!(signed_tx.secp256k1_recover().is_err());
+        assert!(signed_tx.presumed_sender().is_err());
     }
 }

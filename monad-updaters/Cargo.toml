@@ -33,6 +33,7 @@ monad-validator = { workspace = true }
 
 alloy-consensus = { workspace = true, features = ["k256"] }
 alloy-eips = { workspace = true }
+alloy-primitives = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 serde_json = { workspace = true }

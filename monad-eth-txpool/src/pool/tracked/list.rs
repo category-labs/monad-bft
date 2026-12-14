@@ -138,6 +138,28 @@ where
             })
     }
 
+    /// Why [`Self::try_insert_tx`] would drop `tx` now, without changing the list: a nonce
+    /// below the account nonce, or an unexpired transaction with the same nonce and at least its
+    /// priority, which includes the same transaction already in the list. The pool checks this
+    /// before verifying FLEX_AUTH signatures.
+    pub fn insert_rejection(
+        &self,
+        tx: &PoolTx<CertificateSignaturePubKey<ST>>,
+        expiry: Duration,
+        now: &Instant,
+        last_commit_base_fee: u64,
+    ) -> Option<EthTxPoolDropReason> {
+        if tx.nonce() < self.account_nonce {
+            return Some(EthTxPoolDropReason::NonceTooLow);
+        }
+
+        let (existing_tx, existing_tx_insert_time) = self.txs.get(&tx.nonce())?;
+
+        (!tx_expired(existing_tx_insert_time, expiry, now)
+            && !tx.has_higher_priority(existing_tx, last_commit_base_fee))
+        .then_some(EthTxPoolDropReason::ExistingHigherPriority)
+    }
+
     pub fn try_insert_tx(
         &mut self,
         event_tracker: &mut EthTxPoolEventTracker<'_>,
@@ -145,8 +167,13 @@ where
         tx: PoolTx<CertificateSignaturePubKey<ST>>,
         last_commit_base_fee: u64,
     ) -> Option<&PoolTx<CertificateSignaturePubKey<ST>>> {
-        if tx.nonce() < self.account_nonce {
-            event_tracker.drop(tx.hash(), EthTxPoolDropReason::NonceTooLow);
+        if let Some(drop_reason) = self.insert_rejection(
+            &tx,
+            limit_tracker.expiry_duration_during_insert(),
+            &event_tracker.now,
+            last_commit_base_fee,
+        ) {
+            event_tracker.drop(tx.hash(), drop_reason);
             return None;
         }
 
@@ -159,17 +186,7 @@ where
                 Some(&v.insert((tx, event_tracker.now)).0)
             }
             btree_map::Entry::Occupied(mut entry) => {
-                let (existing_tx, existing_tx_insert_time) = entry.get();
-
-                if !tx_expired(
-                    existing_tx_insert_time,
-                    limit_tracker.expiry_duration_during_insert(),
-                    &event_tracker.now,
-                ) && !tx.has_higher_priority(existing_tx, last_commit_base_fee)
-                {
-                    event_tracker.drop(tx.hash(), EthTxPoolDropReason::ExistingHigherPriority);
-                    return None;
-                }
+                let (existing_tx, _) = entry.get();
 
                 limit_tracker.add_tx(&tx);
                 limit_tracker.remove_tx(existing_tx);

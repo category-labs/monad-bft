@@ -128,7 +128,7 @@ fn benchmark_tx_signature_verification(c: &mut Criterion) {
         let signature = signer.sign_hash_sync(&signature_hash).unwrap();
         let signed_tx: TxEnvelope = Signed::new_unchecked(tx, signature, signature_hash).into();
 
-        b.iter(|| signed_tx.secp256k1_recover().unwrap())
+        b.iter(|| signed_tx.presumed_sender().unwrap())
     });
 
     c.bench_function("tx_secp256k1_verify_fail", |b| {
@@ -137,7 +137,7 @@ fn benchmark_tx_signature_verification(c: &mut Criterion) {
         let invalid_sig = create_invalid_signature();
         let signed_tx: TxEnvelope = Signed::new_unchecked(tx, invalid_sig, signature_hash).into();
 
-        b.iter(|| signed_tx.secp256k1_recover().is_err())
+        b.iter(|| signed_tx.presumed_sender().is_err())
     });
 
     c.bench_function("tx_alloy_recover_success", |b| {

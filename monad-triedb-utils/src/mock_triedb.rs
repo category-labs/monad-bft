@@ -153,7 +153,7 @@ impl Triedb for MockTriedb {
                     .cloned()
                     .map(|tx| TxEnvelopeWithSender {
                         tx: tx.clone(),
-                        sender: tx.recover_signer().expect("should recover sender"),
+                        sender: tx.committed_sender().expect("should recover sender"),
                     })
             },
         )))
@@ -173,7 +173,7 @@ impl Triedb for MockTriedb {
                     .iter()
                     .map(|tx| TxEnvelopeWithSender {
                         tx: tx.clone(),
-                        sender: tx.recover_signer().expect("should recover sender"),
+                        sender: tx.committed_sender().expect("should recover sender"),
                     })
                     .collect();
                 ready(Ok(txns))

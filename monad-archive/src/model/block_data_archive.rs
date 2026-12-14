@@ -423,7 +423,8 @@ impl BlockStorageRepr {
                             .into_par_iter()
                             .map(|tx| -> Result<TxEnvelopeWithSender> {
                                 Ok(TxEnvelopeWithSender {
-                                    sender: tx.recover_signer()?,
+                                    // An archived block was already authenticated
+                                    sender: tx.committed_sender()?,
                                     tx,
                                 })
                             })

@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::marker::PhantomData;
+use std::{marker::PhantomData, time::Instant};
 
 use alloy_primitives::Address;
 use indexmap::{map::Entry as IndexMapEntry, IndexMap};
@@ -26,6 +26,7 @@ use monad_crypto::certificate_signature::{
     CertificateSignaturePubKey, CertificateSignatureRecoverable,
 };
 use monad_eth_block_policy::nonce_usage::NonceUsageMap;
+use monad_eth_txpool_types::EthTxPoolDropReason;
 use monad_eth_types::{EthExecutionProtocol, ExtractEthAddress};
 use monad_execution_state_read::ExecutionStateRead;
 use monad_validator::signature_collection::SignatureCollection;
@@ -118,6 +119,28 @@ where
 
         self.priority
             .update_priority(event_tracker, address, tx_list);
+    }
+
+    /// Why [`Self::try_insert_txs`] would drop `tx` from `address` now: see
+    /// [`TrackedTxList::insert_rejection`]. An address without a list only has the nonce rule,
+    /// against `account_nonce`.
+    pub fn insert_rejection(
+        &self,
+        address: &Address,
+        tx: &PoolTx<CertificateSignaturePubKey<ST>>,
+        account_nonce: u64,
+        now: &Instant,
+        last_commit_base_fee: u64,
+    ) -> Option<EthTxPoolDropReason> {
+        match self.txs.get(address) {
+            Some(tx_list) => tx_list.insert_rejection(
+                tx,
+                self.limits.expiry_duration_during_insert(),
+                now,
+                last_commit_base_fee,
+            ),
+            None => (tx.nonce() < account_nonce).then_some(EthTxPoolDropReason::NonceTooLow),
+        }
     }
 
     pub fn try_insert_txs(

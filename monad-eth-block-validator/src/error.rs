@@ -101,6 +101,10 @@ pub enum TxnError {
     InvalidSystemAccountAuthorization,
     NonceOverflow,
     InvalidNonce,
+    /// A universal transaction (0x40) failed authentication: a high-`s` ECDSA signature, a
+    /// SENDER that differs from the signer or from the FLEX_AUTH key's address, or a FLEX_AUTH
+    /// signature that does not verify.
+    AuthenticationError(monad_transaction::AuthError),
 }
 
 impl From<TxnError> for EthBlockValidationError {

@@ -13,12 +13,15 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    time::Duration,
+};
 
 use alloy_consensus::{
     constants::EMPTY_WITHDRAWALS, transaction::Recovered, EMPTY_OMMER_ROOT_HASH,
 };
-use alloy_primitives::Address;
+use alloy_primitives::{Address, TxHash};
 use alloy_rlp::Encodable;
 use itertools::{Either, Itertools};
 use monad_chain_config::{
@@ -31,11 +34,11 @@ use monad_consensus_types::{
     payload::RoundSignature,
 };
 use monad_crypto::certificate_signature::{
-    CertificateSignaturePubKey, CertificateSignatureRecoverable,
+    CertificateSignaturePubKey, CertificateSignatureRecoverable, PubKey,
 };
 use monad_eth_block_policy::{
-    compute_txn_max_gas_cost, timestamp_ns_to_secs, EthBlockPolicy, EthBlockPolicyBlockValidator,
-    EthValidatedBlock,
+    compute_txn_max_gas_cost, flex::SharedFlexVerifier, timestamp_ns_to_secs, EthBlockPolicy,
+    EthBlockPolicyBlockValidator, EthValidatedBlock,
 };
 use monad_eth_txpool_types::{EthTxPoolDropReason, EthTxPoolInternalDropReason, EthTxPoolSnapshot};
 use monad_eth_types::{EthBlockBody, EthExecutionProtocol, ExtractEthAddress, ProposedEthHeader};
@@ -89,6 +92,8 @@ where
     chain_id: u64,
     chain_revision: CRT,
     execution_revision: MonadExecutionRevision,
+
+    flex_verifier: SharedFlexVerifier,
 }
 
 impl<ST, SCT, ESRT, CCT, CRT> EthTxPool<ST, SCT, ESRT, CCT, CRT>
@@ -108,6 +113,7 @@ where
     ) -> Self {
         let EthTxPoolConfig {
             limits: config_limits,
+            flex_verifier,
         } = config;
 
         Self {
@@ -118,6 +124,8 @@ where
             chain_id,
             chain_revision,
             execution_revision,
+
+            flex_verifier,
         }
     }
 
@@ -248,6 +256,9 @@ where
             }
         };
 
+        let now = event_tracker.now;
+        let mut insertable = Vec::with_capacity(txs.len());
+
         for (address, txs) in txs {
             let Some(account_nonce) = account_nonces.remove(&address) else {
                 event_tracker.drop_all(
@@ -258,6 +269,59 @@ where
                 );
                 continue;
             };
+
+            let txs = txs
+                .into_iter()
+                .filter(|tx| {
+                    match self.tracked.insert_rejection(
+                        &address,
+                        tx,
+                        account_nonce,
+                        &now,
+                        last_commit_base_fee,
+                    ) {
+                        Some(drop_reason) => {
+                            event_tracker.drop(tx.hash(), drop_reason);
+                            false
+                        }
+                        None => true,
+                    }
+                })
+                .collect_vec();
+
+            insertable.push((address, account_nonce, txs));
+        }
+
+        // Verify FLEX_AUTH signatures last, so that only transactions which can pay and could
+        // enter the pool cost a verification, and before any of them changes the pool. Copies of
+        // one transaction share their bytes and so the sender they authenticate: each is verified
+        // once, and every copy must be tracked under that sender.
+        let flex_verifier = &self.flex_verifier;
+        let mut seen = HashSet::new();
+        let flex_senders: HashMap<TxHash, Option<Address>> = insertable
+            .iter()
+            .flat_map(|(_, _, txs)| txs)
+            .filter(|tx| tx.raw().flex_auth().is_some() && seen.insert(tx.hash()))
+            .collect_vec()
+            .into_par_iter()
+            .map(|tx| (tx.hash(), flex_auth_sender(tx, flex_verifier)))
+            .collect();
+
+        for (address, account_nonce, txs) in insertable {
+            let txs = txs
+                .into_iter()
+                .filter(|tx| match flex_senders.get(tx.hash_ref()) {
+                    Some(sender) if *sender != Some(address) => {
+                        event_tracker.drop(tx.hash(), EthTxPoolDropReason::InvalidSignature);
+                        false
+                    }
+                    _ => true,
+                })
+                .collect_vec();
+
+            if txs.is_empty() {
+                continue;
+            }
 
             self.tracked.try_insert_txs(
                 event_tracker,
@@ -738,6 +802,14 @@ where
     }
 }
 
+/// The sender the FLEX_AUTH signature of a FLEX_AUTH transaction authenticates, or `None` if it
+/// does not verify. Its caller presumed the sender from SENDER without verifying the signature.
+fn flex_auth_sender<PT: PubKey>(tx: &PoolTx<PT>, verifier: &SharedFlexVerifier) -> Option<Address> {
+    let native = tx.raw().as_monad()?;
+    let flex_auth = native.signature().as_flex()?;
+    native.tx().authenticate_flex(flex_auth, verifier).ok()
+}
+
 impl<ST, SCT, ESRT> EthTxPool<ST, SCT, ESRT, MockChainConfig, MockChainRevision>
 where
     ST: CertificateSignatureRecoverable,
@@ -756,6 +828,7 @@ where
                     Duration::from_secs(60),
                     Duration::from_secs(60),
                 ),
+                flex_verifier: SharedFlexVerifier::reject_all(),
             },
             MockChainConfig::DEFAULT.chain_id(),
             MockChainRevision::DEFAULT,

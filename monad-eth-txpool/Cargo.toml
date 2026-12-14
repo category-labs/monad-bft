@@ -39,6 +39,7 @@ monad-crypto = { workspace = true }
 monad-eth-block-validator = { workspace = true }
 monad-eth-testutil = { workspace = true }
 monad-perf-util = { workspace = true }
+monad-secp = { workspace = true }
 monad-testutil = { workspace = true }
 monad-types = { workspace = true }
 
