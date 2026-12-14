@@ -29,8 +29,8 @@ Legend: ✓ worked as specified · + added · − missing · ∅ unused · Δ ch
 | Network | Send/FromWire/Lifecycle/Epoch; loopback; repeater; ser/de | − a node-id-only recipients type (F-net-recipients) | `Opened`, `Completed`, `ExecAgreed` (F-repeat) | `Received(Inbound<M,_>)` (F-received-type); repeats end at `CapAgreed` (F-repeat); `W: Clone+PartialEq` (F-wire-bounds) | in-memory `W` for the sim |
 | Transport | ToWire/FromWire/Peers/Epoch | + kind-7 `Fragment`, exercised by the e2e restart catch-up (F-pq-datagram, F-binary-persist); + self-claimed Tx exemption (F-rpc-self-sender); − channel auth (F-sender-auth) | `LinkLatency`, `WirePriority` (F-transport-unused) | membership read at `slots().start` (F-membership) | mcp UDP frame (F-compat); stub signatures (ML-DSA sizes computed, not run); no pacing (F-pq-datagram); no rate limit (none in `monad-pq-net/src`) |
 | Peer Discovery | `Peers` → Transport (E1) | − a wire route for `PeerDiscoveryMessage` (F-disc-path) | `Message`, `Epoch`, `Send` (F-disc-static) | — | static table |
-| Cadence | all page inputs/outputs | + `CommitPath::ChainSync` (F-path-sync); + `PersistKey::Conductor` (F-persist-key); − `Finalized` output (F-finalized-edge); − Coda view (F-coda-view-hidden) | `RepeatUntil::Commit`, cert `signers`, 2 DA commands, Coda `Abandon` (F-cadence-unused) | `Path`→`CommitPath` (F-path); no CapAdvance or conductor message (F-conductor-cap, F-no-conductor-msg) | NopAcs; stub signatures |
-| DA | Command/Consensus/Resolved/Pull; `Propose` (option 1) | − `Epoch` (F-epoch-inputs); − holder count / re-query (F-da-wait, F-da-cap) | `AddDecodedHolders`, `IngestProposalHeader` (F-da-unused); `CapAgreed` | Chunk+ChunkHeader → `ProposalEnvelope` (F-da-merge); prunes at `ExecAgreed` (F-lifecycle-map) | mcp-da stub crypto; persists nothing; restart behaviour not verified (F-da-replay) |
+| Cadence | all page inputs/outputs | + `CommitPath::ChainSync` (F-path-sync); + `PersistKey::Conductor` (F-persist-key); − `Finalized` output (F-finalized-edge); − Coda view (F-coda-view-hidden) | `RepeatUntil::Commit`, cert `signers`, Coda `Abandon` (F-cadence-unused) | `Path`→`CommitPath` (F-path); no CapAdvance or conductor message (F-conductor-cap, F-no-conductor-msg) | NopAcs; stub signatures |
+| DA | Command/Consensus/Resolved; `Propose` (option 1) | − `Epoch` (F-epoch-inputs); − holder count / re-query (F-da-wait, F-da-cap) | `CapAgreed` | signed header, chunks and pull as one `DAMessage` in and out (F-da-v2); `Pin` as the only command (F-pin); prunes at `ExecAgreed` (F-lifecycle-map) | mcp-da stub crypto; persists nothing; restart behaviour not verified (F-da-replay) |
 | Proposing | Tx, Lifecycle, `Propose(scope, bytes)` | + `Forward(Outbound<Tx>)` (F-prop-forward); − `Epoch` (F-epoch-inputs); − scheme in output (F-prop-unused) | `LinkLatency`, `ProposingTicket`, path (F-prop-unused, F-prop-path) | `Finalized` derived from Cadence Commit (F-finalized-edge) and, for Chain-Sync slots, from BlockEntry (F-cs-settle); chaining gate at `CapAgreed` | mcp fixed-lead planner and mempool |
 | Chain Sync | Commit+Resolved → ordered `BlockEntry`; votes and cert; Req/Resp pull, exercised by the catch-up scenario and e2e restart | + `Anchor` (F-cs-jump, added); − Commit output (F-cs-path); − anchor in `MetablockResp` (F-cs-anchor); − slot cap per `MetablockResp` (F-lanes-cap) | Lifecycle except `CapAgreed` (F-cs-lifecycle); `out_of_reach()`, `committed_via_chain_sync()` have no caller | votes at the metablock tip (F-cs-vote-point); f+1 (stake > floor(T/3)) validation (P-cs-f1); proposals checked against the header (F-cs-proposal-check); stake-weighted counting (F-count-not-stake); vote refresh (F-cs-repeat); dense log (F-cs-dense) | — |
 | Translation | BlockEntry → Block | − deadline, commit time, path (F-ledger-meta) | — | — | identity merge |
@@ -52,10 +52,10 @@ Status values: as specified · adapted (exists, but its type or meaning changed)
 | E2 | Transport → Network : FromWire | as specified | 160-163 | F-node-input |
 | E3 | Network → Transport : ToWire | adapted (always `Recipients::Nodes`) | 186-190 | F-net-recipients |
 | E4 | Network → Cadence : Received | adapted (`Inbound<M>`) | 195-199 | F-received-type |
-| E5 | Network → DA : Received | adapted (`Chunk(ProposalEnvelope)`, `ChunkPull`) | 200-207 | F-da-merge |
+| E5 | Network → DA : Received | adapted (`SignedHeader`, `Chunk`, `Pull` → `DAInput::Message(DAMessage)`) | 200-207 | F-da-v2 |
 | E6 | Network → Proposing : Tx | as specified | 208-217 | F-e17 |
 | E7 | Proposing → DA : Propose | adapted (the router supplies the scheme) | 322-333 | F-prop-unused |
-| E8 | Cadence → DA : DACommand | as specified (2 of 5 commands unused) | 256-259 | F-da-unused |
+| E8 | Cadence → DA : DACommand | adapted (mcp-da has one command, `Pin`) | 256-259 | F-pin |
 | E9 | DA → Cadence : DAEvent | as specified, but insufficient | 283-286 | F-da-wait, F-da-cap |
 | E10 | Cadence → Proposing : Finalized | adapted (derived from Commit) | 267-270 | F-finalized-edge |
 | E10' | ChainSync → Proposing : Finalized(.., ChainSync) | added (router derives it from a BlockEntry with no Commit seen; stateful router) | 114-127, 136-148 | F-cs-settle |
@@ -94,8 +94,8 @@ Status values: as specified · adapted (exists, but its type or meaning changed)
 - **Changed:**
   ```rust
   pub enum NetworkOutput<M, W> { ToWire(WireOutbound<W>), Received(Inbound<M, NodeId>) } // F-received-type
-  pub enum AppMessage<C> { Cadence(C), Chunk(ProposalEnvelope), ChunkPull(ChunkPull), Tx(Tx),
-                           ChainSync(ChainSyncMessage), StateSync(StateSyncMessage) }   // F-da-merge
+  pub enum AppMessage<C> { Cadence(C), SignedHeader(SignedHeaderMsg), Chunk(Dissemination), Pull(Pull),
+                           Tx(Tx), ChainSync(ChainSyncMessage), StateSync(StateSyncMessage) }   // F-da-v2
   ```
   - Repeats of slot s end at `CapAgreed{cap > s}`, for both `RepeatUntil` variants (`monad-pq-net/src/network.rs:86-89`, `monad-pq-net/src/repeater.rs:19-30`; F-repeat, P-repeat-alive).
   - `WireOutbound` keeps `Recipients::Validators`, which Network never emits (F-net-recipients).
@@ -105,7 +105,7 @@ Status values: as specified · adapted (exists, but its type or meaning changed)
 - **Evidence:** the loss scenarios' repeater-off control fails (§9).
 
 ### Transport (`monad-pq-net/src/transport/`, `monad-pq-net/src/wire.rs`)
-- mcp frame, byte-identical for kinds 1-6 (F-compat).
+- mcp frame, byte-identical for kinds 1-4 (F-compat). The kinds diverge at 5: DA's signed header message is mcp's kind 5 and kind 8 here (F-pq-kinds). A leanSig signed header crosses as two kind-7 fragments.
 - Kind-7 fragments `[sender][7][msg_id u64][index u16][count u16][inner kind][bytes]`, at most 64 KiB and 46 fragments (`monad-pq-net/src/wire.rs:49-57`; F-pq-datagram). Exercised on UDP by the restart catch-up: about 30 slots of `ProposalResp` with no MTU drops (F-binary-persist). Signatures are stubs, so ML-DSA-sized traffic itself was not run.
 - Self-claimed Tx frames are accepted (`monad-pq-net/src/transport/mod.rs:186-194`; F-rpc-self-sender, confirmed by run).
 - **Unused:** `LinkLatency`, `WirePriority` (F-transport-unused).
@@ -134,7 +134,7 @@ Status values: as specified · adapted (exists, but its type or meaning changed)
   - The Coda view on Commit (F-coda-view-hidden).
   - Recipients sized by the slot's own epoch (`monad-pq-cadence/src/runtime.rs:216-223`; F-epoch-recipients).
 - **Gaps that touch the API:**
-  - The DA wait (F-da-wait, F-pullheader, F-da-release, F-da-cap, F-da-replay).
+  - The DA wait (F-da-wait, F-pin, F-da-cap, F-da-replay).
   - Unsigned Finalized/Coda (F-cadence-unsigned). The guards for this are mutation-tested (F-dedup-first, F-cadence-byzantine-tests).
   - Repeat interval vs the Coda timeout (F-coda-repeat-interval).
   - Lanes are capped at 5 (F-lanes-cap-cadence).
@@ -150,19 +150,18 @@ Status values: as specified · adapted (exists, but its type or meaning changed)
 
 ### DA (`monad-pq-da/src/lib.rs`)
 ```rust
-pub enum DAInput  { Chunk(Inbound<ProposalEnvelope, NodeId>) /* F-da-merge */, ChunkPull(Inbound<ChunkPull, NodeId>),
+pub enum DAInput  { Message(Inbound<DAMessage, NodeId>) /* F-da-v2 */,
                     Lifecycle(SlotLifecycle), Command(Slot, ChorusDACommand),
-                    Propose { scheme: ProposalScheme, proposal: Proposal<Bytes> } }
+                    Propose { scheme: Scheme, proposal: Proposal<Bytes> } }
 pub enum DAOutput { Consensus(Slot, ChorusDAEvent),
                     Resolved { scope, header: SignedProposalHeader, message: Option<Bytes> },  // Err(InvalidEncoding) → None (F-da-adapter); header: F-cs-proposal-check
-                    Chunks(Dissemination /* Outbound<ProposalEnvelope, Vec<NodeId>> */) /* F-da-merge */,
-                    Pull(Outbound<ChunkPull, NodeId>) }
+                    Send(DAOutbound /* Outbound<DAMessage, Vec<NodeId>> */) /* F-da-v2 */ }
 ```
 - `to_mcp_for_da` maps ExecAgreed → mcp CapAdvance and drops CapAgreed (`monad-pq-api/src/lifecycle.rs:40-48`; `monad_pq_da::check_proposal` (`monad-pq-da/src/lib.rs:151`) checks a pulled proposal against its header: `Matches` | `Mismatch` | `Unverifiable`; test `da_prunes_at_exec_agreed_not_cap_agreed`).
 - **Missing:**
   - `Epoch` (`monad-pq-da/src/lib.rs:56-58`). By code reading, the `expect`s at `monad-mcp-da/src/runtime.rs:219-225` would panic at the next epoch (F-epoch-inputs).
   - A `Decodable` signal and a re-query command (F-da-wait, F-da-cap).
-- **Unused:** two commands (F-da-unused).
+- **Commands:** mcp-da has one, `Pin`; nothing is pulled without it (F-pin).
 
 ### Proposing (`monad-pq-proposing/src/lib.rs`)
 ```rust
@@ -197,7 +196,7 @@ pub struct ForwardConfig { me, epoch: EpochHandle, lead, margin_slots, horizon, 
   pub struct LogRecord { pub metablock: Metablock, pub via_sync: bool,
                          pub chain_hash: Option<ChainHash>, pub proposals: Option<Lanes<Emitted>> } // monad-pq-sync/src/chain_sync/mod.rs:109-119, F-cs-persist; Emitted: the lane's bytes with the proposer's header
   ```
-- **Missing:** a Commit output (F-cs-path; router workaround F-cs-settle), anchor and size bounds on `MetablockResp` (F-cs-anchor, F-lanes-cap). (`unix_ts` is no longer missing: `ProposalResp` carries the header, F-cs-proposal-check.)
+- **Missing:** a Commit output (F-cs-path; router workaround F-cs-settle), anchor and size bounds on `MetablockResp` (F-cs-anchor, F-lanes-cap). (`ProposalResp` carries the proposer's signed header, F-cs-proposal-check.)
 - **No callers:** `out_of_reach()` and `committed_via_chain_sync()` (`monad-pq-sync/src/chain_sync/mod.rs:280-296`) are not called anywhere in the node (F-cs-reach).
 - A record without a chain hash freezes the log (F-cs-anchor-lost). Recovery must come before any input (F-cs-recover-order).
 
@@ -269,7 +268,7 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
 - **Problem:** the page offers two `ProposingOutput` shapes: option 1, `Propose(ProposalScope, Bytes)`, and option 2, `Propose(FirstHopDissemination)`. DA's `Propose` input carries the comment "could move to proposing component".
 - **Chose:** option 1. Proposing emits bytes; DA owns encoding, signing and first-hop dissemination (`monad-pq-api/src/proposing.rs:35-42`).
 - **Why option 1:**
-  - mcp-da is reused unchanged: DA builds the signed envelope from `DAInput::Propose` (F-equivocation-untested), and nothing is lost compared with mcp-node, whose DA also passes no send order (F-da-adapter).
+  - mcp-da is reused unchanged: DA builds the signed header and the first-hop disseminations from `DAInput::Propose` (F-equivocation-untested), and nothing is lost compared with mcp-node, whose DA also passes no send order (F-da-adapter).
   - Option 2 would move the encoder and the proposer's signing key into Proposing.
 - **Gaps:** the scheme is not in the output, so the router supplies it (`router.rs:322-333`; F-prop-unused).
 - **Evidence:** option 1 did not block Byzantine testing. An equivocating proposer was built test-only with a wrapping `Router` and a twin `Da` holding the same credential. That needed no API change (F-equivocation-untested, resolved).
@@ -278,14 +277,13 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
 ### 5.4 Merging the DA message types
 - **Problem:** the page splits `Chunk`, `ChunkHeader` and `ChunkPull` across `AppMessage`, `DAInput` and `DAOutput`, with "todo: merge these da message types".
 - **Chose:**
-  - One `ProposalEnvelope` (a signed header with 0..n chunks; `monad-mcp-da/src/chunk.rs:167`) carried by `AppMessage::Chunk` and `DAInput::Chunk`.
-  - `DAOutput::Chunks(Dissemination)`, where `Dissemination = Outbound<ProposalEnvelope, Vec<NodeId>>` (`monad-mcp-da/src/egress.rs:24`).
-  - The `ChunkHeader` variants are dropped (F-da-merge).
-- **Why:** mcp-da already merged them, and DA tracks nothing for a proposal without its header (F-pullheader). A header that travels with its chunks needs no separate path.
-- **API should say:** one envelope message with recipients as node ids; `ChunkPull` stays separate.
+  - `AppMessage` has the three wire messages of mcp-da: `SignedHeader(SignedHeaderMsg)`, `Chunk(Dissemination)` (chunks under an unsigned header, one packet each) and `Pull(Pull)`.
+  - DA takes and gives one `DAMessage` over the three: `DAInput::Message(Inbound<DAMessage, NodeId>)` and `DAOutput::Send(DAOutbound)`, where `DAOutbound = Outbound<DAMessage, Vec<NodeId>>` (F-da-v2, which supersedes F-da-merge).
+- **Why:** mcp-da separates the signed header from the chunks, because a post-quantum proposal signature (leanSig) does not fit a chunk's packet. A lane's first signed header admits its proposal; DA tracks nothing of a proposal it has not admitted or been told to pin (F-pin).
+- **API should say:** the three wire messages, one DA message type over them, recipients as node ids.
 
 ### 5.5 None-proposal verification; pid and timestamp in ProposalResp
-- **Problem:** the pid commits to `unix_ts`, and the page's `ProposalResp` lacks it, so one response cannot be checked by re-encoding (F-cs-proposal-check; test `a_proposal_matches_only_its_proposers_header_over_its_bytes` in `monad-pq-da`).
+- **Problem:** the pid commits to the header's scheme and length, and the header's authenticity to its signature; the page's `ProposalResp` has neither, so one response cannot be checked by re-encoding (F-cs-proposal-check; test `a_proposal_matches_its_header` in `monad-pq-da`). The header has no `unix_ts` any more (F-da-v2).
 - **Resolved:** `ProposalResp` carries the proposer's `SignedProposalHeader` and `DAOutput::Resolved` carries the header, so Chain Sync can serve it. `check_proposal` (`monad-pq-da/src/lib.rs:151`) returns `Matches` (one response suffices for `Some`), `Mismatch` (the responder is marked failed) or `Unverifiable` (a hollow sim-only header; then identical answers of stake > floor(T/3), as before).
 - **Chose for `None`:**
   - Accept on answers of stake > floor(T/3) (f+1 at equal stake) (F-cs-none).
@@ -332,11 +330,12 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
 - The interval must be well below Coda's 5Δ (F-coda-repeat-interval). The PQ default is 2Δ; the mcp `[repeater]` table is unused (F-config-unused).
 
 ### 5.11 The DA wait problem
-- **Problem:** votes carry no chunks (P-no-chunks), so decodes become waits for DA `Decoded`/`DecodingFailed` (F-da-wait).
+- **Problem:** votes carry no chunks (P-no-chunks), so decodes become waits for DA `Resolved` (F-da-wait).
 - **Termination (argued, not proved):** fine for quorum-backed roots. Unbounded for roots with f+1 votes, hence the D + 2Δ cutoff (P-fallback-wait, P-speculate-wait).
 - **Supporting mechanics:**
-  - Headers are pulled per Δ; whether mcp-da retries a pull by itself is not verified (F-pullheader).
-  - Chunks are released at D or after an early vote (F-da-release).
+  - DA pulls only what is pinned. The own positive vote pins its roots; a lane without one pins the root its path entry names, else the first root with f+1 positive votes; a pin is kept until the slot finalizes, and the committed entries are pinned again with their voters as holders (F-pin).
+  - DA decodes only the pinned root, or before a pin the first admitted one, and drops the lane's other roots once pinned (F-da-wait, updated).
+  - **Open:** "pin to accept a fast entry" and "keep the first pin" conflict under an equivocating proposer: a validator pinned to an undecodable root cannot accept a fast entry for the rival root, and the slot can stall (F-pin; test `a_voter_pinned_to_a_rival_root_accepts_a_fast_entry`, ignored). Undecided; several pins per lane is the recommended option and needs a DA and spec change.
   - Resolutions cannot be bounded without a re-query (F-da-cap; regression `junk_decodes_past_the_cap_do_not_hide_a_quorum_root`).
   - DA must re-report after a restart. The test harness's fake DA does; mcp-da's behaviour is not verified (F-da-replay).
 - **API should say:** add `Decodable{pid, holders}` and `QueryResolution{j, pid}`, and state DA's re-report duty.
@@ -426,7 +425,7 @@ No design was tested. What exists:
 | ExecState "maybe include a handle to query the state?" | Not exercised; no consumer needed it (F-e17, F-prop-unused). |
 | Chain Sync "fix: maybe broadcast invalid vote? f+1 certifies a none entry." | Not needed: matching `ProposalResp{None}` from servers with stake > floor(T/3) (f+1 at equal stake) that resolved the proposal invalid (F-cs-none). |
 | Epoch `/* query staking? */` | Not exercised (F-epoch-static). |
-| Network `// todo: merge these da message types` | Done (F-da-merge, §5.4). |
+| Network `// todo: merge these da message types` | Done for DA's input and output; the wire keeps three messages (F-da-v2, §5.4). |
 | Persistence "We also want to think about how to simulate crashing." | The sim keeps in-memory stores across a crash and recovers through `recover` + `recovered`. A negative control checks Ledger state (§9). The binary was kill -9'd in e2e (F-binary-persist). |
 | Full node "Secondary Raptorcast: todo." | Not exercised. |
 
@@ -436,7 +435,7 @@ Algorithms: Alg. 1 = `algorithms/quantum-chorus.tex`, Alg. 2 = `algorithms/coda.
 
 | Id | Rule | What we did | Why |
 |---|---|---|---|
-| P-no-chunks | Alg. 1 Vote ⟨Vote, E, C, σ⟩, and the vote-validity rule on C, `ln:qv:allornothing` (`algorithms/quantum-chorus.tex:30`) | votes carry no chunks and the C rule is dropped; DA relays chunks. A positive own entry needs HeaderSeen + ProposerObligationFulfilled by D, or DA `Decoded` (F-da-release) | paper §7 deployment; the root of F-da-wait |
+| P-no-chunks | Alg. 1 Vote ⟨Vote, E, C, σ⟩, and the vote-validity rule on C, `ln:qv:allornothing` (`algorithms/quantum-chorus.tex:30`) | votes carry no chunks and the C rule is dropped; DA relays chunks. A positive own entry needs HeaderReceived + ObligationFulfilled by D, or a valid DA `Resolved` by D | paper §7 deployment; the root of F-da-wait |
 | P-fallback-wait | Alg. 1 Step 3, f+1 case (path vote at D + Δ) | use DA's result. While any lane's f+1 root is unresolved, the whole PathVote waits, up to D + 2Δ; then that lane's entry is ⊥ (`monad-pq-cadence/src/slot/chorus.rs:527-536`) | f+1 votes no longer imply decodability |
 | P-speculate-wait | Alg. 1 speculate | wait for DA to resolve each fast root; skip if already finalized | no local decode |
 | P-tie | Alg. 1 Step 3 "ties broken arbitrarily" (`sections/4-quantum-chorus.tex:70`) | DA-decoded root, then most votes, then lowest pid; adoption at n > 3f+1 takes the most backed | determinism |
@@ -512,7 +511,7 @@ pub enum NetworkInput<M, W> { Send(Outbound<M>), FromWire(WireInbound<W>), Lifec
                               Epoch(EpochHandle),
                               Abandon { slot: Slot, below_view: View } } // from CadenceOutput::Abandon  F-cadence-abandon
 pub enum NetworkOutput<M, W> { ToWire(WireOutbound<W>), Received(Inbound<M, NodeId>) } // F-received-type
-pub enum AppMessage<C> { Cadence(C), Chunk(ProposalEnvelope) /* F-da-merge */, ChunkPull(ChunkPull), Tx(Tx),
+pub enum AppMessage<C> { Cadence(C), SignedHeader(SignedHeaderMsg), Chunk(Dissemination), Pull(Pull), Tx(Tx), // F-da-v2
                          ChainSync(ChainSyncMessage), StateSync(StateSyncMessage),
                          Discovery(PeerDiscoveryMessage) /* F-disc-path */ }
 pub const MAX_MESSAGE_LEN: usize = 64 * 1024;  // Transport fragments above one datagram  F-pq-datagram
@@ -534,19 +533,19 @@ pub enum CadenceOutput<C> {
 }
 
 // ---------- DA ----------
-pub enum DAInput { Chunk(Inbound<ProposalEnvelope, NodeId>) /* F-da-merge */, ChunkPull(Inbound<ChunkPull, NodeId>),
+pub enum DAInput { Message(Inbound<DAMessage, NodeId>) /* F-da-v2 */,
                    Lifecycle(SlotLifecycle), Command(Slot, ChorusDACommand),
-                   Propose { scheme: ProposalScheme, proposal: Proposal<Bytes> },
+                   Propose { scheme: Scheme, proposal: Proposal<Bytes> },
                    Epoch(EpochHandle) }                                  // F-epoch-inputs
-// after recovered(), DA re-reports HeaderSeen / ProposerObligationFulfilled /
-// Decoded / DecodingFailed for every slot it sees Opened again            F-da-replay
+// after recovered(), DA re-reports HeaderReceived / ObligationFulfilled /
+// Resolved for every slot it sees Opened again            F-da-replay
 // ChorusDACommand  += QueryResolution { j: Lane, pid: ProposalId }     // F-da-cap
 // ProposalDAEvent  += Decodable { pid: ProposalId, holders: ValidatorSet } // F-da-wait
-// AddDecodedHolders, IngestProposalHeader: unused here                  F-da-unused
+// several pins per lane (own vote plus roots with f+1 positive votes)   F-pin (open)
 pub enum DAOutput { Consensus(Slot, ChorusDAEvent),
                     Resolved { scope: ProposalScope, pid: ProposalId, message: Option<Bytes>,
-                               header: SignedProposalHeader },           // lets ChainSync serve unix_ts  F-cs-proposal-check (in the tree)
-                    Chunks(Dissemination) /* F-da-merge */, Pull(Outbound<ChunkPull, NodeId>) }
+                               header: SignedProposalHeader },           // lets ChainSync serve the header  F-cs-proposal-check (in the tree)
+                    Send(DAOutbound) /* F-da-v2 */ }
 
 // ---------- proposing (option 1) ----------
 pub enum ProposingInput { Lifecycle(SlotLifecycle), Tx { at: Timestamp, from: NodeId, tx: Tx },
@@ -555,7 +554,7 @@ pub enum ProposingInput { Lifecycle(SlotLifecycle), Tx { at: Timestamp, from: No
     LinkLatency(LinkLatency), ProposingTicket(ExecState),
     Epoch(EpochHandle) }                       // planner and forwarding schedule  F-epoch-inputs
 pub enum ProposingOutput {
-    Propose { scope: ProposalScope, scheme: ProposalScheme, bytes: Bytes }, // F-prop-unused
+    Propose { scope: ProposalScope, scheme: Scheme, bytes: Bytes }, // F-prop-unused
     Forward(Outbound<Tx>),                     // tx routing policy lives in Proposing  F-prop-forward, F-udp-laneless
 }
 
@@ -648,9 +647,9 @@ What the 22 scenarios assert:
 | coda.rs | `coda_changes_view_when_view_one_cannot_lock` | 4 | pass | view 2 with exactly one view-2 PREPARE (read from the wire, F-coda-view-hidden) |
 | coda.rs | `eight_validators_commit_a_2f_lane_on_coda` | 8 | pass | 2f lane → Coda |
 | coda.rs | `eight_validators_change_view` | 8 | pass | view change |
-| equivocation.rs | `an_equivocating_proposer_gets_one_entry_everywhere` | 4 | pass | 20 equivocated lanes: 11 A / 9 B / 0 ⊥, all via Coda; negative control without the twin fails |
-| equivocation.rs | `eight_validators_with_an_equivocating_proposer` | 8 | pass | 12 A / 8 B / 0 ⊥ |
-| loss.rs | `five_percent_loss` | 4 | pass | resends carry slots; repeater-off control fails |
+| equivocation.rs | `an_equivocating_proposer_gets_one_entry_everywhere` | 4 | pass | 11 equivocated lanes: 7 A / 4 B / 0 ⊥, all via Coda; negative control without the twin fails |
+| equivocation.rs | `eight_validators_with_an_equivocating_proposer` | 8 | pass | 13 equivocated lanes: 6 A / 7 B / 0 ⊥ |
+| loss.rs | `five_percent_loss` | 4 | pass | random loss alone rarely stalls a slot past the repeat interval, so the first copy of every Cadence message of slots 20 and 21 is dropped too; resends carry those slots at a quorum; repeater-off control fails |
 | loss.rs | `ten_percent_loss` | 4 | pass | as above |
 | loss.rs | `eight_validators_at_ten_percent_loss` | 8 | pass | as above |
 | partition.rs | `halves_without_a_quorum_stall_and_resume` | 4 | pass | 2\|2 |
@@ -738,10 +737,9 @@ What the 22 scenarios assert:
 | F-cs-vote-point | votes at the metablock tip | 4 Chain Sync |
 | F-da-adapter | DA adapter mapping; no send order | 5.3 |
 | F-da-cap | resolutions cannot be bounded without a re-query | 5.11 |
-| F-da-merge | Chunk+ChunkHeader → ProposalEnvelope | 5.4 |
-| F-da-release | ReleaseChunks at D or an early vote | 5.11 |
+| F-da-merge | superseded by F-da-v2 | 5.4 |
 | F-da-replay | DA must re-report after restart (mcp-da not verified) | 5.11 |
-| F-da-unused | two ChorusDACommands never emitted | 4 DA |
+| F-da-v2 | mcp-da v2: signed header, chunks and pull; one `DAMessage` for DA | 5.4 |
 | F-da-wait | DAEvent has no chunks or holder count | 5.11 |
 | F-dedup-first | first message per sender counts, before verify | 5.13 |
 | F-disc-path | no wire route for discovery messages | 6 |
@@ -771,11 +769,12 @@ What the 22 scenarios assert:
 | F-persist-gate | outputs staged until persists drain | 5.14 |
 | F-persist-key | `PersistKey{Slot, Conductor}` | 5.14 |
 | F-persist-log | record format, nonce sync markers, group commit per node step (three entries) | 5.14 |
+| F-pin | `Pin` is the only DA command; one pin per lane; open stall under equivocation | 5.11 |
 | F-pq-datagram | kind-7 fragmentation and its costs | 5.12 |
+| F-pq-kinds | frame kinds diverge from mcp's at 5; the signed header is kind 8 | 4 Transport |
 | F-prop-forward | `ProposingOutput::Forward`; tx routing in Proposing | 5.18 |
 | F-prop-path | mempool ignores the path | 5.16 |
 | F-prop-unused | LinkLatency, ProposingTicket, scheme | 4 Proposing |
-| F-pullheader | PullHeader per Δ while missing | 5.11 |
 | F-quorum | (R) quorum stake > floor(2T/3), f+1 stake > floor(T/3); n − f, f+1 at equal stake | 5.8 |
 | F-received-type | Received carries M, not W | 4 Network |
 | F-recover-done | `recovered(now)` added | 5.14 |
