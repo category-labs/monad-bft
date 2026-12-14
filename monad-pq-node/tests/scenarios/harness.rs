@@ -259,6 +259,10 @@ pub struct CrashTrigger {
 
 pub type SendDelay = Box<dyn Fn(Time, &WireMessage) -> Option<Duration> + Send>;
 
+// sees every output of the node as the harness takes it: the sim time, the
+// node's clock, the output
+pub type OutputTap = Box<dyn FnMut(Time, Timestamp, &SimOutput) + Send>;
+
 // builds a node over the given stores: at boot and at every restart
 pub type Factory = Box<dyn FnMut(NodeStores) -> Box<dyn Validator> + Send>;
 
@@ -318,6 +322,7 @@ pub struct SimNode {
     crash_now: Option<Duration>,
     // holds a sent message back this long before it goes on the wire
     send_delay: Option<SendDelay>,
+    tap: Option<OutputTap>,
     // the node's clock reads sim time + clock_offset
     clock_offset: ClockDiff,
     // down: crashed, or not booted yet; it neither steps nor receives
@@ -360,6 +365,7 @@ impl SimNode {
             crash_on: None,
             crash_now: None,
             send_delay: None,
+            tap: None,
             clock_offset: ClockDiff(0),
             down: false,
             incarnation: 0,
@@ -372,6 +378,16 @@ impl SimNode {
     // the node's clock runs `offset` ahead of sim time (behind if negative)
     pub fn with_clock_offset(mut self, offset: ClockDiff) -> Self {
         self.clock_offset = offset;
+        self
+    }
+
+    // `tap` sees every output of the node, of all its incarnations, before
+    // the harness acts on it
+    pub fn tap_outputs(
+        mut self,
+        tap: impl FnMut(Time, Timestamp, &SimOutput) + Send + 'static,
+    ) -> Self {
+        self.tap = Some(Box::new(tap));
         self
     }
 
@@ -516,7 +532,11 @@ impl SimNode {
     // turn every pending node output into a sim step or a record, then
     // re-arm the timer
     fn process(&mut self, ctx: &mut Ctx) {
+        let local = self.local_now(ctx);
         while let Some(output) = self.node_mut().poll() {
+            if let Some(tap) = &mut self.tap {
+                tap(ctx.now(), local, &output);
+            }
             match output {
                 NodeOutput::Transport(outbound) => self.transmit(outbound, ctx),
                 // the sim network routes by node id; no whitelist

@@ -13,196 +13,42 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! An equivocating proposer. Validator 0 runs a twin DA with its own
-//! credential: for each of its proposals in a window of slots, the twin
-//! encodes a different payload, so the proposer signs two headers (two
-//! roots, two pids). Signed header and chunks A go to one half of the
-//! validators, B to the other. Every correct validator must commit the same
-//! entry for that lane, one of A, B or none.
+//! An equivocating proposer (`equivocator.rs`): validator 0 signs two
+//! headers for each of its proposals in a window of slots. Signed header and
+//! chunks A go to one half of the validators, B to the other. Every correct
+//! validator must commit the same entry for that lane, one of A, B or none.
 
-use std::{
-    collections::BTreeMap,
-    ops::Range,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::BTreeMap, ops::Range, time::Duration};
 
-use bytes::{BufMut, Bytes, BytesMut};
-use monad_mcp_common::spec::ProposalHeader as _;
-use monad_pq_api::{
-    CommitPath, Component, NodeId, Outbound, ProposalScope, Recipients, Slot, Timestamp,
-    cadence::CadenceOutput,
-    da::{DAInput, DAMessage, DAOutbound, DAOutput, Scheme},
-    network::{AppMessage, NetworkInput},
-    proposing::ProposingOutput,
-};
-use monad_pq_da::Da;
-use monad_pq_node::{
-    Node,
-    router::{Effect, NodeRouter, Routed, Router, Sink},
-};
+use monad_pq_api::{CommitPath, NodeId, Slot};
 use monad_sim_swarm::{Network, Parallel, Swarm};
 use rapidhash::v3::rapidhash_v3;
 
-use crate::harness::{
-    Factory, LATENCY, SimMessage, SimNode, Validator, assert_blocks_agree, assert_commits_agree,
-    assert_no_equivocation, assert_parallel_matches, end_of, node_config, run_digest, start_swarm,
-    summarize, validator,
+use crate::{
+    equivocator::{Equivocations, equivocator},
+    harness::{
+        LATENCY, SimMessage, SimNode, assert_blocks_agree, assert_commits_agree,
+        assert_no_equivocation, assert_parallel_matches, end_of, node_config, run_digest,
+        start_swarm, summarize, validator,
+    },
 };
 
 const SEED: u64 = 0xE901;
 const SLOTS: u64 = 60;
 const WINDOW: Range<Slot> = Slot(10)..Slot(30);
 
-type Pid = [u8; 32];
-
-// per equivocated scope, the pid of envelope A and of envelope B
-type Equivocations = Arc<Mutex<BTreeMap<(Slot, usize), (Option<Pid>, Option<Pid>)>>>;
-
-struct Equivocator {
-    inner: NodeRouter,
-    scheme: Scheme,
-    twin: Da,
-    half_b: Vec<NodeId>,
-    seen: Equivocations,
-}
-
-fn key(scope: ProposalScope) -> (Slot, usize) {
-    (scope.slot, usize::from(scope.lane))
-}
-
-impl Equivocator {
-    fn equivocates(&self, scope: ProposalScope) -> bool {
-        WINDOW.contains(&scope.slot)
-    }
-
-    // a signed header or chunks of a scope in the window
-    fn splits(&self, outbound: &DAOutbound) -> bool {
-        let header_or_chunks = matches!(
-            outbound.message,
-            DAMessage::SignedHeader(_) | DAMessage::Dissemination(_)
-        );
-        header_or_chunks && self.equivocates(outbound.message.scope())
-    }
-
-    // the twin's signed headers and chunks go to half B only; its other
-    // outputs stay here
-    fn drain_twin<W>(&mut self, sink: &mut impl Sink<Routed<W>>) {
-        while let Some(output) = self.twin.poll() {
-            match output {
-                DAOutput::Send(outbound) => {
-                    let Outbound { to, message, qos } = outbound;
-                    let to: Vec<NodeId> = to
-                        .into_iter()
-                        .filter(|node| self.half_b.contains(node))
-                        .collect();
-                    let message = match message {
-                        DAMessage::SignedHeader(message) => AppMessage::SignedHeader(message),
-                        DAMessage::Dissemination(message) => AppMessage::Chunk(message),
-                        DAMessage::Pull(_) => continue,
-                    };
-                    if to.is_empty() {
-                        continue;
-                    }
-                    let to = Recipients::Nodes(to);
-                    let outbound = Outbound { to, message, qos };
-                    sink.send(Routed::Network(NetworkInput::Send(outbound)));
-                }
-                DAOutput::Resolved { scope, header, .. } if self.equivocates(scope) => {
-                    let mut seen = self.seen.lock().expect("not poisoned");
-                    seen.entry(key(scope))
-                        .or_default()
-                        .1
-                        .get_or_insert(*header.pid().as_bytes());
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-impl<W> Router<W> for Equivocator {
-    fn route(&mut self, now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Routed<W>>) {
-        match effect {
-            Effect::Proposing(ProposingOutput::Propose(scope, payload))
-                if self.equivocates(scope) =>
-            {
-                let mut other = BytesMut::from(&payload[..]);
-                other.put_slice(b"equivocation");
-                let proposal = monad_pq_api::Proposal {
-                    slot: scope.slot,
-                    lane: scope.lane,
-                    payload: Bytes::from(other),
-                };
-                let scheme = self.scheme;
-                self.twin.handle(now, DAInput::Propose { scheme, proposal });
-                self.drain_twin(sink);
-                let effect = Effect::Proposing(ProposingOutput::Propose(scope, payload));
-                self.inner.route(now, effect, sink);
-            }
-            Effect::Cadence(CadenceOutput::Lifecycle(event)) => {
-                self.twin.handle(now, DAInput::Lifecycle(event));
-                self.drain_twin(sink);
-                let effect = Effect::Cadence(CadenceOutput::Lifecycle(event));
-                self.inner.route(now, effect, sink);
-            }
-            // header and chunks A (the real DA's) never reach half B
-            Effect::Da(DAOutput::Send(mut outbound)) if self.splits(&outbound) => {
-                outbound.to.retain(|node| !self.half_b.contains(node));
-                if !outbound.to.is_empty() {
-                    self.inner
-                        .route(now, Effect::Da(DAOutput::Send(outbound)), sink);
-                }
-            }
-            Effect::Da(DAOutput::Resolved {
-                scope,
-                header,
-                message,
-            }) => {
-                if self.equivocates(scope) {
-                    let mut seen = self.seen.lock().expect("not poisoned");
-                    // its own envelope resolves first; B only once a final
-                    // pin names it (DA relays skip the proposer)
-                    if let Some(entry) = seen.get_mut(&key(scope)) {
-                        entry.0.get_or_insert(*header.pid().as_bytes());
-                    }
-                }
-                let effect = Effect::Da(DAOutput::Resolved {
-                    scope,
-                    header,
-                    message,
-                });
-                self.inner.route(now, effect, sink);
-            }
-            effect => self.inner.route(now, effect, sink),
-        }
-    }
-}
-
-fn equivocator(validators: u64, seen: Equivocations) -> SimNode {
+// validator 0 equivocates in the window: half A (gets envelope A) is the
+// first half of the others, half B the rest
+fn byzantine(validators: u64, seen: Equivocations) -> SimNode {
     let ids: Vec<NodeId> = (1..validators).map(NodeId::dummy).collect();
-    // half A (gets envelope A) is the first half of the others, half B the rest
     let half_b = ids[ids.len() / 2..].to_vec();
-    let factory: Factory = Box::new(move |stores| {
-        let config = node_config(SEED, 0, validators);
-        let node: Node = Node::new(&config, stores).expect("config builds");
-        let delta = config.node.cadence.delta;
-        let twin = Da::new(
-            config.node.da.runtime(delta),
-            config.node.credential(),
-            node.epoch_handle().clone(),
-        );
-        let router = Equivocator {
-            inner: NodeRouter::new(config.node.proposal.encoding_scheme),
-            scheme: config.node.proposal.encoding_scheme,
-            twin,
-            half_b: half_b.clone(),
-            seen: seen.clone(),
-        };
-        let node: Box<dyn Validator> = Box::new(node.map_router(|_| router));
-        node
-    });
-    SimNode::new(NodeId::dummy(0), factory)
+    equivocator(
+        NodeId::dummy(0),
+        move || node_config(SEED, 0, validators),
+        half_b,
+        |slot| WINDOW.contains(&slot),
+        seen,
+    )
 }
 
 // LATENCY plus up to 1 ms hashed from link and send time: under constant latency the sim's
@@ -218,7 +64,7 @@ fn jittered() -> Network<NodeId, SimMessage> {
 
 fn run(validators: u64, parallel: Option<Parallel<NodeId>>) -> u64 {
     let seen = Equivocations::default();
-    let mut nodes = vec![equivocator(validators, seen.clone())];
+    let mut nodes = vec![byzantine(validators, seen.clone())];
     nodes.extend((1..validators).map(|id| validator(SEED, id, validators)));
     let mut swarm: Swarm<SimNode> = start_swarm(SEED, jittered(), nodes, parallel);
     swarm.run_until_time(end_of(SLOTS));
