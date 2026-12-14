@@ -23,7 +23,11 @@
 //! deviations here: P-fallback-wait, P-tie, P-clean, P-speculate-wait,
 //! P-self-direct, F-da-wait, F-pin, F-cadence-abandon.
 
-use std::{collections::VecDeque, mem, sync::Arc};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    mem,
+    sync::Arc,
+};
 
 use monad_mcp_common::{
     SlotRecipients,
@@ -122,6 +126,8 @@ pub struct QuantumChorus {
     votes: Vec<(ValidatorIndex, Metablock)>,
     path_votes: Vec<(ValidatorIndex, Lanes<PathEntry>)>,
     finalized: Vec<(ValidatorIndex, Metablock)>,
+    // digests of the votes and path votes whose signature check failed
+    rejected: BTreeSet<[u8; 32]>,
 
     // Step 4: the first clean set obtained per lane, frozen
     clean: Lanes<Option<Vec<(ValidatorIndex, PathEntry)>>>,
@@ -180,6 +186,7 @@ impl PqSlotConsensus for QuantumChorus {
             votes: Vec::new(),
             path_votes: Vec::new(),
             finalized: Vec::new(),
+            rejected: BTreeSet::new(),
             clean: Lanes::new_default(num_lanes),
             speculated: false,
             pinned: Lanes::new_default(num_lanes),
@@ -285,14 +292,15 @@ impl PqSlotConsensus for QuantumChorus {
             message => {
                 // deviation(F-dedup-first): the first message of a sender
                 // counts: a repeat or a rival
-                // is dropped before its signature is checked
+                // is dropped before its signature is checked, and so is
+                // a message whose check failed before
                 let seen = match &message {
                     CadenceWireMsg::Vote { .. } => {
                         self.votes.iter().any(|(voter, _)| *voter == sender)
                     }
                     _ => self.path_votes.iter().any(|(voter, _)| *voter == sender),
                 };
-                if seen || !message.signature_valid(self.ctx.validators.vote_key(sender)) {
+                if seen || !self.signature_valid(sender, &message) {
                     return;
                 }
                 match message {
@@ -366,7 +374,36 @@ fn tally<T: PartialEq + Copy>(entries: impl Iterator<Item = (ValidatorIndex, T)>
     tally
 }
 
+// The failed signature checks a slot remembers; past it a failure is checked
+// again each time, and still rejected.
+const MAX_REJECTED: usize = 256;
+
+// Names (sender, message) for the failed checks. A cryptographic digest and
+// not a keyed 64-bit one: a collision would reject a valid message.
+fn check_digest(sender: ValidatorIndex, message: &CadenceWireMsg) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(sender.get() as u64).to_le_bytes());
+    hasher.update(&alloy_rlp::encode(message));
+    hasher.finalize().into()
+}
+
 impl QuantumChorus {
+    // deviation(F-dedup-first): a message that fails its check takes no
+    // seat, so its sender, or anyone under its id, could have the same
+    // message verified again and again. The failures are remembered: the
+    // memory decides whether a check is made, never what it returns.
+    fn signature_valid(&mut self, sender: ValidatorIndex, message: &CadenceWireMsg) -> bool {
+        let digest = check_digest(sender, message);
+        if self.rejected.contains(&digest) {
+            return false;
+        }
+        let valid = message.signature_valid(self.ctx.validators.vote_key(sender));
+        if !valid && self.rejected.len() < MAX_REJECTED {
+            self.rejected.insert(digest);
+        }
+        valid
+    }
+
     fn add_vote(&mut self, sender: ValidatorIndex, entries: Metablock) {
         if !self.ctx.lanes_valid(&entries, |entry| entry.pid())
             || self.votes.iter().any(|(voter, _)| *voter == sender)
@@ -1102,6 +1139,101 @@ pub(crate) mod tests {
         // a rejected forgery does not use up the real sender's vote
         deliver(&mut chorus, 1, vote(1, vec![None, None]));
         assert_eq!(chorus.votes.len(), 1);
+    }
+
+    fn verifies() -> u64 {
+        monad_mcp_common::stub::verify_stats().single_verifies
+    }
+
+    // deviation(F-dedup-first)
+    #[test]
+    fn a_re_sent_invalid_message_is_rejected_without_a_second_check() {
+        let mut chorus = instance(&fixed_epoch(4, 2));
+        // signed by validator 2, sent as validator 1
+        let forged = [vote(2, vec![None, None]), path_vote(2, vec![fast(None); 2])];
+        let start = verifies();
+        for message in &forged {
+            deliver(&mut chorus, 1, message.clone());
+        }
+        assert_eq!(verifies() - start, 2);
+        for message in forged.iter().cycle().take(10) {
+            deliver(&mut chorus, 1, message.clone());
+        }
+        assert_eq!(verifies() - start, 2, "remembered");
+        assert!(chorus.votes.is_empty() && chorus.path_votes.is_empty());
+
+        // the memory is of the sender and the exact message: another
+        // sender's and another message are checked
+        deliver(&mut chorus, 3, forged[0].clone());
+        deliver(&mut chorus, 1, vote(3, vec![None, None]));
+        assert_eq!(verifies() - start, 4);
+        assert!(chorus.votes.is_empty());
+
+        // the sender's valid messages are checked and take its seats
+        deliver(&mut chorus, 1, vote(1, vec![None, None]));
+        deliver(&mut chorus, 1, path_vote(1, vec![fast(None); 2]));
+        assert_eq!(verifies() - start, 6);
+        assert_eq!(chorus.votes.len(), 1);
+        assert_eq!(chorus.path_votes.len(), 1);
+    }
+
+    #[test]
+    fn past_the_bound_a_failed_check_is_made_again_and_still_fails() {
+        let mut chorus = instance(&fixed_epoch(4, 2));
+        // one forgery more than is remembered, each under another key,
+        // votes and path votes alternating
+        let forged = |key: u64| match key % 2 {
+            0 => vote(key, vec![None, None]),
+            _ => path_vote(key, vec![fast(None); 2]),
+        };
+        let keys = 100..=100 + MAX_REJECTED as u64;
+        let start = verifies();
+        for key in keys.clone() {
+            deliver(&mut chorus, 1, forged(key));
+        }
+        assert_eq!(verifies() - start, MAX_REJECTED as u64 + 1);
+        assert_eq!(chorus.rejected.len(), MAX_REJECTED);
+
+        // again: only the one past the bound is checked, and it fails
+        let start = verifies();
+        for key in keys {
+            deliver(&mut chorus, 1, forged(key));
+        }
+        assert_eq!(verifies() - start, 1);
+        assert_eq!(chorus.rejected.len(), MAX_REJECTED);
+        assert!(chorus.votes.is_empty() && chorus.path_votes.is_empty());
+
+        // a full memory does not keep a valid message out
+        deliver(&mut chorus, 1, vote(1, vec![None, None]));
+        deliver(&mut chorus, 1, path_vote(1, vec![fast(None); 2]));
+        assert_eq!((chorus.votes.len(), chorus.path_votes.len()), (1, 1));
+    }
+
+    // deviation(P-self-direct): the own messages count when sent, so their
+    // loopback copies are repeats of a seated sender
+    #[test]
+    fn the_own_looped_back_messages_are_not_verified() {
+        let mut chorus = instance(&fixed_epoch(4, 2));
+        chorus.handle_deadline(DEADLINE);
+        for from in 1..4 {
+            deliver(&mut chorus, from, vote(from, vec![None, None]));
+        }
+        let (own_vote, own_path_vote) =
+            (chorus.record.vote.clone(), chorus.record.path_vote.clone());
+        let own_vote = own_vote.expect("voted at the deadline");
+        let own_path_vote = own_path_vote.expect("path-voted on a quorum of votes");
+        let key = KeyPair::dummy(0);
+
+        let start = verifies();
+        deliver(
+            &mut chorus,
+            0,
+            CadenceWireMsg::signed_vote(Slot(0), own_vote, &key),
+        );
+        let looped = CadenceWireMsg::signed_path_vote(Slot(0), own_path_vote, &key);
+        deliver(&mut chorus, 0, looped);
+        assert_eq!(verifies() - start, 0);
+        assert!(chorus.rejected.is_empty());
     }
 
     #[test]

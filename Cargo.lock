@@ -6130,6 +6130,7 @@ name = "monad-pq-cadence"
 version = "0.1.0"
 dependencies = [
  "alloy-rlp",
+ "blake3",
  "bytes",
  "monad-mcp-cadence",
  "monad-mcp-common",

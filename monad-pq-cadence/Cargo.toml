@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 alloy-rlp = { workspace = true, features = ["derive"] }
+# digests of the messages that failed their signature check
+blake3 = { workspace = true }
 bytes = { workspace = true }
 tracing = { workspace = true }
 

@@ -355,7 +355,7 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
 ### 5.13 Sender authentication
 - **Problem:** `Inbound.sender` is documented as authenticated (`monad-mcp-common/src/lib.rs:191`), but Transport checks the claimed id for membership only (F-sender-auth). Unsigned `Finalized`/Coda let f+1 forged senders finalize anything (F-cadence-unsigned), and unsigned chain votes, echoed on f+1, let them close the chain at every validator (F-cs-echo-forged). Both are reproduced at the node, with the f-sender cases that hold (F-spoofing).
 - The rpc shares its validator's id, and the Tx exemption is confirmed by run (F-rpc-self-sender).
-- Cadence's cheap guards: F-dedup-first.
+- Cadence's cheap guards: the first message of a sender counts and a later one is dropped unverified; a vote or path vote that failed its signature check is remembered (a digest, 256 per slot) and dropped unverified when re-sent (F-dedup-first).
 - **API should say:** Transport owns PQ channel authentication, with a per-node key in the peer table, or `Finalized` is signed. The rpc is a non-validator peer with its own id and key.
 
 ### 5.14 Persistence API
@@ -770,7 +770,7 @@ Added after the table above; the counts above do not include them. Each asserts 
 | F-da-replay | DA must re-report after restart (mcp-da not verified) | 5.11 |
 | F-da-v2 | mcp-da v2: signed header, chunks and pull; one `DAMessage` for DA | 5.4 |
 | F-da-wait | DAEvent has no chunks or holder count | 5.11 |
-| F-dedup-first | first message per sender counts, before verify | 5.13 |
+| F-dedup-first | first message per sender counts, before verify; failed checks are remembered | 5.13 |
 | F-disc-path | no wire route for discovery messages | 6 |
 | F-disc-static | discovery placeholder | 4 Discovery |
 | F-e17 | E17 no in-node consumer; E18 = E6 | 3 |
