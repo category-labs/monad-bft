@@ -63,6 +63,7 @@ thread count, either domain layout). Run large jobs under a memory cap
 | `EVAL_L_MS` | Δ | seal lead: proposals sealed this long before the deadline (`propose_before_deadline`) |
 | `EVAL_WITHHOLD_MS` | 0 | `withhold_before_deadline`: a seal with less lead than this is withheld instead of disseminated (0, the node's default: never). See [Empty slots](#empty-slots-the-chaining-gate) |
 | `EVAL_REPEATER_MS` | unset: 2Δ | `[pq].repeater_interval_ms`; unset keeps the node's default, twice Δ. It must stay well below Coda's view timeout of 5Δ |
+| `EVAL_REPEATER_BACKOFF_MS` | unset: twice the interval | `[pq].repeater_backoff_limit_ms`: the longest gap between the repeats of a slot without progress; the interval itself turns the back-off off. It must stay below 5Δ too |
 | `EVAL_OUT` | unset | directory for the JSON records; unset: stdout only |
 | `EVAL_LABEL` | `unlabeled` | stored in every record, e.g. `baseline` |
 | `MCP_SIM_THREADS` | unset | `0`: the sequential engine; `k`: the parallel engine on `k` threads (domains: `EVAL_DOMAINS`); unset: parallel on the default pool from n = 32 on, else sequential. Recorded as `params.engine`; compare wall times only between runs on the same engine |
@@ -94,7 +95,7 @@ link; jitter U[0, 3 ms] per message; a 1 Gbit/s serial uplink per validator
 node sends at high priority (a high-priority message waits behind at most
 one other); clock offsets normal(0, 4 ms) per validator (the node reads sim
 time plus its offset; the times in the records are sim time); no loss (S3
-adds it). τ = 100 ms; the seal lead is Δ; the repeater interval 2Δ.
+adds it). τ = 100 ms; the seal lead is Δ; the repeater interval 2Δ, backing off to 4Δ.
 
 Modelled: latency by geography, jitter, uplink bandwidth and queueing, clock
 offsets, loss, partitions. Not modelled: CPU time of any kind (signatures,
@@ -330,7 +331,8 @@ the suite's throughput figures under faults.
   held back, they follow a commit.
 - `withhold_before_deadline` is 0 as in the node's default and its scripts,
   not just below the seal lead; `EVAL_WITHHOLD_MS` sets it.
-- The repeater interval is the node's 2Δ unless `EVAL_REPEATER_MS` is set;
+- The repeater interval is the node's 2Δ unless `EVAL_REPEATER_MS` is set,
+  and its back-off limit twice that unless `EVAL_REPEATER_BACKOFF_MS` is;
   there is no certificate retention to set.
 
 ## What the suite needs from the node (keep these working)
@@ -345,7 +347,8 @@ the suite's throughput figures under faults.
 - `Node::new`, `map_router`, `epoch_handle`; `NodeOutput::{Block,
   Observed}`; `LedgerRecord` (`entry`, `path`, `proposers`);
   `router::{Router, NodeRouter, Effect, Routed, Sink, Observation}`.
-- `Config` (`node`, `pq.repeater_interval_ms`, `repeater()`).
+- `Config` (`node`, `pq.repeater_interval_ms`,
+  `pq.repeater_backoff_limit_ms`, `repeater()`).
 - `adapter.rs` is the file that knows the node: how lifecycle events and
   commit paths read (`life_of`, `path_name`), the signature size model, the
   DA scheme, node knobs (`tune`).

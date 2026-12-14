@@ -28,27 +28,115 @@
 //! needs its messages), and the only event that ends the need is the cap.
 //! The traffic now grows with the slots since the last chain certificate;
 //! this is not bounded here.
+//!
+//! deviation(F-repeat-backoff): a slot that nothing ends keeps every message
+//! of it on the wire, and in a stall without a quorum that is every slot
+//! due since the stall began. So the gap between the repeats of a message
+//! grows while its slot makes no progress: the interval up to the repeat
+//! after [`BACKOFF_AFTER`], then twice the gap each time up to
+//! `backoff_limit`. Progress puts every message of a slot back to the
+//! interval, counted from its last send, so one already older than that
+//! goes out at the next tick. It is either of:
+//! - a new message of this node for the slot;
+//! - the first message of a peer on a slot: the peer reaches this node
+//!   (again), which is progress of every slot it was not heard on. This is
+//!   what a heal looks like. The validators vote on a slot at the same time,
+//!   so their backed-off repeats of it stay in phase and the first of them
+//!   can be a whole gap after the heal; the slots are out of phase with
+//!   each other, so the first message of any slot crosses soon, and every
+//!   slot answers it within the interval.
+//!
+//! A later message of a known peer is not progress, or the repeats of the
+//! peers on the same side of a cut would keep each other at the interval.
+//! Without progress two repeats are at most `backoff_limit` apart, which
+//! therefore stays below Coda's view timeout.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use monad_mcp_common::{Slot, Timestamp, TimestampDelta};
-use monad_pq_api::{SlotLifecycle, network::WireOutbound};
+use monad_pq_api::{NodeId, SlotLifecycle, network::WireOutbound};
+
+/// Repeats of a message without progress that are still followed by the
+/// interval; each later one doubles the gap.
+pub const BACKOFF_AFTER: u32 = 3;
+
+/// The default `backoff_limit`, in multiples of the interval.
+pub const BACKOFF_FACTOR: u64 = 2;
 
 #[derive(Clone, Copy)]
 pub struct RepeaterConfig {
     /// Tick period, and the age of a send after which it is repeated
     pub interval: TimestampDelta,
+    /// The longest gap between two repeats of a message whose slot makes no
+    /// progress; the interval itself turns the back-off off
+    pub backoff_limit: TimestampDelta,
+}
+
+impl RepeaterConfig {
+    /// The default back-off: up to [`BACKOFF_FACTOR`] times the interval.
+    pub fn new(interval: TimestampDelta) -> Self {
+        let backoff_limit = interval.checked_mul(BACKOFF_FACTOR).expect("in range");
+        Self {
+            interval,
+            backoff_limit,
+        }
+    }
+
+    // the gap after `repeats` repeats without progress:
+    // interval * 2^(repeats - BACKOFF_AFTER), at most the limit
+    fn gap(&self, repeats: u32) -> TimestampDelta {
+        let doublings = repeats.saturating_sub(BACKOFF_AFTER).min(32);
+        let gap = self.interval.as_nanos().saturating_mul(1 << doublings);
+        TimestampDelta::from_nanos(gap)
+            .min(self.backoff_limit)
+            .max(self.interval)
+    }
 }
 
 struct Entry<W> {
     delivery: WireOutbound<W>,
     last_sent: Timestamp,
+    // repeats since the last progress of the slot
+    repeats: u32,
+}
+
+struct Pending<W> {
+    // in insertion order
+    entries: Vec<Entry<W>>,
+    // the peers heard since the slot has a message: validators only
+    heard: BTreeSet<NodeId>,
+}
+
+impl<W> Default for Pending<W> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            heard: BTreeSet::new(),
+        }
+    }
+}
+
+impl<W> Pending<W> {
+    // back to the interval; the earliest time a message is due then
+    fn progress(&mut self, config: &RepeaterConfig) -> Option<Timestamp> {
+        for entry in &mut self.entries {
+            entry.repeats = 0;
+        }
+        let due = self.entries.iter().map(|entry| entry.due(config));
+        due.min()
+    }
+}
+
+impl<W> Entry<W> {
+    fn due(&self, config: &RepeaterConfig) -> Timestamp {
+        self.last_sent + config.gap(self.repeats)
+    }
 }
 
 pub(crate) struct Repeater<W> {
     config: RepeaterConfig,
     // slot order, and insertion order within a slot: a deterministic output
-    slots: BTreeMap<Slot, Vec<Entry<W>>>,
+    slots: BTreeMap<Slot, Pending<W>>,
     // the highest cap agreed: a slot below it is closed
     cap: Slot,
     // armed while anything is pending
@@ -67,7 +155,7 @@ impl<W> Repeater<W> {
 
     /// Remember a message of a slot, sent at `now`. One entry per recipients
     /// and message; a slot below the cap records nothing, or it would repeat
-    /// until the next cap.
+    /// until the next cap. A new message is progress of its slot.
     pub(crate) fn record(&mut self, now: Timestamp, slot: Slot, delivery: WireOutbound<W>)
     where
         W: PartialEq,
@@ -75,18 +163,50 @@ impl<W> Repeater<W> {
         if slot < self.cap {
             return;
         }
-        let entries = self.slots.entry(slot).or_default();
-        let known = entries.iter().any(|entry| {
+        let pending = self.slots.entry(slot).or_default();
+        let known = pending.entries.iter().any(|entry| {
             entry.delivery.to == delivery.to && entry.delivery.message == delivery.message
         });
         if !known {
-            entries.push(Entry {
+            pending.entries.push(Entry {
                 delivery,
                 last_sent: now,
+                repeats: 0,
             });
-            let due = now + self.config.interval;
-            self.next_tick = Some(self.next_tick.map_or(due, |tick| tick.min(due)));
+            let due = pending.progress(&self.config);
+            self.wake(due);
         }
+    }
+
+    /// Whether a message of `sender` on `slot` would be its first: only a
+    /// slot with a message to repeat keeps track.
+    pub(crate) fn is_new_peer(&self, slot: Slot, sender: &NodeId) -> bool {
+        let pending = self.slots.get(&slot);
+        pending.is_some_and(|pending| !pending.heard.contains(sender))
+    }
+
+    /// The first message of a validator of `slot` on it. The peer reaches
+    /// this node (again): that is progress of every slot it was not heard
+    /// on, and it counts as heard on them. The caller vouches for the
+    /// sender, which bounds the sets.
+    pub(crate) fn heard(&mut self, slot: Slot, sender: NodeId) {
+        if !self.is_new_peer(slot, &sender) {
+            return;
+        }
+        let mut due: Option<Timestamp> = None;
+        for pending in self.slots.values_mut() {
+            if pending.heard.insert(sender) {
+                due = due.into_iter().chain(pending.progress(&self.config)).min();
+            }
+        }
+        self.wake(due);
+    }
+
+    fn wake(&mut self, due: Option<Timestamp>) {
+        self.next_tick = match (self.next_tick, due) {
+            (Some(tick), Some(due)) => Some(tick.min(due)),
+            (tick, due) => tick.or(due),
+        };
     }
 
     // Opened, Completed and ExecAgreed are not read: a completed slot keeps
@@ -101,8 +221,8 @@ impl<W> Repeater<W> {
         }
     }
 
-    // stops the tick once nothing is pending; `record` and `tick` set it to
-    // the earliest time a message is due
+    // stops the tick once nothing is pending; `record`, `heard` and `tick`
+    // set it to the earliest time a message is due
     pub(crate) fn arm(&mut self, _now: Timestamp) {
         if self.slots.is_empty() {
             self.next_tick = None;
@@ -113,26 +233,26 @@ impl<W> Repeater<W> {
         self.next_tick
     }
 
-    /// The repeats owed at `now`: each recorded message at least `interval`
+    /// The repeats owed at `now`: each recorded message at least its gap
     /// after its last send.
     pub(crate) fn tick(&mut self, now: Timestamp) -> Vec<WireOutbound<W>>
     where
         W: Clone,
     {
-        let interval = self.config.interval;
+        let config = self.config;
         let mut due = Vec::new();
-        for entry in self.slots.values_mut().flatten() {
-            let Some(age) = now.duration_since(entry.last_sent) else {
-                continue;
-            };
-            if age < interval {
-                continue;
+        let mut next_tick: Option<Timestamp> = None;
+        let entries = self.slots.values_mut().flat_map(|slot| &mut slot.entries);
+        for entry in entries {
+            if entry.due(&config) <= now {
+                entry.last_sent = now;
+                entry.repeats = entry.repeats.saturating_add(1);
+                due.push(entry.delivery.clone());
             }
-            entry.last_sent = now;
-            due.push(entry.delivery.clone());
+            let at = entry.due(&config);
+            next_tick = Some(next_tick.map_or(at, |tick| tick.min(at)));
         }
-        let entries = self.slots.values().flatten();
-        self.next_tick = entries.map(|entry| entry.last_sent + interval).min();
+        self.next_tick = next_tick;
         due
     }
 }
@@ -146,8 +266,13 @@ mod tests {
 
     const INTERVAL: TimestampDelta = TimestampDelta::from_millis(5_000);
 
+    const LIMIT: TimestampDelta = TimestampDelta::from_millis(20_000);
+
     fn repeater() -> Repeater<u64> {
-        Repeater::new(RepeaterConfig { interval: INTERVAL })
+        Repeater::new(RepeaterConfig {
+            interval: INTERVAL,
+            backoff_limit: LIMIT,
+        })
     }
 
     fn at(millis: u64) -> Timestamp {
@@ -262,5 +387,156 @@ mod tests {
         repeater.handle_lifecycle(SlotLifecycle::CapAgreed { cap: Slot(2) });
         repeater.arm(at(2_000));
         assert_eq!(repeater.next_due(), None);
+    }
+
+    // the times of the next `count` ticks that repeat something, in seconds
+    fn repeats(repeater: &mut Repeater<u64>, count: usize) -> Vec<u64> {
+        let mut times = Vec::new();
+        while times.len() < count {
+            let due = repeater.next_due().expect("armed");
+            if !repeater.tick(due).is_empty() {
+                times.push(due.duration_since(at(0)).unwrap().as_millis() / 1_000);
+            }
+        }
+        times
+    }
+
+    #[test]
+    fn a_slot_without_progress_backs_off_to_the_limit() {
+        let mut repeater = repeater();
+        repeater.record(at(0), Slot(1), note(7));
+        // gaps: the interval four times, then 10 s, then the limit
+        assert_eq!(
+            repeats(&mut repeater, 8),
+            vec![5, 10, 15, 20, 30, 50, 70, 90]
+        );
+    }
+
+    #[test]
+    fn the_interval_as_limit_turns_the_back_off_off() {
+        for backoff_limit in [INTERVAL, TimestampDelta::from_millis(1)] {
+            let mut repeater = Repeater::new(RepeaterConfig {
+                interval: INTERVAL,
+                backoff_limit,
+            });
+            repeater.record(at(0), Slot(1), note(7));
+            assert_eq!(repeats(&mut repeater, 6), vec![5, 10, 15, 20, 25, 30]);
+        }
+    }
+
+    #[test]
+    fn the_default_limit_is_twice_the_interval() {
+        let mut repeater = Repeater::new(RepeaterConfig::new(INTERVAL));
+        repeater.record(at(0), Slot(1), note(7));
+        assert_eq!(repeats(&mut repeater, 7), vec![5, 10, 15, 20, 30, 40, 50]);
+    }
+
+    #[test]
+    fn a_new_message_resets_the_back_off_of_its_slot() {
+        let mut repeater = repeater();
+        repeater.record(at(0), Slot(1), note(7));
+        repeater.record(at(0), Slot(2), note(9));
+        assert_eq!(repeats(&mut repeater, 5), vec![5, 10, 15, 20, 30]);
+        assert_eq!(repeater.next_due(), Some(at(50_000)));
+
+        // a known message is no progress
+        repeater.record(at(31_000), Slot(1), note(7));
+        assert_eq!(repeater.next_due(), Some(at(50_000)));
+
+        // a new one is: the old message is due the interval after its last
+        // send, and the back-off starts over
+        repeater.record(at(32_000), Slot(1), note(8));
+        assert_eq!(repeater.next_due(), Some(at(35_000)));
+        assert_eq!(repeater.tick(at(35_000)), vec![note(7)]);
+        assert_eq!(repeater.tick(at(37_000)), vec![note(8)]);
+        assert_eq!(repeater.tick(at(40_000)), vec![note(7)]);
+        assert_eq!(repeater.tick(at(42_000)), vec![note(8)]);
+        // the other slot stayed backed off
+        assert_eq!(repeater.tick(at(49_999)), vec![note(7), note(8)]);
+        assert_eq!(repeater.tick(at(50_000)), vec![note(9)]);
+        assert_eq!(repeater.tick(at(69_999)), vec![note(7), note(8)]);
+        assert_eq!(repeater.tick(at(70_000)), vec![note(9)]);
+    }
+
+    #[test]
+    fn the_first_message_of_a_peer_resets_the_back_off_of_its_slot() {
+        let peer = NodeId::dummy(1);
+        let mut repeater = repeater();
+        repeater.record(at(0), Slot(1), note(7));
+        assert!(repeater.is_new_peer(Slot(1), &peer));
+        repeater.heard(Slot(1), peer);
+        // nothing was backed off: nothing moves
+        assert_eq!(repeater.next_due(), Some(at(5_000)));
+        assert_eq!(repeats(&mut repeater, 6), vec![5, 10, 15, 20, 30, 50]);
+        assert_eq!(repeater.next_due(), Some(at(70_000)));
+
+        // a later message of the same peer is no progress
+        assert!(!repeater.is_new_peer(Slot(1), &peer));
+        repeater.heard(Slot(1), peer);
+        assert_eq!(repeater.next_due(), Some(at(70_000)));
+
+        // another peer, 2 s after the last send: due the interval after it
+        repeater.heard(Slot(1), NodeId::dummy(2));
+        assert_eq!(repeater.next_due(), Some(at(55_000)));
+        assert_eq!(repeats(&mut repeater, 6), vec![55, 60, 65, 70, 80, 100]);
+
+        // and one more than the interval after the last send: due at once
+        assert_eq!(repeater.next_due(), Some(at(120_000)));
+        repeater.heard(Slot(1), NodeId::dummy(3));
+        assert_eq!(repeater.next_due(), Some(at(105_000)));
+        assert_eq!(repeater.tick(at(110_000)), vec![note(7)]);
+        assert_eq!(repeater.next_due(), Some(at(115_000)));
+    }
+
+    #[test]
+    fn a_peer_back_on_one_slot_resets_every_slot_it_was_not_heard_on() {
+        let (known, back) = (NodeId::dummy(1), NodeId::dummy(2));
+        let mut repeater = repeater();
+        // three slots, out of phase by a second; the last had both peers
+        // before the others had a message
+        for slot in [3, 1, 2] {
+            repeater.record(at(slot * 1_000), Slot(slot), note(slot));
+            repeater.heard(Slot(slot), known);
+            if slot == 3 {
+                repeater.heard(Slot(slot), back);
+            }
+        }
+        // every slot is backed off to the limit
+        while repeater.next_due() < Some(at(51_000)) {
+            repeater.tick(repeater.next_due().unwrap());
+        }
+        assert_eq!(repeater.tick(at(51_000)), vec![note(1)]);
+        assert_eq!(repeater.tick(at(52_000)), vec![note(2)]);
+        assert_eq!(repeater.tick(at(53_000)), vec![note(3)]);
+        assert_eq!(repeater.next_due(), Some(at(71_000)));
+
+        // a known peer on any slot changes nothing
+        repeater.heard(Slot(1), known);
+        assert_eq!(repeater.next_due(), Some(at(71_000)));
+
+        // the peer is back on slot 1: slot 2 follows, slot 3 knew it
+        repeater.heard(Slot(1), back);
+        assert_eq!(repeater.next_due(), Some(at(56_000)));
+        assert_eq!(repeater.tick(at(60_000)), vec![note(1), note(2)]);
+        assert_eq!(repeater.next_due(), Some(at(65_000)));
+        assert!(!repeater.is_new_peer(Slot(2), &back));
+        assert_eq!(repeater.tick(at(72_999)), vec![note(1), note(2)]);
+        assert_eq!(repeater.tick(at(73_000)), vec![note(3)]);
+    }
+
+    #[test]
+    fn a_peer_is_tracked_only_on_a_slot_with_a_message() {
+        let peer = NodeId::dummy(1);
+        let mut repeater = repeater();
+        repeater.record(at(0), Slot(4), note(7));
+        assert!(!repeater.is_new_peer(Slot(5), &peer));
+        repeater.heard(Slot(5), peer);
+        assert_eq!(repeater.slots.len(), 1);
+
+        // the cap drops the peers with the slot
+        repeater.heard(Slot(4), peer);
+        repeater.handle_lifecycle(SlotLifecycle::CapAgreed { cap: Slot(5) });
+        assert!(!repeater.is_new_peer(Slot(4), &peer));
+        assert!(repeater.slots.is_empty());
     }
 }

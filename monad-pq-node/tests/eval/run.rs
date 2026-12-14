@@ -95,6 +95,8 @@ pub struct Scenario {
     pub withhold_ms: u64,
     // [pq].repeater_interval_ms; None: the node's default (twice delta)
     pub repeater_ms: Option<u64>,
+    // [pq].repeater_backoff_limit_ms; None: twice the interval
+    pub repeater_backoff_ms: Option<u64>,
     pub net: NetModel,
     // how stall / cut-off groups are chosen
     pub split: Split,
@@ -152,6 +154,7 @@ impl Scenario {
             lead_ms: params.seal_lead_ms.unwrap_or(params.delta_ms),
             withhold_ms: params.withhold_ms,
             repeater_ms: params.repeater_ms,
+            repeater_backoff_ms: params.repeater_backoff_ms,
             net: NetModel::from_params(params),
             split: params.split,
             threads: params.threads,
@@ -214,6 +217,7 @@ impl Scenario {
         node.proposal.withhold_before_deadline = TimestampDelta::from_millis(self.withhold_ms);
         node.proposal.encoding_scheme = adapter::scheme();
         config.pq.repeater_interval_ms = self.repeater_ms;
+        config.pq.repeater_backoff_limit_ms = self.repeater_backoff_ms;
         adapter::tune(&mut config);
         config
     }
@@ -221,6 +225,11 @@ impl Scenario {
     // the repeater interval the nodes run with
     pub fn repeater_interval_ms(&self) -> u64 {
         self.config(0).repeater().interval.as_millis()
+    }
+
+    // the longest gap between the repeats of a slot without progress
+    pub fn repeater_backoff_ms(&self) -> u64 {
+        self.config(0).repeater().backoff_limit.as_millis()
     }
 
     // the validators placed over the network's regions, seeded by the

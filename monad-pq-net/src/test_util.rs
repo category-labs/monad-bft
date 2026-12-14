@@ -15,7 +15,7 @@
 
 use alloy_rlp::{RlpDecodable, RlpEncodable};
 use bytes::Bytes;
-use monad_mcp_common::stub::ValidatorData;
+use monad_mcp_common::{SlotScoped, stub::ValidatorData};
 use monad_mcp_da::stub::FirstHopDissemination;
 use monad_mcp_epoch::stub::election::FixedProposerSchedule;
 use monad_pq_api::{
@@ -28,6 +28,13 @@ use monad_pq_test_util::credential;
 #[derive(Clone, PartialEq, Eq, Debug, RlpEncodable, RlpDecodable)]
 pub struct Dummy {
     pub value: u64,
+}
+
+// its value doubles as its slot
+impl SlotScoped for Dummy {
+    fn slot(&self) -> Slot {
+        Slot(self.value)
+    }
 }
 
 pub fn node(id: u64) -> NodeId {

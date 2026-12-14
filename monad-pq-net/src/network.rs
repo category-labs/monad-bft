@@ -15,10 +15,10 @@
 
 use std::collections::VecDeque;
 
-use monad_mcp_common::spec::ValidatorData as _;
+use monad_mcp_common::{SlotScoped, spec::ValidatorData as _};
 use monad_pq_api::{
-    Component, EpochHandle, Inbound, NodeId, Outbound, Qos, Recipients, RepeatUntil, Timestamp,
-    WirePriority,
+    Component, EpochHandle, Inbound, NodeId, Outbound, Qos, Recipients, RepeatUntil, Slot,
+    Timestamp, WirePriority,
     network::{AppMessage, NetworkInput, NetworkOutput, WireInbound},
 };
 
@@ -121,15 +121,37 @@ impl<C, W> Network<C, W> {
 
     fn receive(&mut self, inbound: WireInbound<W>)
     where
+        C: SlotScoped,
         W: Wire<AppMessage<C>>,
     {
         let Inbound { sender, message } = inbound;
         match W::from_wire(message) {
             Ok(message) => {
+                if let AppMessage::Cadence(cadence) = &message {
+                    self.heard(cadence.slot(), sender);
+                }
                 let received = Inbound { sender, message };
                 self.outbox.push_back(NetworkOutput::Received(received));
             }
             Err(error) => tracing::debug!(?sender, ?error, "malformed message"),
+        }
+    }
+
+    // deviation(F-repeat-backoff): the first Cadence message of a validator
+    // on a slot is progress, whatever it says: the peer reaches this node
+    // (again), so the slots it was not heard on go back to the interval.
+    // The message is not verified here; a forged one costs one reset per
+    // validator and slot, to the rate every slot had without the back-off.
+    fn heard(&mut self, slot: Slot, sender: NodeId) {
+        let Some(repeater) = &mut self.repeater else {
+            return;
+        };
+        if sender == self.node_id || !repeater.is_new_peer(slot, &sender) {
+            return;
+        }
+        let validators = self.epoch_handle.validators_at(slot).ok();
+        if validators.is_some_and(|table| table.index_of(&sender).is_some()) {
+            repeater.heard(slot, sender);
         }
     }
 
@@ -162,7 +184,7 @@ pub fn node_ids(to: &Recipients, epoch_handle: &EpochHandle) -> Option<Vec<NodeI
     Some(nodes)
 }
 
-impl<C, W: Wire<AppMessage<C>>> Component for Network<C, W> {
+impl<C: SlotScoped, W: Wire<AppMessage<C>>> Component for Network<C, W> {
     type Input = NetworkInput<AppMessage<C>, W>;
     type Output = NetworkOutput<AppMessage<C>, W>;
     // the repeater is not persisted: Cadence re-sends from its own recovered
@@ -203,7 +225,7 @@ impl<C, W: Wire<AppMessage<C>>> Component for Network<C, W> {
 mod tests {
     use bytes::Bytes;
     use monad_mcp_common::{TimestampDelta, ValidatorSet};
-    use monad_pq_api::{Slot, SlotLifecycle, ValidatorIndex};
+    use monad_pq_api::{SlotLifecycle, ValidatorIndex};
 
     use super::*;
     use crate::{
@@ -228,7 +250,10 @@ mod tests {
 
     // node 0 of three validators, with a repeater
     fn network<W>() -> Network<Dummy, W> {
-        let repeater = RepeaterConfig { interval: INTERVAL };
+        let repeater = RepeaterConfig {
+            interval: INTERVAL,
+            backoff_limit: INTERVAL.checked_mul(4).unwrap(),
+        };
         Network::new(node(0), epoch(3)).with_repeater(repeater)
     }
 
@@ -502,5 +527,52 @@ mod tests {
         let vote = outbound(nodes(&[1]), 1).repeat_until(RepeatUntil::Commit(SLOT));
         bare.handle(at(0), NetworkInput::Send(vote));
         assert_eq!(bare.next_due(), None);
+    }
+
+    // deviation(F-repeat-backoff)
+    #[test]
+    fn the_first_cadence_message_of_a_validator_ends_the_back_off_of_its_slot() {
+        let from = |sender: u64, message: WireMessage| {
+            NetworkInput::FromWire(WireInbound {
+                sender: node(sender),
+                message,
+            })
+        };
+        let mut network: Bytes_ = network();
+        let vote = outbound(validators(&[0, 1, 2]), 1).repeat_until(RepeatUntil::CapAdvanced(SLOT));
+        network.handle(at(0), NetworkInput::Send(vote));
+        // the interval four times, then twice it, then the limit
+        for due in [5_000, 10_000, 15_000, 20_000, 30_000] {
+            assert_eq!(network.next_due(), Some(at(due)));
+            network.handle_due(at(due));
+        }
+        assert_eq!(network.next_due(), Some(at(50_000)));
+        outputs(&mut network);
+
+        // no progress: this node's id, a node outside the table, another
+        // slot, another kind of message, a malformed message
+        let other_slot = wire(SLOT.0 + 1);
+        let chain_sync = WireMessage::ChainSync(wire(SLOT.0).payload().clone());
+        let junk = WireMessage::Cadence(Bytes::from_static(b"junk"));
+        network.handle(at(31_000), from(0, wire(SLOT.0)));
+        network.handle(at(31_000), from(7, wire(SLOT.0)));
+        network.handle(at(31_000), from(1, other_slot));
+        network.handle(at(31_000), from(1, chain_sync));
+        network.handle(at(31_000), from(1, junk));
+        assert_eq!(network.next_due(), Some(at(50_000)));
+
+        // a validator on the slot: back to the interval after the last send
+        network.handle(at(32_000), from(1, wire(SLOT.0)));
+        assert_eq!(network.next_due(), Some(at(35_000)));
+        // its next message is no progress
+        for due in [35_000, 40_000, 45_000, 50_000, 60_000] {
+            network.handle(at(due - 1), from(1, wire(SLOT.0)));
+            assert_eq!(network.next_due(), Some(at(due)));
+            network.handle_due(at(due));
+        }
+        assert_eq!(network.next_due(), Some(at(80_000)));
+        // the other validator, late: the repeat is due at once
+        network.handle(at(70_000), from(2, wire(SLOT.0)));
+        assert_eq!(network.next_due(), Some(at(65_000)));
     }
 }

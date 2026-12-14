@@ -105,6 +105,12 @@ impl Config {
         if self.pq.repeater_interval_ms == Some(0) {
             return Err("[pq].repeater_interval_ms must be positive".into());
         }
+        let repeater = self.repeater();
+        if repeater.backoff_limit < repeater.interval {
+            return Err(
+                "[pq].repeater_backoff_limit_ms must be at least the repeater interval".into(),
+            );
+        }
         let chain_sync = self.chain_sync();
         if chain_sync.retention == 0 || chain_sync.metablock_batch == 0 {
             return Err("[pq.chain_sync] retention and metablock_batch must be positive".into());
@@ -146,10 +152,18 @@ impl Config {
             );
         }
         let view_timeout = self.node.cadence.delta.checked_mul(5).expect("in range");
-        if self.repeater().interval > view_timeout {
+        if repeater.interval > view_timeout {
             tracing::warn!(
-                interval_ms = self.repeater().interval.as_millis(),
+                interval_ms = repeater.interval.as_millis(),
                 "[pq].repeater_interval_ms exceeds Coda's 5 delta view timeout"
+            );
+        }
+        // deviation(F-repeat-backoff): a backed-off message of a stalled
+        // slot has to reach a peer within its view
+        if repeater.backoff_limit >= view_timeout {
+            tracing::warn!(
+                limit_ms = repeater.backoff_limit.as_millis(),
+                "[pq].repeater_backoff_limit_ms is not below Coda's 5 delta view timeout"
             );
         }
         Ok(())
@@ -189,7 +203,17 @@ impl Config {
             Some(ms) => TimestampDelta::from_millis(ms),
             None => self.node.cadence.delta.checked_mul(2).expect("in range"),
         };
-        RepeaterConfig { interval }
+        // deviation(F-repeat-backoff): the longest gap of a slot without
+        // progress; twice the interval (4 delta by default) is the largest
+        // doubling below the view timeout
+        let backoff_limit = match self.pq.repeater_backoff_limit_ms {
+            Some(ms) => TimestampDelta::from_millis(ms),
+            None => RepeaterConfig::new(interval).backoff_limit,
+        };
+        RepeaterConfig {
+            interval,
+            backoff_limit,
+        }
     }
 
     // deviation(F-udp-laneless): a mempool validator forwards a tx it holds
@@ -264,6 +288,9 @@ fn set_ms(field: &mut TimestampDelta, value: Option<u64>) {
 pub struct PqSection {
     // absent: twice the cadence delta
     pub repeater_interval_ms: Option<u64>,
+    // the longest gap between the repeats of a slot without progress;
+    // absent: twice the repeater interval; equal to it: no back-off
+    pub repeater_backoff_limit_ms: Option<u64>,
     // where each component's persist log lives, relative to the config
     // file; the binary requires it unless `ephemeral`
     pub persist_dir: Option<PathBuf>,
@@ -346,6 +373,11 @@ statesync_to_live = 1500
         let config = Config::from_toml(CONFIG).expect("parses");
         assert_eq!(config.node.node_id, mcp.node_id);
         assert_eq!(config.repeater().interval, TimestampDelta::from_millis(120));
+        // twice the interval unless set
+        assert_eq!(
+            config.repeater().backoff_limit,
+            TimestampDelta::from_millis(240)
+        );
         assert_eq!(config.pq.persist_dir, Some(PathBuf::from("/tmp/persist")));
         assert_eq!(config.chain_sync().retention, 32);
         assert_eq!(
@@ -368,6 +400,10 @@ statesync_to_live = 1500
         let config = Config::from_toml(without).expect("parses without [pq]");
         let delta = config.node.cadence.delta;
         assert_eq!(config.repeater().interval, delta.checked_mul(2).unwrap());
+        assert_eq!(
+            config.repeater().backoff_limit,
+            delta.checked_mul(4).unwrap()
+        );
         assert!(config.pq.persist_dir.is_none());
 
         let typo = format!("{without}\n[pq]\nrepeater_interval = 5\n");
@@ -438,5 +474,23 @@ statesync_to_live = 1500
         // retention must exceed live_to_statesync
         assert!(load("[pq.chain_sync]\nretention = 3000").is_err());
         load("[pq.chain_sync]\nretention = 3001").expect("valid");
+    }
+
+    // the back-off limit: at least the interval, which turns it off
+    #[test]
+    fn the_repeater_backoff_limit_is_checked() {
+        let without = CONFIG.split("[pq]").next().expect("a prefix");
+        let load = |pq: &str| {
+            let config = Config::from_toml(&format!("{without}\n[pq]\nephemeral = true\n{pq}\n"))?;
+            config.validate().map(|()| config)
+        };
+        let limit = |config: Config| config.repeater().backoff_limit.as_millis();
+        let set = load("repeater_interval_ms = 100\nrepeater_backoff_limit_ms = 300");
+        assert_eq!(limit(set.expect("valid")), 300);
+        let off = load("repeater_interval_ms = 100\nrepeater_backoff_limit_ms = 100");
+        assert_eq!(limit(off.expect("valid")), 100);
+        assert!(load("repeater_interval_ms = 100\nrepeater_backoff_limit_ms = 99").is_err());
+        // below the default interval of twice the delta
+        assert!(load("repeater_backoff_limit_ms = 1").is_err());
     }
 }

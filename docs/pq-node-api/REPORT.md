@@ -322,6 +322,7 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
 
 ### 5.10 Retransmission and abandon semantics
 - Both `RepeatUntil` variants (`monad-mcp-common/src/lib.rs:216-221`) mean "until CapAgreed" (F-repeat). Traffic grows with the slots since the last cert.
+- A slot without progress backs its repeats off from the interval to twice it; a new own message, or a validator heard for the first time on a slot, puts it back. A 300-slot stall sends 46 % fewer messages and recovers as fast (F-repeat-backoff).
 - A partitioned minority gets no repeats after the heal and recovers through Chain Sync (F-repeat-minority; the 3|1 scenario).
 - **Missing qos:**
   - Abandon by Coda view: Coda emits `Abandon{below_view}`, and Cadence drops it (F-coda-abandon, F-cadence-abandon).
@@ -444,7 +445,7 @@ Algorithms: Alg. 1 = `algorithms/quantum-chorus.tex`, Alg. 2 = `algorithms/coda.
 | P-self-direct | own messages | own Vote/PathVote/Finalized count when sent | Coda counts on loopback (P-coda-self) |
 | P-quorum | every 2f+1 / f+1 of Alg. 1; paper model n = 3f+1 (`sections/3-model.tex:5`) | stake > floor(2T/3) / > floor(T/3) (n − f / f+1 at equal stake); adoption at n > 3f+1 takes the most-backed f+1 root (P-tie) | F-quorum. Argued, not proved for n ≠ 3f+1; tested at n = 4, 8. Paper §7 uses quorums of 135 at n = 200, where n − f = 134 |
 | P-persist-received | Alg. 1 "persist all received messages" | persist own messages and decisions only | peers' repeats redeliver |
-| P-repeat-alive | §6 completion: a halted slot's broadcasts stay alive | repeat until CapAgreed at a fixed interval | CapAgreed fills in the end condition the paper defers; links are lossy (F-repeat) |
+| P-repeat-alive | §6 completion: a halted slot's broadcasts stay alive | repeat until CapAgreed at an interval, backed off without progress (F-repeat-backoff) | CapAgreed fills in the end condition the paper defers; links are lossy (F-repeat) |
 | P-cs-f1 | page: "received metablock is validated against chain cert"; paper §6 (`sections/6-conductor.tex:36`): once f+1 have named a point or a later one, with hashes on a single chain, fetch and check | accept pulled metablocks when the recomputed chain meets a (cap, hash) voted identically by f+1 validators; echoes align caps (F-cs-echo-above); one responder per span (F-cs-lag-trigger) | no transferable cert exists (F-cert-local); this deviates from the page more than from the paper |
 | P-coda-quorum | Alg. 2 at n ≠ 3f+1 | every 2f+1 read as n − f (by stake: > floor(2T/3); condition 3 sums per-entry stake capped at floor(T/3), P-coda-stake-cond3); two guard entries with f+1 each may be echoed in one view-change set when n − f ≥ 2f+2 | the paper proves n = 3f+1 only; argued, not proved |
 | P-coda-leader | Alg. 2 leader(V) | (V − 2) mod n; view 1 leaderless | callers must agree |
@@ -809,6 +810,7 @@ Added after the table above; the counts above do not include them. Each asserts 
 | F-recover-done | `recovered(now)` added | 5.14 |
 | F-recover-replay | replay is at least once | 5.7 |
 | F-repeat | repeats until CapAgreed | 5.10 |
+| F-repeat-backoff | repeats of a slot without progress back off to twice the interval | 5.10 |
 | F-repeat-minority | partitioned minority recovers only by Chain Sync (S: its "UDP needs fragmentation" is now met) | 5.10 |
 | F-restart-silent | a restart beside f silent validators stalls only while it lasts: votes are persisted | 9 |
 | F-rpc-self-sender | rpc stamps its validator's id (R: Tx exemption, confirmed by run; three entries) | 5.13 |

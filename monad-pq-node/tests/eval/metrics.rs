@@ -627,6 +627,7 @@ pub fn measure(scenario: &Scenario, outcome: &Outcome, params: &Params) -> Recor
             "lead_ms": scenario.lead_ms,
             "withhold_ms": scenario.withhold_ms,
             "repeater_ms": scenario.repeater_interval_ms(),
+            "repeater_backoff_ms": scenario.repeater_backoff_ms(),
             "on_time_ms": scenario.on_time_ms,
             "network": scenario.network_json(),
             "engine": outcome.engine,

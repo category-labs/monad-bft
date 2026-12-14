@@ -166,6 +166,9 @@ pub struct Params {
     // [pq].repeater_interval_ms (unset: the node's default, twice delta);
     // EVAL_REPEATER_MS
     pub repeater_ms: Option<u64>,
+    // [pq].repeater_backoff_limit_ms (unset: the node's default, twice the
+    // interval); EVAL_REPEATER_BACKOFF_MS
+    pub repeater_backoff_ms: Option<u64>,
 }
 
 fn var<T: FromStr>(name: &str, default: T) -> T {
@@ -284,6 +287,10 @@ impl Params {
                 .ok()
                 .filter(|v| !v.is_empty())
                 .map(|v| v.trim().parse().expect("EVAL_REPEATER_MS")),
+            repeater_backoff_ms: std::env::var("EVAL_REPEATER_BACKOFF_MS")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|v| v.trim().parse().expect("EVAL_REPEATER_BACKOFF_MS")),
         }
     }
 }
