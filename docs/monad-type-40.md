@@ -31,6 +31,8 @@ Consensus recovers ECDSA signers with libsecp256k1 and checks `SENDER` with `TxE
 
 The proposal byte limit, 1.5 MB, binds before gas: a block holds about 280 ML-DSA-65 or 185 SLH-DSA-SHA2-128s transfers.
 
+To send flexibly authenticated transactions to a test network, use `monad-scripts/flex-auth/flex-auth-tx.py`, which needs only OpenSSL 3.5 or later.
+
 ## RPC boundary
 
 Submit `0x40 || RLP([chain_id, features, []])` through the raw-send methods. Raw transaction lookups return the two-field canonical envelope. Structurally valid submissions with unsupported feature keys such as `0x05` and `0x0d` produce RPC error `-32010`.
