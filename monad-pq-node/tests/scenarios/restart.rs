@@ -21,16 +21,17 @@
 
 use std::time::Duration;
 
-use monad_pq_api::{CommitPath, NodeId, Slot};
+use monad_pq_api::{CommitPath, NodeId, Slot, Timestamp};
 use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_coda::CodaMessage;
 use monad_pq_net::wire::WireMessage;
 use monad_sim_swarm::{Network, Parallel, Swarm};
 
 use crate::harness::{
-    DropRule, SimMessage, SimNode, assert_blocks_agree, assert_no_equivocation,
-    assert_parallel_matches, at_deadline, cadence_of, coda_of, crash_at, drop_any, end_of,
-    reliable, restart_at, run_digest, start_swarm, summarize, validator,
+    DropRule, SimMessage, SimNode, assert_blocks_agree, assert_blocks_agree_from,
+    assert_commits_agree, assert_emitted_blocks_agree, assert_no_equivocation,
+    assert_parallel_matches, at_deadline, cadence_of, coda_of, crash_at, drop_any, end_of, mute,
+    node_config, reliable, restart_at, run_digest, start_swarm, summarize, timestamp_of, validator,
 };
 
 const VALIDATORS: u64 = 4;
@@ -268,6 +269,79 @@ fn a_crash_after_a_coda_vote1_does_not_change_the_votes() {
 #[test]
 fn a_crash_after_a_coda_vote2_before_a_view_change() {
     assert_parallel_matches(|parallel| check_mid_coda("coda-vote2", true, parallel));
+}
+
+// One restart beside f silent validators. n = 8, f = 2: validators 6 and 7
+// are mute from the start, so the six others are exactly a quorum and every
+// slot needs every one of them. Validator 0 crashes and boots again from
+// its stores 3 s later: the slots it voted in before the crash are open at
+// the others, and the slots whose deadlines pass while it is down have five
+// votes. A validator that came back without its votes would have to abstain
+// from the slots it may have voted in, and with f silent ones those could
+// never finalize: the chain would stop for good. Here the votes are
+// persisted (deviation(F-persist-gate)), so the recovered validator repeats
+// them and votes in the slots it missed: nothing finalizes while it is
+// down, and every slot does once it is back.
+const SILENT_VALIDATORS: u64 = 8;
+const SILENT_SLOTS: u64 = 120;
+const DOWN: (u64, u64) = (20, 50);
+
+fn restart_beside_f_silent(parallel: Option<Parallel<NodeId>>) -> u64 {
+    let validators = SILENT_VALIDATORS;
+    let nodes = (0..validators)
+        .map(|id| {
+            if id >= 6 {
+                let config = move || node_config(SEED, id, validators);
+                SimNode::new(NodeId::dummy(id), mute(config))
+            } else {
+                validator(SEED, id, validators)
+            }
+        })
+        .collect();
+    let mut swarm = start_swarm(SEED, reliable(), nodes, parallel);
+    let restarted = NodeId::dummy(0);
+    let (down, up) = (at_deadline(DOWN.0), at_deadline(DOWN.1));
+    crash_at(&mut swarm, restarted, down);
+    restart_at(&mut swarm, restarted, up);
+    swarm.run_until_time(end_of(SILENT_SLOTS));
+    let summary = summarize("restart beside f silent", &swarm);
+
+    assert_emitted_blocks_agree(&swarm);
+    assert_commits_agree(&swarm);
+    assert_no_equivocation(&swarm);
+    // a mute validator cannot ask for what it missed: nothing is asked of it
+    let horizon = Slot(SILENT_SLOTS);
+    let correct = |id: NodeId| {
+        if u64::from(id) < 6 {
+            Slot::FIRST
+        } else {
+            horizon
+        }
+    };
+    assert_blocks_agree_from(&swarm, horizon, correct);
+    assert_eq!(swarm.with_node(&restarted, |node| node.incarnation()), 1);
+    // five of eight are no quorum: once the slots in flight at the crash
+    // are through, nothing finalizes until the sixth is back
+    let settled = timestamp_of(down + Duration::from_millis(500));
+    let (down, up) = (timestamp_of(down), timestamp_of(up));
+    for id in (1..6).map(NodeId::dummy) {
+        swarm.with_node(&id, |node| {
+            let finalized = |from, to| {
+                node.blocks()
+                    .values()
+                    .filter(|record| (from..to).contains(&record.finalized_at))
+                    .count()
+            };
+            assert!(finalized(Timestamp::GENESIS, down) > 0, "{id:?}\n{summary}");
+            assert_eq!(finalized(settled, up), 0, "{id:?}\n{summary}");
+        });
+    }
+    run_digest(&swarm)
+}
+
+#[test]
+fn a_restart_beside_f_silent_validators_keeps_the_chain_moving() {
+    assert_parallel_matches(restart_beside_f_silent);
 }
 
 // A validator that crashes before it chained its first slot. Validator 3

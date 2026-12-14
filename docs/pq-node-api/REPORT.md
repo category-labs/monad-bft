@@ -689,6 +689,7 @@ Added after the table above; the counts above do not include them. Each asserts 
 | spoofing.rs | `finalized_forged_from_f_plus_one_senders_forks_the_target_today` | 7 | pass | today: the target commits ⊥ on the halting gadget and its chain hash differs from then on; no agreement check |
 | spoofing.rs | `chain_votes_forged_from_f_plus_one_senders_change_nothing` | 4 | ignored (fails) | wanted: the chain goes on (F-cs-echo-forged) |
 | spoofing.rs | `chain_votes_forged_from_f_plus_one_senders_stop_the_chain_today` | 4 | pass | today: every validator echoes, agreed cap 100000, no block past slot 16 |
+| restart.rs | `a_restart_beside_f_silent_validators_keeps_the_chain_moving` | 8 | pass | two mute validators and one crashed for 30 slots: nothing finalizes while it is down, every slot once it is back; parallel digests equal (F-restart-silent) |
 
 ### Local e2e (`monad-pq-node/scripts/e2e.sh`, final binary)
 - **Source:** runs in `target/pq-runs-final`; summaries in `docs/pq-node-api/e2e/e2e-{1,4,8}-summary.json` and `e2e-{4,8}-summary-restart.json`.
@@ -809,6 +810,7 @@ Added after the table above; the counts above do not include them. Each asserts 
 | F-recover-replay | replay is at least once | 5.7 |
 | F-repeat | repeats until CapAgreed | 5.10 |
 | F-repeat-minority | partitioned minority recovers only by Chain Sync (S: its "UDP needs fragmentation" is now met) | 5.10 |
+| F-restart-silent | a restart beside f silent validators stalls only while it lasts: votes are persisted | 9 |
 | F-rpc-self-sender | rpc stamps its validator's id (R: Tx exemption, confirmed by run; three entries) | 5.13 |
 | F-sender-auth | sender is claimed, not authenticated | 5.13 |
 | F-skew | clocks: nothing lost within ±delta; the proposal lead bounds the fast path; f clocks off cost their lanes only | 9 |
