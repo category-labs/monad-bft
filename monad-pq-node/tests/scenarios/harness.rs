@@ -58,7 +58,10 @@ use monad_pq_node::{
     router::{Observation, Router},
 };
 use monad_sim::{CancelToken, ClockDiff, Ctx, Handle, StepLabel, Time};
-use monad_sim_swarm::{Link, Net, Network, Parallel, SimClient, Swarm};
+use monad_sim_swarm::{
+    Geo, Link, Links, Net, Network, Parallel, Placer, RegionTable, SimClient, Swarm,
+    default_last_mile,
+};
 use rapidhash::v3::{DEFAULT_RAPID_SECRETS, RapidStreamHasherV3, rapidhash_v3};
 
 pub const SLOT_INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
@@ -908,6 +911,48 @@ pub fn parallel_from_env() -> Option<Parallel<NodeId>> {
 
 pub fn reliable() -> Network<NodeId, SimMessage> {
     Network::reliable(LATENCY)
+}
+
+// the uplink class of a message: the node's own WirePriority, so its
+// high-priority messages (WirePriority::High = 0) go first
+pub fn priority_class(message: &SimMessage) -> u8 {
+    message.priority as u8
+}
+
+pub const GBIT: u64 = 1_000_000_000;
+
+// `validators` nodes placed over `table` by its weights, seeded, each with
+// a last mile of 50 to 250 us
+pub fn geo(table: &RegionTable, validators: u64, seed: u64) -> Geo<NodeId> {
+    let placer = Placer::new(table).last_mile(default_last_mile());
+    Geo::place(&placer, (0..validators).map(NodeId::dummy), seed)
+}
+
+// the network of `geo` for the nodes' messages: base latency by region,
+// jitter, the uplink with the nodes' priority classes, loss
+pub fn geo_network(geo: &Geo<NodeId>, links: &Links) -> Network<NodeId, SimMessage> {
+    geo.network(links, sim_wire_size, priority_class)
+}
+
+// the links of a geographic scenario: up to `jitter_max` jitter, a 1 Gbit/s
+// uplink with strict priority for the nodes' high-priority messages (a
+// high-priority message waits behind at most one other), no loss
+pub fn wan_links(jitter_max: Duration) -> Links {
+    Links {
+        jitter_max,
+        uplink_bps: Some(GBIT),
+        priority_depth: Some(1),
+        loss: 0.0,
+    }
+}
+
+// the timing of a wide-area run: `delta` covers the longest one-way delay,
+// and proposals are sealed a delta before the deadline
+pub fn wan_config(seed: u64, id: u64, validators: u64, delta: TimestampDelta) -> Config {
+    let mut config = node_config(seed, id, validators);
+    config.node.cadence.delta = delta;
+    config.node.proposal.propose_before_deadline = delta;
+    config
 }
 
 // drops every message of `kind` (see `wire_kind`) from `from`. A network
