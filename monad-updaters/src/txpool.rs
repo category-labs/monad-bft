@@ -20,6 +20,7 @@ use std::{
 
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::eip2718::{Decodable2718, Encodable2718};
+use alloy_primitives::Address;
 use bytes::Bytes;
 use futures::Stream;
 use monad_chain_config::{
@@ -41,7 +42,6 @@ use monad_eth_types::{EthExecutionProtocol, ExtractEthAddress};
 use monad_execution_state_read::ExecutionStateRead;
 use monad_executor::{Executor, ExecutorMetrics, ExecutorMetricsChain};
 use monad_executor_glue::{MempoolEvent, MonadEvent, TxPoolCommand};
-use monad_secp::RecoverableAddress;
 use monad_transaction::TxEnvelope;
 use monad_types::{ExecutionProtocol, LimitedVec, SeqNum};
 use monad_validator::signature_collection::SignatureCollection;
@@ -461,8 +461,7 @@ where
                         txs.into_iter()
                             .filter_map(|raw_tx| {
                                 let tx = TxEnvelope::decode_2718_exact(raw_tx.as_ref()).ok()?;
-                                // The pool verifies a FLEX_AUTH signature before inserting
-                                let signer = tx.presumed_sender().ok()?;
+                                let signer = presumed_sender(&tx)?;
                                 Some((
                                     Recovered::new_unchecked(tx, signer),
                                     PoolTxKind::Forwarded { sender },
@@ -600,8 +599,7 @@ where
             panic!("MockableTxPool received invalid tx bytes!");
         };
 
-        // The pool verifies a FLEX_AUTH signature before inserting
-        let Ok(signer) = tx.presumed_sender() else {
+        let Some(signer) = presumed_sender(&tx) else {
             panic!("MockableTxPool received tx with invalid signer");
         };
 
@@ -626,4 +624,16 @@ where
             waker.wake();
         }
     }
+}
+
+/// The sender the executor presumes a transaction is from: the recovered ECDSA signer, or SENDER
+/// once it matches the FLEX_AUTH key. The pool verifies a FLEX_AUTH signature before inserting
+/// the transaction. This avoids libsecp256k1, so that the mock pool builds for `wasm32`.
+fn presumed_sender(tx: &TxEnvelope) -> Option<Address> {
+    if let Some(native) = tx.as_monad() {
+        if let Some(flex_auth) = native.signature().as_flex() {
+            return native.tx().check_flex_sender(flex_auth).ok();
+        }
+    }
+    tx.recover_signer().ok()
 }

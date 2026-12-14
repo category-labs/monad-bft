@@ -37,7 +37,9 @@ use monad_consensus_types::{
 use monad_crypto::{
     certificate_signature::CertificateKeyPair, NopKeyPair, NopPubKey, NopSignature,
 };
-use monad_eth_block_policy::{validation::TFM_MAX_GAS_LIMIT, EthBlockPolicy};
+use monad_eth_block_policy::{
+    flex::SharedFlexVerifier, validation::TFM_MAX_GAS_LIMIT, EthBlockPolicy,
+};
 use monad_eth_block_validator::EthBlockValidator;
 use monad_eth_testutil::{
     generate_block_with_txs, make_eip1559_tx, make_eip7702_tx, make_legacy_tx,
@@ -51,7 +53,6 @@ use monad_eth_txpool_types::EthTxPoolSnapshot;
 use monad_execution_state_read::{
     AccountState, InMemoryBlockState, InMemoryState, InMemoryStateInner,
 };
-use monad_secp::SharedFlexVerifier;
 use monad_testutil::signing::MockSignatures;
 use monad_transaction::TxEnvelope;
 use monad_types::{Balance, Epoch, NodeId, Round, SeqNum, GENESIS_ROUND, GENESIS_SEQ_NUM};

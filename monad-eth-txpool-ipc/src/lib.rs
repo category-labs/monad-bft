@@ -25,7 +25,7 @@ use monad_eth_txpool_types::{EthTxPoolEvent, EthTxPoolIpcTx, EthTxPoolSnapshot};
 use tokio::{net::UnixStream, sync::mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
-use tracing::warn;
+use tracing::{error, warn};
 
 const TX_CHANNEL_SEND_TIMEOUT_MS: u64 = 1_000;
 const SOCKET_SEND_TIMEOUT_MS: u64 = 1_000;
@@ -222,8 +222,14 @@ impl Stream for EthTxPoolIpcClient {
             return Poll::Ready(None);
         };
 
-        let Ok(event) = bincode::deserialize(bytes.as_ref()) else {
-            return Poll::Ready(None);
+        let event = match bincode::deserialize(bytes.as_ref()) {
+            Ok(event) => event,
+            Err(err) => {
+                // A node and a client built with different event types, such as one that lacks a
+                // drop reason the node sends, cannot decode each other's batches
+                error!(?err, "failed to deserialize txpool event batch");
+                return Poll::Ready(None);
+            }
         };
 
         Poll::Ready(Some(event))

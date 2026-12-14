@@ -42,6 +42,7 @@ use monad_crypto::certificate_signature::{
 };
 use monad_eth_block_policy::{
     compute_txn_max_gas_cost,
+    flex::SharedFlexVerifier,
     nonce_usage::{NonceUsage, NonceUsageMap},
     timestamp_ns_to_secs,
     validation::{static_validate_native_authentication, static_validate_transaction},
@@ -51,7 +52,7 @@ use monad_eth_types::{
     EthBlockBody, EthExecutionProtocol, ExtractEthAddress, ProposedEthHeader, ValidatedTx,
 };
 use monad_execution_state_read::ExecutionStateRead;
-use monad_secp::{RecoverableAddress, SenderError, SharedFlexVerifier};
+use monad_secp::{RecoverableAddress, SenderError};
 use monad_system_calls::{validator::SystemTransactionValidator, SYSTEM_SENDER_ETH_ADDRESS};
 use monad_transaction::{FlexVerifier, TxEnvelope};
 use monad_types::Balance;

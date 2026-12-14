@@ -49,6 +49,7 @@ use tracing::{debug, trace, warn};
 
 use self::nonce_usage::{NonceUsage, NonceUsageMap};
 
+pub mod flex;
 pub mod nonce_usage;
 pub mod validation;
 

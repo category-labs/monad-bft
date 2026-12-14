@@ -34,21 +34,20 @@ use monad_consensus_types::{
     payload::RoundSignature,
 };
 use monad_crypto::certificate_signature::{
-    CertificateSignaturePubKey, CertificateSignatureRecoverable,
+    CertificateSignaturePubKey, CertificateSignatureRecoverable, PubKey,
 };
 use monad_eth_block_policy::{
-    compute_txn_max_gas_cost, timestamp_ns_to_secs, EthBlockPolicy, EthBlockPolicyBlockValidator,
-    EthValidatedBlock,
+    compute_txn_max_gas_cost, flex::SharedFlexVerifier, timestamp_ns_to_secs, EthBlockPolicy,
+    EthBlockPolicyBlockValidator, EthValidatedBlock,
 };
 use monad_eth_txpool_types::{EthTxPoolDropReason, EthTxPoolInternalDropReason, EthTxPoolSnapshot};
 use monad_eth_types::{EthBlockBody, EthExecutionProtocol, ExtractEthAddress, ProposedEthHeader};
 use monad_execution_state_read::{ExecutionStateRead, ExecutionStateReadError};
-use monad_secp::{RecoverableAddress, SharedFlexVerifier};
 use monad_system_calls::{SystemTransactionGenerator, SYSTEM_SENDER_ETH_ADDRESS};
 use monad_transaction::TxEnvelope;
 use monad_types::{DropTimer, Epoch, NodeId, Round, SeqNum};
 use monad_validator::signature_collection::SignatureCollection;
-use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use tracing::{debug, error, info, warn};
 
 pub use self::{
@@ -294,13 +293,17 @@ where
         }
 
         // Verify FLEX_AUTH signatures last, so that only transactions which can pay and could
-        // enter the pool cost a verification, and before any of them changes the pool.
+        // enter the pool cost a verification, and before any of them changes the pool. Copies of
+        // one transaction share their bytes and so their verdict: each is verified once.
         let flex_verifier = &self.flex_verifier;
+        let mut seen = HashSet::new();
         let invalid_flex_auth: HashSet<TxHash> = insertable
-            .par_iter()
-            .flat_map(|(_, _, txs)| txs.par_iter())
-            .filter(|tx| tx.raw().flex_auth().is_some())
-            .filter(|tx| tx.raw().verify_flex_auth(flex_verifier).is_err())
+            .iter()
+            .flat_map(|(_, _, txs)| txs)
+            .filter(|tx| tx.raw().flex_auth().is_some() && seen.insert(tx.hash()))
+            .collect_vec()
+            .into_par_iter()
+            .filter(|tx| !flex_auth_verifies(tx, flex_verifier))
             .map(PoolTx::hash)
             .collect();
 
@@ -797,6 +800,22 @@ where
 
         Ok(proposal)
     }
+}
+
+/// Whether the FLEX_AUTH signature of `tx` verifies and authenticates the sender the pool would
+/// track `tx` under, which its caller presumed from SENDER without verifying the signature. A
+/// transaction without FLEX_AUTH has nothing to verify here.
+fn flex_auth_verifies<PT: PubKey>(tx: &PoolTx<PT>, verifier: &SharedFlexVerifier) -> bool {
+    let Some(native) = tx.raw().as_monad() else {
+        return true;
+    };
+    let Some(flex_auth) = native.signature().as_flex() else {
+        return true;
+    };
+    native
+        .tx()
+        .authenticate_flex(flex_auth, verifier)
+        .is_ok_and(|sender| sender == tx.signer())
 }
 
 impl<ST, SCT, ESRT> EthTxPool<ST, SCT, ESRT, MockChainConfig, MockChainRevision>

@@ -27,7 +27,7 @@ use monad_crypto::{
     signing_domain::SigningDomain,
 };
 pub use monad_eth_types::ExtractEthAddress;
-pub use recoverable_address::{RecoverableAddress, SenderError, SharedFlexVerifier};
+pub use recoverable_address::{RecoverableAddress, SenderError};
 pub use secp::{Error, KeyPair, PubKey, SecpSignature};
 use serde::{Deserialize, Serialize};
 

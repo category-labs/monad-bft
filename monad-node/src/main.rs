@@ -35,7 +35,7 @@ use monad_crypto::certificate_signature::{
     CertificateSignaturePubKey, CertificateSignatureRecoverable, PubKey,
 };
 use monad_dataplane::{DataplaneBuilder, TcpSocketId, UdpSocketId};
-use monad_eth_block_policy::EthBlockPolicy;
+use monad_eth_block_policy::{flex::SharedFlexVerifier, EthBlockPolicy};
 use monad_eth_block_validator::EthBlockValidator;
 use monad_eth_txpool_executor::{EthTxPoolExecutor, EthTxPoolIpcConfig};
 use monad_execution_state_read::ExecutionStateReadThreadClient;
@@ -58,7 +58,6 @@ use monad_raptorcast::{
     config::{RaptorCastConfig, RaptorCastConfigPrimary},
 };
 use monad_router_multi::MultiRouter;
-use monad_secp::SharedFlexVerifier;
 use monad_state::{MonadMessage, MonadStateBuilder, VerifiedMonadMessage};
 use monad_statesync_executor::StateSyncExecutor;
 use monad_triedb_utils::TriedbReader;

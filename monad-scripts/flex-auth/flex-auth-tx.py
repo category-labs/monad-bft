@@ -101,6 +101,8 @@ def rlp_bytes(value: bytes) -> bytes:
 
 
 def rlp_uint(value: int) -> bytes:
+    if value < 0:
+        raise ValueError(f"RLP integers are non-negative, not {value}")
     return rlp_bytes(value.to_bytes((value.bit_length() + 7) // 8, "big"))
 
 
@@ -166,6 +168,7 @@ class Key:
                      f"({2 * self.scheme.seed_length} hex digits)")
         self.workdir = workdir
         self.pem = workdir / f"{scheme_name}.pem"
+        # Other local users can read the seed from the process list: test keys only
         openssl("genpkey", "-algorithm", self.scheme.algorithm,
                 "-pkeyopt", f"hexseed:{seed}", "-out", str(self.pem))
         der = openssl("pkey", "-in", str(self.pem), "-pubout", "-outform", "DER")
@@ -301,8 +304,9 @@ def command_send(args: argparse.Namespace) -> None:
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
         receipt = rpc("eth_getTransactionReceipt", returned)
-        if receipt is not None:
-            tx_object = rpc("eth_getTransactionByHash", returned)
+        # A lagging RPC can serve the receipt before the transaction: wait for both
+        tx_object = rpc("eth_getTransactionByHash", returned) if receipt is not None else None
+        if receipt is not None and tx_object is not None:
             print(f"included in block {int(receipt['blockNumber'], 16)}, "
                   f"status {receipt['status']}, gas used {int(receipt['gasUsed'], 16)}")
             print(f"from {tx_object['from']}, v {tx_object.get('v')}, "
@@ -314,6 +318,13 @@ def command_send(args: argparse.Namespace) -> None:
             return
         time.sleep(1)
     sys.exit(f"no receipt after {args.timeout} seconds")
+
+
+def non_negative_int(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"{text} is negative")
+    return value
 
 
 def command_check(args: argparse.Namespace) -> None:
@@ -365,14 +376,14 @@ def main() -> None:
     send.add_argument("--scheme", choices=SCHEMES, required=True)
     send.add_argument("--seed", required=True)
     send.add_argument("--to", help="recipient; omit to create a contract from --data")
-    send.add_argument("--value", type=int, default=0, help="in wei")
+    send.add_argument("--value", type=non_negative_int, default=0, help="in wei")
     send.add_argument("--data", default="0x", help="calldata or init code, hex")
-    send.add_argument("--gas", type=int, help="default: eth_estimateGas with signatureScheme")
-    send.add_argument("--nonce", type=int, help="default: the pending nonce")
-    send.add_argument("--max-fee", type=int, help="wei per gas; default: twice eth_gasPrice")
-    send.add_argument("--priority-fee", type=int,
+    send.add_argument("--gas", type=non_negative_int, help="default: eth_estimateGas with signatureScheme")
+    send.add_argument("--nonce", type=non_negative_int, help="default: the pending nonce")
+    send.add_argument("--max-fee", type=non_negative_int, help="wei per gas; default: twice eth_gasPrice")
+    send.add_argument("--priority-fee", type=non_negative_int,
                       help="wei per gas; default: eth_maxPriorityFeePerGas")
-    send.add_argument("--chain-id", type=int, help="default: eth_chainId")
+    send.add_argument("--chain-id", type=non_negative_int, help="default: eth_chainId")
     send.add_argument("--dry-run", action="store_true", help="print the submission only")
     send.add_argument("--wait", action="store_true",
                       help="wait for the receipt and check the lookups")

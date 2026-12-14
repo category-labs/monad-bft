@@ -26,7 +26,7 @@ use std::{
 
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{hex, Address, Bytes, B256};
-use monad_secp::SharedFlexVerifier;
+use monad_eth_block_policy::flex::SharedFlexVerifier;
 use monad_transaction::{FlexAuth, TxEnvelope, TxMonad};
 use serde_json::Value;
 

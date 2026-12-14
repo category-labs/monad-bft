@@ -13,8 +13,6 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::sync::Arc;
-
 use alloy_primitives::{keccak256, Address, Signature, B256};
 use monad_transaction::{AuthError, FlexVerifier, TxEnvelope};
 use secp256k1::{
@@ -65,36 +63,6 @@ impl std::fmt::Display for SenderError {
 
 impl std::error::Error for SenderError {}
 
-/// A FLEX_AUTH verifier that threads share. Libraries take one from their caller instead of
-/// linking the C++ verifier, so that they also build where it is unavailable, such as for
-/// `wasm32`: nodes pass `monad_flex_auth::Verifier`.
-#[derive(Clone)]
-pub struct SharedFlexVerifier(Arc<dyn FlexVerifier + Send + Sync>);
-
-impl SharedFlexVerifier {
-    pub fn new(verifier: impl FlexVerifier + Send + Sync + 'static) -> Self {
-        Self(Arc::new(verifier))
-    }
-
-    /// A verifier that rejects every FLEX_AUTH signature, for tests and mocks that run without
-    /// the shared verifier.
-    pub fn reject_all() -> Self {
-        Self::new(|_: u8, _: &[u8], _: &[u8; 32], _: &[u8]| false)
-    }
-}
-
-impl FlexVerifier for SharedFlexVerifier {
-    fn verify(&self, scheme_id: u8, pp: &[u8], digest: &[u8; 32], auth_data: &[u8]) -> bool {
-        self.0.verify(scheme_id, pp, digest, auth_data)
-    }
-}
-
-impl std::fmt::Debug for SharedFlexVerifier {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SharedFlexVerifier")
-    }
-}
-
 /// Sender authentication for consensus: ECDSA signers are recovered with libsecp256k1, and
 /// FLEX_AUTH signatures are verified by a verifier the caller supplies.
 pub trait RecoverableAddress {
@@ -104,23 +72,16 @@ pub trait RecoverableAddress {
     /// transaction (0x40) also needs a low-`s` signature (EIP-2), and a SENDER it declares
     /// must be the recovered signer. A FLEX_AUTH transaction yields its SENDER once its scheme
     /// is known, its key and signature have that scheme's lengths and SENDER is the key's
-    /// address, but its signature is not verified: call [`Self::verify_flex_auth`] before
-    /// relying on the sender.
+    /// address, but its signature is not verified: the pool verifies it before inserting the
+    /// transaction, and [`Self::authenticate_sender`] verifies it.
     fn presumed_sender(&self) -> Result<Address, SenderError>;
 
-    /// Verify a FLEX_AUTH signature through `verifier`, with the checks of
-    /// [`Self::presumed_sender`]. An ECDSA-signed transaction has nothing left to verify.
-    fn verify_flex_auth<V: FlexVerifier + ?Sized>(&self, verifier: &V) -> Result<(), SenderError>;
-
-    /// The authenticated sender: [`Self::presumed_sender`], then [`Self::verify_flex_auth`].
+    /// The authenticated sender: [`Self::presumed_sender`] for an ECDSA signature, and for
+    /// FLEX_AUTH the same checks followed by the signature, verified through `verifier`.
     fn authenticate_sender<V: FlexVerifier + ?Sized>(
         &self,
         verifier: &V,
-    ) -> Result<Address, SenderError> {
-        let sender = self.presumed_sender()?;
-        self.verify_flex_auth(verifier)?;
-        Ok(sender)
-    }
+    ) -> Result<Address, SenderError>;
 }
 
 fn secp256k1_recover(signature: &Signature, signature_hash: B256) -> Result<Address, Error> {
@@ -159,15 +120,17 @@ impl RecoverableAddress for TxEnvelope {
         Ok(self.authenticate_recovered(recovered)?)
     }
 
-    fn verify_flex_auth<V: FlexVerifier + ?Sized>(&self, verifier: &V) -> Result<(), SenderError> {
-        let Some(native) = self.as_monad() else {
-            return Ok(());
-        };
-        let Some(flex_auth) = native.signature().as_flex() else {
-            return Ok(());
-        };
-        native.tx().authenticate_flex(flex_auth, verifier)?;
-        Ok(())
+    fn authenticate_sender<V: FlexVerifier + ?Sized>(
+        &self,
+        verifier: &V,
+    ) -> Result<Address, SenderError> {
+        if let Some(native) = self.as_monad() {
+            if let Some(flex_auth) = native.signature().as_flex() {
+                // One pass derives the key's address once and verifies the signature
+                return Ok(native.tx().authenticate_flex(flex_auth, verifier)?);
+            }
+        }
+        self.presumed_sender()
     }
 }
 

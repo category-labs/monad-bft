@@ -28,7 +28,9 @@ use monad_chain_config::{
     execution_revision::MonadExecutionRevision, revision::MockChainRevision, MockChainConfig,
 };
 use monad_crypto::NopSignature;
-use monad_eth_block_policy::{validation::StaticValidationError, EthBlockPolicy};
+use monad_eth_block_policy::{
+    flex::SharedFlexVerifier, validation::StaticValidationError, EthBlockPolicy,
+};
 use monad_eth_testutil::{
     flex::{counting_verifier, make_flex_tx, placeholder_flex_verifier},
     generate_block_with_txs,
@@ -41,7 +43,7 @@ use monad_eth_txpool_types::{EthTxPoolDropReason, EthTxPoolEventType};
 use monad_execution_state_read::{
     AccountState, InMemoryBlockState, InMemoryState, InMemoryStateInner,
 };
-use monad_secp::{RecoverableAddress, SharedFlexVerifier};
+use monad_secp::RecoverableAddress;
 use monad_testutil::signing::MockSignatures;
 use monad_transaction::{TxEnvelope, TxMonad, MONAD_DEVNET_CHAIN_ID};
 use monad_types::{Balance, Round, SeqNum, GENESIS_SEQ_NUM};
@@ -89,6 +91,17 @@ fn insert(
     accounts: &BTreeMap<Address, AccountState>,
     txs: &[TxEnvelope],
 ) -> (BTreeMap<TxHash, EthTxPoolEventType>, Vec<TxHash>) {
+    let txs: Vec<_> = txs.iter().map(|tx| (tx.clone(), sender(tx))).collect();
+    insert_as(pool, revision, accounts, &txs)
+}
+
+/// [`insert`], with the sender the executor presumed for each transaction.
+fn insert_as(
+    pool: &mut Pool,
+    revision: MonadExecutionRevision,
+    accounts: &BTreeMap<Address, AccountState>,
+    txs: &[(TxEnvelope, Address)],
+) -> (BTreeMap<TxHash, EthTxPoolEventType>, Vec<TxHash>) {
     let block_policy = EthBlockPolicy::new(GENESIS_SEQ_NUM, EXECUTION_DELAY);
     let mut state_read = InMemoryStateInner::new(
         SeqNum(EXECUTION_DELAY),
@@ -99,9 +112,9 @@ fn insert(
     let mut inserted = Vec::new();
     let recovered = txs
         .iter()
-        .map(|tx| {
+        .map(|(tx, signer)| {
             (
-                Recovered::new_unchecked(tx.clone(), sender(tx)),
+                Recovered::new_unchecked(tx.clone(), *signer),
                 PoolTxKind::owned_default(),
             )
         })
@@ -164,6 +177,16 @@ fn verifier() -> (SharedFlexVerifier, std::sync::Arc<AtomicUsize>) {
     counting_verifier(placeholder_flex_verifier())
 }
 
+/// `tx` with its FLEX_AUTH signature zeroed, which no verifier accepts.
+fn forge(tx: TxEnvelope) -> TxEnvelope {
+    let TxEnvelope::Monad(signed) = tx else {
+        unreachable!()
+    };
+    let mut flex_auth = signed.signature().as_flex().unwrap().clone();
+    flex_auth.auth_data = Bytes::from(vec![0; flex_auth.auth_data.len()]);
+    TxEnvelope::from(signed.tx().clone().into_flex_signed(flex_auth))
+}
+
 #[test]
 fn flex_auth_is_verified_only_for_transactions_that_could_enter_the_pool() {
     let revision = MonadExecutionRevision::V_NEXT;
@@ -181,14 +204,7 @@ fn flex_auth_is_verified_only_for_transactions_that_could_enter_the_pool() {
             ..native(0)
         },
     );
-    let forged = {
-        let TxEnvelope::Monad(signed) = make_flex_tx(0x02, 5, native(0)) else {
-            unreachable!()
-        };
-        let mut flex_auth = signed.signature().as_flex().unwrap().clone();
-        flex_auth.auth_data = Bytes::from(vec![0; flex_auth.auth_data.len()]);
-        TxEnvelope::from(signed.tx().clone().into_flex_signed(flex_auth))
-    };
+    let forged = forge(make_flex_tx(0x02, 5, native(0)));
 
     let accounts = BTreeMap::from([
         (sender(&valid), AccountState::max_balance()),
@@ -240,6 +256,62 @@ fn flex_auth_is_verified_only_for_transactions_that_could_enter_the_pool() {
         Some(EthTxPoolDropReason::ExistingHigherPriority)
     );
     assert_eq!(verifications.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn copies_of_a_flex_auth_transaction_are_verified_once() {
+    let revision = MonadExecutionRevision::V_NEXT;
+    let (flex_verifier, verifications) = verifier();
+    let mut pool = new_pool(revision, flex_verifier);
+
+    let valid = make_flex_tx(0x01, 1, native(0));
+    let forged = forge(make_flex_tx(0x02, 2, native(0)));
+    let accounts = BTreeMap::from([
+        (sender(&valid), AccountState::max_balance()),
+        (sender(&forged), AccountState::max_balance()),
+    ]);
+    let txs = [
+        valid.clone(),
+        forged.clone(),
+        valid.clone(),
+        forged.clone(),
+        forged.clone(),
+    ];
+    let (events, inserted) = insert(&mut pool, revision, &accounts, &txs);
+
+    assert_eq!(inserted, vec![*valid.tx_hash()]);
+    assert_eq!(
+        dropped(&events, &forged),
+        Some(EthTxPoolDropReason::InvalidSignature)
+    );
+    // Copies share their bytes, so each distinct transaction costs one verification
+    assert_eq!(verifications.load(Ordering::SeqCst), 2);
+    assert_eq!(pool.num_txs(), 1);
+}
+
+#[test]
+fn flex_auth_must_authenticate_the_sender_the_pool_tracks() {
+    let revision = MonadExecutionRevision::V_NEXT;
+    let (flex_verifier, verifications) = verifier();
+    let mut pool = new_pool(revision, flex_verifier);
+
+    let tx = make_flex_tx(0x01, 1, native(0));
+    let presumed = Address::repeat_byte(0x22);
+    assert_ne!(presumed, sender(&tx));
+    let accounts = BTreeMap::from([
+        (presumed, AccountState::max_balance()),
+        (sender(&tx), AccountState::max_balance()),
+    ]);
+
+    // The signature verifies, but authenticates SENDER rather than the presumed sender
+    let (events, inserted) = insert_as(&mut pool, revision, &accounts, &[(tx.clone(), presumed)]);
+    assert!(inserted.is_empty());
+    assert_eq!(
+        dropped(&events, &tx),
+        Some(EthTxPoolDropReason::InvalidSignature)
+    );
+    assert_eq!(verifications.load(Ordering::SeqCst), 1);
+    assert_eq!(pool.num_txs(), 0);
 }
 
 #[test]

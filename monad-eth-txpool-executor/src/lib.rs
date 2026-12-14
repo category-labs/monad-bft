@@ -39,7 +39,9 @@ use monad_consensus_types::{
 use monad_crypto::certificate_signature::{
     CertificateSignaturePubKey, CertificateSignatureRecoverable,
 };
-use monad_eth_block_policy::{validation::StaticValidationError, EthBlockPolicy};
+use monad_eth_block_policy::{
+    flex::SharedFlexVerifier, validation::StaticValidationError, EthBlockPolicy,
+};
 use monad_eth_txpool::{
     EthTxPool, EthTxPoolConfig, EthTxPoolEventTracker, PoolTxKind, ProposalWithSenderGas,
     TrackedTxLimitsConfig,
@@ -51,7 +53,7 @@ use monad_eth_types::{EthExecutionProtocol, ExtractEthAddress};
 use monad_execution_state_read::ExecutionStateRead;
 use monad_executor::{Executor, ExecutorMetrics, ExecutorMetricsChain};
 use monad_peer_score::{ema, StdClock};
-use monad_secp::{RecoverableAddress, SenderError, SharedFlexVerifier};
+use monad_secp::{RecoverableAddress, SenderError};
 use monad_transaction::{AuthError, TxEnvelope};
 use monad_types::{
     DropTimer, Epoch, ExecutionProtocol, LimitedVec, NodeId, Round, SeqNum,
@@ -1028,7 +1030,7 @@ mod test {
                     TEST_TX_EXPIRY,
                     TEST_TX_EXPIRY,
                 ),
-                flex_verifier: monad_secp::SharedFlexVerifier::reject_all(),
+                flex_verifier: monad_eth_block_policy::flex::SharedFlexVerifier::reject_all(),
             },
             chain_config.chain_id(),
             chain_config.get_chain_revision(round),
