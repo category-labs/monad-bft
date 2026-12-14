@@ -1156,7 +1156,7 @@ where
             if let Some(extended_block) = extending_blocks.last() {
                 (extended_block.get_seq_num(), extended_block.get_timestamp())
             } else {
-                (blocktree_root.seq_num, 0) //TODO: add timestamp to RootInfo
+                (blocktree_root.seq_num, blocktree_root.timestamp_ns)
             };
 
         if block.get_seq_num() != extending_seq_num + SeqNum(1) {
