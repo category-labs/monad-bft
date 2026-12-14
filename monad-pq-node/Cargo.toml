@@ -36,6 +36,7 @@ monad-pq-sync = { path = "../monad-pq-sync" }
 monad-pq-translation = { path = "../monad-pq-translation" }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 # enable_hollow, for scenarios that opt into the hollow scheme

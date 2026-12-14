@@ -6230,6 +6230,7 @@ dependencies = [
  "monad-sim-swarm",
  "rapidhash",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml",
