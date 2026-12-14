@@ -30,6 +30,7 @@ use std::{
 };
 
 use alloy_rlp::Decodable as _;
+use bytes::Bytes;
 use monad_mcp_common::spec::{KeyPair as _, ProposalHeader as _};
 use monad_mcp_node::{
     config::{
@@ -39,14 +40,15 @@ use monad_mcp_node::{
     da,
 };
 use monad_pq_api::{
-    CommitPath, Component, Entry, EpochHandle, Metablock, NodeId, Slot, SlotLifecycle, Timestamp,
-    TimestampDelta, WirePriority,
+    CommitPath, Component, Entry, EpochHandle, Metablock, NodeId, ProposalScope, Slot,
+    SlotLifecycle, Timestamp, TimestampDelta, WirePriority,
     chain_sync::{BlockEntry, ChainSyncMessage},
     da::Scheme,
     ledger::ExecState,
     network::{WireInbound, WireOutbound},
     persist::PersistStore,
     state_sync::StateSyncMessage,
+    transport::TransportInput,
 };
 use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_coda::{CodaMessage, View};
@@ -55,7 +57,7 @@ use monad_pq_node::{
     Node, NodeOutput, NodeStores,
     config::Config,
     ledger_sink::LedgerRecord,
-    router::{Observation, Router},
+    router::{Effect, NodeRouter, Observation, Routed, Router, Sink},
 };
 use monad_sim::{CancelToken, ClockDiff, Ctx, Handle, StepLabel, Time};
 use monad_sim_swarm::{
@@ -218,6 +220,18 @@ impl SimMessage {
     }
 }
 
+// a Cadence message as its sender puts it on the wire, to inject
+pub fn cadence_message(message: CadenceWireMsg) -> SimMessage {
+    let bytes = alloy_rlp::encode(message);
+    SimMessage::new(WireMessage::Cadence(bytes.into()), WirePriority::High)
+}
+
+// a Chain Sync message on the wire, to inject
+pub fn chain_sync_message(message: ChainSyncMessage) -> SimMessage {
+    let bytes = alloy_rlp::encode(message);
+    SimMessage::new(WireMessage::ChainSync(bytes.into()), WirePriority::High)
+}
+
 // what wire size a message has on the network: frame header, IPv4 and UDP
 // headers; a hollow chunk costs its d33 chunk, and a hollow signed header
 // the largest d33 one
@@ -274,6 +288,42 @@ pub fn factory(config: impl Fn() -> Config + Send + 'static) -> Factory {
     })
 }
 
+// A validator that receives and computes as a correct one, but none of its
+// messages reaches the wire: no votes, no Coda messages, no proposals, no
+// answers to pulls.
+struct Mute {
+    inner: NodeRouter,
+}
+
+struct NoWire<'a, S>(&'a mut S);
+
+impl<W, S: Sink<Routed<W>>> Sink<Routed<W>> for NoWire<'_, S> {
+    fn send(&mut self, routed: Routed<W>) {
+        if !matches!(routed, Routed::Transport(TransportInput::ToWire(_))) {
+            self.0.send(routed);
+        }
+    }
+}
+
+impl<W> Router<W> for Mute {
+    fn route(&mut self, now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Routed<W>>) {
+        self.inner.route(now, effect, &mut NoWire(sink));
+    }
+}
+
+// the factory of a mute validator of this config
+pub fn mute(config: impl Fn() -> Config + Send + 'static) -> Factory {
+    Box::new(move |stores| {
+        let config = config();
+        let node: Node = Node::new(&config, stores).expect("config builds");
+        let router = Mute {
+            inner: NodeRouter::new(config.node.proposal.encoding_scheme),
+        };
+        let node: Box<dyn Validator> = Box::new(node.map_router(|_| router));
+        node
+    })
+}
+
 pub struct SimNode {
     id: NodeId,
     factory: Factory,
@@ -297,6 +347,8 @@ pub struct SimNode {
     executed: Option<ExecState>,
     executed_at_crash: Option<ExecState>,
     executed_at_boot: Option<ExecState>,
+    // the last block emitted before the last crash
+    last_block_at_crash: Option<Slot>,
     // the last block emitted when the boot's first state was reported
     last_block_at_boot_state: Option<Slot>,
     // sends whose recipients the epoch could not resolve
@@ -350,6 +402,7 @@ impl SimNode {
             executed: None,
             executed_at_crash: None,
             executed_at_boot: None,
+            last_block_at_crash: None,
             last_block_at_boot_state: None,
             unroutable: 0,
             received_cadence: BTreeSet::new(),
@@ -412,6 +465,7 @@ impl SimNode {
     pub fn crash(&mut self) {
         self.down = true;
         self.executed_at_crash = self.executed;
+        self.last_block_at_crash = self.blocks.keys().next_back().copied();
         if let Some((_, token)) = self.due_alarm.take() {
             token.cancel();
         }
@@ -472,6 +526,11 @@ impl SimNode {
 
     pub fn executed_at_boot(&self) -> Option<ExecState> {
         self.executed_at_boot
+    }
+
+    // the last block it had emitted when it last crashed
+    pub fn last_block_at_crash(&self) -> Option<Slot> {
+        self.last_block_at_crash
     }
 
     pub fn last_block_at_boot_state(&self) -> Option<Slot> {
@@ -995,6 +1054,53 @@ pub fn drop_any(
     network.drop_if(move |link, message| rules.iter().any(|rule| rule(link, message)))
 }
 
+// the scope of a signed header or a chunk
+pub fn da_scope(message: &WireMessage) -> Option<ProposalScope> {
+    let frame: &Bytes = match message {
+        WireMessage::SignedHeader(frame) => {
+            let message = da::SignedHeaderMsg::read(frame.clone()).ok()?;
+            return Some(message.signed_header.header.scope);
+        }
+        WireMessage::Chunk(frame) => frame,
+        _ => return None,
+    };
+    Some(da::Chunk::read(frame.clone()).ok()?.header.scope)
+}
+
+// the signed headers and chunks of the `silent` proposers' own lanes never
+// leave them: their lanes stay empty, everything else they send arrives
+pub fn silent_proposers(config: &Config, silent: BTreeSet<NodeId>) -> DropRule {
+    // the signer of a header is the proposer of its lane
+    let epoch = config.node.epoch_manager().expect("epoch").genesis();
+    Box::new(move |link, message| {
+        if !silent.contains(&link.from) {
+            return false;
+        }
+        let Some(scope) = da_scope(&message.message) else {
+            return false;
+        };
+        let proposer = epoch
+            .proposers_at(scope.slot)
+            .ok()
+            .and_then(|set| set.proposer(scope.lane));
+        proposer == Some(link.from)
+    })
+}
+
+// every `every`-th slot in [from, to) where `who` holds a lane
+pub fn lane_slots(config: &Config, who: NodeId, from: u64, to: u64, every: usize) -> Vec<Slot> {
+    let epoch = config.node.epoch_manager().expect("epoch").genesis();
+    (from..to)
+        .map(Slot)
+        .filter(|slot| {
+            epoch
+                .proposers_at(*slot)
+                .is_ok_and(|set| set.lane_of(&who).is_some())
+        })
+        .step_by(every.max(1))
+        .collect()
+}
+
 // cuts `node` off from everyone during `window`
 pub fn isolate(
     network: Network<NodeId, SimMessage>,
@@ -1138,6 +1244,23 @@ pub fn assert_blocks_agree_from(
         });
     }
     seen
+}
+
+// every slot that more than one node emitted has the same entry at all of
+// them; no node has to have emitted any (agreement without progress)
+pub fn assert_emitted_blocks_agree(swarm: &Swarm<SimNode>) {
+    let mut seen: BTreeMap<Slot, (NodeId, BlockEntry)> = BTreeMap::new();
+    for id in swarm.node_ids() {
+        swarm.with_node(&id, |node| {
+            for (slot, record) in &node.blocks {
+                let (first, agreed) = seen.entry(*slot).or_insert((id, record.entry.clone()));
+                assert_eq!(
+                    agreed, &record.entry,
+                    "{id:?} and {first:?} emitted {slot:?}"
+                );
+            }
+        });
+    }
 }
 
 // every node committed every slot below `horizon` through Cadence on `path`
