@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     time::Duration,
 };
 
@@ -294,28 +294,28 @@ where
 
         // Verify FLEX_AUTH signatures last, so that only transactions which can pay and could
         // enter the pool cost a verification, and before any of them changes the pool. Copies of
-        // one transaction share their bytes and so their verdict: each is verified once.
+        // one transaction share their bytes and so the sender they authenticate: each is verified
+        // once, and every copy must be tracked under that sender.
         let flex_verifier = &self.flex_verifier;
         let mut seen = HashSet::new();
-        let invalid_flex_auth: HashSet<TxHash> = insertable
+        let flex_senders: HashMap<TxHash, Option<Address>> = insertable
             .iter()
             .flat_map(|(_, _, txs)| txs)
             .filter(|tx| tx.raw().flex_auth().is_some() && seen.insert(tx.hash()))
             .collect_vec()
             .into_par_iter()
-            .filter(|tx| !flex_auth_verifies(tx, flex_verifier))
-            .map(PoolTx::hash)
+            .map(|tx| (tx.hash(), flex_auth_sender(tx, flex_verifier)))
             .collect();
 
         for (address, account_nonce, txs) in insertable {
             let txs = txs
                 .into_iter()
-                .filter(|tx| {
-                    if invalid_flex_auth.contains(tx.hash_ref()) {
+                .filter(|tx| match flex_senders.get(tx.hash_ref()) {
+                    Some(sender) if *sender != Some(address) => {
                         event_tracker.drop(tx.hash(), EthTxPoolDropReason::InvalidSignature);
-                        return false;
+                        false
                     }
-                    true
+                    _ => true,
                 })
                 .collect_vec();
 
@@ -802,20 +802,12 @@ where
     }
 }
 
-/// Whether the FLEX_AUTH signature of `tx` verifies and authenticates the sender the pool would
-/// track `tx` under, which its caller presumed from SENDER without verifying the signature. A
-/// transaction without FLEX_AUTH has nothing to verify here.
-fn flex_auth_verifies<PT: PubKey>(tx: &PoolTx<PT>, verifier: &SharedFlexVerifier) -> bool {
-    let Some(native) = tx.raw().as_monad() else {
-        return true;
-    };
-    let Some(flex_auth) = native.signature().as_flex() else {
-        return true;
-    };
-    native
-        .tx()
-        .authenticate_flex(flex_auth, verifier)
-        .is_ok_and(|sender| sender == tx.signer())
+/// The sender the FLEX_AUTH signature of a FLEX_AUTH transaction authenticates, or `None` if it
+/// does not verify. Its caller presumed the sender from SENDER without verifying the signature.
+fn flex_auth_sender<PT: PubKey>(tx: &PoolTx<PT>, verifier: &SharedFlexVerifier) -> Option<Address> {
+    let native = tx.raw().as_monad()?;
+    let flex_auth = native.signature().as_flex()?;
+    native.tx().authenticate_flex(flex_auth, verifier).ok()
 }
 
 impl<ST, SCT, ESRT> EthTxPool<ST, SCT, ESRT, MockChainConfig, MockChainRevision>

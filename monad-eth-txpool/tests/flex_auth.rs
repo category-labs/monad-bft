@@ -315,6 +315,29 @@ fn flex_auth_must_authenticate_the_sender_the_pool_tracks() {
 }
 
 #[test]
+fn copies_under_different_senders_are_judged_by_the_sender_they_authenticate() {
+    let revision = MonadExecutionRevision::V_NEXT;
+    let tx = make_flex_tx(0x01, 1, native(0));
+    let wrong = Address::repeat_byte(0x22);
+    let accounts = BTreeMap::from([
+        (sender(&tx), AccountState::max_balance()),
+        (wrong, AccountState::max_balance()),
+    ]);
+    for batch in [
+        [(tx.clone(), sender(&tx)), (tx.clone(), wrong)],
+        [(tx.clone(), wrong), (tx.clone(), sender(&tx))],
+    ] {
+        let (flex_verifier, verifications) = verifier();
+        let mut pool = new_pool(revision, flex_verifier);
+        let (_, inserted) = insert_as(&mut pool, revision, &accounts, &batch);
+        // One verification; the transaction enters once, under the sender it authenticates
+        assert_eq!(verifications.load(Ordering::SeqCst), 1);
+        assert_eq!(inserted, vec![*tx.tx_hash()]);
+        assert_eq!(pool.num_txs(), 1);
+    }
+}
+
+#[test]
 fn flex_auth_waits_for_its_revision() {
     let (flex_verifier, verifications) = verifier();
     let revision = MonadExecutionRevision::V_FOUR;
