@@ -65,6 +65,9 @@ thread count, either domain layout). Run large jobs under a memory cap
 | `EVAL_CATCHUP_STEP_MS` | unset | after a heal, step the run this much virtual time at a time until every correct node emitted every slot due by the heal; `phases` checkpoint `caught-up`; with `EVAL_CATCHUP_TRACE=1` also a `catch-up-step` checkpoint at every step before |
 | `EVAL_L_MS` | Δ | seal lead: proposals sealed this long before the deadline (`propose_before_deadline`) |
 | `EVAL_WITHHOLD_MS` | 0 | `withhold_before_deadline`: a seal with less lead than this is withheld instead of disseminated (0, the node's default: never). See [Empty slots](#empty-slots-the-chaining-gate) |
+| `EVAL_PAYLOAD_BYTES` | unset | every occupied lane carries a proposal of exactly this many bytes (the node's `source = "fixed"`; 1 to 1 048 576, the most the DA scheme encodes) instead of the random payloads of at most 4 KiB; `params.payload_bytes`. See [Proposal size](#proposal-size) |
+| `EVAL_CUTOFF` | `remote` | the validators S5 cuts off: `remote` (the f most remote) or `regions:SGP+TYO` (every validator in these regions of the table: a regional outage); at least one and at most f, else the run panics. The variant name gains `-<regions>`. See [Partitions](#partitions) |
+| `EVAL_SAMPLE_MS` | unset | a `sample` checkpoint in `phases` every this many ms of virtual time from the genesis deadline; every checkpoint then carries `sent_bytes_by_node`, the bytes each validator sent so far: traffic over time and its peaks; `params.sample_ms` |
 | `EVAL_REPEATER_MS` | unset: 2Δ | `[pq].repeater_interval_ms`; unset keeps the node's default, twice Δ. It must stay well below Coda's view timeout of 5Δ |
 | `EVAL_REPEATER_BACKOFF_MS` | unset: twice the interval | `[pq].repeater_backoff_limit_ms`: the longest gap between the repeats of a slot without progress; the interval itself turns the back-off off. It must stay below 5Δ too |
 | `EVAL_OUT` | unset | directory for the JSON records; unset: stdout only |
@@ -72,9 +75,31 @@ thread count, either domain layout). Run large jobs under a memory cap
 | `MCP_SIM_THREADS` | unset | `0`: the sequential engine; `k`: the parallel engine on `k` threads (domains: `EVAL_DOMAINS`); unset: parallel on the default pool from n = 32 on, else sequential. Recorded as `params.engine`; compare wall times only between runs on the same engine |
 | `EVAL_DOMAINS` | `node` | the parallel engine's domains on a geographic network: `node` (one per validator; lookahead = the smallest one-way delay) or `region` (one per region; recorded as `parallel-k-region`). Results are identical; the largest regions bound what `region` runs in parallel. Recommended: `MCP_SIM_THREADS=16` for large n, and for many small runs several processes in parallel instead |
 
-Fixed: genesis deadline 200 ms, proposals from the random source (a lane's
-payload is at most 4 KiB, log-uniform), 5 lanes, the node's defaults for
-Chain Sync and State Sync. Slot `s` has deadline `D_s = 200 ms + s·τ`.
+Fixed: genesis deadline 200 ms, 5 lanes, the node's defaults for Chain Sync
+and State Sync; without `EVAL_PAYLOAD_BYTES`, proposals from the random
+source (a lane's payload is at most 4 KiB, log-uniform). Slot `s` has
+deadline `D_s = 200 ms + s·τ`.
+
+A variable that is unset adds nothing to a record: `params.payload_bytes`,
+`params.sample_ms` and `sent_bytes_by_node` exist only when set.
+
+### Proposal size
+
+`EVAL_PAYLOAD_BYTES` switches every validator to the node's fixed source:
+random bytes, every proposal exactly this long, so a slot carries 5 times
+that. The bound is the node's (`proposal.max_payload_bytes` at most 1 MiB,
+the largest message d33 encodes); the suite rejects 0 and anything above.
+Below the bound the limit is the uplink: the DA sends a multiple of every
+proposal, about 1 Mbit/s per validator and KB of proposal at n = 8 and 16
+(`traffic.sent_mbps_per_node`, a mean over the whole run with its start-up
+and tail, so the steady rate is higher: 16 000 bytes 19 / 21 Mbit/s over 150
+slots, 256 000 bytes 258 / 276 Mbit/s over 60 slots, every slot on time).
+At 1 MiB the 1 Gbit/s uplink is overloaded: 99 / 79 of 186 lanes of correct
+proposers were lost in 60 slots and latencies grow through the run.
+Check `lanes.lost_correct`
+and `traffic.sent_mbps_per_node` before reading anything else from a run
+with large proposals, and expect memory to grow with the size (the hollow
+schemes keep it down and charge the uplink the same).
 
 ## Network
 
@@ -129,6 +154,17 @@ S4 and S5 need groups; on a geographic network they follow geography
 
 `EVAL_SPLIT=index` restores the index-based groups (halves `0..n/2`,
 `n/2..n`; the last f). `params.partitions` records the groups.
+
+`EVAL_CUTOFF=regions:A+B` makes S5 a regional outage instead: it cuts off
+every validator placed in the named regions (the labels of the network's
+table, as in `params.network.regions`; `EVAL_SPLIT` does not matter), all
+of them and no others. The regions must hold at least one validator and at
+most f: with more the rest has no quorum, which is the stall of S4 and not
+a minority cut-off, so the run panics instead of cutting off a part of a
+region. Which regions fit depends on n, the weights and the seed (read
+`params.network.labels`): with the defaults, `FRA` or `LAX+CHI` at n = 8
+(f = 2), `SGP+TYO` or `FRA+AMS` at n = 16 (f = 5). It needs a geographic
+network.
 
 ## Scenarios
 
@@ -199,7 +235,14 @@ ledger of the metrics is the node's emitted blocks.
   kind, ledger records and Cadence commits over all nodes, and the process's
   wall clock (`wall_ms`) and memory (`rss_kb`, `hwm_kb`, Linux) at each
   fault / heal / crash / boot, at heal + 5 s and at the end, for a per-phase
-  breakdown (difference consecutive entries).
+  breakdown (difference consecutive entries). With `EVAL_SAMPLE_MS` also at
+  every `sample` checkpoint, and every entry then has `sent_bytes_by_node`:
+  per validator, by index, the bytes it sent so far (as `nodes[].sent_bytes`
+  at the end: payload bytes, with the signature model's). Difference
+  consecutive samples for a validator's rate; its peak is the largest. A
+  sample is the state at its time, so none is taken for the times the
+  catch-up probe (`EVAL_CATCHUP_STEP_MS`) has already run past. Samples do
+  not change the run: every other field is as without them.
 - Bandwidth is modelled per sender (the uplink), not at the receiver: a
   catch-up burst to one node queues at each of its senders, not at its own
   downlink. Read recovery times together with the bytes of the phase after
@@ -350,7 +393,8 @@ the suite's throughput figures under faults.
 - `Node::new`, `map_router`, `epoch_handle`; `NodeOutput::{Block,
   Observed}`; `LedgerRecord` (`entry`, `path`, `proposers`);
   `router::{Router, NodeRouter, Effect, Routed, Sink, Observation}`.
-- `Config` (`node`, `pq.repeater_interval_ms`,
+- `Config` (`node`, with `node.proposal.source` and `max_payload_bytes` for
+  the fixed proposal size, `pq.repeater_interval_ms`,
   `pq.repeater_backoff_limit_ms`, `repeater()`).
 - `adapter.rs` is the file that knows the node: how lifecycle events and
   commit paths read (`life_of`, `path_name`), the signature size model, the

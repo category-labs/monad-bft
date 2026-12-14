@@ -91,6 +91,42 @@ impl Split {
     }
 }
 
+// which validators S5 cuts off; EVAL_CUTOFF
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cutoff {
+    // the f most remote (`remote`, default; see EVAL_SPLIT)
+    Remote,
+    // every validator in these regions (`regions:SGP+TYO+SYD`, the labels
+    // of the network's table): a regional outage
+    Regions(Vec<String>),
+}
+
+impl Cutoff {
+    fn parse(value: &str) -> Self {
+        match value {
+            "remote" => Cutoff::Remote,
+            other => match other.strip_prefix("regions:") {
+                Some(regions) => {
+                    Cutoff::Regions(regions.split('+').map(|r| r.trim().to_string()).collect())
+                }
+                None => panic!("EVAL_CUTOFF={other}: remote or regions:<A+B>"),
+            },
+        }
+    }
+
+    // the tail of the variant name; none for the default
+    pub fn suffix(&self) -> String {
+        match self {
+            Cutoff::Remote => String::new(),
+            Cutoff::Regions(regions) => format!("-{}", regions.join("+")),
+        }
+    }
+}
+
+// the largest proposal the DA scheme encodes (the node's
+// `ProposalConfig::MAX_PROPOSAL_SIZE_LIMIT`)
+pub const MAX_PAYLOAD_BYTES: usize = 1 << 20;
+
 // without MCP_SIM_THREADS, runs of this many validators or more use the
 // parallel engine
 pub const PARALLEL_FROM_N: u64 = 32;
@@ -169,6 +205,21 @@ pub struct Params {
     // [pq].repeater_backoff_limit_ms (unset: the node's default, twice the
     // interval); EVAL_REPEATER_BACKOFF_MS
     pub repeater_backoff_ms: Option<u64>,
+    // every occupied lane carries a proposal of exactly this many bytes
+    // (unset: random payloads of at most 4 KiB); EVAL_PAYLOAD_BYTES
+    pub payload_bytes: Option<usize>,
+    // EVAL_CUTOFF: remote (default), regions:<A+B>
+    pub cutoff: Cutoff,
+    // a `sample` checkpoint every this many ms of virtual time, with the
+    // bytes each validator sent so far: traffic over time and its peaks;
+    // EVAL_SAMPLE_MS (unset: none)
+    pub sample_ms: Option<u64>,
+}
+
+fn optional<T: FromStr>(name: &str) -> Option<T> {
+    let value = std::env::var(name).ok().filter(|value| !value.is_empty())?;
+    let parsed = value.trim().parse();
+    Some(parsed.unwrap_or_else(|_| panic!("{name}={value} does not parse")))
 }
 
 fn var<T: FromStr>(name: &str, default: T) -> T {
@@ -241,6 +292,15 @@ impl Params {
             "index" => Split::Index,
             other => panic!("EVAL_SPLIT={other}: geo or index"),
         };
+        let payload_bytes: Option<usize> = optional("EVAL_PAYLOAD_BYTES");
+        if let Some(bytes) = payload_bytes {
+            assert!(
+                (1..=MAX_PAYLOAD_BYTES).contains(&bytes),
+                "EVAL_PAYLOAD_BYTES={bytes}: 1 to {MAX_PAYLOAD_BYTES}"
+            );
+        }
+        let sample_ms: Option<u64> = optional("EVAL_SAMPLE_MS");
+        assert!(sample_ms != Some(0), "EVAL_SAMPLE_MS > 0");
         Self {
             n: var("EVAL_N", 8),
             seeds: list("EVAL_SEEDS", &[1]),
@@ -291,6 +351,10 @@ impl Params {
                 .ok()
                 .filter(|v| !v.is_empty())
                 .map(|v| v.trim().parse().expect("EVAL_REPEATER_BACKOFF_MS")),
+            payload_bytes,
+            cutoff: optional::<String>("EVAL_CUTOFF")
+                .map_or(Cutoff::Remote, |value| Cutoff::parse(&value)),
+            sample_ms,
         }
     }
 }

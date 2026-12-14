@@ -23,6 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use monad_mcp_node::config::SourceKind;
 use monad_pq_api::{CommitPath, NodeId, Slot, Timestamp, TimestampDelta};
 use monad_pq_node::{NodeOutput, config::Config, router::Observation};
 use monad_sim::{ClockDiff, Time};
@@ -36,7 +37,7 @@ use crate::{
         start_swarm, time_of, wan_config,
     },
     metrics::{self, Record},
-    params::{NetworkKind, PARALLEL_FROM_N, Params, Split, Weights},
+    params::{Cutoff, NetworkKind, PARALLEL_FROM_N, Params, Split, Weights},
 };
 
 // the network of a run (README.md, "Network"); a scenario's loss,
@@ -133,6 +134,12 @@ pub struct Scenario {
     pub catchup_trace: bool,
     // extra virtual time after the last measured deadline
     pub tail_ms: u64,
+    // the size of every proposal (EVAL_PAYLOAD_BYTES)
+    pub payload_bytes: Option<usize>,
+    // which validators S5 cuts off (EVAL_CUTOFF)
+    pub cutoff: Cutoff,
+    // `sample` checkpoints (EVAL_SAMPLE_MS)
+    pub sample_ms: Option<u64>,
 }
 
 impl Scenario {
@@ -172,6 +179,9 @@ impl Scenario {
             catchup_step_ms: params.catchup_step_ms,
             catchup_trace: params.catchup_trace,
             tail_ms: 2_000,
+            payload_bytes: params.payload_bytes,
+            cutoff: params.cutoff.clone(),
+            sample_ms: params.sample_ms,
         }
     }
 
@@ -216,6 +226,10 @@ impl Scenario {
         node.proposal.propose_before_deadline = TimestampDelta::from_millis(self.lead_ms);
         node.proposal.withhold_before_deadline = TimestampDelta::from_millis(self.withhold_ms);
         node.proposal.encoding_scheme = adapter::scheme();
+        if let Some(bytes) = self.payload_bytes {
+            node.proposal.source = SourceKind::Fixed;
+            node.proposal.max_payload_bytes = Some(bytes);
+        }
         config.pq.repeater_interval_ms = self.repeater_ms;
         config.pq.repeater_backoff_limit_ms = self.repeater_backoff_ms;
         adapter::tune(&mut config);
@@ -334,6 +348,33 @@ impl Scenario {
             .collect();
         chosen.sort_unstable();
         chosen
+    }
+
+    // the validators S5 cuts off, at most `f`: more would leave the rest
+    // without a quorum, which is the stall of S4, not a minority cut-off
+    pub fn cut(&self, f: u64) -> Vec<u64> {
+        let Cutoff::Regions(regions) = &self.cutoff else {
+            return self.remote(f);
+        };
+        let geo = self
+            .geo()
+            .expect("EVAL_CUTOFF=regions needs a geographic network");
+        for region in regions {
+            assert!(
+                geo.regions().contains(region),
+                "EVAL_CUTOFF: no region {region} in {:?}",
+                geo.regions()
+            );
+        }
+        let cut: Vec<u64> = (0..self.n)
+            .filter(|&id| regions.iter().any(|r| r == geo.label(&NodeId::dummy(id))))
+            .collect();
+        assert!(
+            !cut.is_empty() && cut.len() as u64 <= f,
+            "EVAL_CUTOFF cuts off {} validators: 1 to f = {f}",
+            cut.len()
+        );
+        cut
     }
 
     // the network as a record: the model, the placement and the clocks
@@ -682,13 +723,27 @@ pub fn run(scenario: &Scenario) -> Outcome {
         checkpoints.push(("warmup", scenario.deadline(warmup)));
         checkpoints.push(("measured", scenario.deadline(scenario.slots)));
     }
+    if let Some(step) = scenario.sample_ms {
+        let step = TimestampDelta::from_millis(step);
+        let mut at = GENESIS_DEADLINE;
+        while at < end {
+            checkpoints.push(("sample", at));
+            at = at.checked_add_delta(step).expect("in range");
+        }
+    }
     checkpoints.push(("end", end));
     checkpoints.sort_by_key(|(_, at)| *at);
     let mut phases = Vec::new();
     let correct: Vec<u64> = (0..scenario.n)
         .filter(|id| !scenario.faulty().contains(id))
         .collect();
+    // how far the catch-up probe has run past its checkpoint
+    let mut reached = GENESIS_DEADLINE;
     for (label, at) in checkpoints.into_iter().filter(|(_, at)| *at <= end) {
+        // a sample is the state at its time: none for a time already passed
+        if label == "sample" && at < reached {
+            continue;
+        }
         swarm.run_until_time(time_of(at));
         phases.push(phase(&swarm, scenario, started, label, at));
         // EVAL_CATCHUP_STEP_MS: after the heal, step the run in this much
@@ -706,6 +761,7 @@ pub fn run(scenario: &Scenario) -> Outcome {
             while now < limit {
                 now = now.checked_add_delta(step).expect("in range").min(limit);
                 swarm.run_until_time(time_of(now));
+                reached = now;
                 let caught_up = correct.iter().all(|id| {
                     swarm.with_node(&NodeId::dummy(*id), |node| {
                         let blocks = node.blocks();
@@ -745,10 +801,13 @@ fn phase(
     let mut bytes: BTreeMap<String, u64> = BTreeMap::new();
     let mut received: BTreeMap<String, u64> = BTreeMap::new();
     let (mut records, mut commits) = (0u64, 0u64);
+    let mut by_node: Vec<u64> = Vec::new();
     for id in 0..scenario.n {
         swarm.with_node(&NodeId::dummy(id), |node| {
+            by_node.push(0);
             for (kind, traffic) in node.traffic() {
                 let sent = metrics::sized(traffic.sent, scenario.sig, kind);
+                by_node[id as usize] += sent.bytes;
                 *kinds.entry(kind.to_string()).or_default() += sent.messages;
                 *bytes.entry(kind.to_string()).or_default() += sent.bytes;
                 *received.entry(kind.to_string()).or_default() += traffic.delivered.messages;
@@ -767,7 +826,7 @@ fn phase(
             .and_then(|kb| kb.parse().ok())
             .unwrap_or(0)
     };
-    serde_json::json!({
+    let mut json = serde_json::json!({
         "label": label,
         "at_ms": at.as_nanos() as f64 / 1e6,
         "sent_messages": kinds,
@@ -778,7 +837,12 @@ fn phase(
         "wall_ms": started.elapsed().as_secs_f64() * 1e3,
         "rss_kb": field("VmRSS:"),
         "hwm_kb": field("VmHWM:"),
-    })
+    });
+    // with EVAL_SAMPLE_MS: the bytes each validator sent so far
+    if scenario.sample_ms.is_some() {
+        json["sent_bytes_by_node"] = by_node.into();
+    }
+    json
 }
 
 // run every seed, check agreement, print and store the records

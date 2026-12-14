@@ -70,6 +70,13 @@ in the scenario harness, which the evaluation suite includes by path.
   isolate a cause.
 - **Where the faulty validators sit matters** on a geographic network (`EVAL_S6_FAULTY`), and so
   does which half an equivocating proposer's own side is.
+- **Proposal size is load.** The default payloads are small (at most 4 KiB), so the default
+  runs say little about the uplink. Set the size on purpose (`EVAL_PAYLOAD_BYTES`), check that no
+  lane of a correct proposer is lost before reading latencies, and look at the peaks, not only
+  the mean (`EVAL_SAMPLE_MS`): a validator sends about 1 Mbit/s per KB of proposal at n = 8 to 16.
+- **A regional outage is not the f most remote validators.** `EVAL_CUTOFF=regions:<A+B>` cuts
+  off whole regions in the minority scenario; the regions must hold at most f validators, which
+  depends on n and the seed.
 - **State Sync needs a long lag.** It starts past 3 000 slots of lag; shorter stalls and late
   joins catch up by Chain Sync.
 

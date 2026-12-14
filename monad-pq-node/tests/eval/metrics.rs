@@ -609,7 +609,7 @@ pub fn measure(scenario: &Scenario, outcome: &Outcome, params: &Params) -> Recor
             (path_name(*path).to_string(), json!(percent))
         })
         .collect();
-    let json = json!({
+    let mut json = json!({
         "label": params.label,
         "runtime": adapter::RUNTIME,
         "scenario": scenario.name(),
@@ -681,6 +681,13 @@ pub fn measure(scenario: &Scenario, outcome: &Outcome, params: &Params) -> Recor
         "virtual_s": round(virtual_secs),
         "wall_ms": round(wall_ms),
     });
+    // only when set: records without them read as before
+    if let Some(bytes) = scenario.payload_bytes {
+        json["params"]["payload_bytes"] = bytes.into();
+    }
+    if let Some(step) = scenario.sample_ms {
+        json["params"]["sample_ms"] = step.into();
+    }
     let file = format!(
         "{}--n{}-{}-seed{}.json",
         scenario.name().replace(['/', ' '], "_"),
