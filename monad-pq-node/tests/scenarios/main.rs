@@ -25,6 +25,7 @@ mod loss;
 mod partition;
 mod restart;
 mod skew;
+mod spoofing;
 mod statesync;
 mod sweep;
 mod wan;

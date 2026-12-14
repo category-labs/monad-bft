@@ -352,7 +352,7 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
 - **API should say:** the maximum message size, per-message caps, and whether Transport or the sender splits.
 
 ### 5.13 Sender authentication
-- **Problem:** `Inbound.sender` is documented as authenticated (`monad-mcp-common/src/lib.rs:191`), but Transport checks the claimed id for membership only (F-sender-auth). Unsigned `Finalized`/Coda let f+1 forged senders finalize anything (F-cadence-unsigned).
+- **Problem:** `Inbound.sender` is documented as authenticated (`monad-mcp-common/src/lib.rs:191`), but Transport checks the claimed id for membership only (F-sender-auth). Unsigned `Finalized`/Coda let f+1 forged senders finalize anything (F-cadence-unsigned), and unsigned chain votes, echoed on f+1, let them close the chain at every validator (F-cs-echo-forged). Both are reproduced at the node, with the f-sender cases that hold (F-spoofing).
 - The rpc shares its validator's id, and the Tx exemption is confirmed by run (F-rpc-self-sender).
 - Cadence's cheap guards: F-dedup-first.
 - **API should say:** Transport owns PQ channel authentication, with a per-node key in the peer table, or `Finalized` is signed. The rpc is a non-validator peer with its own id and key.
@@ -680,6 +680,15 @@ Added after the table above; the counts above do not include them. Each asserts 
 | skew.rs | `the_fast_path_ends_where_the_proposal_lead_does` | 4, 7 | pass | halves 400 ms apart lose nothing after slot 10; 600 ms apart most slots leave the fast path and the lanes are lost |
 | skew.rs | `f_clocks_off_by_seconds_cost_their_own_lanes_only` | 4, 7 | pass | f clocks ±1 s and ±5 s: all Fast, the others' lanes all included, theirs none |
 | skew.rs | `clocks_apart_by_more_than_the_lead_stay_safe_and_live` | 4, 7 | pass | more than f clocks 1 s apart: Coda, every slot emitted everywhere |
+| spoofing.rs | `finalized_forged_from_f_senders_changes_nothing` | 4, 7 | pass | `Finalized(⊥)` as from f validators at everyone: every slot Fast and full (F-spoofing) |
+| spoofing.rs | `finalized_forged_from_non_validators_changes_nothing` | 4 | pass | as from 8 ids outside the set |
+| spoofing.rs | `forged_votes_and_path_votes_fail_their_signature` | 4, 7 | pass | ⊥ votes and fast-⊥ path votes as from every validator under a foreign key take no seat (F-dedup-first) |
+| spoofing.rs | `chain_votes_forged_from_f_senders_change_nothing` | 4, 7 | pass | f chain votes for cap 100000: no echo, no cap |
+| spoofing.rs | `coda_messages_forged_from_f_senders_keep_agreement` | 4 | pass | EMPTY VOTE-1/VOTE-2/echoes as from one validator while Coda runs: Coda decides, all agree |
+| spoofing.rs | `finalized_forged_from_f_plus_one_senders_changes_nothing` | 7 | ignored (fails) | wanted: three forged `Finalized` decide nothing (F-cadence-unsigned) |
+| spoofing.rs | `finalized_forged_from_f_plus_one_senders_forks_the_target_today` | 7 | pass | today: the target commits ⊥ on the halting gadget and its chain hash differs from then on; no agreement check |
+| spoofing.rs | `chain_votes_forged_from_f_plus_one_senders_change_nothing` | 4 | ignored (fails) | wanted: the chain goes on (F-cs-echo-forged) |
+| spoofing.rs | `chain_votes_forged_from_f_plus_one_senders_stop_the_chain_today` | 4 | pass | today: every validator echoes, agreed cap 100000, no block past slot 16 |
 
 ### Local e2e (`monad-pq-node/scripts/e2e.sh`, final binary)
 - **Source:** runs in `target/pq-runs-final`; summaries in `docs/pq-node-api/e2e/e2e-{1,4,8}-summary.json` and `e2e-{4,8}-summary-restart.json`.
@@ -738,6 +747,7 @@ Added after the table above; the counts above do not include them. Each asserts 
 | F-cs-anchor-lost | unanchored recovered log freezes | 5.17 |
 | F-cs-dense | log dense from slot 0 | 4 Chain Sync |
 | F-cs-echo-above | echo votes above own tip | 4 Chain Sync |
+| F-cs-echo-forged | chain votes echoed on f+1 without a chain: f+1 forged senders close the chain everywhere (open) | 5.13, 9 |
 | F-cs-frame | ProposalResp > 1 frame (S: solved by fragmentation) | 5.12 |
 | F-cs-jump | state sync anchors Chain Sync (S: resolved) | 5.17 |
 | F-cs-lag-trigger | f+1 (stake > floor(T/3)) lag trigger, single responder per span | 5.17 |
@@ -803,6 +813,7 @@ Added after the table above; the counts above do not include them. Each asserts 
 | F-sender-auth | sender is claimed, not authenticated | 5.13 |
 | F-skew | clocks: nothing lost within ±delta; the proposal lead bounds the fast path; f clocks off cost their lanes only | 9 |
 | F-speculative-unused | SpeculativeCommit has no consumer | 5.16 |
+| F-spoofing | forged senders at the node: f change nothing; f+1 fork a validator or stop the chain | 5.13, 9 |
 | F-ss-gate | StateCert gated on own root | 5.1 |
 | F-ss-repeat | no ExecAgreed repeat | 5.10 |
 | F-ss-resp | StateResp applied on a quorum of stake in votes | 5.9 |
