@@ -22,7 +22,7 @@
 use monad_pq_api::{CommitPath, Slot, SlotLifecycle, Timestamp, da::Scheme};
 use monad_pq_node::{config::Config, router::Observation};
 
-use crate::harness::scheme_from_env;
+use crate::harness::{ml_dsa_44_surcharge, scheme_from_env};
 
 pub const RUNTIME: &str = "pq-components";
 
@@ -77,11 +77,6 @@ pub enum SigModel {
     MlDsa44Sized,
 }
 
-// FIPS 204, ML-DSA-44
-const ML_DSA_44_SIGNATURE_LEN: usize = 2420;
-// the RLP of a stub signature: 12 bytes, 13 for a validator index over 127
-const STUB_SIGNATURE_LEN: usize = 12;
-
 impl SigModel {
     pub fn name(self) -> &'static str {
         match self {
@@ -94,11 +89,9 @@ impl SigModel {
     // encoding: Vote and PathVote carry the node's only signatures;
     // Finalized and Coda messages are authenticated by the transport
     pub fn surcharge(self, kind: &str) -> usize {
-        match (self, kind) {
-            (SigModel::MlDsa44Sized, "vote" | "path-vote") => {
-                ML_DSA_44_SIGNATURE_LEN - STUB_SIGNATURE_LEN
-            }
-            _ => 0,
+        match self {
+            SigModel::MlDsa44Sized => ml_dsa_44_surcharge(kind),
+            SigModel::Stub => 0,
         }
     }
 }

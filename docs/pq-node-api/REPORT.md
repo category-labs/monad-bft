@@ -323,6 +323,7 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
 ### 5.10 Retransmission and abandon semantics
 - Both `RepeatUntil` variants (`monad-mcp-common/src/lib.rs:216-221`) mean "until CapAgreed" (F-repeat). Traffic grows with the slots since the last cert.
 - A slot without progress backs its repeats off from the interval to twice it; a new own message, or a validator heard for the first time on a slot, puts it back. A 300-slot stall sends 46 % fewer messages and recovers as fast (F-repeat-backoff).
+- Open: the repeats are not bounded by the uplink. After a long stall the window of open slots is full, and with ML-DSA-sized votes its repeats are 5.8 Mbit/s per peer: above 1 Gbit/s from about n = 170, where the validators then never return to the slot clock (F-repeat-overload; reproduced at n = 4 on 16 Mbit/s).
 - A partitioned minority gets no repeats after the heal and recovers through Chain Sync (F-repeat-minority; the 3|1 scenario).
 - **Missing qos:**
   - Abandon by Coda view: Coda emits `Abandon{below_view}`, and Cadence drops it (F-coda-abandon, F-cadence-abandon).
@@ -676,6 +677,8 @@ Added after the table above; the counts above do not include them. Each asserts 
 | sweep.rs | `a_long_randomized_adversarial_sweep` | 4..8 | ignored (long) | the same for 2000 seeds, or `SWEEP_SEEDS`; 0..10000 pass |
 | sweep.rs | `the_unchained_restart_runs_are_live` | 4..8 | ignored (fails) | the seeds in which the crashed validator never emits a block (F-cs-unchained-restart) |
 | restart.rs | `a_validator_crashing_before_its_first_chained_slot_catches_up` | 4 | ignored (fails) | a late validator that crashes before its first pull lands recovers a frozen Chain Sync log: 0 blocks (F-cs-unchained-restart) |
+| wan.rs | `a_long_stall_with_large_votes_recovers_on_a_wide_uplink` | 4 | pass | global WAN, ML-DSA-44-sized votes, a 300-slot stall on 40 Mbit/s uplinks: every slot emitted 30 s after the heal |
+| wan.rs | `a_long_stall_with_large_votes_recovers_on_a_narrow_uplink` | 4 | ignored (fails) | the same on 16 Mbit/s, four times the steady load: the repeats of the full window of open slots exceed the uplink and the validators never return to the slot clock (F-repeat-overload) |
 | skew.rs | `clocks_within_delta_keep_every_slot_fast_and_full` | 4, 7 | pass | offsets within ±delta in four patterns: every slot Fast, every proposal included (F-skew) |
 | skew.rs | `skewed_clocks_run_the_same_on_the_parallel_engine` | 4 | pass | digests equal sequential, 1 and 4 threads |
 | skew.rs | `the_fast_path_ends_where_the_proposal_lead_does` | 4, 7 | pass | halves 400 ms apart lose nothing after slot 10; 600 ms apart most slots leave the fast path and the lanes are lost |
@@ -811,6 +814,7 @@ Added after the table above; the counts above do not include them. Each asserts 
 | F-recover-replay | replay is at least once | 5.7 |
 | F-repeat | repeats until CapAgreed | 5.10 |
 | F-repeat-backoff | repeats of a slot without progress back off to twice the interval | 5.10 |
+| F-repeat-overload | after a long stall the repeats of a full window of open slots can exceed the uplink, and the validators then never return to the slot clock: n = 190 with ML-DSA-sized votes on 1 Gbit/s (open) | 5.10, 9 |
 | F-repeat-minority | partitioned minority recovers only by Chain Sync (S: its "UDP needs fragmentation" is now met) | 5.10 |
 | F-restart-silent | a restart beside f silent validators stalls only while it lasts: votes are persisted | 9 |
 | F-rpc-self-sender | rpc stamps its validator's id (R: Tx exemption, confirmed by run; three entries) | 5.13 |

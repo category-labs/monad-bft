@@ -1000,6 +1000,21 @@ pub fn priority_class(message: &SimMessage) -> u8 {
 
 pub const GBIT: u64 = 1_000_000_000;
 
+// What a post-quantum vote signature adds to a message of `kind` (see
+// `wire_kind`) on the wire: Vote and PathVote carry the node's only
+// signatures, and an ML-DSA-44 signature (FIPS 204) has 2420 bytes where the
+// stub's RLP has 12. A size model for the uplink: nothing is signed or
+// verified with ML-DSA
+pub fn ml_dsa_44_surcharge(kind: &str) -> usize {
+    const ML_DSA_44_SIGNATURE_LEN: usize = 2420;
+    // 13 for a validator index over 127, which the model ignores
+    const STUB_SIGNATURE_LEN: usize = 12;
+    match kind {
+        "vote" | "path-vote" => ML_DSA_44_SIGNATURE_LEN - STUB_SIGNATURE_LEN,
+        _ => 0,
+    }
+}
+
 // `validators` nodes placed over `table` by its weights, seeded, each with
 // a last mile of 50 to 250 us
 pub fn geo(table: &RegionTable, validators: u64, seed: u64) -> Geo<NodeId> {

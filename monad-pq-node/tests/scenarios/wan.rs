@@ -23,8 +23,9 @@ use monad_sim::ClockDiff;
 use monad_sim_swarm::{Geo, Links, Parallel, RegionTable, Swarm, normal_clock_offsets};
 
 use crate::harness::{
-    SimNode, assert_blocks_agree, assert_commits_agree, assert_no_equivocation, end_of, factory,
-    geo, geo_network, run_digest, start_swarm, summarize, wan_config, wan_links,
+    SimMessage, SimNode, assert_blocks_agree, assert_commits_agree, assert_no_equivocation,
+    at_deadline, end_of, factory, geo, geo_network, ml_dsa_44_surcharge, priority_class,
+    run_digest, sim_wire_size, start_swarm, summarize, wan_config, wan_links,
 };
 
 const SEED: u64 = 7;
@@ -156,4 +157,69 @@ fn the_global_wan_runs_the_same_on_the_parallel_engine() {
     let by_node = run_digest(&wan.run(|_| Some(Parallel::default())));
     assert_eq!(sequential, by_region);
     assert_eq!(sequential, by_node);
+}
+
+// A stall on an uplink that is narrow for post-quantum-sized votes: 4
+// validators on the global WAN, every Vote and PathVote charged an ML-DSA-44
+// signature, split in halves (no quorum on either side) for `STALL` slots.
+// In steady state these validators send 4 Mbit/s each.
+const STALL_FROM: u64 = 50;
+const STALL: u64 = 300;
+const AFTER: u64 = 300;
+
+fn stall_with_large_votes(uplink_bps: u64) -> Swarm<SimNode> {
+    let (validators, delta) = (4, TimestampDelta::from_millis(200));
+    let geo = geo(
+        &RegionTable::public_internet_eu_na_heavy(),
+        validators,
+        SEED,
+    );
+    let links = Links {
+        uplink_bps: Some(uplink_bps),
+        ..wan_links(JITTER)
+    };
+    let size = |message: &SimMessage| sim_wire_size(message) + ml_dsa_44_surcharge(message.kind);
+    let window = at_deadline(STALL_FROM)..at_deadline(STALL_FROM + STALL);
+    let halves = [[0, 1], [2, 3]].map(|half| half.map(NodeId::dummy));
+    let network = geo
+        .network(&links, size, priority_class)
+        .partition(window, halves);
+    let nodes = (0..validators)
+        .map(|id| {
+            let config = factory(move || wan_config(SEED, id, validators, delta));
+            SimNode::new(NodeId::dummy(id), config)
+        })
+        .collect();
+    let mut swarm = start_swarm(SEED, network, nodes, None);
+    swarm.run_until_time(end_of(STALL_FROM + STALL + AFTER));
+    swarm
+}
+
+// 30 s after the heal every validator has emitted every slot but the last
+// second's
+fn assert_recovered(name: &str, swarm: &Swarm<SimNode>) {
+    let summary = summarize(name, swarm);
+    println!("{summary}");
+    assert_commits_agree(swarm);
+    assert_no_equivocation(swarm);
+    assert_blocks_agree(swarm, Slot(STALL_FROM + STALL + AFTER - 10));
+}
+
+// with 40 Mbit/s the backlog of the stall clears and the validators are back
+// on the slot clock
+#[test]
+fn a_long_stall_with_large_votes_recovers_on_a_wide_uplink() {
+    let swarm = stall_with_large_votes(40_000_000);
+    assert_recovered("stall, large votes, 40 Mbit/s", &swarm);
+}
+
+// with 16 Mbit/s, four times the steady load, they never are: after the heal
+// the window of open slots is full, the repeats of its votes alone are more
+// than the uplink carries, and the queues grow, so no slot closes in time
+// and the window stays full
+#[test]
+#[ignore = "F-repeat-overload: after a long stall the repeats of a full window of open slots exceed a narrow uplink, and the validators never return to the slot clock"]
+fn a_long_stall_with_large_votes_recovers_on_a_narrow_uplink() {
+    let swarm = stall_with_large_votes(16_000_000);
+    assert_recovered("stall, large votes, 16 Mbit/s", &swarm);
 }

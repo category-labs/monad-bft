@@ -107,8 +107,12 @@ first slot due after it is emitted on time everywhere.
   validators send 1.03 Gbit/s each on average, against an uplink of 1 Gbit/s, and the
   simulator's memory grows throughout (37 GB at the end), which is how an overloaded uplink
   shows in the model. The same run with stub votes is back on time after 2.6 s, and at n = 32
-  ML-DSA-sized votes recover as fast as stub votes. That the overload sustains itself through
-  the repeats of late votes is an inference from these figures; it was not traced. One seed.
+  ML-DSA-sized votes recover as fast as stub votes. The cause is the repeater: the repeats of
+  a full window of 120 open slots are 5.8 Mbit/s per peer with votes of this size, 1.1 Gbit/s
+  at n = 190, so once the backlog of the stall has filled the window the uplink never drains
+  (F-repeat-overload in `docs/pq-node-api/findings.md`). It reproduces at n = 4 on a 16 Mbit/s
+  uplink in about a second (`EVAL_N=4 EVAL_UPLINK_MBPS=16`, and the scenario test
+  `a_long_stall_with_large_votes_recovers_on_a_narrow_uplink`). One seed at n = 190.
 
 ## Minority cut-off (S5)
 
