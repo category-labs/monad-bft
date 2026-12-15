@@ -370,12 +370,14 @@ impl Sim {
                 }
             }
             CadenceOutput::DACommand(slot, command) => {
-                let ChorusDACommand::Pin { j, pid, holders } = command;
-                let lane = usize::from(j) as u8;
-                // outside the reach, DA pulls the signed header from a holder
-                let reach = self.reach_of(slot.get(), lane, pid);
-                if reach.contains(&id) || reach.iter().any(|r| holders.contains(self.index(*r))) {
-                    self.da_decode(id, slot.get(), lane, pid, now + LATENCY);
+                if let ChorusDACommand::Pin { j, pid, holders } = command {
+                    let lane = usize::from(j) as u8;
+                    // outside the reach, DA pulls the signed header from a holder
+                    let reach = self.reach_of(slot.get(), lane, pid);
+                    let from_holder = reach.iter().any(|r| holders.contains(self.index(*r)));
+                    if reach.contains(&id) || from_holder {
+                        self.da_decode(id, slot.get(), lane, pid, now + LATENCY);
+                    }
                 }
                 self.nodes[id as usize].trace.da.push((slot, command));
             }
@@ -673,16 +675,17 @@ fn fast_path_commits_every_lane_after_speculating() {
         // three other positive voters as holders
         let full = sim.full_metablock(0);
         for (j, entry) in full.indexed_iter() {
-            let last = sim.trace(id).da.iter().rev().find_map(
-                |(
-                    slot,
-                    ChorusDACommand::Pin {
-                        j: lane,
-                        pid,
-                        holders,
-                    },
-                )| { (*slot == Slot(0) && *lane == j).then_some((*pid, *holders)) },
-            );
+            let last = sim.trace(id).da.iter().rev().find_map(|(slot, command)| {
+                let ChorusDACommand::Pin {
+                    j: lane,
+                    pid,
+                    holders,
+                } = command
+                else {
+                    return None;
+                };
+                (*slot == Slot(0) && *lane == j).then_some((*pid, *holders))
+            });
             let (pid, holders) = last.expect("a pin for every lane");
             assert_eq!(Entry::Included(pid), *entry);
             assert_eq!(holders.len(), 3, "node {id}");
@@ -741,7 +744,7 @@ fn an_undecodable_f_plus_one_root_falls_back_to_bottom_after_the_bound() {
     sim.start();
     sim.run_until(deadline(5));
     sim.check_invariants();
-    let bound = deadline(0) + DELTA * 2;
+    let bound = deadline(0) + DELTA * 3;
     for id in 0..4 {
         let (_, _, metablock, path) = sim.commit(id, 0).expect("committed");
         assert_ne!(*path, CommitPath::Fast);
@@ -770,7 +773,9 @@ fn an_undecodable_f_plus_one_root_falls_back_to_bottom_after_the_bound() {
     let voters = ValidatorSet::from_iter([0, 1].map(|id| sim.index(id)));
     for id in [2, 3] {
         let pinned = sim.trace(id).da.iter().any(|(slot, command)| {
-            let ChorusDACommand::Pin { j, pid, holders } = command;
+            let ChorusDACommand::Pin { j, pid, holders } = command else {
+                return false;
+            };
             *slot == Slot(0)
                 && *j == Lane::new_unchecked(1)
                 && *pid == root.pid()
@@ -781,10 +786,10 @@ fn an_undecodable_f_plus_one_root_falls_back_to_bottom_after_the_bound() {
 }
 
 // Proposer 0 is Byzantine: root A reaches node 1, root B nodes 2 and 3, and
-// only node 2 gets its vote for B. Node 1 keeps its pin on A, which never
-// decodes, so it cannot accept node 2's Fast(B) and never starts Coda.
+// only node 2 gets its vote for B. Node 1 voted for A, which never decodes.
+// It pins B beside A once B has f+1 votes, so it accepts node 2's Fast(B)
+// and starts Coda.
 #[test]
-#[ignore = "F-pin stall: one pin per lane; see the port report"]
 fn a_voter_pinned_to_a_rival_root_accepts_a_fast_entry() {
     let mut sim = Sim::new(4, 1);
     sim.drop = Box::new(|from, _, _| from == 0);
@@ -838,8 +843,8 @@ fn an_equivocating_proposer_does_not_split_the_validators() {
     sim.run_until(deadline(5));
     sim.check_invariants();
     let reference = sim.commit(0, 0).expect("committed").2.clone();
-    // DA decodes one pinned root per lane, and each node keeps the root it
-    // voted for, so each side decodes only its own: Coda picks one of them
+    // each root has f+1 votes, so each node pins and decodes both: Coda
+    // picks one of them
     let lane = Lane::new_unchecked(0);
     let (a, b) = (header(0, 0, 1).pid(), header(0, 0, 2).pid());
     let committed = reference[lane];
@@ -851,19 +856,18 @@ fn an_equivocating_proposer_does_not_split_the_validators() {
         let (_, _, metablock, path) = sim.commit(id, 0).expect("committed");
         assert_eq!(*metablock, reference);
         assert_ne!(*path, CommitPath::Fast);
-        // the pins of lane 0: the own root until the final pin of the committed one
-        let ours = if id < 2 { a } else { b };
+        // the pins of lane 0: the own root first, then its rival
+        let (ours, rival) = if id < 2 { (a, b) } else { (b, a) };
         let mut pinned: Vec<ProposalId> = Vec::new();
-        for (slot, ChorusDACommand::Pin { j, pid, .. }) in &sim.trace(id).da {
-            if *slot == Slot(0) && *j == lane && pinned.last() != Some(pid) {
+        for (slot, command) in &sim.trace(id).da {
+            let ChorusDACommand::Pin { j, pid, .. } = command else {
+                continue;
+            };
+            if *slot == Slot(0) && *j == lane && !pinned.contains(pid) {
                 pinned.push(*pid);
             }
         }
-        let mut expected = vec![ours];
-        if committed != Entry::Included(ours) {
-            expected.extend(committed.pid());
-        }
-        assert_eq!(pinned, expected, "node {id}");
+        assert_eq!(pinned, vec![ours, rival], "node {id}");
     }
 }
 
