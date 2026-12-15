@@ -98,13 +98,22 @@ impl SlotRaptorcast {
     }
 
     pub(crate) fn handle_command(&mut self, command: ChorusDACommand, now: Timestamp) {
-        let ChorusDACommand::Pin { j, pid, holders } = command;
-        let Some(raptorcast) = lane_mut(&mut self.raptorcasts, j) else {
-            return;
-        };
-        raptorcast.pin(pid, holders, &self.context);
-        // a pin can make a pull due
-        raptorcast.pull(now, &self.context, &mut self.egress);
+        match command {
+            ChorusDACommand::Pin { j, pid, holders } => {
+                let Some(raptorcast) = lane_mut(&mut self.raptorcasts, j) else {
+                    return;
+                };
+                raptorcast.pin(pid, holders, &self.context);
+                // a pin can make a pull due
+                raptorcast.pull(now, &self.context, &mut self.egress);
+            }
+            ChorusDACommand::Halt { j, pid } => {
+                let Some(raptorcast) = lane_mut(&mut self.raptorcasts, j) else {
+                    return;
+                };
+                raptorcast.halt(pid);
+            }
+        }
     }
 
     // every lane's pulls due by now
@@ -336,9 +345,10 @@ mod tests {
         raptorcast.handle_command(pin(ValidatorSet::new()), NOW);
         assert!(raptorcast.drain_messages().is_empty());
         let first_pull = NOW + timing().pull_delay;
+        // the proposer is the one holder
         raptorcast.tick(first_pull);
         let pulls = raptorcast.drain_messages();
-        assert_eq!(pulls.len(), 3);
+        assert_eq!(pulls.len(), 1);
         assert!(pulls.iter().all(is_pull));
 
         // a new holder is asked with the command, and it alone
@@ -427,8 +437,8 @@ mod tests {
         assert_eq!(decoded(&mut nodes[1].1), vec![message.clone()]);
         assert!(decoded(&mut nodes[2].1).is_empty());
 
-        // consensus pins the proposal on 3 with holder 1: 3 pulls the signed
-        // header and its own chunks from 1, and from each peer its chunks
+        // consensus pins the proposal on 3 with holder 1: 3 asks 1 and the
+        // proposer for the signed header, its own chunks and theirs
         let holder = nodes[2].0.validator_data.index_of(&NodeId::dummy(1));
         let pin = ChorusDACommand::Pin {
             j: Lane::new_unchecked(0),
@@ -438,15 +448,15 @@ mod tests {
         let first_pull = NOW + timing().pull_delay;
         nodes[2].1.handle_command(pin, first_pull);
         let pulls = drain_all(&mut nodes);
-        assert_eq!(pulls.len(), 3);
+        assert_eq!(pulls.len(), 2);
         deliver(&mut nodes, pulls, &BTreeSet::new(), first_pull);
 
-        // 1 answers with the signed header message and one dissemination,
-        // 2 with another. Together they carry every chunk but the author's own
+        // 1 decoded: it answers with the signed header message and one
+        // dissemination, which carries the chunks of 3 and its own
         let replies = drain_all(&mut nodes);
-        assert_eq!(replies.len(), 3);
+        assert_eq!(replies.len(), 2);
         let disseminations = replies.iter().map(|(_, outbound)| outbound);
-        assert_eq!(chunk_ids(disseminations), [1, 2, 3, 5, 6, 7, 9, 10, 11]);
+        assert_eq!(chunk_ids(disseminations), [1, 2, 5, 6, 9, 10]);
         deliver(&mut nodes, replies, &BTreeSet::new(), first_pull);
         assert_eq!(decoded(&mut nodes[2].1), vec![message]);
     }

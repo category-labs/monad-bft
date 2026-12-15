@@ -92,6 +92,13 @@ impl ProposalAvailability {
         self.decoded.contains(pid)
     }
 
+    pub fn decoded_header(&self, pid: &ProposalId) -> Option<&SignedProposalHeader> {
+        if !self.is_decoded(pid) {
+            return None;
+        }
+        self.headers.get(pid)
+    }
+
     pub fn is_resolved(&self, pid: &ProposalId) -> bool {
         self.decoded.contains(pid) || self.invalid.contains(pid)
     }

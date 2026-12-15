@@ -18,6 +18,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 use alloy_rlp::{Decodable, Encodable};
 use bytes::Bytes;
+use monad_mcp_common::spec::ValidatorData as _;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use super::fast::FallbackEvidenceForTest;
@@ -111,6 +112,8 @@ impl ChorusMessage {
 pub enum TimerEvent {
     // emitted on D_s + Delta
     FallbackTransition,
+    // emitted on D_s + 3*Delta
+    DataDeadline,
     // emitted on D_s + 2*Delta
     FallbackDecision,
     // armed by the MVBA, fed straight back to it
@@ -201,14 +204,21 @@ pub struct InvalidEncoding;
 // An effect directed at the DA layer.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ChorusDACommand {
-    // The proposal that consensus must decode under j, and validators that
+    // A proposal that consensus needs decoded under j, and validators that
     // hold its signed header and can serve its chunks. A later pin of the
-    // same proposal adds holders, and a pin of another proposal replaces
-    // this one.
+    // same proposal adds holders.
     Pin {
         j: Lane,
         pid: ProposalId,
         holders: ValidatorSet,
+    },
+
+    // This node halted the slot: DA pulls only this proposal of the lane
+    // from now on, or none. Before the halt a node still needs its other
+    // pins, for its own fallback entry.
+    Halt {
+        j: Lane,
+        pid: Option<ProposalId>,
     },
 }
 
@@ -245,6 +255,10 @@ pub struct Chorus {
     // FallbackTransitionTimeout fires without 2f+1 admitted votes, for log throttling
     transition_waits: u32,
 }
+
+// The data deadline in Deltas after D_s: the first pull at D_s + Delta,
+// plus one round trip.
+const DATA_DEADLINE_DELTAS: usize = 3;
 
 impl SlotConsensus for Chorus {
     type Config = ChorusConfig;
@@ -377,6 +391,8 @@ impl SlotConsensus for Chorus {
         }
 
         self.schedule_timer(self.context.delta, TimerEvent::FallbackTransition);
+        let data_deadline = self.context.delta * DATA_DEADLINE_DELTAS;
+        self.schedule_timer(data_deadline, TimerEvent::DataDeadline);
 
         if let Some(batch_vote) = self.fast.on_deadline() {
             tracing::debug!(slot = ?self.context.slot, votes = %batch_vote.shape(), "deadline reached, batch vote cast");
@@ -389,6 +405,9 @@ impl SlotConsensus for Chorus {
     fn handle_timer(&mut self, event: Self::Timer) {
         match event {
             // D_s + Delta, then every Delta if there is not enough votes yet
+            // the next check of the transition uses it
+            TimerEvent::DataDeadline => self.fast.on_data_deadline(),
+
             TimerEvent::FallbackTransition => {
                 let outcome = self.fast.try_fallback_transition();
                 self.drain_da_commands();
@@ -402,7 +421,7 @@ impl SlotConsensus for Chorus {
                                 waits = self.transition_waits,
                                 ?admitted,
                                 ?waiting_on_header,
-                                "D+delta: fewer than 2f+1 votes or an unresolved entry, waiting"
+                                "D+delta: fewer than 2f+1 votes or a candidate without data, waiting"
                             );
                         }
                         // wait for more votes and chunks to arrive
@@ -483,15 +502,22 @@ impl Chorus {
         self.finalize(SlotFinalization::Fast { qc });
     }
 
-    // The last pin of each positive lane. It names the validators that voted
-    // for the proposal here, and those that the finalization names.
+    // A positive lane pins its proposal with the validators that this node
+    // counted for it. A node halts when it finalizes, so the halt of each
+    // lane comes with it, and then the pin with every validator: a node
+    // that decoded the proposal can be one that no certificate names.
     fn pin_final(&mut self, finalization: &SlotFinalization) {
+        let validators = self.context.validators();
+        let everyone: ValidatorSet = validators.indices().collect();
         for (j, pid) in finalization.pids().into_indexed_iter() {
+            self.command_da(ChorusDACommand::Halt { j, pid });
             let Some(pid) = pid else {
                 continue;
             };
             let mut holders = self.fast.positive_voters(j, &pid);
             holders.union_with(&finalization.holders(j, self.context.validators()));
+            self.command_da(ChorusDACommand::Pin { j, pid, holders });
+            let holders = everyone;
             self.command_da(ChorusDACommand::Pin { j, pid, holders });
         }
     }
@@ -807,29 +833,36 @@ mod tests {
             .expect("three of four votes form a commit qc");
         chorus.handle_message(NodeId::dummy(0), ChorusMessage::FastCommitQc(qc));
 
-        // the pin is emitted before the finalization that closes the slot
+        // the DA commands leave before the finalization that closes the slot
         let mut order = Vec::new();
-        let mut pins = Vec::new();
+        let mut commands = Vec::new();
         while let Some(output) = chorus.poll() {
             match output {
-                SlotOutput::Local(ChorusLocalOut::DA(command @ ChorusDACommand::Pin { .. })) => {
-                    order.push("pin");
-                    pins.push(command);
+                SlotOutput::Local(ChorusLocalOut::DA(command)) => {
+                    order.push("da");
+                    commands.push(command);
                 }
                 SlotOutput::Finalize(_) => order.push("finalize"),
                 _ => {}
             }
         }
-        assert_eq!(order, ["pin", "finalize"]);
-        // no deadline vote arrived, so the pin names the signers of the
-        // certificate: one honest signer voted for the proposal and holds it
-        let holders = [0, 2, 3].map(|id| dummy_index(NodeId::dummy(id)));
-        let pinned = ChorusDACommand::Pin {
-            j: Lane::new_unchecked(0),
-            pid,
-            holders: ValidatorSet::from_iter(holders),
+        assert_eq!(order, ["da", "da", "da", "finalize"]);
+
+        // No deadline vote arrived, so the first pin names the signers of
+        // the certificate: one honest signer voted for the proposal and
+        // holds it. The second pin names every validator.
+        let j = Lane::new_unchecked(0);
+        let pin = |ids: &[u64]| {
+            let holders = ids.iter().map(|id| dummy_index(NodeId::dummy(*id)));
+            ChorusDACommand::Pin {
+                j,
+                pid,
+                holders: ValidatorSet::from_iter(holders),
+            }
         };
-        assert_eq!(pins, [pinned]);
+        let halt = ChorusDACommand::Halt { j, pid: Some(pid) };
+        let expected = [halt, pin(&[0, 2, 3]), pin(&[0, 1, 2, 3])];
+        assert_eq!(commands, expected);
     }
 
     fn scheduled_timers(chorus: &mut Chorus) -> Vec<TimerEvent> {
@@ -849,10 +882,8 @@ mod tests {
         let mut chorus = Chorus::new(chorus_context(0, Slot(1), 1));
 
         chorus.handle_deadline();
-        assert_eq!(
-            scheduled_timers(&mut chorus),
-            vec![TimerEvent::FallbackTransition]
-        );
+        let at_deadline = vec![TimerEvent::FallbackTransition, TimerEvent::DataDeadline];
+        assert_eq!(scheduled_timers(&mut chorus), at_deadline);
 
         for _ in 0..3 {
             chorus.handle_timer(TimerEvent::FallbackTransition);

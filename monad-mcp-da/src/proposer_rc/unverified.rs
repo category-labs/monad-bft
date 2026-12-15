@@ -29,7 +29,8 @@ use super::super::{
 // senders for each interval are enough.
 const HEADER_PULL_FANOUT: usize = 3;
 
-// The chunks that wait in a lane with no signed header and no pin.
+// The chunks that wait in a lane that keeps no proposal. The chunks of a
+// pinned proposal wait with its pin.
 pub(crate) struct UnverifiedChunkStores {
     stores: Vec<PendingChunkStore>,
     // A sender adds only to the first proposal that it sent, which bounds
@@ -107,10 +108,11 @@ impl UnverifiedChunkStores {
         }
     }
 
-    // the chunks that wait for the proposal, for a pin
-    pub(crate) fn into_store(self, pid: &ProposalId) -> Option<PendingChunkStore> {
-        let mut stores = self.stores.into_iter();
-        stores.find(|store| store.layout.pid() == *pid)
+    // the chunks that wait for the proposal, for its pin
+    pub(crate) fn take_store(&mut self, pid: &ProposalId) -> Option<PendingChunkStore> {
+        let is_of_proposal = |store: &PendingChunkStore| store.layout.pid() == *pid;
+        let position = self.stores.iter().position(is_of_proposal)?;
+        Some(self.stores.swap_remove(position))
     }
 
     // A proposal whose chunks come from more than 1/3 of the stake has a

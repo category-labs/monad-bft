@@ -30,8 +30,8 @@ use super::{
     fallback::Metablock,
     types::{
         EquivCert, Gate, IsVote, Lane, Lanes, ProposalId, ProposalScope, Signature,
-        SignedProposalHeader, Slot, StrongQc, ValidatorData, ValidatorIndex, ValidatorSet, VoteMsg,
-        VotePool, WeakQc,
+        SignedProposalHeader, Slot, StrongQc, Tally, ValidatorData, ValidatorIndex, ValidatorSet,
+        VoteMsg, VotePool, WeakQc,
     },
 };
 use crate::spec::vote::{SignatureCollection as _, SigningDomain, assert_signing_prefix};
@@ -68,10 +68,9 @@ pub struct FastPath {
 
     // what we know about each proposal's DA
     availability: Lanes<ProposalAvailability>,
-
-    // The proposal that this node pinned under each lane. It stays until
-    // finalization, so that a node keeps the proposal that it voted for.
-    pinned: Lanes<Option<ProposalId>>,
+    // Before the data deadline a lane waits for the data of a candidate.
+    // After it, f+1 votes against the candidate end the wait.
+    data_deadline_passed: bool,
 
     // effects for the DA layer, drained by the slot consensus wrapper
     commands: VecDeque<ChorusDACommand>,
@@ -96,7 +95,7 @@ impl FastPath {
             phase: Phase::Initial,
             proposals: Lanes::new(num_lanes, |j| j),
             availability: Lanes::new_default(num_lanes),
-            pinned: Lanes::new_default(num_lanes),
+            data_deadline_passed: false,
             commands: VecDeque::new(),
 
             context,
@@ -151,8 +150,30 @@ impl FastPath {
 
     fn handle_vote(&mut self, voter: ValidatorIndex, vote_msg: VoteMsg<Entry>) {
         let j = vote_msg.scope.lane;
+        let is_new = !self.has_vote(j, voter);
+        let voted_for = match &vote_msg.vote {
+            Entry::Positive(pid) => Some(*pid),
+            Entry::Negative => None,
+        };
         self.votes[j].add_vote(voter, vote_msg);
+        if let Some(pid) = voted_for
+            && is_new
+        {
+            self.pin_candidate(j, pid);
+        }
         self.try_form_fast_qc(j);
+    }
+
+    // A candidate is pinned with its voters, and again with each later
+    // voter: a positive fallback entry needs it decoded.
+    fn pin_candidate(&mut self, j: Lane, pid: ProposalId) {
+        let holders = self.positive_voters(j, &pid);
+        let validators = self.context.validators();
+        let third = validators.total_stake().honest_threshold();
+        if validators.sum_stake(&holders) <= third {
+            return;
+        }
+        self.emit(ChorusDACommand::Pin { j, pid, holders });
     }
 
     #[must_use]
@@ -282,7 +303,6 @@ impl FastPath {
         for (j, vote) in votes.as_ref().into_indexed_iter() {
             if let Entry::Positive(pid) = &vote.entry {
                 let (pid, holders) = (*pid, ValidatorSet::new());
-                self.pinned[j] = Some(pid);
                 self.emit(ChorusDACommand::Pin { j, pid, holders });
             }
         }
@@ -291,6 +311,10 @@ impl FastPath {
             slot: self.context.slot,
             votes,
         })
+    }
+
+    pub(crate) fn on_data_deadline(&mut self) {
+        self.data_deadline_passed = true;
     }
 
     // D_s + Delta, ..., D_s + N*Delta
@@ -303,15 +327,8 @@ impl FastPath {
             Phase::Vote => {}
         }
 
-        let states = self.proposals.as_ref().map(|j| self.proposal_state(*j));
-        for (j, state) in states.as_ref().into_indexed_iter() {
-            if state.is_some() {
-                continue;
-            }
-
-            self.pin_undecided(j);
-        }
-
+        let lanes = self.proposals.as_ref();
+        let states = lanes.map(|j| self.proposal_state(*j));
         let Ok(states) = states.try_into_total::<ProposalState>() else {
             // some proposals are still undecided, wait for more votes/chunks
             return FallbackTransitionOutcome::Waiting;
@@ -405,95 +422,46 @@ impl FastPath {
     }
 
     // ------- internal helper methods ---------
+    // None while the lane waits: for 2f+1 votes, for the data of a
+    // candidate, or for f+1 votes against a candidate that has no data.
     fn proposal_state(&self, j: Lane) -> Option<ProposalState> {
         let tally = self.votes[j].tally();
         let total_stake = self.context.validators().total_stake();
         let supermajority = total_stake.supermajority_threshold();
-
         if tally.stake() <= supermajority {
-            // case 1: lacking 2f+1 votes yet
             return None;
         }
 
         if let LocalCertifiedEntry::Certified(cert) = &self.certs[j] {
-            // case 2: proposal already certified (fast qc, fallback qc, or equiv cert)
             return Some(ProposalState::Certified(Box::new(cert.clone())));
         }
 
         let avail = &self.availability[j];
-        let weak_qcs = tally.weak_qcs();
-
-        if weak_qcs
-            .iter()
-            .any(|qc| matches!(qc.verdict, Entry::Negative))
-        {
-            // case 3a: f+1 negative votes, vote fallback negative
-            return Some(ProposalState::FallbackNegative);
-        }
-
-        let pos_weak_qcs = weak_qcs
-            .into_iter()
-            .map(|qc| match qc.verdict {
-                Entry::Positive(pid) => Some((qc, pid)),
-                _ => None,
-            })
-            .collect::<Option<ArrayVec<_, 2>>>()
-            .expect("no negative weak qcs, so all weak qcs are positive");
-
-        for (_qc, pid) in pos_weak_qcs {
-            // qc: f+1 positive votes
-            let Some(header) = avail.header_for(&pid) else {
+        let third = total_stake.honest_threshold();
+        let mut awaits_data = false;
+        let mut lacks_dissent = false;
+        for pid in candidates(&tally) {
+            if let Some(header) = avail.decoded_header(&pid) {
+                return Some(ProposalState::FallbackPositive(header.clone()));
+            }
+            // a candidate with an invalid encoding does not count
+            if avail.is_resolved(&pid) {
                 continue;
-            };
-
-            if !avail.is_resolved(&pid) {
-                // case 5: header seen, not resolved. DA will pull the
-                // pinned proposal by itself
-                return None;
             }
-
-            if !avail.is_decoded(&pid) {
-                // case 3b: f+1 positive votes, but decoding is invalid
-                return Some(ProposalState::FallbackNegative);
-            }
-
-            // case 4: resolved and decoded, vote fallback positive
-            return Some(ProposalState::FallbackPositive(header.clone()));
+            awaits_data = true;
+            // A negative entry beside 2f+1 votes for the candidate then
+            // proves a double vote.
+            let against = tally.stake_against(&Entry::Positive(pid));
+            lacks_dissent |= against <= third;
         }
 
-        // case 6: positive votes on proposals without a header:
-        // - f+1 on one of them, or
-        // - each <= f
-        None
-    }
-
-    // An undecided lane decodes its pinned proposal, and each check names
-    // the voters known by then as holders. A lane with no pin gets the first
-    // unresolved proposal that f+1 voted for.
-    fn pin_undecided(&mut self, j: Lane) {
-        let pinned = self.pinned[j].or_else(|| self.unresolved_weak_quorum(j));
-        let Some(pid) = pinned else {
-            return;
-        };
-        if self.availability[j].is_resolved(&pid) {
-            return;
+        if lacks_dissent {
+            return None;
         }
-        self.pinned[j] = Some(pid);
-        let holders = self.positive_voters(j, &pid);
-        self.emit(ChorusDACommand::Pin { j, pid, holders });
-    }
-
-    // the first proposal with f+1 positive votes that DA did not resolve
-    fn unresolved_weak_quorum(&self, j: Lane) -> Option<ProposalId> {
-        let avail = &self.availability[j];
-        for qc in self.votes[j].tally().weak_qcs() {
-            if let Entry::Positive(pid) = qc.verdict
-                && !avail.is_resolved(&pid)
-            {
-                return Some(pid);
-            }
+        if awaits_data && !self.data_deadline_passed {
+            return None;
         }
-        None
+        Some(ProposalState::FallbackNegative)
     }
 
     // the validators whose deadline vote under j is for the proposal
@@ -571,15 +539,28 @@ impl FastPath {
     }
 }
 
+// A candidate is a proposal with f+1 positive votes. Each validator has
+// one vote, so a lane has at most two.
+fn candidates(tally: &Tally<'_, Entry>) -> ArrayVec<ProposalId, 2> {
+    let mut candidates = ArrayVec::new();
+    for qc in tally.weak_qcs() {
+        if let Entry::Positive(pid) = qc.verdict {
+            candidates.push(pid);
+        }
+    }
+    candidates
+}
+
 // a proposal's decided state at fallback transition
 enum ProposalState {
     // fast qc, fallback qc, or equiv cert
     Certified(Box<CertifiedEntry>),
 
-    // f+1 negative, or the proposal is invalid
+    // no candidate, or f+1 votes against each one that has no data by the
+    // data deadline
     FallbackNegative,
 
-    // f+1 positive votes, decoded
+    // a decoded candidate
     FallbackPositive(SignedProposalHeader),
 }
 
@@ -1309,7 +1290,7 @@ mod tests {
                 accept_valid_headers, chorus_context, chorus_context_with, dummy_index,
                 valid_header,
             },
-            chorus::ProposalDAEvent,
+            chorus::{InvalidEncoding, ProposalDAEvent},
             types::{NodeId, ValidatorData},
         },
         *,
@@ -1550,49 +1531,33 @@ mod tests {
         });
     }
 
+    fn vote(fast: &mut FastPath, voter: u64, entry: Entry) {
+        let (voter, msg) = batch_vote(voter, entry);
+        let _ = fast.handle_batch_vote(dummy_index(voter), msg);
+    }
+
     #[test]
-    fn an_undecided_lane_pins_the_proposal_with_a_weak_quorum_on_every_check() {
+    fn a_candidate_is_pinned_with_its_voters_and_with_each_later_voter() {
         let mut fast = fast_path();
         let _ = fast.on_deadline();
-        let votes = [
-            batch_vote(0, Entry::Positive(pid(1))),
-            batch_vote(3, Entry::Positive(pid(1))),
-            batch_vote(2, Entry::Negative),
-        ];
-        for (voter, msg) in votes {
-            let _ = fast.handle_batch_vote(dummy_index(voter), msg);
-        }
+
+        // one vote makes no candidate
+        vote(&mut fast, 0, Entry::Positive(pid(1)));
         assert!(drain_commands(&mut fast).is_empty());
-
-        // without the header the votes do not count, and DA pulls it
-        for _ in 0..2 {
-            let outcome = fast.try_fallback_transition();
-            assert!(matches!(outcome, FallbackTransitionOutcome::Waiting));
-            assert_eq!(drain_commands(&mut fast), vec![pin(1, [0, 3])]);
-        }
-
-        // with the header the proposal is still unresolved
-        da_event(&mut fast, ProposalDAEvent::HeaderReceived(header(1)));
-        let outcome = fast.try_fallback_transition();
-        assert!(matches!(outcome, FallbackTransitionOutcome::Waiting));
+        vote(&mut fast, 3, Entry::Positive(pid(1)));
         assert_eq!(drain_commands(&mut fast), vec![pin(1, [0, 3])]);
 
-        da_event(
-            &mut fast,
-            ProposalDAEvent::Resolved(pid(1), Ok(Bytes::new())),
-        );
-        let outcome = fast.try_fallback_transition();
-        assert!(matches!(
-            outcome,
-            FallbackTransitionOutcome::FallbackVote(_)
-        ));
+        // a negative vote and a repeated vote add no holder
+        vote(&mut fast, 2, Entry::Negative);
+        vote(&mut fast, 3, Entry::Positive(pid(1)));
         assert!(drain_commands(&mut fast).is_empty());
+        vote(&mut fast, 1, Entry::Positive(pid(1)));
+        assert_eq!(drain_commands(&mut fast), vec![pin(1, [0, 1, 3])]);
     }
 
     // An equivocating proposer gets f+1 votes for each of two proposals.
-    // A node that voted for one of them must keep it, to serve it.
     #[test]
-    fn a_positive_voter_keeps_its_pin_when_another_proposal_has_a_weak_quorum() {
+    fn each_candidate_is_pinned_beside_the_proposal_we_voted_for() {
         for (ours, other) in [(1, 2), (2, 1)] {
             let mut fast = fast_path();
             da_event(&mut fast, ProposalDAEvent::HeaderReceived(header(ours)));
@@ -1601,59 +1566,28 @@ mod tests {
             assert_eq!(drain_commands(&mut fast), vec![pin(ours, [])]);
 
             // validators 1 and 2 voted for ours, the proposer and 3 for the other
-            let votes = [
-                batch_vote(1, Entry::Positive(pid(ours))),
-                batch_vote(2, Entry::Positive(pid(ours))),
-                batch_vote(0, Entry::Positive(pid(other))),
-                batch_vote(3, Entry::Positive(pid(other))),
-            ];
-            for (voter, msg) in votes {
-                let _ = fast.handle_batch_vote(dummy_index(voter), msg);
-            }
-            for _ in 0..2 {
-                let outcome = fast.try_fallback_transition();
-                assert!(matches!(outcome, FallbackTransitionOutcome::Waiting));
-                assert_eq!(drain_commands(&mut fast), vec![pin(ours, [1, 2])]);
-            }
+            vote(&mut fast, 1, Entry::Positive(pid(ours)));
+            vote(&mut fast, 2, Entry::Positive(pid(ours)));
+            vote(&mut fast, 0, Entry::Positive(pid(other)));
+            vote(&mut fast, 3, Entry::Positive(pid(other)));
+            let expected = vec![pin(ours, [1, 2]), pin(other, [0, 3])];
+            assert_eq!(drain_commands(&mut fast), expected);
+
+            // a check of the transition pins nothing
+            let outcome = fast.try_fallback_transition();
+            assert!(matches!(outcome, FallbackTransitionOutcome::Waiting));
+            assert!(drain_commands(&mut fast).is_empty());
         }
     }
 
     #[test]
-    fn a_lane_with_no_vote_keeps_its_first_pin() {
-        for (first, second) in [(1, 2), (2, 1)] {
-            let mut fast = fast_path();
-            let _ = fast.on_deadline();
-            for voter in [0, 3] {
-                let (voter, msg) = batch_vote(voter, Entry::Positive(pid(first)));
-                let _ = fast.handle_batch_vote(dummy_index(voter), msg);
-            }
-            let _ = fast.try_fallback_transition();
-            assert_eq!(drain_commands(&mut fast), vec![pin(first, [0, 3])]);
-
-            // a second weak quorum does not move the pin
-            for voter in [1, 2] {
-                let (voter, msg) = batch_vote(voter, Entry::Positive(pid(second)));
-                let _ = fast.handle_batch_vote(dummy_index(voter), msg);
-            }
-            let _ = fast.try_fallback_transition();
-            assert_eq!(drain_commands(&mut fast), vec![pin(first, [0, 3])]);
-        }
-    }
-
-    #[test]
-    fn a_proposal_below_a_weak_quorum_is_not_pinned() {
+    fn a_proposal_below_f_plus_1_votes_is_not_pinned() {
         let mut fast = fast_path();
         let _ = fast.on_deadline();
-        let votes = [
-            batch_vote(2, Entry::Positive(pid(2))),
-            batch_vote(0, Entry::Positive(pid(1))),
-            batch_vote(3, Entry::Positive(pid(1))),
-        ];
-        for (voter, msg) in votes {
-            let _ = fast.handle_batch_vote(dummy_index(voter), msg);
-        }
+        vote(&mut fast, 2, Entry::Positive(pid(2)));
+        vote(&mut fast, 0, Entry::Positive(pid(1)));
+        vote(&mut fast, 3, Entry::Positive(pid(1)));
 
-        let _ = fast.try_fallback_transition();
         assert_eq!(drain_commands(&mut fast), vec![pin(1, [0, 3])]);
     }
 
@@ -1735,14 +1669,156 @@ mod tests {
             &mut fast,
             ProposalDAEvent::Resolved(pid(1), Ok(Bytes::new())),
         );
-        let FallbackTransitionOutcome::FallbackVote(msg) = fast.try_fallback_transition() else {
-            panic!("the decoded root decides the entry");
+        // the decoded root decides the entry
+        let entry = fallback_entry(&mut fast);
+        assert_eq!(entry, Some(Entry::Positive(pid(1))));
+    }
+
+    // the entry of the fallback vote that the lane casts now, if it casts one
+    fn fallback_entry(fast: &mut FastPath) -> Option<Entry> {
+        let outcome = fast.try_fallback_transition();
+        let FallbackTransitionOutcome::FallbackVote(msg) = outcome else {
+            return None;
         };
         let ProposalEvidence::FallbackSignedEntry(entry) = &msg.evidences[Lane::new_unchecked(0)]
         else {
             panic!("no certificate formed");
         };
-        assert_eq!(entry.entry, FallbackEntry(Entry::Positive(pid(1))));
+        Some(entry.entry.0.clone())
+    }
+
+    // a lane after the deadline with these votes
+    fn voted<const N: usize>(votes: [(u64, Entry); N]) -> FastPath {
+        let mut fast = fast_path();
+        let _ = fast.on_deadline();
+        for (voter, entry) in votes {
+            let (voter, msg) = batch_vote(voter, entry);
+            let _ = fast.handle_batch_vote(dummy_index(voter), msg);
+        }
+        fast
+    }
+
+    // An equivocating proposer sends one proposal to validator 1 and another
+    // to validator 2, and stays silent.
+    #[test]
+    fn a_lane_with_no_candidate_is_negative_at_once() {
+        let mut fast = voted([
+            (1, Entry::Positive(pid(1))),
+            (2, Entry::Positive(pid(2))),
+            (3, Entry::Negative),
+        ]);
+
+        let entry = fallback_entry(&mut fast);
+        assert_eq!(entry, Some(Entry::Negative));
+    }
+
+    // The proposer votes for its second proposal and serves no chunk of it.
+    // The vote for the first proposal counts against the second one.
+    #[test]
+    fn a_candidate_without_data_is_negative_at_the_data_deadline() {
+        let mut fast = voted([
+            (1, Entry::Positive(pid(1))),
+            (0, Entry::Positive(pid(2))),
+            (2, Entry::Positive(pid(2))),
+            (3, Entry::Negative),
+        ]);
+        da_event(&mut fast, ProposalDAEvent::HeaderReceived(header(2)));
+
+        assert_eq!(fallback_entry(&mut fast), None);
+        fast.on_data_deadline();
+        assert_eq!(fallback_entry(&mut fast), Some(Entry::Negative));
+    }
+
+    #[test]
+    fn a_candidate_without_a_header_is_negative_at_the_data_deadline() {
+        let mut fast = voted([
+            (0, Entry::Positive(pid(1))),
+            (2, Entry::Positive(pid(1))),
+            (1, Entry::Negative),
+            (3, Entry::Negative),
+        ]);
+
+        assert_eq!(fallback_entry(&mut fast), None);
+        fast.on_data_deadline();
+        assert_eq!(fallback_entry(&mut fast), Some(Entry::Negative));
+    }
+
+    // With one vote against the candidate, 2f+1 votes for it can exist at
+    // another node, which then speculates on it.
+    #[test]
+    fn a_candidate_waits_past_the_data_deadline_for_f_plus_1_votes_against_it() {
+        let mut fast = voted([
+            (0, Entry::Positive(pid(1))),
+            (2, Entry::Positive(pid(1))),
+            (3, Entry::Negative),
+        ]);
+        da_event(&mut fast, ProposalDAEvent::HeaderReceived(header(1)));
+        fast.on_data_deadline();
+        assert_eq!(fallback_entry(&mut fast), None);
+
+        // the last vote is for the candidate too: only its data can decide
+        let (voter, msg) = batch_vote(1, Entry::Positive(pid(1)));
+        let _ = fast.handle_batch_vote(dummy_index(voter), msg);
+        assert_eq!(fallback_entry(&mut fast), None);
+    }
+
+    // f+1 votes against a candidate do not end the wait for its data before
+    // the data deadline, and they do not outweigh a decoded candidate.
+    #[test]
+    fn votes_against_a_candidate_do_not_decide_before_the_data_deadline() {
+        let mut fast = voted([
+            (0, Entry::Positive(pid(1))),
+            (3, Entry::Positive(pid(1))),
+            (1, Entry::Negative),
+            (2, Entry::Negative),
+        ]);
+        da_event(&mut fast, ProposalDAEvent::HeaderReceived(header(1)));
+        assert_eq!(fallback_entry(&mut fast), None);
+
+        da_event(
+            &mut fast,
+            ProposalDAEvent::Resolved(pid(1), Ok(Bytes::new())),
+        );
+        let entry = fallback_entry(&mut fast);
+        assert_eq!(entry, Some(Entry::Positive(pid(1))));
+    }
+
+    #[test]
+    fn a_candidate_with_an_invalid_encoding_does_not_count() {
+        let mut fast = voted([
+            (0, Entry::Positive(pid(1))),
+            (2, Entry::Positive(pid(1))),
+            (3, Entry::Negative),
+        ]);
+        da_event(&mut fast, ProposalDAEvent::HeaderReceived(header(1)));
+        da_event(
+            &mut fast,
+            ProposalDAEvent::Resolved(pid(1), Err(InvalidEncoding)),
+        );
+
+        let entry = fallback_entry(&mut fast);
+        assert_eq!(entry, Some(Entry::Negative));
+    }
+
+    // Each of two proposals has f+1 votes, and only the second one decodes.
+    #[test]
+    fn a_decoded_candidate_decides_beside_one_without_data() {
+        for (decoded, other) in [(1, 2), (2, 1)] {
+            let mut fast = voted([
+                (0, Entry::Positive(pid(other))),
+                (3, Entry::Positive(pid(other))),
+                (1, Entry::Positive(pid(decoded))),
+                (2, Entry::Positive(pid(decoded))),
+            ]);
+            da_event(&mut fast, ProposalDAEvent::HeaderReceived(header(decoded)));
+            da_event(
+                &mut fast,
+                ProposalDAEvent::Resolved(pid(decoded), Ok(Bytes::new())),
+            );
+
+            let entry = fallback_entry(&mut fast);
+            assert_eq!(entry, Some(Entry::Positive(pid(decoded))));
+        }
     }
 
     /// [`FallbackEntry`] wraps [`Entry`] transparently, so the two encode

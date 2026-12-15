@@ -23,8 +23,12 @@ use super::super::{
     types::{NodeId, ProposalId, ProposalScope, Timestamp, TimestampDelta, ValidatorData},
 };
 
-// The pulls for what the pinned proposal still lacks: the signed header and
-// our chunks from its holders, the chunks of each other owner from that owner.
+// A round asks only a few holders for the signed header and our chunks:
+// every holder that decoded answers with the same ones.
+const WHOLE_PULL_FANOUT: usize = 3;
+
+// The pulls for what a pinned proposal still lacks. Only its holders are
+// asked: each for its own chunks, and some for the signed header and ours.
 pub(crate) struct Recovery {
     scope: ProposalScope,
     pid: ProposalId,
@@ -37,6 +41,8 @@ pub(crate) struct Recovery {
     // nothing is pulled before this time
     first_pull: Timestamp,
     timer: RetryTimer,
+    // how many holders the rounds asked for the signed header and our chunks
+    whole_asks: usize,
 }
 
 impl Recovery {
@@ -52,10 +58,11 @@ impl Recovery {
             scope,
             pid,
             self_id,
+            new_holders: holders,
             holders,
-            new_holders: ValidatorSet::new(),
             first_pull,
             timer: RetryTimer::new(first_pull, interval),
+            whole_asks: 0,
         }
     }
 
@@ -78,8 +85,9 @@ impl Recovery {
         }
     }
 
-    // One pull for each node that can serve a missing part: for every such
-    // node when a round is due, else for the new holders alone.
+    // One pull for each holder that can serve a missing part. A new holder
+    // is asked for all of it at once. A round asks every holder for its own
+    // chunks, and the next few holders for the signed header and ours.
     // `validators` is the epoch's that the holders were drawn from.
     pub(crate) fn pull(
         &mut self,
@@ -91,10 +99,12 @@ impl Recovery {
             return vec![];
         }
         let round_is_due = self.timer.try_fire(now);
-        // a round goes to every holder, the new ones included
-        let new_holders = std::mem::take(&mut self.new_holders);
-        if !round_is_due && new_holders.is_empty() {
+        let mut asked_whole = std::mem::take(&mut self.new_holders);
+        if !round_is_due && asked_whole.is_empty() {
             return vec![];
+        }
+        if round_is_due {
+            asked_whole.union_with(&self.next_whole_asks(validators));
         }
         let Missing {
             signed_header,
@@ -104,10 +114,9 @@ impl Recovery {
 
         // in index order, which the shuffle below starts from
         let mut pulls = Vec::new();
-        for holder in &self.holders {
-            let is_asked = round_is_due || new_holders.contains(holder);
+        for holder in &asked_whole {
             let holder = *validators.node_id(holder);
-            if is_asked && holder != self.self_id {
+            if holder != self.self_id {
                 let pull = self.ask(signed_header, mine.clone(), ChunksSubset::None);
                 pulls.push((holder, pull));
             }
@@ -115,7 +124,7 @@ impl Recovery {
         for (owner, yours) in theirs {
             match pulls.iter_mut().find(|(node, _)| *node == owner) {
                 Some((_, pull)) => pull.yours = yours,
-                None if round_is_due => {
+                None if round_is_due && self.has_holder(&owner, validators) => {
                     pulls.push((owner, self.ask(false, ChunksSubset::None, yours)));
                 }
                 None => {}
@@ -128,6 +137,25 @@ impl Recovery {
         pulls.retain(|(_, pull)| pull.is_well_formed());
         shuffle_sends(&mut pulls, &self.pid, &self.self_id);
         pulls
+    }
+
+    // The next holders of a round, in this node's send order, which goes
+    // around.
+    fn next_whole_asks(&mut self, validators: &ValidatorData) -> ValidatorSet {
+        let mut order = Vec::new();
+        for holder in &self.holders {
+            if *validators.node_id(holder) != self.self_id {
+                order.push(holder);
+            }
+        }
+        shuffle_sends(&mut order, &self.pid, &self.self_id);
+
+        let mut asked = ValidatorSet::new();
+        for _ in 0..WHOLE_PULL_FANOUT.min(order.len()) {
+            asked.insert(order[self.whole_asks % order.len()]);
+            self.whole_asks += 1;
+        }
+        asked
     }
 
     fn ask(&self, signed_header: bool, mine: ChunksSubset, yours: ChunksSubset) -> Pull {
@@ -197,7 +225,7 @@ mod tests {
     use super::{
         super::super::{
             chunk::WireChunkId,
-            test_util::{NOW, SLOT, context, proposal_chunks, timing},
+            test_util::{NOW, SLOT, context, context_for, proposal_chunks, timing},
             types::Lane,
         },
         *,
@@ -205,12 +233,16 @@ mod tests {
 
     // a recovery whose holders are the proposer and these validators
     fn recovery(holders: &[u64]) -> Recovery {
+        recovery_of(&context().validator_data, holders)
+    }
+
+    fn recovery_of(validators: &ValidatorData, holders: &[u64]) -> Recovery {
         let context = context();
         let (header, _) = proposal_chunks(&context, 1);
         let mut indices = ValidatorSet::new();
         for id in holders.iter().chain(&[0]) {
             let node = NodeId::dummy(*id);
-            indices.extend(context.validator_data.index_of(&node));
+            indices.extend(validators.index_of(&node));
         }
         Recovery::new(
             ProposalScope::new(SLOT, Lane::new_unchecked(0)),
@@ -245,12 +277,12 @@ mod tests {
     }
 
     #[test]
-    fn a_holder_is_asked_for_the_header_and_our_chunks_and_an_owner_for_its_own() {
+    fn only_a_holder_is_asked_for_the_header_our_chunks_and_its_own() {
         let validators = context().validator_data;
         let first = NOW + timing().pull_delay;
         let none = ChunksSubset::None;
 
-        // validator 3 is a holder and an owner, validator 2 only a holder
+        // validator 3 is a holder that owns a missing chunk
         let mut recovery = recovery(&[2, 3]);
         let pulls = sorted(recovery.pull(missing(), first, &validators));
         let expected = vec![
@@ -260,14 +292,10 @@ mod tests {
         ];
         assert_eq!(pulls, expected);
 
-        // the proposer alone serves the header and our chunks
+        // validator 3 is no holder: nobody is asked for its chunk
         let mut recovery = self::recovery(&[]);
         let pulls = sorted(recovery.pull(missing(), first, &validators));
-        let expected = vec![
-            (NodeId::dummy(0), true, ids([2]), none.clone()),
-            (NodeId::dummy(3), false, none, ids([5])),
-        ];
-        assert_eq!(pulls, expected);
+        assert_eq!(pulls, vec![(NodeId::dummy(0), true, ids([2]), none)]);
     }
 
     #[test]
@@ -306,10 +334,10 @@ mod tests {
         recovery.add_holders(&holder(3));
         assert!(recovery.pull(missing(), soon, &validators).is_empty());
 
-        // between two rounds only the new holder is asked. Validator 3 is
-        // also an owner, validator 2 is not.
+        // between two rounds only the new holder is asked. Validator 3
+        // owns a missing chunk, validator 2 does not.
         let mut recovery = self::recovery(&[]);
-        assert_eq!(recovery.pull(missing(), first, &validators).len(), 2);
+        assert_eq!(recovery.pull(missing(), first, &validators).len(), 1);
         recovery.add_holders(&holder(3));
         let pulls = sorted(recovery.pull(missing(), soon, &validators));
         assert_eq!(pulls, vec![(NodeId::dummy(3), true, ids([2]), ids([5]))]);
@@ -317,6 +345,46 @@ mod tests {
         let pulls = sorted(recovery.pull(missing(), soon, &validators));
         assert_eq!(pulls, vec![(NodeId::dummy(2), true, ids([2]), none)]);
         assert!(recovery.pull(missing(), soon, &validators).is_empty());
+    }
+
+    #[test]
+    fn a_round_asks_each_holder_for_its_own_chunks_and_three_for_the_rest() {
+        let context = context_for(NodeId::dummy(1), 8);
+        let validators = context.validator_data;
+        let first = NOW + timing().pull_delay;
+        let others = [0, 2, 3, 4, 5, 6, 7];
+        let mut recovery = recovery_of(&validators, &others);
+        // each holder owns one missing chunk
+        let owned = |id: u64| (NodeId::dummy(id), ids([id as WireChunkId]));
+        let missing = || Missing {
+            signed_header: true,
+            mine: ids([1]),
+            theirs: others.map(owned).to_vec(),
+        };
+        // the holders that a round asks for the signed header and our chunk
+        let mut asked_whole = |now| {
+            let pulls = recovery.pull(missing(), now, &validators);
+            assert_eq!(pulls.len(), others.len());
+            let mut whole = Vec::new();
+            for (node, pull) in pulls {
+                assert_ne!(pull.yours, ChunksSubset::None);
+                assert_eq!(pull.signed_header, pull.mine != ChunksSubset::None);
+                if pull.signed_header {
+                    whole.push(node);
+                }
+            }
+            whole
+        };
+
+        // the first pull asks every holder for everything
+        assert_eq!(asked_whole(first).len(), others.len());
+
+        // the later rounds go around the holders, three at a time
+        let interval = timing().pull_interval;
+        let second = asked_whole(first + interval);
+        let third = asked_whole(first + interval * 2);
+        assert_eq!((second.len(), third.len()), (3, 3));
+        assert!(second.iter().all(|node| !third.contains(node)));
     }
 
     #[test]

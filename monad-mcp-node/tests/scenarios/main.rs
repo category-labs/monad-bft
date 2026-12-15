@@ -19,6 +19,7 @@ mod bench;
 mod byzantine;
 mod clock;
 mod determinism;
+mod equivocation;
 mod geo;
 mod harness;
 mod loss;

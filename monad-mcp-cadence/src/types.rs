@@ -248,6 +248,17 @@ where
         stake
     }
 
+    // the stake of the voters whose vote differs from this one
+    pub fn stake_against(&self, vote: &V) -> Stake {
+        let mut stake = Stake::ZERO;
+        for (other, _, bucket_stake) in &self.buckets {
+            if *other != vote {
+                stake = stake + *bucket_stake;
+            }
+        }
+        stake
+    }
+
     pub fn strong_qc(&self) -> Option<StrongQc<V>> {
         let target_stake = self.validator_data.total_stake().supermajority_threshold();
         for (vote, sigcol, stake) in &self.buckets {

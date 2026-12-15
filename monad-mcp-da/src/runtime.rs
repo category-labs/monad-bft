@@ -416,8 +416,7 @@ mod tests {
         assert_eq!(runtime.next_tick(), at(200));
         assert!(outputs(&mut runtime).is_empty());
 
-        // then the proposer for ours and for its own, and every other owner
-        // for theirs
+        // then the proposer, the one holder, for ours and for its own
         runtime.handle_tick(at(200));
         let mut peers = Vec::new();
         for output in outputs(&mut runtime) {
@@ -432,7 +431,6 @@ mod tests {
             assert_eq!(outbound.qos.priority, WirePriority::High);
             peers.extend(outbound.to);
         }
-        peers.sort();
-        assert_eq!(peers, [0, 2, 3].map(NodeId::dummy));
+        assert_eq!(peers, [NodeId::dummy(0)]);
     }
 }

@@ -26,7 +26,7 @@ use unverified::UnverifiedChunkStores;
 use super::{
     egress::ChunkEgress,
     header::validate_signed_header_msg,
-    instance_rc::RaptorcastInstance,
+    instance_rc::{Missing, RaptorcastInstance},
     message::{Dissemination, Pull},
     pending_chunk_store::PendingChunkStore,
     runtime::{DAContext, Timing},
@@ -37,10 +37,13 @@ use super::{
     wire::SignedHeaderMsg,
 };
 
-// The raptorcast of one lane of one slot. A node knows a proposal by its
-// unsigned header, which every chunk carries, or by its signed header. The
-// lane admits one proposal of the second kind: the first whose signed
-// header arrives, or the one that consensus pins.
+// Two signed headers prove equivocation, so a third one without a pin
+// adds nothing.
+const KEPT_WITHOUT_PIN: usize = 2;
+
+// The raptorcast of one lane of one slot. The lane keeps each proposal
+// whose signed header it admits, and serves it. A pin names a proposal that
+// consensus needs decoded, and the lane pulls what that proposal lacks.
 pub struct ProposerRaptorcast {
     scope: ProposalScope,
     proposer: NodeId,
@@ -48,168 +51,34 @@ pub struct ProposerRaptorcast {
     // D_s + Delta: nothing is pulled for a pin before this time
     first_pull: Timestamp,
 
-    state: LaneState,
-    // The proposals whose signed header went to consensus: at most two
-    // without a pin, and one more for each pin of another proposal.
-    reported: Vec<ProposalId>,
+    unverified: UnverifiedChunkStores,
+    // The proposals with a signed header: the first two that arrive, and
+    // each pinned one. Consensus got the signed header of each.
+    kept: Vec<RaptorcastInstance>,
+    pins: Vec<Pin>,
     // An honest node sends only a signed header message that it verified,
     // so the sender of an invalid one is not heard again.
     faulty_header_senders: ValidatorSet,
     events: Vec<ProposalDAEvent>,
 }
 
-enum LaneState {
-    // No signed header and no pin: chunks wait for their signed header.
-    AwaitingSignedHeader(UnverifiedChunkStores),
-    // The first signed header and no pin: only its proposal is admitted,
-    // and nothing is pulled.
-    Admitted(RaptorcastInstance),
-    // Consensus named the proposal: only it is admitted, and what it lacks
-    // is pulled.
-    Pinned {
-        recovery: Recovery,
-        proposal: PinnedProposal,
-    },
+// a proposal that consensus needs decoded
+struct Pin {
+    recovery: Recovery,
+    // the chunks of the proposal that wait for its signed header
+    waiting: Option<PendingChunkStore>,
 }
 
-// what this node has of the pinned proposal
-enum PinnedProposal {
-    NotReceived,
-    // chunks that wait for the signed header
-    Pending(PendingChunkStore),
-    Admitted(RaptorcastInstance),
-}
-
-impl Default for LaneState {
-    fn default() -> Self {
-        Self::AwaitingSignedHeader(UnverifiedChunkStores::default())
-    }
-}
-
-impl LaneState {
-    // the proposal whose signed header this node holds
-    fn admitted(&self) -> Option<&RaptorcastInstance> {
-        use PinnedProposal::Admitted;
-
-        match self {
-            Self::Admitted(instance) => Some(instance),
-            Self::Pinned {
-                proposal: Admitted(instance),
-                ..
-            } => Some(instance),
-            Self::AwaitingSignedHeader(_) | Self::Pinned { .. } => None,
+impl Pin {
+    // None once the proposal resolved
+    fn missing(&self, kept: &[RaptorcastInstance], context: &DAContext) -> Option<Missing> {
+        let pid = self.recovery.pid();
+        if let Some(instance) = kept.iter().find(|instance| instance.pid() == pid) {
+            return instance.missing();
         }
-    }
-
-    fn admitted_mut(&mut self) -> Option<&mut RaptorcastInstance> {
-        use PinnedProposal::Admitted;
-
-        match self {
-            Self::Admitted(instance) => Some(instance),
-            Self::Pinned {
-                proposal: Admitted(instance),
-                ..
-            } => Some(instance),
-            Self::AwaitingSignedHeader(_) | Self::Pinned { .. } => None,
-        }
-    }
-
-    fn pinned(&self) -> Option<ProposalId> {
-        match self {
-            Self::Pinned { recovery, .. } => Some(recovery.pid()),
-            Self::AwaitingSignedHeader(_) | Self::Admitted(_) => None,
-        }
-    }
-
-    // Where a chunk of the header waits for the signed header.
-    // None: the lane admits a signed header already, or not this proposal
-    // from this sender
-    fn pending_store(
-        &mut self,
-        header: &ProposalHeader,
-        sender: &NodeId,
-        proposer: &NodeId,
-        context: &DAContext,
-    ) -> Option<&mut PendingChunkStore> {
-        match self {
-            Self::AwaitingSignedHeader(stores) => stores.entry(header, sender, proposer, context),
-            Self::Pinned { recovery, proposal } => {
-                proposal.pending_store(header, recovery.pid(), proposer, context)
-            }
-            Self::Admitted(_) => None,
-        }
-    }
-
-    // The chunks of the header that wait, to admit them with the signed
-    // header. The caller must ensure that no proposal is admitted.
-    fn take_pending(
-        &mut self,
-        header: ProposalHeader,
-        proposer: &NodeId,
-        context: &DAContext,
-    ) -> Option<PendingChunkStore> {
-        let proposal = match self {
-            Self::AwaitingSignedHeader(stores) => return stores.take(header, proposer, context),
-            Self::Pinned { proposal, .. } => proposal,
-            Self::Admitted(_) => return None,
-        };
-        match std::mem::replace(proposal, PinnedProposal::NotReceived) {
-            PinnedProposal::Pending(store) => Some(store),
-            _ => PendingChunkStore::new(header, proposer, context),
-        }
-    }
-
-    // A lane with no pin drops the chunks of the other proposals.
-    fn admit(&mut self, instance: RaptorcastInstance) {
-        match self {
-            Self::Pinned { proposal, .. } => *proposal = PinnedProposal::Admitted(instance),
-            Self::AwaitingSignedHeader(_) | Self::Admitted(_) => *self = Self::Admitted(instance),
-        }
-    }
-
-    // what this node has of the proposal, for a pin of it
-    fn into_pinned(self, pid: &ProposalId) -> PinnedProposal {
-        let admitted = match self {
-            Self::AwaitingSignedHeader(stores) => {
-                return match stores.into_store(pid) {
-                    Some(store) => PinnedProposal::Pending(store),
-                    None => PinnedProposal::NotReceived,
-                };
-            }
-            Self::Admitted(instance) => instance,
-            Self::Pinned {
-                proposal: PinnedProposal::Admitted(instance),
-                ..
-            } => instance,
-            // chunks of another proposal: a pin of the same one only adds holders
-            Self::Pinned { .. } => return PinnedProposal::NotReceived,
-        };
-        if admitted.pid() != *pid {
-            return PinnedProposal::NotReceived;
-        }
-        PinnedProposal::Admitted(admitted)
-    }
-}
-
-impl PinnedProposal {
-    // The first chunk of the pinned proposal makes the store.
-    fn pending_store(
-        &mut self,
-        header: &ProposalHeader,
-        pinned: ProposalId,
-        proposer: &NodeId,
-        context: &DAContext,
-    ) -> Option<&mut PendingChunkStore> {
-        if let Self::NotReceived = self {
-            if header.pid() != pinned {
-                return None;
-            }
-            let store = PendingChunkStore::new(header.clone(), proposer, context)?;
-            *self = Self::Pending(store);
-        }
-        match self {
-            Self::Pending(store) if store.layout.header() == header => Some(store),
-            _ => None,
+        match &self.waiting {
+            Some(store) => Some(store.missing()),
+            None => Some(everything_missing(context)),
         }
     }
 }
@@ -226,8 +95,9 @@ impl ProposerRaptorcast {
             proposer,
             timing,
             first_pull: deadline + timing.pull_delay,
-            state: LaneState::default(),
-            reported: Vec::new(),
+            unverified: UnverifiedChunkStores::default(),
+            kept: Vec::new(),
+            pins: Vec::new(),
             faulty_header_senders: ValidatorSet::new(),
             events: Vec::new(),
         }
@@ -237,8 +107,17 @@ impl ProposerRaptorcast {
         std::mem::take(&mut self.events)
     }
 
-    // The chunks of the admitted proposal go to its instance. Without one,
-    // chunks wait for their signed header.
+    fn kept_position(&self, header: &ProposalHeader) -> Option<usize> {
+        let is_of_header = |instance: &RaptorcastInstance| instance.header() == header;
+        self.kept.iter().position(is_of_header)
+    }
+
+    fn pin_position(&self, pid: &ProposalId) -> Option<usize> {
+        self.pins.iter().position(|pin| pin.recovery.pid() == *pid)
+    }
+
+    // The chunks of a kept proposal go to its instance. The others wait
+    // for their signed header.
     pub(crate) fn ingest(
         &mut self,
         dissemination: Dissemination,
@@ -248,22 +127,18 @@ impl ProposerRaptorcast {
         egress: &mut ChunkEgress,
     ) {
         let Dissemination { header, chunks } = dissemination;
-        if let Some(instance) = self.state.admitted_mut() {
-            if *instance.header() != header {
-                return;
-            }
+        if let Some(position) = self.kept_position(&header) {
+            let instance = &mut self.kept[position];
             for (chunk_id, data) in chunks {
                 if let Err(err) = instance.ingest(chunk_id, data, sender, egress) {
                     tracing::debug!(chunk_id, ?err, "dropping invalid chunk");
                 }
             }
-            self.collect_progress(egress);
+            self.collect_progress(position, egress);
             return;
         }
 
-        let proposer = &self.proposer;
-        let store = self.state.pending_store(&header, sender, proposer, context);
-        let Some(store) = store else {
+        let Some(store) = self.waiting_store(&header, sender, context) else {
             return;
         };
         let known_senders = store.num_senders();
@@ -278,8 +153,49 @@ impl ProposerRaptorcast {
         }
     }
 
-    // Admits the proposal of a valid signed header message, unless another
-    // one is admitted or pinned. Consensus gets each signed header once.
+    // Where a chunk without a signed header waits: with the pin of its
+    // proposal, or with the unverified chunks of a lane that keeps no
+    // proposal.
+    fn waiting_store(
+        &mut self,
+        header: &ProposalHeader,
+        sender: &NodeId,
+        context: &DAContext,
+    ) -> Option<&mut PendingChunkStore> {
+        let waits_with = |pin: &Pin| {
+            let store = pin.waiting.as_ref();
+            store.is_some_and(|store| store.layout.header() == header)
+        };
+        if let Some(position) = self.pins.iter().position(waits_with) {
+            return self.pins[position].waiting.as_mut();
+        }
+        if let Some(position) = self.pin_without_chunks(header) {
+            let store = PendingChunkStore::new(header.clone(), &self.proposer, context);
+            let pin = &mut self.pins[position];
+            pin.waiting = store;
+            return pin.waiting.as_mut();
+        }
+        if !self.kept.is_empty() {
+            return None;
+        }
+        let proposer = &self.proposer;
+        self.unverified.entry(header, sender, proposer, context)
+    }
+
+    // The pin of the header's proposal, when no chunk of it waits yet. The
+    // caller must ensure that the proposal is not kept.
+    fn pin_without_chunks(&self, header: &ProposalHeader) -> Option<usize> {
+        let has_no_chunks = |pin: &Pin| pin.waiting.is_none();
+        if !self.pins.iter().any(has_no_chunks) {
+            return None;
+        }
+        let pid = header.pid();
+        let mut pins = self.pins.iter();
+        pins.position(|pin| has_no_chunks(pin) && pin.recovery.pid() == pid)
+    }
+
+    // Keeps the proposal of a valid signed header message: one of the
+    // first two, or a pinned one. Consensus gets each signed header once.
     pub(crate) fn ingest_signed_header(
         &mut self,
         message: SignedHeaderMsg,
@@ -288,22 +204,16 @@ impl ProposerRaptorcast {
         egress: &mut ChunkEgress,
     ) {
         let header = &message.signed_header.header;
-        let admitted = self.state.admitted().map(RaptorcastInstance::header);
-        if admitted == Some(header) {
+        if self.kept_position(header).is_some() {
             return;
         }
-        let pid = header.pid();
-        let excluded = match self.state.pinned() {
-            Some(pinned) => pinned != pid,
-            // two signed headers prove equivocation, and a third adds nothing
-            None => self.reported.len() >= 2,
-        };
-        let reported = self.reported.contains(&pid);
-        let no_news = admitted.is_some() && reported;
-        if excluded || no_news || !self.may_send_header(sender, header, context) {
+        let pin = self.pin_position(&header.pid());
+        let is_admissible = pin.is_some() || self.kept.len() < KEPT_WITHOUT_PIN;
+        if !is_admissible || !self.may_send_header(sender, header, pin, context) {
             return;
         }
         if !validate_signed_header_msg(&message, &context.validator_data, &self.proposer) {
+            let pid = header.pid();
             tracing::debug!(?pid, ?sender, "dropping an invalid signed header message");
             let sender = context.validator_data.index_of(sender);
             self.faulty_header_senders.extend(sender);
@@ -314,34 +224,28 @@ impl ProposerRaptorcast {
             signed_header,
             frontier,
         } = message;
-        if !reported {
-            self.reported.push(pid);
-            let event = ProposalDAEvent::HeaderReceived(signed_header.clone());
-            self.events.push(event);
-        }
-        if self.state.admitted().is_some() {
-            tracing::warn!(?pid, "the proposer signed a second header");
-            return;
-        }
-
+        let reported = signed_header.clone();
         let SignedProposalHeader { header, sig } = signed_header;
-        let pending = self.state.take_pending(header, &self.proposer, context);
-        let Some(pending) = pending else {
+        let Some(waiting) = self.take_waiting(header, pin, context) else {
             return;
         };
+        self.events.push(ProposalDAEvent::HeaderReceived(reported));
         let (self_id, window) = (&context.self_id, self.timing.serve_window);
-        let instance = RaptorcastInstance::new(pending, sig, frontier, self_id, window, egress);
-        self.state.admit(instance);
-        self.collect_progress(egress);
+        let instance = RaptorcastInstance::new(waiting, sig, frontier, self_id, window, egress);
+        self.kept.push(instance);
+        // the unverified chunks of the other proposals go
+        self.unverified = UnverifiedChunkStores::default();
+        self.collect_progress(self.kept.len() - 1, egress);
     }
 
     // A signed header is not relayed. It comes from its proposer, from a
-    // holder that the pin names, or from a node whose chunks of the
+    // holder that its pin names, or from a node whose chunks of the
     // proposal wait.
     fn may_send_header(
         &self,
         sender: &NodeId,
         header: &ProposalHeader,
+        pin: Option<usize>,
         context: &DAContext,
     ) -> bool {
         let validators = &context.validator_data;
@@ -353,24 +257,32 @@ impl ProposerRaptorcast {
             return true;
         }
         let sent_chunks = |store: &PendingChunkStore| store.has_sender(sender);
-        match &self.state {
-            LaneState::AwaitingSignedHeader(stores) => stores.get(header).is_some_and(sent_chunks),
-            LaneState::Admitted(_) => false,
-            LaneState::Pinned { recovery, proposal } => {
-                let is_holder = recovery.has_holder(sender, validators);
-                let has_waiting_chunks = match proposal {
-                    PinnedProposal::Pending(store) => sent_chunks(store),
-                    PinnedProposal::NotReceived | PinnedProposal::Admitted(_) => false,
-                };
-                is_holder || has_waiting_chunks
-            }
-        }
+        let Some(pin) = pin else {
+            return self.unverified.get(header).is_some_and(sent_chunks);
+        };
+        let pin = &self.pins[pin];
+        let is_holder = pin.recovery.has_holder(sender, validators);
+        let has_waiting_chunks = pin.waiting.as_ref().is_some_and(sent_chunks);
+        is_holder || has_waiting_chunks
     }
 
-    fn collect_progress(&mut self, egress: &mut ChunkEgress) {
-        let Some(instance) = self.state.admitted_mut() else {
-            return;
-        };
+    // The chunks that waited for the signed header, or a store with none.
+    // None: no tree fits the header's message among the validators
+    fn take_waiting(
+        &mut self,
+        header: ProposalHeader,
+        pin: Option<usize>,
+        context: &DAContext,
+    ) -> Option<PendingChunkStore> {
+        let waiting = pin.and_then(|pin| self.pins[pin].waiting.take());
+        if waiting.is_some() {
+            return waiting;
+        }
+        self.unverified.take(header, &self.proposer, context)
+    }
+
+    fn collect_progress(&mut self, kept: usize, egress: &mut ChunkEgress) {
+        let instance = &mut self.kept[kept];
         let pid = instance.pid();
         // a decode also fulfils the obligation, so it comes first
         let resolved = instance.try_resolve(egress);
@@ -385,15 +297,12 @@ impl ProposerRaptorcast {
         }
     }
 
-    // The proposal that consensus must decode, and nodes that hold it. A
-    // pin of the pinned proposal adds holders. A pin of another proposal
-    // drops what this node has of the others.
+    // A proposal that consensus needs decoded, and nodes that hold it. A
+    // pin of a pinned proposal adds holders. No pin drops a proposal.
     pub(crate) fn pin(&mut self, pid: ProposalId, mut holders: ValidatorSet, context: &DAContext) {
         holders.extend(context.validator_data.index_of(&self.proposer));
-        if let LaneState::Pinned { recovery, .. } = &mut self.state
-            && recovery.pid() == pid
-        {
-            recovery.add_holders(&holders);
+        if let Some(position) = self.pin_position(&pid) {
+            self.pins[position].recovery.add_holders(&holders);
             return;
         }
 
@@ -405,35 +314,34 @@ impl ProposerRaptorcast {
             self.first_pull,
             self.timing.pull_interval,
         );
-        let proposal = std::mem::take(&mut self.state).into_pinned(&pid);
-        self.state = LaneState::Pinned { recovery, proposal };
+        let waiting = self.unverified.take_store(&pid);
+        self.pins.push(Pin { recovery, waiting });
+    }
+
+    // Consensus halted the slot: from now on only this proposal is pulled,
+    // or none. The proposals of the other pins stay kept and served.
+    pub(crate) fn halt(&mut self, pid: Option<ProposalId>) {
+        self.pins.retain(|pin| Some(pin.recovery.pid()) == pid);
     }
 
     // the pulls that are due by now
     pub(crate) fn pull(&mut self, now: Timestamp, context: &DAContext, egress: &mut ChunkEgress) {
-        let (recovery, proposal) = match &mut self.state {
-            LaneState::AwaitingSignedHeader(stores) => {
-                let interval = self.timing.pull_interval;
-                stores.pull_headers(self.scope, now, interval, context, egress);
-                return;
+        if self.kept.is_empty() {
+            let interval = self.timing.pull_interval;
+            self.unverified
+                .pull_headers(self.scope, now, interval, context, egress);
+        }
+        for pin in &mut self.pins {
+            let Some(missing) = pin.missing(&self.kept, context) else {
+                continue;
+            };
+            for (to, pull) in pin.recovery.pull(missing, now, &context.validator_data) {
+                egress.enqueue_pull(to, pull);
             }
-            LaneState::Admitted(_) => return,
-            LaneState::Pinned { recovery, proposal } => (recovery, proposal),
-        };
-        let missing = match proposal {
-            PinnedProposal::NotReceived => Some(everything_missing(context)),
-            PinnedProposal::Pending(store) => Some(store.missing()),
-            PinnedProposal::Admitted(instance) => instance.missing(),
-        };
-        let Some(missing) = missing else {
-            return;
-        };
-        for (to, pull) in recovery.pull(missing, now, &context.validator_data) {
-            egress.enqueue_pull(to, pull);
         }
     }
 
-    // Only the admitted proposal is served: this node holds its signed header.
+    // Each kept proposal is served: this node holds its signed header.
     pub(crate) fn serve(
         &mut self,
         pull: &Pull,
@@ -441,12 +349,10 @@ impl ProposerRaptorcast {
         now: Timestamp,
         egress: &mut ChunkEgress,
     ) {
-        let Some(instance) = self.state.admitted_mut() else {
+        let mut kept = self.kept.iter_mut();
+        let Some(instance) = kept.find(|instance| instance.pid() == pull.pid) else {
             return;
         };
-        if instance.pid() != pull.pid {
-            return;
-        }
         instance.serve(pull, requester, now, egress);
     }
 }
@@ -530,6 +436,10 @@ mod tests {
         fn pin<const N: usize>(&mut self, pid: ProposalId, holders: [u64; N]) {
             let holders = validators(&self.context, holders);
             self.lane.pin(pid, holders, &self.context);
+        }
+
+        fn halt(&mut self, pid: Option<ProposalId>) {
+            self.lane.halt(pid);
         }
 
         fn serve(&mut self, pull: &Pull, requester: u64) {
@@ -744,14 +654,12 @@ mod tests {
         node.chunks(&chunks[2..3], 9);
         node.header(&header, 9);
         assert!(node.events().is_empty());
-        let LaneState::AwaitingSignedHeader(stores) = &node.lane.state else {
-            panic!("no signed header and no pin");
-        };
-        assert!(stores.get(&header.signed_header.header).is_none());
+        let waiting = node.lane.unverified.get(&header.signed_header.header);
+        assert!(waiting.is_none());
     }
 
     #[test]
-    fn a_second_signed_header_is_reported_once_and_not_admitted() {
+    fn the_first_two_signed_headers_are_kept_and_a_third_is_not() {
         let mut node = Node::new();
         let (header_a, a) = proposal_chunks(&node.context, 1);
         let (header_b, b) = proposal_chunks(&node.context, 2);
@@ -765,19 +673,24 @@ mod tests {
         node.header(&header_b, 0);
         assert!(node.events().is_empty());
 
-        // a third signed header adds nothing to the evidence
-        let (header_c, _) = proposal_chunks(&node.context, 3);
+        // a third signed header adds nothing to the evidence, and its
+        // chunks are dropped
+        let (header_c, c) = proposal_chunks(&node.context, 3);
         node.header(&header_c, 0);
-        assert!(node.events().is_empty());
-        assert_eq!(node.lane.reported.len(), 2);
-
-        // its chunks are dropped, and the first proposal still decodes
-        node.chunks(&b[..4], 0);
+        node.chunks(&c[..4], 0);
         assert!(node.events().is_empty());
         assert!(node.sent().is_empty());
+        assert_eq!(node.lane.kept.len(), 2);
+
+        // each kept proposal decodes, and our chunks of it are relayed
+        node.chunks(&b[..2], 0);
+        let resolved = ProposalDAEvent::Resolved(header_b.pid(), Ok(message(2)));
+        assert!(node.events().contains(&resolved));
+        assert_eq!(node.sent(), [2, 6]);
         node.chunks(&a[..2], 0);
         let resolved = ProposalDAEvent::Resolved(header_a.pid(), Ok(message(1)));
         assert!(node.events().contains(&resolved));
+        assert_eq!(node.sent(), [2, 6]);
     }
 
     #[test]
@@ -792,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_admitted_proposal_is_served() {
+    fn each_kept_proposal_is_served() {
         let mut node = Node::new();
         let (header_a, a) = proposal_chunks(&node.context, 1);
         let (header_b, b) = proposal_chunks(&node.context, 2);
@@ -820,14 +733,19 @@ mod tests {
         assert_eq!(served[0].to, [NodeId::dummy(3)]);
         assert_eq!(served.len(), 2);
 
+        // the second proposal is kept beside the first one
         node.header(&header_b, 0);
         node.chunks(&b[2..3], 0);
+        node.sent();
         node.serve(&whole(header_b.pid()), 3);
-        assert!(node.egress.drain().is_empty());
+        let served = node.egress.drain();
+        let header_served = DAMessage::SignedHeader(header_b.clone());
+        assert_eq!(served[0].message, header_served);
+        assert_eq!(served.len(), 2);
     }
 
     #[test]
-    fn a_pin_of_another_proposal_drops_the_admitted_one() {
+    fn a_pin_of_another_proposal_keeps_the_first_one() {
         let mut node = Node::new();
         let (header_a, a) = proposal_chunks(&node.context, 1);
         let (header_b, b) = proposal_chunks(&node.context, 2);
@@ -836,11 +754,11 @@ mod tests {
         node.events();
         node.sent();
 
+        // the first proposal still takes chunks, and decodes
         node.pin(header_b.pid(), [3]);
-        // the first proposal is gone: no chunk and no signed header of it
         node.chunks(&a[1..2], 3);
-        node.header(&header_a, 0);
-        assert!(node.events().is_empty());
+        let resolved = ProposalDAEvent::Resolved(header_a.pid(), Ok(message(1)));
+        assert!(node.events().contains(&resolved));
 
         // a holder brings the pinned proposal
         node.header(&header_b, 3);
@@ -877,52 +795,83 @@ mod tests {
         node.chunks(&a[2..3], 0);
         node.pin(header_b.pid(), []);
 
-        // the pin drops the first proposal and lifts the bond of each sender
+        // the chunks of the pinned proposal wait with its pin, whatever
+        // their senders sent before
         node.chunks(&b[1..2], 3);
         node.chunks(&b[2..3], 0);
-        node.chunks(&a[5..6], 3);
-        node.header(&header_a, 0);
-        assert!(node.events().is_empty());
         node.header(&header_b, 0);
         let resolved = ProposalDAEvent::Resolved(header_b.pid(), Ok(message(2)));
         assert!(node.events().contains(&resolved));
+
+        // the unverified chunks of the first proposal went with that signed
+        // header
+        node.header(&header_a, 0);
+        let received = ProposalDAEvent::HeaderReceived(header_a.signed_header.clone());
+        assert_eq!(node.events(), vec![received]);
+    }
+
+    #[test]
+    fn each_pin_is_pulled_until_the_halt() {
+        let mut node = Node::new();
+        let (header_a, a) = proposal_chunks(&node.context, 1);
+        let (header_b, _) = proposal_chunks(&node.context, 2);
+        let (pid_a, pid_b) = (header_a.pid(), header_b.pid());
+        let pulled = |pulls: Vec<(u64, Pull)>| -> Vec<ProposalId> {
+            pulls.into_iter().map(|(_, pull)| pull.pid).collect()
+        };
+
+        node.pin(pid_a, []);
+        node.pin(pid_b, []);
+        let pids = pulled(node.pulls(after(100)));
+        assert!(pids.contains(&pid_a) && pids.contains(&pid_b));
+
+        // the first proposal arrives, one chunk short of a decode
+        node.header(&header_a, 0);
+        node.chunks(&a[2..3], 0);
+        node.events();
+
+        // after the halt only the finalized proposal is pulled
+        node.halt(Some(pid_b));
+        assert_eq!(pulled(node.pulls(after(300))), [pid_b]);
+        // the other proposal is kept: it takes chunks and decodes
+        node.chunks(&a[1..2], 3);
+        let resolved = ProposalDAEvent::Resolved(pid_a, Ok(message(1)));
+        assert!(node.events().contains(&resolved));
+
+        // a lane that is finalized empty pulls nothing
+        node.halt(None);
+        assert!(node.pulls(after(500)).is_empty());
     }
 
     #[test]
     fn a_pinned_lane_pulls_what_it_lacks_until_the_proposal_resolves() {
         let mut node = Node::new();
         let (header, chunks) = proposal_chunks(&node.context, 1);
-        let (none, all) = (ChunksSubset::None, ChunksSubset::All);
+        let all = ChunksSubset::All;
         node.pin(header.pid(), [2]);
 
         // nothing is pulled before D_s + Delta
         assert!(node.pulls(after(99)).is_empty());
 
-        // nothing is held: the header and our chunks from the proposer and
-        // the holder, and every validator's own chunks
+        // nothing is held: the proposer and the holder are asked for the
+        // header, our chunks and their own. Node 3 is no holder.
         let pulls = node.pulls(after(100));
         let pulled: Vec<_> = pulls.iter().map(|(to, pull)| (*to, parts(pull))).collect();
-        let from_holder = (true, all.clone(), all.clone());
-        let expected = vec![
-            (0, from_holder.clone()),
-            (2, from_holder),
-            (3, (false, none.clone(), all)),
-        ];
-        assert_eq!(pulled, expected);
+        let whole = (true, all.clone(), all);
+        assert_eq!(pulled, vec![(0, whole.clone()), (2, whole)]);
         assert!(pulls.iter().all(|(_, pull)| pull.pid == header.pid()));
         // the round trip of a pull has to run out before the next one
         assert!(node.pulls(after(299)).is_empty());
 
         // A chunk gives the assignment: the pulls name ids. The rounding
-        // chunks 8, 9 and 11 of the other owners are not relayed to us, so a
-        // lane with no signed header does not accept them.
+        // chunks 8 and 11 of the holders are not relayed to us, so a lane
+        // with no signed header does not accept them.
         node.chunks(&chunks[2..3], 0);
         let pulls = node.pulls(after(300));
         let pulled: Vec<_> = pulls.iter().map(|(to, pull)| (*to, parts(pull))).collect();
         let expected = vec![
             (0, (true, ids([6, 10]), ids([0, 4]))),
             (2, (true, ids([6, 10]), ids([3, 7]))),
-            (3, (false, none, ids([1, 5]))),
         ];
         assert_eq!(pulled, expected);
 
@@ -930,7 +879,7 @@ mod tests {
         node.header(&header, 2);
         let pulls = node.pulls(after(500));
         assert!(pulls.iter().all(|(_, pull)| !pull.signed_header));
-        assert_eq!(pulls.len(), 3);
+        assert_eq!(pulls.len(), 2);
 
         // a resolved proposal lacks nothing
         node.chunks(&chunks[1..2], 3);
