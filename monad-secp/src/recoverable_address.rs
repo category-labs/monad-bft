@@ -31,8 +31,6 @@ impl RecoverableAddress for TxEnvelope {
         let signature_hash = self.signature_hash();
         let secp_message = Message::from_digest(*signature_hash.as_ref());
 
-        let secp = Secp256k1::new();
-
         let signature = self.signature().as_bytes();
         let recid = self.signature().recid().to_byte();
 
@@ -41,7 +39,8 @@ impl RecoverableAddress for TxEnvelope {
             RecoveryId::try_from(recid as i32)?,
         )?;
 
-        let recovered_pubkey = secp.recover_ecdsa(secp_message, &recoverable_sig)?;
+        let recovered_pubkey =
+            Secp256k1::recover_ecdsa(secp256k1::SECP256K1, secp_message, &recoverable_sig)?;
         let recovered_pubkey_bytes = recovered_pubkey.serialize_uncompressed();
         let recovered_hash = keccak256(&recovered_pubkey_bytes[1..]);
         Ok(Address::from_slice(&recovered_hash[12..]))
