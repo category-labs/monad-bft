@@ -8,6 +8,8 @@ otherwise only measures; it writes one JSON record and prints a markdown row.
 
 Lessons on setting up scenarios and running large simulations efficiently
 (memory, the parallel engine, pitfalls) are in `docs/pq-simulation-guide.md`.
+Baseline figures from this suite, to compare a change against, are in
+`docs/pq-eval-baseline.md`.
 
 ```sh
 source ./ENV.sh
