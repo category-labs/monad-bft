@@ -50,11 +50,27 @@
 //! peers on the same side of a cut would keep each other at the interval.
 //! Without progress two repeats are at most `backoff_limit` apart, which
 //! therefore stays below Coda's view timeout.
+//!
+//! deviation(F-repeat-supersede): a message may carry a repeat key. It then
+//! replaces the recorded message with the same key and recipients, in
+//! whatever slot that one is filed: the later message says everything the
+//! earlier one did. Cadence keys its range messages, one message for a run
+//! of slots, which it re-sends longer each time the run grows; without the
+//! rule every earlier form would repeat until the cap passed it. The
+//! replacement is a new message of its slot, and progress as any other.
+//! A keyed message is filed under the last slot it covers and covers its
+//! kind from the slot of its key on, so it also replaces a message of the
+//! same kind and recipients whose key starts later and that is filed at or
+//! below it: what that one said lies inside it. This ends the earlier form
+//! of a run that grew at its start, or that two runs merged into.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use monad_mcp_common::{Slot, Timestamp, TimestampDelta};
-use monad_pq_api::{NodeId, SlotLifecycle, network::WireOutbound};
+use monad_pq_api::{
+    NodeId, SlotLifecycle,
+    network::{RepeatKey, WireOutbound},
+};
 
 /// Repeats of a message without progress that are still followed by the
 /// interval; each later one doubles the gap.
@@ -95,6 +111,8 @@ impl RepeaterConfig {
 
 struct Entry<W> {
     delivery: WireOutbound<W>,
+    // set: a later message with this key and these recipients replaces it
+    key: Option<RepeatKey>,
     last_sent: Timestamp,
     // repeats since the last progress of the slot
     repeats: u32,
@@ -156,12 +174,43 @@ impl<W> Repeater<W> {
     /// Remember a message of a slot, sent at `now`. One entry per recipients
     /// and message; a slot below the cap records nothing, or it would repeat
     /// until the next cap. A new message is progress of its slot.
+    #[cfg(test)]
     pub(crate) fn record(&mut self, now: Timestamp, slot: Slot, delivery: WireOutbound<W>)
     where
         W: PartialEq,
     {
+        self.record_keyed(now, slot, delivery, None);
+    }
+
+    /// [`Self::record`] of a message that, with a key, replaces the one
+    /// recorded before under the same key for the same recipients.
+    pub(crate) fn record_keyed(
+        &mut self,
+        now: Timestamp,
+        slot: Slot,
+        delivery: WireOutbound<W>,
+        key: Option<RepeatKey>,
+    ) where
+        W: PartialEq,
+    {
         if slot < self.cap {
             return;
+        }
+        if let Some(key) = key {
+            // the same key, or a range inside this one; the same message
+            // again replaces nothing
+            let covers = |filed: Slot, earlier: RepeatKey| {
+                earlier.kind == key.kind
+                    && (earlier.from == key.from || (earlier.from > key.from && filed <= slot))
+            };
+            self.slots.retain(|filed, pending| {
+                pending.entries.retain(|entry| {
+                    !entry.key.is_some_and(|earlier| covers(*filed, earlier))
+                        || entry.delivery.to != delivery.to
+                        || entry.delivery.message == delivery.message
+                });
+                !pending.entries.is_empty()
+            });
         }
         let pending = self.slots.entry(slot).or_default();
         let known = pending.entries.iter().any(|entry| {
@@ -170,6 +219,7 @@ impl<W> Repeater<W> {
         if !known {
             pending.entries.push(Entry {
                 delivery,
+                key,
                 last_sent: now,
                 repeats: 0,
             });
@@ -304,6 +354,124 @@ mod tests {
         assert_eq!(
             repeater.tick(at(6_000)),
             vec![note(7), note_to_nodes(&[3], 7), note(8)]
+        );
+    }
+
+    fn key(from: u64) -> Option<RepeatKey> {
+        Some(RepeatKey {
+            kind: 0,
+            from: Slot(from),
+        })
+    }
+
+    #[test]
+    fn a_keyed_message_replaces_its_predecessor_in_any_slot() {
+        let mut repeater = repeater();
+        // a run from slot 2, filed under its last slot, grows twice
+        repeater.record_keyed(at(0), Slot(4), note(24), key(2));
+        repeater.record_keyed(at(1_000), Slot(5), note(25), key(2));
+        repeater.record_keyed(at(2_000), Slot(9), note(29), key(2));
+        assert_eq!(repeater.tick(at(7_000)), vec![note(29)]);
+
+        // the cap still ends it, at the slot it is filed under
+        repeater.handle_lifecycle(SlotLifecycle::CapAgreed { cap: Slot(9) });
+        assert_eq!(repeater.tick(at(12_000)), vec![note(29)]);
+        repeater.handle_lifecycle(SlotLifecycle::CapAgreed { cap: Slot(10) });
+        assert!(repeater.tick(at(17_000)).is_empty());
+        repeater.arm(at(17_000));
+        assert_eq!(repeater.next_due(), None);
+    }
+
+    #[test]
+    fn a_keyed_message_leaves_the_others_alone() {
+        let mut repeater = repeater();
+        repeater.record(at(0), Slot(4), note(1));
+        repeater.record_keyed(at(0), Slot(4), note(24), key(2));
+        // another key that reaches beyond, other recipients, another kind
+        // and no key
+        repeater.record_keyed(at(0), Slot(8), note(38), key(3));
+        repeater.record_keyed(at(0), Slot(4), note_to_nodes(&[3], 24), key(2));
+        let other_kind = Some(RepeatKey {
+            kind: 1,
+            from: Slot(3),
+        });
+        repeater.record_keyed(at(0), Slot(4), note(44), other_kind);
+        // a key that starts below
+        repeater.record_keyed(at(0), Slot(1), note(11), key(1));
+
+        repeater.record_keyed(at(0), Slot(6), note(26), key(2));
+        assert_eq!(
+            repeater.tick(at(5_000)),
+            vec![
+                note(11),
+                note(1),
+                note_to_nodes(&[3], 24),
+                note(44),
+                note(26),
+                note(38),
+            ]
+        );
+    }
+
+    // A run of slots 7..=20 grows at its start to 6, and two runs 0..=4
+    // and 7..=20 merge into 0..=20: the earlier forms lie inside the new
+    // range and end with it.
+    #[test]
+    fn a_keyed_message_replaces_the_ranges_inside_it() {
+        let mut repeater = repeater();
+        repeater.record_keyed(at(0), Slot(20), note(720), key(7));
+        repeater.record_keyed(at(1_000), Slot(20), note(620), key(6));
+        assert_eq!(repeater.tick(at(6_000)), vec![note(620)]);
+
+        let mut repeater = self::repeater();
+        repeater.record_keyed(at(0), Slot(4), note(4), key(0));
+        repeater.record_keyed(at(0), Slot(20), note(720), key(7));
+        repeater.record_keyed(at(1_000), Slot(20), note(20), key(0));
+        assert_eq!(repeater.tick(at(6_000)), vec![note(20)]);
+
+        // a range that grew at its start and stops short of the earlier
+        // one's end does not replace it
+        let mut repeater = self::repeater();
+        repeater.record_keyed(at(0), Slot(20), note(720), key(7));
+        repeater.record_keyed(at(1_000), Slot(19), note(619), key(6));
+        assert_eq!(repeater.tick(at(6_000)), vec![note(619), note(720)]);
+    }
+
+    #[test]
+    fn the_same_keyed_message_again_is_deduped_and_keeps_its_clock() {
+        let mut repeater = repeater();
+        repeater.record_keyed(at(0), Slot(4), note(24), key(2));
+        repeater.record_keyed(at(3_000), Slot(4), note(24), key(2));
+        assert_eq!(repeater.next_due(), Some(at(5_000)));
+        assert_eq!(repeater.tick(at(5_000)), vec![note(24)]);
+    }
+
+    #[test]
+    fn a_replacement_is_progress_of_its_slot_only() {
+        let mut repeater = repeater();
+        repeater.record(at(0), Slot(1), note(1));
+        repeater.record_keyed(at(0), Slot(4), note(24), key(2));
+        // both slots back off: 5 s gaps up to the repeat after the third
+        assert_eq!(repeats(&mut repeater, 5), [5, 10, 15, 20, 30]);
+        // the run grows within its slot: slot 4 is back at the interval,
+        // slot 1 keeps its gap
+        repeater.record(at(31_000), Slot(4), note(9));
+        repeater.record_keyed(at(31_000), Slot(4), note(25), key(2));
+        let mut next = Vec::new();
+        while next.len() < 4 {
+            let due = repeater.next_due().expect("armed");
+            for repeat in repeater.tick(due) {
+                next.push((due, repeat));
+            }
+        }
+        assert_eq!(
+            next,
+            vec![
+                (at(36_000), note(9)),
+                (at(36_000), note(25)),
+                (at(41_000), note(9)),
+                (at(41_000), note(25))
+            ]
         );
     }
 
