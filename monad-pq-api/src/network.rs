@@ -14,11 +14,34 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use crate::{
-    EpochHandle, Inbound, NodeId, Outbound, SlotLifecycle, WirePriority,
+    EpochHandle, Inbound, NodeId, Outbound, Slot, SlotLifecycle, WirePriority,
     chain_sync::ChainSyncMessage,
     da::{Dissemination, Pull, SignedHeaderMsg},
     state_sync::StateSyncMessage,
 };
+
+// deviation(F-repeat-supersede): what the Network asks of the Cadence
+// message beyond its slot. A message with a key replaces, in the repeater,
+// the earlier messages of this node to the same recipients that it covers:
+// the one with the same key, in any slot, and every one of the same kind
+// whose key starts later and that is filed at or below this message's slot.
+// For a message that covers the slots from its key's `from` to the slot it
+// is filed under, the second clause names the messages of the kind that lie
+// inside it. The later message must say everything a replaced one did.
+// Cadence keys its range messages, whose runs only grow, at the end, at the
+// start or by merging; a per-slot message has no key and replaces nothing.
+// The page's qos has no way to end or replace a repeat.
+pub trait Superseding {
+    fn repeat_key(&self) -> Option<RepeatKey>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct RepeatKey {
+    // the kind of message, as its component numbers them
+    pub kind: u8,
+    // the first slot of the run the message covers
+    pub from: Slot,
+}
 
 // what the transport takes: the node ids of the recipients, without this node
 pub type WireOutbound<W> = Outbound<W, Vec<NodeId>, WirePriority>;

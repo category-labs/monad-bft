@@ -37,6 +37,16 @@ impl SlotScoped for Dummy {
     }
 }
 
+// a value from 100 on is a run that starts at slot value / 100
+impl monad_pq_api::network::Superseding for Dummy {
+    fn repeat_key(&self) -> Option<monad_pq_api::network::RepeatKey> {
+        (self.value >= 100).then_some(monad_pq_api::network::RepeatKey {
+            kind: 0,
+            from: Slot(self.value / 100),
+        })
+    }
+}
+
 pub fn node(id: u64) -> NodeId {
     NodeId::dummy(id)
 }
