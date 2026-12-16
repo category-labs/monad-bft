@@ -171,7 +171,10 @@ impl Component for MempoolProposing {
             ProposingInput::Tx { at, from, tx } => {
                 RuntimeInput::Source(MempoolInput::Tx { tx, from, at })
             }
-            ProposingInput::Finalized(slot, committed, _) => {
+            ProposingInput::Finalized(slot, committed, path) => {
+                // the planner's own-slot report, then the mempool
+                let finalized = RuntimeInput::Finalized(slot, committed.clone(), path);
+                self.runtime.handle_input(finalized, now);
                 RuntimeInput::Source(MempoolInput::Settled { slot, committed })
             }
             // the adaptive lead learns from the votes of every peer
@@ -238,7 +241,10 @@ impl Component for RandomProposing {
             ProposingInput::VoteReceived(vote) => {
                 self.runtime.handle_input(RuntimeInput::Vote(vote), now);
             }
-            ProposingInput::Finalized(..) => self.runtime.handle_due(now),
+            ProposingInput::Finalized(slot, committed, path) => {
+                let finalized = RuntimeInput::Finalized(slot, committed, path);
+                self.runtime.handle_input(finalized, now);
+            }
         }
     }
 
