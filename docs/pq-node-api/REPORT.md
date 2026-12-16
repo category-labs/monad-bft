@@ -3,7 +3,7 @@
 ## 1. Summary
 
 - `monad-pq-api`: the contract. One Input/Output enum pair per component, plus `Component` (`monad-pq-api/src/lib.rs:103-131`), `SlotLifecycle`, `PersistCommand` and RLP for chain/state sync. A metablock is `Lanes<Entry>` (`Entry::Included(pid) | Excluded`, `monad-pq-api/src/lib.rs:54-62`), encoded with mcp's `Lanes` codec; mcp types are reused (`Electorate` over `Arc<ValidatorData>`, `keccak256` from mcp-ledger, `ValidatorMap`, derived `LogRecord` RLP).
-- `monad-pq-cadence`: Quantum Chorus slot instances (Alg. 1), a NopAcs conductor, Coda as the fallback, and per-slot persistence.
+- `monad-pq-cadence`: Quantum Chorus slot instances (Alg. 1), the fixed slot schedule in place of a conductor (a gate that opens and declines slots by the clock and a book of declined slots; `docs/pq-fixed-schedule.md`), Coda as the fallback, and persistence of the slot records and the own range messages.
 - `monad-pq-coda`: Coda (Alg. 2), signature-free view-based agreement, standalone.
 - The former `monad-pq-components` is split into one crate per component: `monad-pq-da` and `monad-pq-proposing` (adapters over mcp; Proposing adds tx forwarding), `monad-pq-sync` (Chain Sync, State Sync and the stake-weighted vote counting in `quorum.rs`), and the placeholders `monad-pq-translation`, `monad-pq-ledger`, `monad-pq-epoch` and `monad-pq-discovery`. `monad-pq-test-util` holds dev-only test helpers.
 - `monad-pq-net`: Network (ser/de, loopback, repeater, recipients) and the UDP Transport (mcp frame plus kind-7 fragments).
@@ -98,6 +98,7 @@ Status values: as specified · adapted (exists, but its type or meaning changed)
                            Tx(Tx), ChainSync(ChainSyncMessage), StateSync(StateSyncMessage) }   // F-da-v2
   ```
   - Repeats of slot s end at `CapAgreed{cap > s}`, for both `RepeatUntil` variants (`monad-pq-net/src/network.rs:86-89`, `monad-pq-net/src/repeater.rs:19-30`; F-repeat, P-repeat-alive).
+  - A message may carry a repeat key; a keyed send replaces the pending repeats with the same key and recipients, and those of the same kind and recipients that lie inside it. Cadence keys its range messages, so a run of declined slots has one live message (`monad-pq-api/src/network.rs`, `monad-pq-net/src/repeater.rs`; F-repeat-supersede, F-range-scope).
   - `WireOutbound` keeps `Recipients::Validators`, which Network never emits (F-net-recipients).
   - The in-memory `W` needs `Clone + PartialEq` (F-wire-bounds).
 - **Unused:** `Opened`, `Completed`, `ExecAgreed`.
@@ -118,16 +119,19 @@ Status values: as specified · adapted (exists, but its type or meaning changed)
 - `PeerDiscoveryMessage` is uninhabited (`monad-pq-api/src/discovery.rs:30`), and `Send` is routed through `match {}` (F-disc-static, F-disc-path).
 
 ### Cadence (`monad-pq-cadence`)
-- **Worked:** the page's Input/Output; Lifecycle origin (F-lifecycle-origin; halt → `Completed` at `monad-pq-cadence/src/runtime.rs:232-237`).
+- **Worked:** the page's Input/Output; Lifecycle origin (F-lifecycle-origin; a halt in an instance or in the book → `Completed`).
 - **Changed or added:**
   ```rust
   pub enum CommitPath { Fast, Coda, HaltingGadget, ChainSync }        // F-path, F-path-sync (monad-pq-api/src/lib.rs:89-97)
   pub enum PersistKey { Slot(Slot), Conductor }                        // F-persist-key (monad-pq-cadence/src/persist.rs:29-39)
-  pub enum PersistValue { Slot(SlotPersist), Conductor(ConductorPersist { agreed_cap }) }
-  pub struct CadenceConfig { credential, delta, conductor: ConductorConfig {
-      slots_per_window, sync_boundary_slots, slot_interval, genesis_deadline } } // F-cadence-config
+  pub enum PersistValue { Slot(SlotPersist), Conductor(ConductorPersist { agreed_cap, own: OwnRanges }) }
+  pub struct CadenceConfig { credential, delta, schedule: Schedule { genesis_deadline, slot_interval, lead },
+      concurrency, clock_skew, book_window }                            // F-cadence-config
   ```
-  - `CadenceWireMsg` = Vote, PathVote, Finalized, Coda. It has no conductor message and no CapAdvance (F-no-conductor-msg, F-conductor-cap).
+  - Slots follow the fixed slot schedule: slot s opens at `D_s − lead` behind a gate of width `concurrency`, and is declined with an all-⊥ vote at `D_s` if it is not open. Declined slots are held in a book of interval sets and decided there. There is no window agreement (F-conductor-cap; `docs/pq-fixed-schedule.md`).
+  - `CadenceWireMsg` = Vote, PathVote, Finalized, Coda, RangeVote, RangePathVote, RangeFinalized. A range message encodes its sender's all-⊥ vote, all-fast-⊥ path vote or empty Finalized for a run of slots. There is no conductor message and no CapAdvance (F-no-conductor-msg, F-conductor-cap).
+  - The own ranges are persisted with the agreed cap; a restart needs no boot guard (F-persist-key, F-fixed-schedule-restart).
+  - The book weighs the validator set of the epoch at start (F-book-validators).
   - The StateCert input is a pass-through (`monad-pq-cadence/src/runtime.rs:160-165`; F-statecert).
 - **Unused:** listed in F-cadence-unused (`Abandon` dropped at `monad-pq-cadence/src/slot/chorus.rs:754`).
 - **Missing:**
@@ -244,8 +248,8 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
 
 | Event | Origin (Cadence) | Network | DA | Proposing | ChainSync | StateSync | Epoch | Ledger |
 |---|---|---|---|---|---|---|---|---|
-| `Opened{slot, deadline}` | conductor OpenSlots (F-lifecycle-origin) | ∅ | opens slot | mcp Opened; forwarding window (F-prop-forward) | ∅ | ∅ | ∅ | no input |
-| `Completed{slot}` | local halt, a quorum of stake in matching Finalized (`monad-pq-cadence/src/runtime.rs:232-237`) | ignored (F-repeat) | mcp Completed | mcp Completed | ∅ (F-cs-lifecycle) | ∅ | ∅ | no input |
+| `Opened{slot, deadline}` | the gate of the fixed schedule opens the slot, or the book materializes a declined slot; none for a slot declined and decided empty (F-lifecycle-origin) | ∅ | opens slot | mcp Opened | ∅ | ∅ | ∅ | no input |
+| `Completed{slot}` | local halt, a quorum of stake in matching Finalized, in the slot instance or in the book of declined slots | ignored (F-repeat) | mcp Completed | mcp Completed | ∅ (F-cs-lifecycle) | ∅ | ∅ | no input |
 | `CapAgreed{cap}` | ChainCert above the last one (F-conductor-cap) | ends repeats | dropped (F-lifecycle-map) | chaining gate; prunes forwarding deadlines | prunes votes | ∅ | ∅ (F-epoch-static) | no input (F-ledger-lifecycle) |
 | `ExecAgreed{cap}` | StateCert, monotone (F-statecert) | ∅ | prune (mcp CapAdvance) | ∅ | ∅ | prunes votes (F-ss-unused) | ∅ | no input |
 
@@ -299,7 +303,7 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
 - **API should say:** commits have two sources, with `ChainSyncOutput::Committed` as a real edge; `Completed` is not "stop sending".
 
 ### 5.7 Commit replay and idempotence after recovery
-- `recovered(now)` re-emits `Opened`, own messages, `Commit`, `Completed`, and possibly `SpeculativeCommit` (F-recover-replay). The contract comment now says this (`monad-pq-api/src/cadence.rs:39-40`).
+- `recovered(now)` re-emits `Opened`, own messages including the own range messages, `Commit`, `Completed` (also those of declined slots the book decided), and possibly `SpeculativeCommit` (F-recover-replay, F-fixed-schedule-restart). The contract comment now says this (`monad-pq-api/src/cadence.rs:39-40`).
 - Chain Sync re-emits retained BlockEntries (F-cs-persist). Ledger ignores slots below its cap; the ledger dir keeps the first copy (F-ledger-meta).
 - Not replayed: Coda `Decide` (F-coda-decide-lost), `CapAgreed` (F-cap-not-replayed).
 - **API should say:** "at least once, same value", and list what is state-only.
@@ -323,8 +327,8 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
 ### 5.10 Retransmission and abandon semantics
 - Both `RepeatUntil` variants (`monad-mcp-common/src/lib.rs:216-221`) mean "until CapAgreed" (F-repeat). Traffic grows with the slots since the last cert.
 - A slot without progress backs its repeats off from the interval to twice it; a new own message, or a validator heard for the first time on a slot, puts it back. A 300-slot stall sends 46 % fewer messages and recovers as fast (F-repeat-backoff).
-- Open: the repeats are not bounded by the uplink. After a long stall the window of open slots is full, and with ML-DSA-sized votes its repeats are 5.8 Mbit/s per peer: above 1 Gbit/s from about n = 170, where the validators then never return to the slot clock (F-repeat-overload; reproduced at n = 4 on 16 Mbit/s).
-- A partitioned minority gets no repeats after the heal and recovers through Chain Sync (F-repeat-minority; the 3|1 scenario).
+- Resolved by the fixed slot schedule: with the windowed conductor the repeats of a full window of open slots after a long stall exceeded a narrow uplink (5.8 Mbit/s per peer with ML-DSA-sized votes) and the validators never returned to the slot clock (F-repeat-overload). On the fixed schedule the slots of a stall are declined and travel as one range message per kind and run, replaced in the repeater when the run grows (F-repeat-supersede). The scenario that failed (n = 4, 300-slot stall, 16 Mbit/s) passes; n = 190 is not measured here. The repeats of up to B slots that are open with per-slot messages are still not bounded by the uplink.
+- A partitioned minority gets no repeats after the heal and recovers through Chain Sync (F-repeat-minority; the 3|1 scenario, and 2 of 8 cut off for 50, 300 and 2000 slots on the fixed schedule).
 - **Missing qos:**
   - Abandon by Coda view: Coda emits `Abandon{below_view}`, and Cadence drops it (F-coda-abandon, F-cadence-abandon).
   - A keep-alive for the latest vote (F-cs-repeat).
@@ -629,6 +633,8 @@ pub enum PersistCommand<K, V> { Persist(K, V), Forget { below: K } }   // K may 
 | translation | 1 |
 | validator | 16 unit + 22 sim scenarios |
 
+With the fixed slot schedule (`docs/pq-fixed-schedule.md` §13) the counts of the crates it touches are: cadence 148 (1 ignored: the long sweep), net 61, proposing 10, sync 50, node 21 unit and 59 sim scenarios (8 ignored), counted on the code with the fixes listed in `docs/pq-fixed-schedule-findings.md`.
+
 fmt, `cargo sort --grouped`, `cargo update --locked`, cargo shear and cargolint are clean. The whole sim suite runs in about 4.3 s.
 
 ### Sim scenarios (`monad-pq-node/tests/scenarios/`)
@@ -663,7 +669,7 @@ What the 22 scenarios assert:
 | restart.rs | `a_crash_between_vote_and_path_vote_does_not_change_the_votes` | 4 | pass | no second different vote (F-halted-without-pathvote) |
 | restart.rs | `a_crash_after_a_coda_vote1_does_not_change_the_votes` | 4 | pass | mid-Coda VOTE-1 |
 | restart.rs | `a_crash_after_a_coda_vote2_before_a_view_change` | 4 | pass | mid-Coda VOTE-2 |
-| catchup.rs | `a_late_validator_catches_up_by_chain_sync` | 4 | pass | boot at slot 130 (> Cadence window 100, < retention 4000); slots 0..119 via ChainSync, using MetablockReq/Resp and ProposalReq/Resp |
+| catchup.rs | `a_late_validator_catches_up_by_chain_sync` | 4 | pass | boot at slot 130 (< retention 4000); the late validator opens and declines past slots until its first ChainCert lets its gate jump; slots 0..119 via ChainSync, using MetablockReq/Resp and ProposalReq/Resp |
 | catchup.rs | `eight_validators_late_one` | 8 | pass | as above |
 | statesync.rs | `a_validator_starting_3000_slots_late_state_syncs` | 4 | pass | empty node boots at slot 3050: StateReq/Resp, ApplyState and Anchor at 3050, slots 3051..3084 pulled by Chain Sync (Cadence deaf for 30 slots), every slot after the anchor equal to the peers' (F-cs-jump) |
 | statesync.rs | `a_validator_down_for_3000_slots_state_syncs_from_its_old_stores` | 4 | pass | as above, crashed at slot 40 and restarted from its kept stores at 3050 |
@@ -678,10 +684,19 @@ Added after the table above; the counts above do not include them. Each asserts 
 | sweep.rs | `the_unchained_restart_runs_are_live` | 4..8 | ignored (fails) | the seeds in which the crashed validator never emits a block (F-cs-unchained-restart) |
 | restart.rs | `a_validator_crashing_before_its_first_chained_slot_catches_up` | 4 | ignored (fails) | a late validator that crashes before its first pull lands recovers a frozen Chain Sync log: 0 blocks (F-cs-unchained-restart) |
 | wan.rs | `a_long_stall_with_large_votes_recovers_on_a_wide_uplink` | 4 | pass | global WAN, ML-DSA-44-sized votes, a 300-slot stall on 40 Mbit/s uplinks: every slot emitted 30 s after the heal |
-| wan.rs | `a_long_stall_with_large_votes_recovers_on_a_narrow_uplink` | 4 | ignored (fails) | the same on 16 Mbit/s, four times the steady load: the repeats of the full window of open slots exceed the uplink and the validators never return to the slot clock (F-repeat-overload) |
+| wan.rs | `a_long_stall_with_large_votes_recovers_on_a_narrow_uplink` | 4 | pass | the same on 16 Mbit/s, four times the steady load: failed with the windowed conductor (F-repeat-overload); on the fixed schedule the backlog is range messages and the validators are back on the slot clock 4 to 6 slots after the heal (seeds 7 to 11) |
 | skew.rs | `clocks_within_delta_keep_every_slot_fast_and_full` | 4, 7 | pass | offsets within ±delta in four patterns: every slot Fast, every proposal included (F-skew) |
 | skew.rs | `skewed_clocks_run_the_same_on_the_parallel_engine` | 4 | pass | digests equal sequential, 1 and 4 threads |
-| skew.rs | `the_fast_path_ends_where_the_proposal_lead_does` | 4, 7 | pass | halves 400 ms apart lose nothing after slot 10; 600 ms apart most slots leave the fast path and the lanes are lost |
+| skew.rs | `the_fast_path_ends_where_the_configured_clock_skew_does` | 4, 7 | pass | halves within the configured clock skew lose nothing; beyond it most slots leave the fast path and lanes are lost (F-skew) |
+| skew.rs | `a_proposer_whose_clock_runs_ahead_keeps_its_lanes` | 4 | pass | one proposer 0.8Δ ahead, within the configured skew: every lane committed; with skew 0 its lanes and others are lost |
+| skew.rs | `a_validator_slightly_behind_keeps_up` | 4 | pass | a validator a little behind keeps the messages for slots about to start |
+| stall.rs | `a_full_stall_heals_on_the_slot_grid`, `a_full_stall_heals_off_the_slot_grid` | 4 | pass | 2\|2 for 300 slots, B = 56: every stalled slot declined everywhere and committed empty, at most B slots opened and unhalted, the first slot starting after the heal is Fast |
+| stall.rs | `a_restart_during_a_stall_votes_no_root_in_a_declined_slot` | 4 | pass | the declines survive the restart (F-fixed-schedule-restart) |
+| catchup.rs | `a_minority_cut_off_for_50_slots_misses_no_payload`, `…_300_…`, `…_2000_…` | 8 | pass (the 2000-slot one is ignored by default for its run time) | 2 cut off; the whole backlog arrives by Chain Sync with every payload (F-repeat-minority) |
+| partition.rs | `a_minority_behind_a_narrow_gate_opens_declined_slots_late` | 4 | pass | declined slots are opened late once the cap admits them, without a second vote |
+| spoofing.rs | `range_finalized_forged_from_f_senders_changes_nothing` | 4 | pass | below a small quorum a forged RangeFinalized has no effect |
+| spoofing.rs | `range_finalized_forged_from_f_plus_one_senders_forks_the_target_today` | 4 | pass | pins the gap: a small quorum of forged senders finalizes the empty metablock at the target for every slot of the range (F-cadence-unsigned; forged senders need forged sessions, F-transport-auth) |
+| spoofing.rs | `range_finalized_forged_from_f_plus_one_senders_changes_nothing` | 4 | ignored (fails) | the goal for the same case |
 | skew.rs | `f_clocks_off_by_seconds_cost_their_own_lanes_only` | 4, 7 | pass | f clocks ±1 s and ±5 s: all Fast, the others' lanes all included, theirs none |
 | skew.rs | `clocks_apart_by_more_than_the_lead_stay_safe_and_live` | 4, 7 | pass | more than f clocks 1 s apart: Coda, every slot emitted everywhere |
 | spoofing.rs | `finalized_forged_from_f_senders_changes_nothing` | 4, 7 | pass | `Finalized(⊥)` as from f validators at everyone: every slot Fast and full (F-spoofing) |
@@ -727,7 +742,7 @@ Added after the table above; the counts above do not include them. Each asserts 
 | F-binary-persist | per-component RLP logs incl. `chain_sync.log`; e2e restart passes (S: the original "Chain Sync in memory" and MTU-drop repro; two entries) | 5.14, 5.12 |
 | F-cadence-abandon | Coda `Abandon` ignored; no qos cancel | 5.10 |
 | F-cadence-byzantine-tests | Cadence guards mutation-tested on hostile input | 4 Cadence |
-| F-cadence-config | `CadenceConfig` without lane count, plus `sync_boundary_slots` | 4 Cadence |
+| F-cadence-config | `CadenceConfig` without lane count; schedule, gate width, clock skew and book window of the fixed slot schedule | 4 Cadence |
 | F-cadence-unsigned | Finalized/Coda unsigned; forged f+1 senders finalize | 5.13 |
 | F-cadence-unused | API items Cadence never builds or reads | 4 Cadence |
 | F-cap-not-replayed | `CapAgreed` not re-emitted after restart | 5.7 |
@@ -745,12 +760,13 @@ Added after the table above; the counts above do not include them. Each asserts 
 | F-coda-view-hidden | Commit does not say which Coda view decided | 4 Cadence, 6 |
 | F-codec | RLP for chain/state sync messages; no cert codec | 5.9 |
 | F-compat | reuses mcp config, frame and ledger dir (S: "no fragmentation") | 4 Transport |
-| F-conductor-cap | no peer-trusted CapAdvance; the cap comes from ChainCert | 4 Cadence |
+| F-book-validators | the book of declined slots weighs the validator set of the epoch at start | 4 Cadence |
+| F-conductor-cap | no window agreement and no peer-trusted CapAdvance: the fixed slot schedule; the cap comes from local halts and ChainCert | 4 Cadence |
 | F-config-unused | unused mcp config fields; repeater default 2Δ | 5.10 |
 | F-count-not-stake | (R) Chain/State Sync count by stake (`monad-pq-sync/src/quorum.rs`) | 5.8 |
 | F-cs-anchor | `MetablockResp` has no anchor | 5.17 |
 | F-cs-anchor-lost | unanchored recovered log freezes | 5.17 |
-| F-cs-dense | log dense from slot 0 | 4 Chain Sync |
+| F-cs-dense | log dense from slot 0; Cadence commits declined slots empty | 4 Chain Sync |
 | F-cs-echo-above | echo votes above own tip | 4 Chain Sync |
 | F-cs-echo-forged | chain votes echoed on f+1 without a chain: f+1 forged senders close the chain everywhere (open) | 5.13, 9 |
 | F-cs-frame | ProposalResp > 1 frame (S: solved by fragmentation) | 5.12 |
@@ -784,6 +800,7 @@ Added after the table above; the counts above do not include them. Each asserts 
 | F-equivocation-untested | (R) equivocating proposer built test-only via a router hook | 5.3, 9 |
 | F-execstate-cap | `ExecState.slot` → `cap` | 4 Ledger |
 | F-finalized-edge | E10 derived from Commit | 3 |
+| F-fixed-schedule-restart | the gate restarts from the store; own ranges persisted; no boot guard | 4 Cadence, 5.7 |
 | F-halted-without-pathvote | halt without PathVote after a crash | 5.6 |
 | F-lanes-cap | ≤ 5 lanes; ≤ 7 slots per MetablockResp | 5.12 |
 | F-lanes-cap-cadence | Cadence message sizes at 5 lanes (S: ML-DSA-sized messages now fragment) | 5.12 |
@@ -794,7 +811,7 @@ Added after the table above; the counts above do not include them. Each asserts 
 | F-lifecycle-origin | where each lifecycle event originates | 5.2 |
 | F-membership | no slot-free membership query | 5.15 |
 | F-net-recipients | WireOutbound should be node ids only | 4 Network |
-| F-no-conductor-msg | no conductor wire message | 4 Cadence |
+| F-no-conductor-msg | no conductor wire message; range messages are slot-protocol messages | 4 Cadence |
 | F-node-input | node input is FromWire only | 3 |
 | F-node-sweep | randomized adversarial sweep of the node swarm; 10000 seeds safe | 9 |
 | F-path | one CommitPath for all consumers | 4 Cadence |
@@ -808,25 +825,27 @@ Added after the table above; the counts above do not include them. Each asserts 
 | F-prop-forward | `ProposingOutput::Forward`; tx routing in Proposing | 5.18 |
 | F-prop-path | mempool ignores the path | 5.16 |
 | F-prop-unused | LinkLatency, ProposingTicket, scheme | 4 Proposing |
+| F-range-scope | a range message is scoped to its last slot | 4 Network |
 | F-quorum | (R) quorum stake > floor(2T/3), f+1 stake > floor(T/3); n − f, f+1 at equal stake | 5.8 |
 | F-received-type | Received carries M, not W | 4 Network |
 | F-recover-done | `recovered(now)` added | 5.14 |
 | F-recover-replay | replay is at least once | 5.7 |
 | F-repeat | repeats until CapAgreed | 5.10 |
 | F-repeat-backoff | repeats of a slot without progress back off to twice the interval | 5.10 |
-| F-repeat-overload | after a long stall the repeats of a full window of open slots can exceed the uplink, and the validators then never return to the slot clock: n = 190 with ML-DSA-sized votes on 1 Gbit/s (open) | 5.10, 9 |
+| F-repeat-overload | after a long stall the repeats of a full window of open slots exceeded the uplink; resolved by the fixed slot schedule (range messages, F-repeat-supersede); n = 190 not measured again | 5.10, 9 |
+| F-repeat-supersede | a message with a repeat key replaces the pending repeats of the same key; used for range messages | 4 Network, 5.10 |
 | F-repeat-minority | partitioned minority recovers only by Chain Sync (S: its "UDP needs fragmentation" is now met) | 5.10 |
 | F-restart-silent | a restart beside f silent validators stalls only while it lasts: votes are persisted | 9 |
 | F-rpc-self-sender | rpc stamps its validator's id (R: Tx exemption, confirmed by run; three entries) | 5.13 |
 | F-sender-auth | sender is claimed, not authenticated | 5.13 |
-| F-skew | clocks: nothing lost within ±delta; the proposal lead bounds the fast path; f clocks off cost their lanes only | 9 |
+| F-skew | clocks: nothing lost within the configured clock skew, which bounds the fast path; f clocks off cost their lanes only | 9 |
 | F-speculative-unused | SpeculativeCommit has no consumer | 5.16 |
 | F-spoofing | forged senders at the node: f change nothing; f+1 fork a validator or stop the chain | 5.13, 9 |
 | F-ss-gate | StateCert gated on own root | 5.1 |
 | F-ss-repeat | no ExecAgreed repeat | 5.10 |
 | F-ss-resp | StateResp applied on a quorum of stake in votes | 5.9 |
 | F-ss-unused | State Sync reads only ExecAgreed; persists nothing | 5.2 |
-| F-start | `recovered` opens genesis | 5.14 |
+| F-start | the gate takes its first step in `recovered` | 5.14 |
 | F-statecert | StateCert pass-through | 5.1 |
 | F-statesync-sender | State Sync gets Inbound/Outbound | 4 State Sync |
 | F-statevote | `StateVote{cap, state_root}` | 4 State Sync |

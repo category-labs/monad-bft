@@ -13,12 +13,15 @@ true. Paths without a crate are in `monad-pq-node`.
 | a specific node-level behaviour or regression | scenario tests | `tests/scenarios/` |
 | safety and liveness under adversarial schedules (mute and lying validators, an equivocating proposer, loss, a partition before GST, a restart, clock offsets), many seeds | the randomized sweep of the node swarm | `tests/scenarios/sweep.rs` |
 | forged senders, clock skew | scenario tests | `tests/scenarios/spoofing.rs`, `skew.rs` |
+| the fixed slot schedule at node level: full stalls, cut-off minorities, a narrow gate | scenario tests | `tests/scenarios/stall.rs`, `partition.rs`, `catchup.rs` |
+| the rules of the fixed slot schedule (gate, declined slots, ranges, restarts) under an invariant monitor, many seeds | Cadence scenarios and the Cadence sweep | `monad-pq-cadence/src/tests/` |
 | a rule of Quantum Chorus or Coda in isolation, with a scripted DA | consensus-level simulator | `monad-pq-cadence/src/tests.rs` |
 
 The consensus-level simulator gives every validator stake 1 unless it is built with
 `Sim::with_stakes`; its fake DA and its checks weigh stake with the protocol's thresholds (f+1:
 more than a third of the stake, 2f+1: more than two thirds), so unit stakes reproduce the
-unweighted runs.
+unweighted runs. The Cadence scenarios and the Cadence sweep run on the same simulator; the
+sweep gives some of its cases unequal stakes.
 
 All run on the deterministic simulator `monad-sim` / `monad-sim-swarm` in virtual time. Use what
 exists before adding anything. In the simulator: the geographic network (`Geo`, `Links`,
@@ -51,6 +54,32 @@ in the scenario harness, which the evaluation suite includes by path.
   simulator's queues grow without bound. That is a result (the configuration does not work), not
   something to retry with more memory.
 
+## The fixed slot schedule
+
+Slots follow a fixed schedule (`docs/pq-fixed-schedule.md`): a slot opens `lead` before its
+deadline behind a gate of width B and is declined at its deadline if it is not open. What that
+means for a simulation:
+
+- **Three knobs, two of them about clocks.** `EVAL_SKEW_MS` sets the clocks themselves (σ of
+  the offsets). `EVAL_SKEW_BOUND_MS` is what the node is *configured* for (`[pq].clock_skew_ms`,
+  default 2Δ); it enters the default lead, `max(Δ, L + skew bound)` (`EVAL_LEAD_MS`), and
+  through it the default gate width. Clocks further apart than the configured bound lose
+  proposals and leave the fast path; that is a configuration result, not a protocol one.
+- **Gate width.** `EVAL_B` (`[pq].concurrency`) defaults to the proven bound
+  ⌈(lead + Λ)/τ⌉, 74 at n = 4 and 1 190 at n = 190 for Δ = 200 ms, τ = 100 ms. Traffic and
+  recovery do not depend on B; memory does when many slots are open late. A node refuses
+  `B·τ < lead + Δ`. Sweep small values of B only on purpose, and say so.
+- **A stall produces empty slots, not a gap.** Every slot of a stall is declined and commits
+  empty after the heal, in a burst (one commit per slot). Count recovery from the first slot
+  whose start lies after the heal, and read `non-empty slots` rather than commit counts.
+- **Open slots can read B + 1.** A declined slot that the others finalized with proposals gets
+  an instance outside the gate's count. A probe of open instances may exceed B; the bound holds
+  for slots the gate opened.
+- **A cut-off minority returns through Chain Sync,** also after a short cut. Its backlog shows
+  `path = ChainSync`; that is expected.
+- **A late validator starts at slot 0 of the schedule.** Until its first chain cert it opens B
+  past slots and declines the rest; expect one large range message from it.
+
 ## Scenario pitfalls
 
 - **Heal on and off the slot grid.** A heal exactly at a slot deadline coincides with the
@@ -72,7 +101,7 @@ in the scenario harness, which the evaluation suite includes by path.
   tap: a ledger record's time is on the node's own clock.
 - **Clock offsets matter.** A rule that fires "at the same instant" on two validators will race
   once clocks differ by a few milliseconds. Keep `EVAL_SKEW_MS` at its default; use 0 only to
-  isolate a cause.
+  isolate a cause. Keep it well inside the configured bound (`EVAL_SKEW_BOUND_MS`).
 - **Where the faulty validators sit matters** on a geographic network (`EVAL_S6_FAULTY`), and so
   does which half an equivocating proposer's own side is.
 - **Proposal size is load.** The default payloads are small (at most 4 KiB), so the default
