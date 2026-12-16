@@ -14,6 +14,8 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
+    fs::{set_permissions, Permissions},
+    os::unix::fs::PermissionsExt,
     path::PathBuf,
     pin::Pin,
     task::{Context, Poll},
@@ -91,7 +93,17 @@ where
             metrics: Default::default(),
         };
 
-        let listener = UnixListener::bind(bind_path)?;
+        let listener = UnixListener::bind(&bind_path)?;
+        // The admin IPC has no authentication, so access is purely
+        // filesystem-permission gated. Restrict the socket to the owner in code
+        // rather than relying on the ambient umask. Best-effort: log and continue
+        // if the chmod fails.
+        if let Err(e) = set_permissions(&bind_path, Permissions::from_mode(0o600)) {
+            warn!(
+                "failed to restrict control-panel socket permissions: {:?}",
+                e
+            );
+        }
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
@@ -121,9 +133,9 @@ where
                         ControlPanelIpcReceiver::new_connection(read, sender.clone()).await;
                     }
                     Err(err) => {
+                        // A transient accept error (e.g. EMFILE under fd pressure)
+                        // must not abort the node; log and keep accepting.
                         warn!("listener poll accept error={:?}", err);
-                        // TODO-2: handle error
-                        todo!("ipc listener error");
                     }
                 }
             }
@@ -259,7 +271,7 @@ where
                 match EnvFilter::builder().parse(filter) {
                     Ok(filter) => {
                         if let Err(e) = self.reload_handle.reload(filter) {
-                            panic!("failed to update logging filter: {:?}", e);
+                            error!("failed to update logging filter: {:?}", e);
                         }
                     }
                     Err(e) => {
@@ -269,9 +281,11 @@ where
             }
 
             debug!(num_clients = %self.client_sender.receiver_count(), "broadcasting {:?} to clients", &command);
-            self.client_sender
-                .send(command)
-                .expect("failed to broadcast command to clients");
+            // A broadcast send fails only when there are no subscribed clients
+            // (all disconnected), which is normal and must not abort the node.
+            if let Err(e) = self.client_sender.send(command) {
+                debug!("no control-panel clients to broadcast to: {:?}", e);
+            }
         }
     }
 
