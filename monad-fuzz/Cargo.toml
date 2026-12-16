@@ -16,6 +16,14 @@ path = "fuzz_targets/fuzz_deserialize.rs"
 name = "fuzz_raptor_decoder"
 path = "fuzz_targets/fuzz_raptor_decoder.rs"
 
+[[bin]]
+name = "fuzz_wireauth"
+path = "fuzz_targets/fuzz_wireauth.rs"
+
+[[bin]]
+name = "fuzz_leanudp"
+path = "fuzz_targets/fuzz_leanudp.rs"
+
 [dependencies]
 afl = "*"
 
@@ -25,8 +33,11 @@ bytes = { workspace = true }
 monad-bls = { workspace = true }
 monad-crypto = { workspace = true }
 monad-eth-types = { workspace = true }
+monad-leanudp = { workspace = true }
 monad-raptor = { workspace = true }
 monad-raptorcast = { workspace = true }
 monad-secp = { workspace = true }
 monad-state = { workspace = true }
 monad-types = { workspace = true }
+monad-wireauth = { workspace = true }
+secp256k1 = { workspace = true, features = ["rand", "global-context"] }

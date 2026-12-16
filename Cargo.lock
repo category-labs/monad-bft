@@ -5478,11 +5478,14 @@ dependencies = [
  "monad-bls",
  "monad-crypto",
  "monad-eth-types",
+ "monad-leanudp",
  "monad-raptor",
  "monad-raptorcast",
  "monad-secp",
  "monad-state",
  "monad-types",
+ "monad-wireauth",
+ "secp256k1 0.31.1",
 ]
 
 [[package]]
