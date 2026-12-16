@@ -1,0 +1,760 @@
+# The fixed slot schedule
+
+This document describes the fixed slot schedule of Quantum Cadence as it is implemented in the
+component architecture (`monad-pq-api` and the `monad-pq-*` crates). It replaces the windowed
+conductor of `monad-pq-cadence`. The specification is `docs/FixedSchedule.md` in the
+`quantum-cadence` formalization; the findings of this implementation are in
+`docs/pq-fixed-schedule-findings.md`, the analysis of epochs in
+`docs/pq-fixed-schedule-epochs.md`. Finding ids of the form F-… and P-… are defined in
+`docs/pq-node-api/findings.md`; ids of the form FS-…, R-… and PF-… in
+`docs/pq-fixed-schedule-findings.md`.
+
+Notation: Δ is the message delay bound, τ the slot interval, n the number of validators, T the
+total stake. A *quorum* is a set of validators with stake above ⌊2T/3⌋, a *small quorum* one with
+stake above ⌊T/3⌋ (with equal stake: n − f and f + 1). ⊥ is "no proposal" on a lane. The *empty
+outcome* of a slot is the metablock that is ⊥ on every lane.
+
+## 1. The rules
+
+Slots are numbered from 0. Slot s has the deadline `D_s = D_0 + s·τ` and the start
+`start(s) = D_s − lead`, both on the validator's own clock. `D_0`, τ and `lead` are
+configuration and equal at all validators. A validator keeps a *cap*: every slot below it is
+halted. `B` is the gate width.
+
+1. **Open.** A validator opens slot s at the first time at which `now ≥ start(s)`, every smaller
+   slot is opened, and `s < cap + B`. An opened slot runs the protocol of the paper (Alg. 1:
+   votes, path votes, fast path, Coda, halting gadget).
+2. **Decline.** At `D_s`, a slot that is not open is *declined*: the validator casts the ordinary
+   all-⊥ vote for it. In a declined slot it takes only the steps that lead to the empty outcome
+   and the steps of the halting gadget: it never votes for a root, never casts a path vote other
+   than all-fast-⊥, and takes no part in Coda.
+3. **Range.** An all-⊥ vote, an all-fast-⊥ path vote and a `Finalized` of the empty outcome that
+   are cast at or after the slot's deadline, in an opened slot as in a declined one, travel in a
+   *range message*: one message of the sender for a run of consecutive slots. A range is an
+   encoding of the per-slot messages of its slots, nothing more.
+
+Three orderings are part of the rules:
+
+- Within one step the gate opens before it declines, so a slot whose start and deadline have
+  both passed and that the gate admits is opened (late), not declined.
+- A received message is handled before the gate steps. A halt that arrives at exactly `D_s` can
+  therefore open a slot that would otherwise be declined.
+- No slot is declined before `D_s` on the local clock.
+
+A declined slot may be opened later, when the cap admits it. It then takes part again (including
+Coda), but its vote stays the all-⊥ vote it cast when it declined.
+
+What the rules give: the slot number is a function of time, so a stall of any length produces no
+gap in the slot sequence, every slot of the stall is decided (empty), and the first slot whose
+start lies after the heal is proposed and decided on time. The cost of a stall is constant in
+its length for memory and for retransmission, because the backlog is held and sent as ranges.
+
+## 2. Where the parts live
+
+| Part | Component / crate | What it does |
+|---|---|---|
+| Schedule and gate | Cadence, `monad-pq-cadence/src/gate.rs` | `Schedule {genesis_deadline, slot_interval, lead}`; `Gate` opens and declines, tracks the cap and the halted slots above it |
+| Slot instance | Cadence, `src/slot/chorus.rs` | Alg. 1 for one opened slot, with a declined mode and the hand-off of late empty-outcome messages to ranges |
+| Decline book | Cadence, `src/book.rs`, `src/interval.rs` | the declined slots as interval sets per sender and kind; rules 1 to 3 of §5 with stake-weighted sweeps |
+| Runtime | Cadence, `src/runtime.rs` | composes gate, instances and book; signs and sends ranges; persistence; recovery |
+| Range messages | `src/message.rs` | `RangeVote`, `RangePathVote`, `RangeFinalized` as variants of `CadenceWireMsg` |
+| Retransmission | Network, `monad-pq-net/src/repeater.rs` | repeats every Cadence message until `CapAgreed`; a newer range replaces the older range of its run and the ranges of its kind inside it |
+| Catch-up beyond repeats | Chain Sync, State Sync (`monad-pq-sync`) | chain votes and `ChainCert`, metablock and proposal pulls; State Sync past its reach |
+| Configuration | `monad-pq-node/src/config.rs`, table `[pq]` | clock skew, lead, gate width, book window; validation |
+
+Cadence has no window agreement and no wire message of its own for the schedule: the schedule is
+configuration, and the cap comes from the local halts and from `ChainCert` (F-conductor-cap,
+F-no-conductor-msg). There is no status or serving protocol inside Cadence; a validator that is
+behind is served by the repeater and by Chain Sync (§8).
+
+## 3. Slot states
+
+For one validator, a slot at or above the cap is in one of these states.
+
+| State | Meaning | Holder |
+|---|---|---|
+| unknown | the epoch handle does not cover the slot; nothing is done for it (§3.2) | — |
+| future | neither opened nor declined yet | — |
+| opened | the gate opened it; a participating instance exists | instance |
+| declined | the deadline passed while it was not open; own all-⊥ vote cast | book |
+| materialized | declined, then a small quorum sent a non-empty `Finalized`; an instance in declined mode runs the halting gadget for it | instance (declined mode) |
+| declined, opened late | declined, then the gate opened it; the instance participates with the all-⊥ vote | instance |
+| halted | the validator saw a quorum of matching `Finalized` (in the instance or in the book), or a chain cert passed the slot | gate |
+
+Transitions:
+
+```
+future ──start(s), gate admits──▶ opened ──────────────────────────────▶ halted
+future ──D_s, not open────────▶ declined ──book: quorum of Finalized(⊥)─▶ halted
+                                declined ──small quorum, non-empty──▶ materialized ─▶ halted
+                                declined ──gate admits──▶ opened late ─────────────▶ halted
+any state below a chain cert's cap ───────────────────────────────────▶ halted (jump)
+```
+
+A slot that a chain cert passes while it is future is neither opened nor declined: the validator
+sends nothing for it.
+
+### 3.1 The gate
+
+`Gate` holds the schedule, `B`, the cap, the set of halted slots above the cap, and two cursors:
+`next_open` (every slot below it is opened or was passed by a jump) and `next_decline` (every
+slot below it is opened or declined). One step at time `now`:
+
+1. open slots while `next_open < cap + B` and `start(next_open) ≤ now`;
+2. decline the slots from `max(next_decline, next_open)` up to the first slot whose deadline is
+   after `now`.
+
+`halt(s)` records a halt and advances the cap over the contiguous halted prefix. `jump(c)` sets
+the cap to at least `c` for a chain cert and moves both cursors up to it. The gate's next alarm
+is the earlier of the next start it could open at and the next deadline. The slot at the cap is
+always openable unless the epoch handle does not know it (§3.2), so the gate cannot deadlock on
+slots it knows (argued; the monitor checks "openable and not opened" after every call).
+
+The cap used by the gate is `max(contiguous halted prefix, agreed cap)`, where the agreed cap is
+the cap of the last `ChainCert`. The number of slots that are opened and not halted is at most
+`B`. Materialized slots are not opened by the gate and are not counted against `B`
+(PF-N1 in the findings).
+
+### 3.2 Slots the epoch handle does not know
+
+A slot for which `EpochHandle` has no validator set or no proposer set is neither opened nor
+declined, and the book decides nothing for it. The gate holds a *limit*, the first such slot
+(`Gate::set_limit`): it opens and declines only below the limit, and its alarm does not count
+the slots at or above it. The runtime finds the limit before every gate step (`Runtime::bound`):
+it looks up the slots from the gate's next slot to open up to the horizon of §6, each slot once
+per handle, and stops at the first one the handle does not know. A received range is clipped at
+the limit, and a per-slot message for a slot at or above it is dropped, so nothing is counted or
+kept for such a slot. A slot that is unknown stays unknown until a new handle arrives
+(`CadenceInput::Epoch`, `Runtime::set_epoch`): the limit is then searched again and the gate
+continues with the ordinary rules, so the slot is opened late or declined late, never with a
+guessed validator set. No slot is skipped, since a skipped slot would leave a gap in the log.
+
+With the static epoch component (`monad-pq-epoch`) the handle covers every slot and the wait
+never happens in a node. It is the hook for rule 4 of the epochs analysis
+(`docs/pq-fixed-schedule-epochs.md`), which is otherwise not built. Test:
+`scenarios::a_slot_out_of_bound_is_neither_opened_nor_declined` (a proposer schedule with a hole
+at one slot; a later handle without the hole resumes all validators).
+
+## 4. The slot instance in declined mode
+
+An instance (`QuantumChorus`) is either *participating* or in *declined mode*. It is created
+participating when the gate opens a slot the validator has not declined; participating with a
+fixed all-⊥ vote when the gate opens a declined slot; and in declined mode when the book
+materializes a slot. In declined mode the instance
+
+- casts no vote (the all-⊥ vote is in the own vote range already);
+- casts only the all-fast-⊥ path vote, and only from a quorum of ⊥ on every lane;
+- finalizes on the fast path only the empty metablock;
+- does not speculate, does not compute a clean set, does not adopt, and drops Coda messages;
+- runs the halting gadget for any metablock: a small quorum of matching `Finalized` finalizes
+  it, a quorum halts.
+
+Positive votes and path votes other than all-fast-⊥ that arrive for a slot in declined mode are
+dropped. The specification allows this: its delivery premise for declined validators is the
+weaker one.
+
+DA pins and the data deadline of Step 3 follow from this. A participating instance pins every
+*candidate*, a root with a small quorum of positive votes, with its voters, beside the root of
+its own vote, until DA resolves it or the slot halts. Its fallback entry for a lane is ⊥ only
+once the data deadline `D_s + 3Δ` has passed and a small quorum of votes is against each
+unresolved candidate; until then the path vote waits, for DA or for more votes. The all-⊥ votes
+of ranges are votes against every candidate: a range that reaches an open instance late is
+handed to it and its rules run again. An instance in declined mode holds no positive vote of
+another validator, so it has no candidate, pins none, and its all-fast-⊥ path vote waits for no
+data. A metablock with a root that it finalizes through the halting gadget is pinned with the
+senders of the matching `Finalized`. At its halt every instance, in either mode, tells DA for
+every lane which proposal stays wanted (`Halt`), and pins each finalized root that DA has not
+resolved with every validator. A slot that the book halts never had an instance and never
+pinned anything, so it owes DA nothing. After a restart the pins are sent again: that of the own
+vote at once, those of the candidates as the votes of the others arrive again by their repeats.
+
+When an instance casts an all-⊥ vote, an all-fast-⊥ path vote or an empty `Finalized` at or
+after the slot's deadline, it does not emit a per-slot message. It hands the slot to the runtime
+(`PqSlotOutput::Ranged(kind)`), which adds it to the own range of that kind. Before the
+deadline, and for every other content, the per-slot message is sent as before.
+
+A late-opened instance is seeded with the book's entries of the other validators for its slot
+and with the own entries (`DeclineSeed`), so a message counted in the book is counted in the
+instance, and no own message is cast twice.
+
+## 5. The decline book
+
+The book holds, for the slots at or above the cap, three interval sets per validator `v`:
+`V[v]` (all-⊥ votes), `P[v]` (all-fast-⊥ path votes), `F[v]` (`Finalized` of the empty
+outcome), fed by range messages and by per-slot messages of the same content. It also holds a
+sparse tally of non-empty `Finalized` per slot. The own sets `V[me]`, `P[me]`, `F[me]` are the
+validator's own messages of these kinds, both those of declined slots and those its opened slots
+cast at or after their deadline; they are what the range messages encode.
+
+For a slot that is declined, has no instance and is not halted, the book applies these rules.
+They are all the steps of Alg. 1 that a validator may take in such a slot.
+
+| Rule | Condition | Step |
+|---|---|---|
+| 1 | a quorum of stake in `V` | own all-fast-⊥ path vote (into `P[me]`) |
+| 2 | a quorum of stake in `P` | finalize the empty metablock on the fast path: own `Finalized(⊥)` (into `F[me]`), commit with `CommitPath::Fast` |
+| 3a | a small quorum of stake in `F` | finalize the empty metablock: own `Finalized(⊥)`, commit with `CommitPath::HaltingGadget` |
+| 3b | a small quorum of stake in non-empty `Finalized` of one metablock | materialize: an instance in declined mode takes the slot over |
+| 3c | a quorum of stake in `F` | halt: `Completed`, the gate records the halt |
+
+The rules are evaluated as sweeps over the interval sets (`weighted_cover`): the result of a
+rule is a set of runs, and the work depends on the number of runs, not on the number of slots.
+The thresholds are the same stake thresholds that the slot instances use (P-quorum, F-quorum).
+A validator counts once per slot and kind: the runs of a sender are disjoint, range form and
+per-slot form land in the same set, and the first message of a sender for a slot and kind is
+kept across the book, the early buffer and the instance (F-dedup-first). In particular a sender
+that sends an empty and a non-empty `Finalized` for one slot counts in one tally only.
+
+The book weighs one validator set, that of the epoch at start (F-book-validators). This is
+exact with the static epoch component and must change with epochs
+(`docs/pq-fixed-schedule-epochs.md` §5.3).
+
+The book verifies nothing and keeps no signatures. For a received range the runtime asks two
+questions: whether the book would take something from it (`admits`), and which instances among
+the slots it covers hold no message of that sender and kind (`QuantumChorus::lacks`). If neither
+wants it, the range is dropped unverified; otherwise its signature is checked once, it is handed
+to each of those instances, and it is inserted into the book if the book admits it
+(`Runtime::receive_range`). Delivery to instances therefore does not depend on the book: a run
+beyond the book's bound of 8 still reaches the open slots it covers (PF-2;
+`runtime::tests::a_range_the_book_does_not_admit_still_reaches_an_open_instance`).
+
+Bounds: at most 8 runs per sender and kind (a ninth run drops the highest one); non-empty
+`Finalized` are kept for `[cap, cap + W)` only, the first per sender and slot, at most 2 048 per
+sender; the book decides nothing at or beyond `cap + W`, where `W` is the book window.
+
+## 6. Messages and signing
+
+`CadenceWireMsg` gains three variants. A `SlotRange` is half-open and not empty.
+
+| Message | Content | Signed | Encodes, for every slot s in the range |
+|---|---|---|---|
+| `RangeVote {range, sig}` | `[5, from, to, sig]` | yes, domain `"\x0epq-chorus-rv1\n"` over the range | the sender's all-⊥ vote in s |
+| `RangePathVote {range, sig}` | `[6, from, to, sig]` | yes, domain `"\x0epq-chorus-rp1\n"` over the range | the sender's all-fast-⊥ path vote in s |
+| `RangeFinalized {range}` | `[7, from, to]` | no | the sender's `Finalized` of the empty metablock in s |
+
+The domains differ from those of the per-slot vote and path vote, so no signature can be moved
+between the two forms. `RangeFinalized` is unsigned like the per-slot `Finalized`
+(F-cadence-unsigned); see §12.2 for what that costs.
+
+A received range is clipped to `[cap, horizon)`, where the horizon is the first slot whose start
+is after `now + clock_skew`: a correct sender cannot have cast a late message for a later slot.
+It is also clipped at the first slot the epoch handle does not know (§3.2).
+The signature is checked once for the range as received. Failed checks are remembered as digests
+of (sender, message) in a first-in-first-out memory (`src/rejected.rs`, `FailedChecks`): 4 096
+entries in the runtime, for ranges and for messages of slots without an instance, and 256 in
+each slot instance. When it is full the oldest entry is forgotten, so the newest failures are
+always remembered and a resent bad signature costs a hash. The memory decides whether a check is
+made, never what it returns.
+
+The component contract scopes every message to one slot. A range is scoped to its last slot
+(F-range-scope): the repeater then drops it exactly when the agreed cap has passed every slot it
+covers.
+
+## 7. Sending and retransmission
+
+After every entry point the runtime *settles*: it drains the instances that were touched,
+evaluates the book, steps the gate (open, then decline), and repeats until nothing changes. Then
+it signs and sends, once per kind and per run that grew, the own range from the start of the run
+to its end. During a stall this is one `RangeVote` per deadline, to every validator; after the
+heal the whole backlog of a validator is a constant number of messages per kind.
+
+Cadence does not retransmit. Every message goes to Network with `RepeatUntil::CapAdvanced`, and
+the Network repeater repeats it until `CapAgreed` passes its slot (F-repeat), backing off without
+progress (F-repeat-backoff). For ranges the repeater has one addition (F-repeat-supersede): a
+message may carry a *repeat key*, `(kind, first slot of the run)`. A keyed send removes, among
+the pending entries with the same recipients,
+
+- the entry with the same key (the run grew at its end), and
+- every entry of the same kind whose key starts later and that is filed at or below the slot of
+  the new message. A range is filed under its last slot (§6), so these are the ranges of the
+  kind that lie inside the new one: what a run that grew at its start, or two runs that merged
+  when the slot between them finalized empty, leave behind.
+
+An entry that carries the same message again replaces nothing and keeps its repeat clock. A run
+therefore has one live message, the newest, however it grew; the load of repeats does not grow
+with the length of a stall. Own runs are trimmed at the agreed cap by whole runs only and never
+shrink, so a newer range always contains every range it replaces.
+
+What remains, and is a deviation from the specification's reading "one message alive through
+the window" (argued, not proven):
+
+- A range that grows every τ is replaced before its first repeat. Each slot is then covered by
+  a succession of ranges, each sent at least once and the last one repeated.
+- The rule compares recipients. Ranges go to the validators of their last slot; with the static
+  epoch component that set is always the same. With validator sets that change, a range sent to
+  another set would not be replaced and would repeat until the agreed cap passes it.
+- A keyed send scans the pending entries (PF-9).
+
+The messages of opened slots are per-slot messages and repeat as before. A validator that
+restarts sends its own ranges again in full.
+
+## 8. Catch-up
+
+A validator can be behind for three reasons: it was cut off, it started late, or it restarted.
+Three mechanisms bring it back, in the order of how far behind it is.
+
+1. **Repeats and the halting gadget.** While the others have not agreed on a cap above the
+   slots it misses, their per-slot `Finalized` and their `RangeFinalized` are still repeated. A
+   small quorum of matching `Finalized` finalizes a slot at the validator, a quorum halts it:
+   in an instance, in the book for empty slots (rule 3), or through materialization for
+   non-empty ones. The payloads of a materialized slot are pulled by DA after its `Opened`.
+2. **Chain Sync.** Validators send chain votes for the prefix they have committed; a quorum of
+   stake in matching votes is a `ChainCert`. Cadence takes its cap as the agreed cap: the gate
+   jumps, instances and book entries below it are dropped, `CapAgreed` is emitted. The slots
+   below the cap are filled by Chain Sync's metablock and proposal pulls and committed with
+   `CommitPath::ChainSync`. Because the majority's repeats end at its own `CapAgreed`, a
+   validator cut off for longer than the latency of a cert is served by Chain Sync alone
+   (F-repeat-minority); in the node scenarios this is the case for every cut-off backlog, also
+   a short one (PF-N2).
+3. **State Sync.** Past Chain Sync's reach (3 000 slots) State Sync takes over, as before.
+
+**Why a chain cert is an admissible halting route.** The specification halts a slot at a
+validator on a quorum of matching `Finalized`, and it treats a cumulative message as its
+sender's per-slot `Finalized` for every slot it covers, leaving the binding of the content to
+the implementation. A chain vote at cap c carries the hash of the log below c, so it is its
+sender's `Finalized` for every slot below c with the metablock the hash fixes. A `ChainCert` is
+a quorum of stake in matching chain votes, hence a quorum of matching `Finalized` for every slot
+below its cap, and the jump is the strong step of the halting gadget for all of them at once.
+The slots the jump passes are halted and were neither opened nor declined, which the gate rule
+permits (a halted slot is never opened). This is an argument by reduction; chain votes and chain
+certs themselves are not in the formal model.
+
+## 9. Persistence and restart
+
+What is written (keys `PersistKey::Slot(s)` and `PersistKey::Conductor`, F-persist-key):
+
+| Value | Content | Written |
+|---|---|---|
+| `SlotPersist` | the own vote, path vote, adopted metablock, `Finalized`, the halted flag and Coda's state of one slot with an instance | when the instance changes it |
+| `ConductorPersist` | the agreed cap and the own ranges: `V[me]`, `P[me]`, `F[me]`, and the runs the book finalized on the fast path and halted | at the end of a call in which any of it changed, as one value |
+
+Outputs are released only when the persists of the same call are durable (the persist gate,
+F-persist-gate): a range message, a commit or a lifecycle event leaves Cadence after the
+conductor value that states it.
+
+Write order within one call, and why every torn prefix is safe:
+
+1. Slot records precede the conductor value. If the conductor write is lost, the record is
+   authoritative: at recovery an all-⊥ message in a record whose slot is past its deadline is
+   added to the own range of its kind, so it is sent again as a range with the same content.
+2. On a chain cert, the conductor value with the new agreed cap precedes `Forget{below: cap}`:
+   `Runtime::handle_chain_cert` only notes the cap to forget, and the settle emits the
+   `Forget` after the conductor value. If the `Forget` is lost, recovery drops the records
+   below the agreed cap itself. The other order would allow a restart without the records and
+   without the cap, in which the validator would cast all-⊥ votes over slots that hold its
+   positive votes (PF-1).
+3. A conductor value written by the windowed conductor (the agreed cap alone) still decodes, as
+   one with empty own ranges (`persist::tests::the_value_of_the_agreed_cap_alone_decodes`); a
+   value cut inside the own ranges does not decode.
+
+The test `tests::a_restart_from_every_prefix_of_a_call_sends_no_conflicting_message` restarts a
+copy of one validator from every proper prefix of the writes of every call that writes
+something, in a run with declines, materializations, halts that move the cap, late openings,
+book finalizations and chain-cert jumps, and lets the monitor check that the copy sends nothing
+that conflicts with what the validator sent before.
+
+**Restart** (F-fixed-schedule-restart). Nothing but the recovered values survives. The gate
+starts from the agreed cap and the persisted halts and opens and declines again what the time
+and the cap allow. Then:
+
+- A slot in the own vote range is declined, whatever the clock says. If the gate opens it, its
+  instance carries the all-⊥ vote.
+- A slot with a record is rebuilt as an instance with its own messages, in declined mode until
+  the gate opens it.
+- A record *shows participation* if it holds an own vote with a root, a path vote that is not
+  all-fast-⊥, an adopted metablock or Coda's state (`Runtime::participated`); a declined or
+  materialized slot has none of these. The gate had opened such a slot before the crash, and
+  every slot below it. At recovery the gate therefore opens again every slot up to the highest
+  one whose record shows participation, whatever the clock reads (`Gate::reopen`), as far as
+  the cap admits (below `cap + B`) and below the first unknown slot (§3.2). These slots
+  participate at once and count against `B` as before the crash. Without this a clock that is
+  behind after the restart would keep them in declined mode, where votes with roots and Coda
+  messages are dropped (PF-6;
+  `tests::a_restart_with_a_clock_behind_reopens_the_slots_it_took_part_in`).
+- A slot with a record that was only declined resumes Coda only if the gate opens it again
+  (PF-15).
+- The commits and completions of the slots at or above the agreed cap that the book had decided
+  are replayed (F-recover-replay). The replay clips the own runs at the agreed cap, so its
+  cost does not depend on how far below the cap a run starts. `Opened` is announced again for
+  every rebuilt instance.
+- The own ranges are sent again in full; the repeater kept none of them.
+
+**Why there is no boot guard.** A design without persistence must keep a restarted validator
+silent in every slot it may have voted in, and must decide by the wall clock which slots those
+are; that removes its votes from quorums (a restart beside f silent validators stalls the chain
+for good) and trusts the clock for safety. Here the question "did I vote in s, and what" is
+answered by the records and the own ranges, which are durable before the messages are sent. A
+restarted validator therefore takes part in every slot at once, sends no second, different
+message, and does not consult the clock for that. A clock that is behind after the restart
+delays openings and declines; it cannot produce a conflicting vote.
+
+## 10. Lifecycle events and commits
+
+Cadence is the only origin of `SlotLifecycle` (F-lifecycle-origin).
+
+| Slot | `Opened` | Commit | `Completed` |
+|---|---|---|---|
+| opened on time or late | when the gate opens it, with deadline `D_s` | from the instance, any path | at the halt |
+| declined, decided by the book | none | the empty metablock, `Fast` (rule 2) or `HaltingGadget` (rule 3a) | at rule 3c |
+| materialized | when the book materializes it | the non-empty metablock, `HaltingGadget` | at the halt |
+| passed by a chain cert | none | none from Cadence; Chain Sync commits it (`ChainSync`) | none |
+
+- Every slot that Cadence decides commits, the empty ones included, because Chain Sync's log is
+  dense (F-cs-dense): slot s is emitted only after every slot below it. A slot commits before it
+  completes, and at most once per incarnation.
+- `Opened` is emitted once per slot and incarnation. DA drops everything for a slot that is not
+  opened, so a declined slot costs DA nothing, and a materialized slot gets its payloads only by
+  pulls after its `Opened`.
+- `CapAgreed{cap}` comes from a `ChainCert` above the last one, `ExecAgreed` from a `StateCert`
+  (F-statecert). Local halts move the gate's cap but close nothing: repeats end at `CapAgreed`.
+- Proposing takes no schedule: it seals a slot from its `Opened` event, and a transaction is
+  not a message of the node (it enters at the mempool's ingress, F-tx-ingress), so a stall
+  moves no transaction between validators.
+
+## 11. Configuration
+
+The `[pq]` table of the node configuration; τ, Δ and the seal lead `L`
+(`proposal.propose_before_deadline`) come from the shared configuration.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `clock_skew_ms` | 2Δ | the bound on how far two correct clocks are apart that the node is configured for; enters the default lead and the horizon of §6 |
+| `lead_ms` | `max(Δ, L + clock_skew)` | `lead`: a slot opens this long before its deadline |
+| `concurrency` | `⌈(lead + Λ)/τ⌉` | the gate width `B` |
+| `book_window` | `max(2B, 1024)` | `W`: the book decides nothing at or beyond `cap + W` |
+
+`Λ = 11Δ + ((T_c + 4)·k + 5)Δ` bounds the time from a deadline to the halt after GST (derived
+below). `T_c = 5`
+is Coda's view timeout in Δ, which is fixed and not backed off, and `k` is the largest number of
+consecutive Coda views without a correct leader, plus one
+(`CadenceConfig::views_to_a_correct_leader`). Coda's leader rotates round-robin over validator
+indices, so as many consecutive views can have a faulty leader as there can be faulty
+validators. The faulty validators hold so little stake that the others are a quorum, that is at
+most ⌊(T − 1)/3⌋. `k` is therefore one plus the largest number of validators whose stake
+together is at most ⌊(T − 1)/3⌋, which is the length of the longest such prefix of the stakes
+in ascending order. With equal stake this is `f + 1` with `f = ⌊(n − 1)/3⌋`; with unequal stake
+it can be larger: one validator with 70 % of the stake and nine with the rest give `k = 10`
+(PF-3; `cadence::tests::equal_stakes_give_f_plus_one_views`,
+`cadence::tests::a_heavy_validator_leaves_more_faulty_leaders_than_the_count`). The node
+computes the default from the stakes of its validator set.
+
+Examples, computed from the formulas above and not measured (equal stake, Δ = 200 ms,
+τ = 100 ms, L = 200 ms, hence clock skew 400 ms and lead 600 ms; Λ = (16 + 9k)Δ):
+
+| n | f | k | Λ | B = ⌈(lead + Λ)/τ⌉ | W = max(2B, 1024) |
+|---|---|---|---|---|---|
+| 4 | 1 | 2 | 6.8 s | 74 | 1 024 |
+| 32 | 10 | 11 | 23.0 s | 236 | 1 024 |
+| 190 | 63 | 64 | 118.4 s | 1 190 | 2 380 |
+
+The derivation of Λ. The specification has `Λ = 2Δ + d_tot + ℓ_Q` with `d_tot = 3Δ`, the
+halting latency `ℓ_Q = 4Δ + ℓ_fb` of a slot once every correct validator takes part, and Coda's
+latency `ℓ_fb = ((T_c + 4)·k + 5)Δ`, which gives `9Δ + ℓ_fb`. Its votes carry chunks, so a path
+vote is sent `Δ` after all take part. Here votes carry none and Step 3 waits for DA, so `ℓ_Q` is
+`6Δ + ℓ_fb`. Let every correct validator take part by `t` and `P = max(t, GST, D_s)`:
+
+| By | What holds at every correct validator |
+|---|---|
+| `P` | it has cast its vote: at `D_s`, when it declined, or at once when it opened the slot late |
+| `P + Δ` | it holds every correct vote. A root that correct validators with a small quorum of the stake voted for is a candidate and is pinned with all of them. Any other root with a small quorum of votes has a small quorum of votes against it: the correct validators are a quorum, and less than a small quorum of them voted for it |
+| `P + 3Δ` | DA has decoded each candidate of the first kind, by one pull and its answer; the data deadline `D_s + 3Δ` has passed. No lane waits: the path vote is sent |
+| `P + 4Δ` | it holds every correct path vote and accepts their entries (the root of a correct fast entry is a candidate of the first kind), has its clean sets, adopts and gives Coda its input |
+| `P + 4Δ + ℓ_fb` | Coda has decided; it finalizes and sends `Finalized` |
+| `P + 6Δ + ℓ_fb` | it has halted: `Δ` later if nobody halted before, `2Δ` after the first halt otherwise |
+
+The rest of the specification's argument is unchanged: if no correct validator takes part
+before `max(GST, D_s) + 2Δ`, the slot ends empty within `3Δ` (the declined mode waits for no
+data); otherwise all take part within `d_tot` of the first. So `Λ = 2Δ + 3Δ + 6Δ + ℓ_fb =
+(16 + 9k)Δ`, 2Δ above the specification's constant. Two premises are the base's and are not
+checked here: DA answers a pull within one round trip after GST, and a small quorum (by stake)
+of correct holders is enough to decode. Before this rule the fallback entry gave up at
+`D_s + 2Δ`, which already was `Δ` later than the model; that `Δ` was not in the constant.
+Coda's own assumptions do not change: it still starts at adoption, no earlier than `D_s + 2Δ`,
+its view timeout is `5Δ`, and its latency bound counts from the time by which all have started,
+which is now `P + 4Δ` instead of `P + 2Δ`.
+
+Validation (a node refuses to start otherwise):
+
+| Condition | Why |
+|---|---|
+| τ > 0, `concurrency` > 0 | well-formed |
+| `lead` ≥ `L` | a proposal must not be sealed before its slot opens |
+| `B·τ ≥ lead + Δ` | below it, a slot that halts only at its deadline lets slot s + B open too late for its proposers, and every later slot is empty (FS-18) |
+| `W ≥ 2B` | the book must cover the slots a full gate can leave behind |
+
+A warning is logged when `lead < L + clock_skew`. The premise of the timed claims,
+`Δ + Λ ≤ B·τ`, is met by the default `B` and is not enforced for a configured one: a smaller `B`
+is legal and trades the recovery bound for memory. The node logs a warning when a configured
+`concurrency` is below the default, since a slot may then be declined after GST although
+nothing is wrong.
+
+Three points where the node differs from the configuration of the formal model:
+
+- The model's votes carry chunks; here Step 3 waits for DA, and Λ is 2Δ larger (above).
+- The model has `lead = Δ`. The default lead is larger (`L + 2Δ` at the usual values). The
+  timed claims are stated for the model's configuration; for the default they are argued with
+  `lead` in place of Δ in the gate premise, which is what the formula for `B` does.
+- The default clock skew of 2Δ adds `2Δ/τ` slots to `B` and to the number of slots open in
+  steady state. It is chosen so that proposals are not lost to clock offsets (FS-25); its cost
+  is memory and DA state, not traffic.
+
+## 12. Bounds on memory and work
+
+| Quantity | Bound |
+|---|---|
+| instances opened by the gate and not halted | `B` |
+| materialized instances | slots of `[cap, cap + W)`; not counted in `B` (PF-N1) |
+| book, per sender and kind | 8 runs |
+| non-empty `Finalized` tally | window `W`, 2 048 per sender, first per sender and slot |
+| early buffer (§12.1) | votes and path votes with a root, for slots neither opened nor declined that start within the clock skew; one seat per sender, slot and kind; at most 64 per sender |
+| memory of failed signature checks | first in first out: 4 096 digests in the runtime, 256 per slot instance |
+| own ranges | one run per maximal stretch of late empty-outcome slots above the agreed cap; one signature per run and send |
+| repeater entries for ranges | one per kind, run and set of recipients (§7) |
+| work per received range | one verification if it adds something; book update and sweep in the number of runs |
+| work at recovery | the replay of book-decided slots starts at the agreed cap |
+
+A stall of K slots costs a validator one `RangeVote` signature and broadcast per deadline while
+it lasts, K commits of the empty metablock and K `Completed` when it heals, and O(1) messages
+per kind for the backlog. A validator whose cap is stuck keeps bounded state: the book stops at
+`cap + W`, and everything beyond is learned through Chain Sync.
+
+### 12.1 The early buffer
+
+A validator whose clock is a little behind receives votes for a slot it has not opened yet. The
+runtime keeps such a message and hands it to the instance at the opening
+(`Runtime::keep_early`):
+
+- Only votes and path votes with a root are kept, for a slot that is neither opened nor
+  declined and lies below the horizon of §6. Messages of the empty outcome go to the book.
+- A sender has one seat per slot and kind, and the first message is kept, as in the instance
+  and in the book (F-dedup-first). A later message of the same sender, a forged one
+  included, does not replace it. If the book already holds the sender's range for the slot and
+  kind, the message is not kept.
+- A sender has at most 64 seats in all. The slots are those that start within the clock skew,
+  so this is a backstop for a large configured skew.
+- Nothing is verified on entry. A forged message that comes first holds the seat until the
+  opening; there the instance rejects it, and the sender's repeats bring the real message.
+  The sender of a message is the node id of its transport session (F-transport-auth), so only
+  the holder of a validator's transport key can take its seat.
+- Coda messages are not kept. A correct validator sends them from its `D_s + 2Δ` on. With
+  clocks at most 2Δ apart (the default skew) the receiver's clock has then passed `D_s`, so the
+  slot is open or declined and not waiting in the buffer. In the remaining cases the repeater
+  brings the message after the opening.
+- There is no bound in bytes. Every kept message is bounded by the codec (at most
+  `MAX_PROPOSER_SET_SIZE` entries and one signature), so the count bounds the size: at most 64
+  such messages per validator of the set.
+- The messages of a slot are dropped when the slot is declined or passed by a chain cert.
+
+Tests: `runtime::tests::early_messages_wait_for_the_opening_bounded_and_unsent`,
+`runtime::tests::a_later_spoof_does_not_evict_a_real_early_vote`,
+`runtime::tests::the_early_messages_of_a_sender_are_bounded`,
+`scenarios::early_messages_wait_for_the_opening_bounded_and_unsent`.
+
+### 12.2 Not bounded
+
+What is not bounded by this design and is inherited from the base: `Finalized` and
+`RangeFinalized` are unsigned (F-cadence-unsigned). They count for the sender that the transport
+names, which is the node id of an authenticated session (F-transport-auth). The handshake key
+of a node is a stub derived from its node id, so every node can compute every key, and the
+authentication holds only once a node has a transport key of its own. Until then a forged
+`RangeFinalized` in the name of a small quorum finalizes the empty outcome for every covered
+slot up to the book window, where the per-slot form needs one message per slot and sender
+(PF-N4). With real transport keys the case needs the keys of a small quorum.
+
+## 13. Properties and how they are checked
+
+### 13.1 The monitor
+
+The simulation harness of `monad-pq-cadence` runs an invariant monitor on every call into every
+correct validator. It sees all outputs of the call and, after it, the gate and the store. It
+checks, on the validator's own clock and across restarts:
+
+- *Gate.* No slot is opened before its start, below the agreed cap, or twice; every opening has
+  its `Opened` with deadline `D_s`; at most `B` opened slots are unhalted; no slot is declined
+  before its deadline; after every call no slot is openable and not opened, and no slot past its
+  deadline is neither opened nor declined; the caps are monotone and consistent.
+- *Messages.* At most one vote, one path vote and one `Finalized` per slot and no second,
+  different one, in any mix of per-slot and range form and across restarts; no positive vote
+  after an all-⊥ one and the reverse; no message for a slot before it is opened or declined or
+  below the agreed cap; no range that lies wholly below the agreed cap; no empty-outcome
+  message sent per slot after its deadline; no range that reaches a slot before its deadline or
+  covers a slot with a message with a root; a range of a run never shrinks; a declined slot
+  has its all-⊥ vote.
+- *Persistence.* Every slot sent in a range is in the persisted own ranges when it is sent.
+- *Lifecycle and log.* A slot commits before it completes, once per incarnation and with the
+  same value after a restart; a slot the validator never opened commits no root except through
+  the halting gadget; the cap passes no uncommitted slot except by a chain cert; nothing is
+  output for a slot that is neither opened nor declined.
+- *Retransmission.* Every slot the validator sent in a range, at or above the agreed cap, is
+  covered by a live repeat of a range of that kind.
+
+The monitor's own checks are tested by mutation (`the_gate_checks_fire`,
+`the_message_checks_fire`, `the_lifecycle_and_log_checks_fire`).
+
+Beside the monitors, the harness checks across validators that correct commits agree and, in a
+run without Byzantine validators, the speculation lemma: no validator speculates on a metablock
+other than the one the slot decides. This check is not tested by mutation, and a copy of the
+code with a bare timeout in Step 3 passed it (§15).
+
+### 13.2 Tests
+
+| Level | What | Where |
+|---|---|---|
+| unit | interval sets and sweeps, gate, book rules and bounds, range encoding and domains, the persisted values, the memory of failed checks, the default gate width, declined mode of the instance, recovery of an instance, range delivery and the early buffer in the runtime | `monad-pq-cadence/src/{interval,gate,book,message,persist,rejected,cadence,runtime}.rs`, `src/slot/chorus.rs` |
+| Cadence scenarios under the monitor | steady state; a blocked slot declined and opened late; a full stall and its message count; traffic independent of B; materialization; mixed slots falling back to Coda; Coda view change during catch-up; Byzantine ranges, votes and `Finalized` in either order; floods; the early buffer; a stuck validator; restarts (one beside f silent validators, f + 1 together, with book-halted, materialized and late-opened slots, torn writes, from every prefix of the writes of a call, with a clock that is behind); chain-cert jumps of a late joiner and of a cut-off minority; an unknown slot; a halt at the deadline | `monad-pq-cadence/src/tests.rs`, `src/tests/scenarios.rs` |
+| Cadence sweep | random runs with Byzantine validators (ranges, forged and conflicting messages), loss, stalls, restarts with torn writes and clock offsets, with and without proposers that send two rival roots on a lane, all under the monitor | `src/tests/sweep.rs` |
+| repeater | supersession by key and of the ranges inside a range; other entries untouched; back-off undisturbed | `monad-pq-net/src/repeater.rs` |
+| node scenarios | full stall healing on and off the slot grid; a restart during a stall (`stall.rs`); a minority cut off for 50, 300 and 2 000 slots, the last one ignored by default for its run time (`catchup.rs`); a minority behind a narrow gate (`partition.rs`); clock skew within and beyond the configured bound, a proposer ahead, a validator slightly behind (`skew.rs`); forged `RangeFinalized` (`spoofing.rs`); a long stall with large votes on a narrow uplink (`wan.rs`) | `monad-pq-node/tests/scenarios/` |
+| node sweep | the randomized adversarial sweep of the node on both simulation engines | `monad-pq-node/tests/scenarios/sweep.rs` |
+
+Test counts of the code as described here: `monad-pq-cadence` 153 passed and 1 ignored,
+`monad-pq-net` 61, the node scenarios 59 passed and 8 ignored. The ignored test of
+`monad-pq-cadence` is `sweep::adversarial_sweep`, the long form of the sweep, run by hand over a
+range of seeds, with rival roots on demand. Two tests were ignored while the base held one DA
+pin per lane (F-pin) and run by default since it pins every candidate: the sweep with rival
+roots (`sweep::fast_adversarial_sweep_with_rival_roots`) and the base's own test of that stall
+(`tests::a_voter_pinned_to_a_rival_root_accepts_a_fast_entry`).
+
+Sweep results:
+
+| Sweep | Code | Runs | Result |
+|---|---|---|---|
+| Cadence (`sweep::adversarial_sweep`) | as described here | seeds 0 to 3 000, and the same seeds with rival roots | no violation (7 360 Byzantine validators, 8 472 restarts, about 327 000 checks of punctual opening and about 438 000 declined slots over both) |
+| node (`sweep.rs`) | as described here | 300 runs | no failure |
+| Cadence | before the base pinned every candidate (one DA pin per lane, fallback at `D_s + 2Δ`) | 6 000 seeds | no violation |
+| node | the same | 600 runs | no failure |
+| Cadence | before the fixes PF-1 to PF-11 and PF-16 | 12 000 seeds | no violation (14 532 Byzantine validators, 16 516 restarts, about 650 000 checks of punctual opening, about 900 000 declined slots) |
+| node | before those fixes | seeds 0 to 6 000 | no failure of the fixed schedule; three runs hit the known F-cs-unchained-restart, which is independent of it |
+
+The longer runs have not been repeated on the final code.
+
+### 13.3 Coverage of the specification's checklist
+
+`docs/FixedSchedule.md` ends in a checklist of 35 obligations of an implementation. Condensed,
+with M for the monitor (every call of every correct validator in every scenario and sweep run),
+T for named tests and C for "holds by construction":
+
+| Items | Subject | Status |
+|---|---|---|
+| 1 | schedule, `B ≥ 1`, `Δ + Λ ≤ B·τ` | C for the default `B`; an explicit `B` is only checked against `B·τ ≥ lead + Δ`, with a warning below the default |
+| 2–6 | gate: no opening before the start, only above a closed prefix, at most `B` opened and unhalted, eager opening | M; a chain cert passes slots without opening them (§8) |
+| 7 | completion only of halted slots | M and T; "at once" is not checked separately |
+| 8–11 | decline at or after `D_s` with one all-⊥ vote ever; eager decline, also of slots never heard of; an opened slot is never declined; no second vote after a late opening | M, T |
+| 12 | guard table of a slot that is only declined | M for messages and outputs, unit tests of the instance; speculation and chunk records of such a slot are not monitored |
+| 13 | a non-participant finalizes only the empty outcome, or a root on a small quorum of `Finalized` | M, T |
+| 14 | nothing sent or kept for a slot neither opened nor declined | M; deviation: messages for slots that start within the clock skew are kept, bounded, and replayed at the opening (T) |
+| 15 | every enabled rule of an only-declined slot is taken | C (the book runs to a fixpoint on every receipt); no oracle of enabled rules |
+| 16–18 | halt on a quorum of `Finalized`, echo on a small quorum, logs in order, gapless and equal | M, T, C |
+| 19, 20 | cumulative `Finalized` and ranges: content, half-open bounds, only empty outcomes, first message wins | T, M |
+| 21, 22 | every declined slot covered by a live message; retransmission after halting | M for the ranges (§13.1), C for per-slot messages; arrival by `max(GST, D_s) + Δ` is not checked directly |
+| 23, 24 | a participant receives again what it dropped while declined; a declined slot keeps being stepped | C, T; deviation: a declined slot has no instance, the book steps it |
+| 25 | openings within 3Δ of the first after GST | not checked |
+| 26, 27 | every slot logged by `max(GST, D_s) + Λ`; slots starting after `GST + Λ` opened on time | sweep, with weaker margins than Λ |
+| 28, 29 | censorship resistance after the heal; empty termination of a slot all declined | T; the 2Δ and 3Δ bounds are not checked |
+| 30, 31 | slot and halting totality, bounded halting | the bounds are not checked; agreement and the sweep's liveness only |
+| 32, 33 | one clock for deadlines and declines; Coda view timers and round-robin leaders | C, M, T; the timer lengths are Coda's and not checked here |
+| 34 | persistence, no second vote after a crash | M (store holds every sent message and range slot), T, torn writes in the sweep |
+| 35 | a message is handled before the rules due at the same instant | C, T |
+
+Outside the checklist: the timed premises hold with weaker margins than the model assumes, since
+the repeater's back-off limit is 4Δ and re-delivery after a heal can take that long; Λ and `B`
+are not changed for it. Epochs are not in the specification (§3.2 is the hook). Chain certs are
+not in the model (§8).
+
+## 14. Evaluation
+
+Measured on the suite's global WAN model (Δ = 200 ms, default B, lead and skew bound) at n = 32
+and n = 190, seed 1, and seeds 2 and 3 for the S4 and S5 runs at n = 32, K = 300, against the node
+without the fixed schedule on the same base (`mcp-dev` at 1a94a07eb), with the same commands:
+
+- Steady state (S1) is unchanged to the last digit: no slot is declined, no range is sent.
+- Full-stall recovery no longer grows with the stall: 1.6, 0.6 and 1.4 s for K = 300, 2 000 and
+  10 000 at n = 32 (baseline 2.1, 3.6 and 16.1 s). At n = 190 with ML-DSA-sized votes, where the
+  baseline never returns to the slot clock, the backlog is emitted 0.7 s after the heal.
+- Stall traffic is a third of the baseline's in messages, constant in K, mostly one `RangeVote`
+  per deadline and peer; Chain Sync and State Sync votes after the heal still grow with K.
+- A cut-off minority still catches up through Chain Sync (PF-N2), at the same bytes. Recovery
+  shows no consistent difference at n = 32 (seeds 1 to 3: means 6.6 s against 5.6 s, with a
+  spread of over 2 s per side); at n = 190 it is equal with stub votes and 0.85 s longer with
+  ML-DSA-sized votes (5.2 against 4.4 s, one seed, not traced).
+- The Coda and empty slots well after a 300-slot fault at n = 32 (30, 101 and 4 Coda slots after
+  the backlog in seeds 1, 2 and 3) are a loop of period 6 slots between the proposer's chaining
+  gate and Coda, a property of the base (F-seal-coda-loop, PF-19). The baseline
+  enters it in seed 1 only, the fixed schedule in seeds 1 and 2 and, briefly, 3, and in the
+  ML-DSA-sized run of seed 1; withholding seals with less than 150 ms of lead removes it in seed 1.
+- The burst of Coda messages after the heal comes from slots open during the stall that start
+  Coda in the call in which they finalize fast (PF-18, §15): about twice the baseline's
+  `coda-vote1` and four times its `coda-vote2` sends at n = 32; the higher simulator memory peak
+  at n = 190 (14.9 against 8.7 GB) coincides with it (inferred).
+- With the selective Coda leader of S6, 162 slots are on time against the baseline's 177 (one
+  seed, not traced).
+
+Details, limits and the records: `docs/pq-eval-fixed-schedule.md`,
+`docs/pq-eval-data/fixed-schedule/`.
+
+## 15. Open items
+
+- `Finalized` and `RangeFinalized` are unsigned; ranges amplify a forged one, which needs
+  forged transport sessions: open while the transport key is a stub (PF-N4, within
+  F-cadence-unsigned and F-transport-auth).
+- Step 3 waits for DA or for votes without a bound of its own (§4, §11). After GST the wait ends
+  within 3Δ of the time at which all take part, under the premises on DA named in §11; they are
+  the base's and are not tested here: if a root that correct validators with a small quorum of
+  the stake voted for does not decode, the lane waits for good (PF-23). The speculation check
+  of the harness did not fail in 400 seeds on a copy of the code with the old bare timeout, so
+  the sweep does not exercise the case the rule is for (PF-22).
+- After a restart a halted slot pins its finalized roots without holders and sends no `Halt`
+  (the base's behaviour; the proposer and Chain Sync's proposal pull are what is left).
+- Rule 4 for epochs is not built beyond the wait of §3.2; the book weighs one validator set.
+- The checklist items listed as not checked in §13.3.
+- A lead above Δ is outside the configuration of the formal model (§11).
+- The default clock skew of 2Δ and its cost in `B` (§11). Beyond the configured skew, slots
+  leave the fast path and lanes of other proposers are lost as well (PF-N3).
+- A slot that is open when it finalizes on the fast path still starts Coda, in the same call,
+  if the time is past D + 2Δ: its own fast finalization does not stop its progress, only a
+  quorum of `Finalized` halts it, and its Coda messages repeat until the agreed cap passes it.
+  This holds for every slot open during a stall that is decided fast after the heal, not only
+  for slots opened late (PF-18). In a trace at n = 32 after a 300-slot stall, of 7 456 Coda
+  starts in the backlog 7 312 came in the call of the node's own fast finalization. Measured
+  on this base, their messages give about 932 000 `coda-vote1` and 785 000 `coda-vote2` sends
+  in the 1.6 s from heal to caught up, against 446 000 and 192 000 without the fixed schedule;
+  the trace itself was not repeated on this base. It costs messages, not correctness; the burst is bounded
+  by `B` open slots and happens once per heal. Options (design changes, none made): after the own fast finalization, start
+  Coda only on another validator's Coda message or after a delay (plain abstention is not live
+  with silent Byzantine validators when fewer than f + 1 correct ones finalized fast); or repeat
+  Coda messages only until the slot halts (F-cadence-abandon).
+- A late joiner opens up to `B` slots late and sends a range over every past slot before its
+  first chain cert lets it jump (PF-N5). After the jump it sends no range that lies below the
+  agreed cap and has no range in repeat
+  (`scenarios::a_late_joiner_and_a_cut_off_minority_jump_with_a_chain_cert`).
+- The replay bound of §9 is tested for its outputs only
+  (`runtime::tests::a_restart_replays_nothing_below_the_agreed_cap`, PF-10).
+- With validator sets that change, a range sent to another set of recipients is not replaced
+  in the repeater (§7).
+
+## 16. Relation to the prototype
+
+The fixed schedule was first built as a prototype on the earlier PQ stack, as a runtime that
+owned retransmission, catch-up and restart handling itself. This implementation keeps the rules,
+the gate, the book and the declined mode, and seats everything else in the components that own
+it here.
+
+| In the prototype | Here |
+|---|---|
+| `Status` beacons and serving of `Finalized` to laggards | Chain Sync: chain votes, `ChainCert`, pulls (§8); no status protocol in Cadence |
+| own retransmission of ranges and slots | the Network repeater with supersession by key (§7) |
+| boot guard and passive mode after a restart | persisted own ranges and slot records; every slot active at once (§9) |
+| thresholds by count (n − f, f + 1) | by stake, as the slot instances (§5) |
+| a `Materialized` lifecycle state | `Opened`, emitted at materialization (§10) |
+| forwarding horizon seeded by the runtime | none: the base has no forwarding of transactions (F-tx-ingress) |
+| cap from local halts and peers' `Finalized` | local halts and `ChainCert` (§3.1) |
+
+Findings of the prototype by what became of them (the full table is in
+`docs/pq-fixed-schedule-findings.md` §4):
+
+- **Closed by this architecture:** FS-1 and R-2 (correlated restarts stall the cap: closed by
+  persistence), R-7 (the boot guard trusts the wall clock: no boot guard).
+- **Not applicable:** FS-3, FS-4, FS-11, FS-12, FS-21, R-3 (all about `Status` and serving),
+  R-8 (halted slots and the prototype's own retransmission).
+- **Carried, fixed or kept as designed:** every other one; each is listed with its status in
+  the findings document.
