@@ -15,21 +15,23 @@
 
 //! Clock skew: how far the validators' clocks may be apart. A validator
 //! reads the simulation's time plus its offset; deadlines are a function of
-//! the slot, so a clock that is ahead votes early and one that is behind
-//! proposes late. 10 ms links, delta 150 ms, proposals sealed 500 ms before
-//! the deadline (the lead).
+//! the slot, so a clock that is ahead opens, votes and seals early, and one
+//! that is behind does all of it late. 10 ms links, delta 150 ms, proposals
+//! sealed 500 ms before the deadline (the seal lead L). A slot opens
+//! `lead = L + clock skew` before its deadline, the clock skew being the
+//! configured bound on how far two correct clocks are apart (2 delta unless
+//! set): a proposal sealed by the clock furthest ahead then still finds the
+//! slot open at the one furthest behind, whose DA would drop it otherwise.
 //!
 //! Safety never depends on the clocks: every run asserts agreement and no
 //! equivocation. What the clocks cost:
 //!
-//! - all within delta of true time (any two at most 2 delta apart): nothing.
-//!   Every slot commits on the fast path and includes every proposal. This
-//!   is the bound to keep; `wan.rs` runs inside it (normal offsets of 4 ms).
-//! - any two up to 400 ms apart: still nothing past the first slots, as
-//!   observed. The limit is the lead less the two hops of a proposal (its
-//!   header, and the chunks the others relay), 480 ms here: a proposal
-//!   sealed by the latest clock must be decodable at the earliest one
-//!   before its deadline.
+//! - any two within the configured clock skew: nothing. Every slot commits
+//!   on the fast path and includes every proposal. `wan.rs` runs inside it
+//!   (normal offsets of 4 ms).
+//! - any two further apart than the configured skew: the proposals of the
+//!   clocks ahead reach the clocks behind before they open the slot and are
+//!   dropped there, so lanes are lost; agreement and progress hold.
 //! - at most f validators off by any amount: their own lanes are excluded
 //!   (the others vote before their proposals arrive, or their votes come
 //!   before the others' proposals), every other lane is included, and every
@@ -39,12 +41,14 @@
 //!   live, but include next to no proposal.
 
 use monad_pq_api::{CommitPath, NodeId, Slot};
+use monad_pq_node::config::Config;
 use monad_sim::ClockDiff;
 use monad_sim_swarm::{Parallel, Swarm};
 
 use crate::harness::{
     SimNode, assert_blocks_agree, assert_commits_agree, assert_no_equivocation,
-    assert_parallel_matches, end_of, reliable, run_digest, start_swarm, summarize, validator,
+    assert_parallel_matches, end_of, factory, lane_slots, node_config, reliable, run_digest,
+    start_swarm, summarize,
 };
 
 const SEED: u64 = 0x5CE3;
@@ -55,16 +59,33 @@ const HORIZON: Slot = Slot(60);
 const DELTA_MS: i64 = 150;
 
 fn run(offsets_ms: &[i64], parallel: Option<Parallel<NodeId>>) -> Swarm<SimNode> {
+    run_with(offsets_ms, None, parallel)
+}
+
+// `clock_skew_ms` sets the configured clock skew ([pq].clock_skew_ms), and
+// with it the lead; None keeps the default of 2 delta
+fn run_with(
+    offsets_ms: &[i64],
+    clock_skew_ms: Option<u64>,
+    parallel: Option<Parallel<NodeId>>,
+) -> Swarm<SimNode> {
     let validators = offsets_ms.len() as u64;
     let nodes = (0..validators)
         .map(|id| {
             let offset = ClockDiff(i128::from(offsets_ms[id as usize]) * 1_000_000);
-            validator(SEED, id, validators).with_clock_offset(offset)
+            let config = move || config_with(id, validators, clock_skew_ms);
+            SimNode::new(NodeId::dummy(id), factory(config)).with_clock_offset(offset)
         })
         .collect();
     let mut swarm = start_swarm(SEED, reliable(), nodes, parallel);
     swarm.run_until_time(end_of(SLOTS));
     swarm
+}
+
+fn config_with(id: u64, validators: u64, clock_skew_ms: Option<u64>) -> Config {
+    let mut config = node_config(SEED, id, validators);
+    config.pq.clock_skew_ms = clock_skew_ms;
+    config
 }
 
 // agreement, no equivocation, and every validator emitted through HORIZON
@@ -184,25 +205,108 @@ fn skewed_clocks_run_the_same_on_the_parallel_engine() {
 // are at hand for some validators and not for others
 const SETTLED: Slot = Slot(10);
 
-// The limit, as observed: with half the clocks 400 ms from the other half
-// (under the lead of 500 ms less two hops of 10 ms) nothing is lost once the
-// run has settled; 600 ms apart, the slots leave the fast path and the
-// proposals are lost.
+// The limit is the configured clock skew. Half the clocks 400 ms from the
+// other half: with a configured skew of 400 ms (lead 900 ms) nothing is lost
+// once the run has settled; with one of 100 ms (lead 600 ms) the proposals
+// of the clocks ahead are sealed 300 ms before the clocks behind open the
+// slot, their chunks are dropped there, and their lanes are lost, while
+// agreement and progress hold. The votes split on those lanes, so most
+// slots leave the fast path for Coda, which as observed loses the other
+// lanes too.
 #[test]
-fn the_fast_path_ends_where_the_proposal_lead_does() {
+fn the_fast_path_ends_where_the_configured_clock_skew_does() {
     for validators in [4, 7] {
-        let swarm = run(&alternating(validators, 200), None);
-        assert_fast_and_full(&format!("skew lead {validators}"), &swarm, SETTLED);
+        let offsets = alternating(validators, 200);
+        let swarm = run_with(&offsets, Some(400), None);
+        assert_fast_and_full(&format!("skew within {validators}"), &swarm, SETTLED);
 
-        let swarm = run(&alternating(validators, 300), None);
-        let summary = summarize(&format!("skew past the lead {validators}"), &swarm);
+        let swarm = run_with(&offsets, Some(100), None);
+        let summary = summarize(&format!("skew beyond {validators}"), &swarm);
         assert_safe_and_live(&swarm);
+        // the votes split, the slots leave the fast path, and the lanes of
+        // the validators ahead are lost
         let (fast, other) = paths(&swarm, SETTLED);
         assert!(other > fast, "fast {fast} other {other}\n{summary}");
+        let (included, assigned) = lanes(&swarm, SETTLED, |id| id % 2 == 0);
+        assert!(
+            assigned > 0 && 10 * included < assigned,
+            "ahead: {included} of {assigned}\n{summary}"
+        );
         let (included, assigned) = lanes(&swarm, SETTLED, |_| true);
         assert!(
             10 * included < assigned,
             "{included} of {assigned}\n{summary}"
+        );
+    }
+}
+
+// A proposer whose clock runs 0.8 delta ahead seals its proposals that much
+// earlier; the lead covers the configured skew, so the others have the slot
+// open when its chunks arrive and it keeps every lane. Without the skew in
+// the lead it loses some.
+#[test]
+fn a_proposer_whose_clock_runs_ahead_keeps_its_lanes() {
+    const VALIDATORS: u64 = 4;
+    let ahead = DELTA_MS * 4 / 5;
+    let swarm = run(&some_off(VALIDATORS, 1, ahead), None);
+    let summary = summarize("skew proposer ahead", &swarm);
+    assert_safe_and_live(&swarm);
+    let config = node_config(SEED, 0, VALIDATORS);
+    let held = lane_slots(&config, NodeId::dummy(0), 2, HORIZON.0, 1);
+    assert!(!held.is_empty());
+    let (included, assigned) = lanes(&swarm, Slot(2), |id| id == 0);
+    assert!(
+        assigned > 0 && included == assigned,
+        "{included} of {assigned} lanes of the proposer ahead\n{summary}"
+    );
+
+    // with no skew configured the lead is the seal lead: its chunks arrive
+    // before the others open the slot and are dropped, and it loses lanes
+    // (about half, as observed: the others recover some by pulls)
+    let swarm = run_with(&some_off(VALIDATORS, 1, ahead), Some(0), None);
+    let summary = summarize("skew proposer ahead, no skew configured", &swarm);
+    assert_safe_and_live(&swarm);
+    let (included, assigned) = lanes(&swarm, SETTLED, |id| id == 0);
+    assert!(
+        assigned > 0 && included < assigned,
+        "{included} of {assigned} lanes of the proposer ahead\n{summary}"
+    );
+}
+
+// A validator whose clock is 45 ms behind, within a configured skew of
+// 50 ms, receives the others' votes for a slot before it opens it. It keeps
+// them for the opening rather than dropping them as from the future, so it
+// finalizes every slot through Cadence with the others, never through
+// Chain Sync.
+#[test]
+fn a_validator_slightly_behind_keeps_up() {
+    let behind = NodeId::dummy(3);
+    let offsets = [0, 0, 0, -45];
+    let swarm = run_with(&offsets, Some(50), None);
+    let summary = summarize("skew slightly behind", &swarm);
+    assert_fast_and_full("skew slightly behind", &swarm, Slot(2));
+    swarm.with_node(&behind, |node| {
+        assert!(
+            node.blocks_on(CommitPath::ChainSync).is_empty(),
+            "{summary}"
+        );
+        let committed = node.commits().range(Slot(2)..HORIZON).count() as u64;
+        assert_eq!(committed, HORIZON.0 - 2, "{summary}");
+    });
+    // and it commits within a few milliseconds of the others, in true time
+    let at = |id: u64, slot: Slot| {
+        swarm.with_node(&NodeId::dummy(id), |node| {
+            let record = &node.blocks()[&slot];
+            let local = record.finalized_at.as_nanos() as i128;
+            local - i128::from(offsets[id as usize]) * 1_000_000
+        })
+    };
+    for slot in (20..HORIZON.0).map(Slot) {
+        let lag = at(3, slot) - at(0, slot);
+        assert!(
+            lag <= 50_000_000,
+            "{slot:?}: {} ms behind\n{summary}",
+            lag / 1_000_000
         );
     }
 }

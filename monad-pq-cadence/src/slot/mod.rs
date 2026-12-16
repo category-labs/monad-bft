@@ -26,6 +26,8 @@ use monad_mcp_common::{SlotRecipients, SlotScoped};
 use monad_mcp_epoch::stub::{EpochHandle, SlotOutOfBound};
 use monad_pq_api::{CommitPath, Metablock, NodeId, Outbound, Slot, Timestamp};
 
+use crate::message::RangeKind;
+
 pub trait PqSlotConsensus: Sized {
     type Config;
     type Context;
@@ -74,6 +76,9 @@ pub enum PqSlotOutput<S: PqSlotConsensus> {
     // the record changed; it is written before the outputs of the same call
     // are released
     Persist(S::Persist),
+    // an own message of this kind with every entry ⊥, cast at or after the
+    // deadline: it is not sent per slot but in the validator's range
+    Ranged(RangeKind),
     // halted: the slot is complete and its instance is dropped
     Halt,
 }

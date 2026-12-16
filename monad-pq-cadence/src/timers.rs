@@ -61,6 +61,11 @@ impl<E> Timers<E> {
         self.pending.pop_first().map(|(_, event)| event)
     }
 
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
     pub fn retain(&mut self, mut keep: impl FnMut(&E) -> bool) {
         self.pending.retain(|_, event| keep(event));
     }

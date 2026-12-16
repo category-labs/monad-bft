@@ -22,12 +22,28 @@
 //! QCs: "2f+1" is more than 2/3 of it, "f+1" more than 1/3. Tags of the other
 //! deviations here: P-fallback-wait, P-tie, P-clean, P-speculate-wait,
 //! P-self-direct, F-da-wait, F-cadence-abandon.
+//!
+//! On the fixed schedule a slot has two modes. An opened slot participates:
+//! every rule of Alg. 1. A slot the gate declined at its deadline does not,
+//! until the gate opens it: its all-⊥ vote is cast, and it takes only the
+//! steps of the empty outcome (the all-fast-⊥ path vote from a quorum of ⊥
+//! votes on every lane, the fast finalization of the empty metablock) and
+//! of the halting gadget, for any metablock. It never votes for a root,
+//! never casts a fallback entry, accepts, adopts or runs Coda, and it takes
+//! only all-⊥ votes and all-fast-⊥ path votes from the others: the rest is
+//! owed to it from its opening, by the senders' repeats. So it holds no
+//! vote for a root of another validator: it has no candidate to pin, and
+//! its path vote waits for no data. A metablock with a root that it
+//! finalizes through the gadget is pinned as in an opened slot, and at the
+//! halt with every validator.
+//!
+//! An own message with every entry ⊥ that is cast at or after the deadline
+//! is not broadcast per slot: the instance reports it ([`PqSlotOutput::Ranged`])
+//! and the runtime sends it in the validator's range of that kind. A range
+//! of another validator that covers the slot reaches the instance through
+//! [`QuantumChorus::inject`], as that sender's per-slot message.
 
-use std::{
-    collections::{BTreeSet, VecDeque},
-    mem,
-    sync::Arc,
-};
+use std::{collections::VecDeque, mem, sync::Arc};
 
 use monad_mcp_common::{
     SlotRecipients,
@@ -43,8 +59,9 @@ use monad_pq_coda::{Coda, CodaConfig, CodaOutput, CodaValue};
 
 use super::{PqSlotConsensus, PqSlotOutput, availability::Availability};
 use crate::{
-    message::{CadenceWireMsg, PathEntry},
+    message::{CadenceWireMsg, PathEntry, RangeKind},
     persist::SlotPersist,
+    rejected::{FailedChecks, check_digest},
 };
 
 // What every slot instance of this node shares.
@@ -114,10 +131,33 @@ pub enum ChorusTimer {
     Coda,
 }
 
+/// Which of the own messages of a slot travel in the validator's ranges.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct InRanges {
+    pub vote: bool,
+    pub path_vote: bool,
+    pub finalized: bool,
+}
+
+/// What a validator already cast, without an instance, in a slot it
+/// declined: the all-⊥ vote always, and what the decline book decided.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct DeclineSeed {
+    /// the all-fast-⊥ path vote
+    pub path_vote: bool,
+    /// finalized the empty metablock on this path; committed already
+    pub finalized: Option<CommitPath>,
+}
+
 pub struct QuantumChorus {
     ctx: ChorusContext,
     deadline: Timestamp,
     deadline_reached: bool,
+    // a handler ran at or after the deadline
+    past_deadline: bool,
+    // false: declined and not opened
+    participating: bool,
+    in_ranges: InRanges,
 
     availability: Lanes<Availability>,
     // own sent messages, decisions and Coda's memory, as persisted
@@ -128,8 +168,8 @@ pub struct QuantumChorus {
     votes: Vec<(ValidatorIndex, Metablock)>,
     path_votes: Vec<(ValidatorIndex, Lanes<PathEntry>)>,
     finalized: Vec<(ValidatorIndex, Metablock)>,
-    // digests of the votes and path votes whose signature check failed
-    rejected: BTreeSet<[u8; 32]>,
+    // the votes and path votes whose signature check failed
+    rejected: FailedChecks,
 
     // Step 4: the first clean set obtained per lane, frozen
     clean: Lanes<Option<Vec<(ValidatorIndex, PathEntry)>>>,
@@ -139,6 +179,9 @@ pub struct QuantumChorus {
 
     coda: Coda,
     coda_wake: Option<Timestamp>,
+    // Coda's persisted memory of a recovered slot, resumed when the gate
+    // opens the slot again
+    coda_deferred: bool,
 
     outputs: VecDeque<PqSlotOutput<Self>>,
 }
@@ -182,18 +225,22 @@ impl PqSlotConsensus for QuantumChorus {
             ctx,
             deadline,
             deadline_reached: false,
+            past_deadline: false,
+            participating: true,
+            in_ranges: InRanges::default(),
             availability: Lanes::new(num_lanes, |_| Availability::new(pid_cap)),
             record: SlotPersist::default(),
             dirty: false,
             votes: Vec::new(),
             path_votes: Vec::new(),
             finalized: Vec::new(),
-            rejected: BTreeSet::new(),
+            rejected: FailedChecks::new(MAX_REJECTED),
             clean: Lanes::new_default(num_lanes),
             speculated: false,
             pinned: Lanes::new_default(num_lanes),
             coda,
             coda_wake: None,
+            coda_deferred: false,
             outputs: VecDeque::new(),
         }
     }
@@ -217,26 +264,39 @@ impl PqSlotConsensus for QuantumChorus {
         chorus
     }
 
+    // what travels in the ranges the runtime sends again
     fn resume(&mut self, now: Timestamp) {
+        self.observe(now);
+        // A slot recovered before the gate opens it again takes no Coda
+        // step: it may stay declined, outside the B slots the gate counts.
+        // A halted slot sends its Coda messages again.
         if let Some(coda) = self.record.coda.clone() {
-            self.coda = Coda::recover(self.ctx.coda_config(), coda, now);
+            if self.participating || self.record.halted {
+                self.coda = Coda::recover(self.ctx.coda_config(), coda, now);
+            } else {
+                self.coda_deferred = true;
+            }
         }
         if let Some(entries) = self.record.vote.clone() {
             // a restarted DA holds no pin: keep what this node voted for
             self.pin_vote(&entries);
-            self.broadcast(CadenceWireMsg::signed_vote(
-                self.ctx.slot,
-                entries,
-                &self.ctx.key,
-            ));
+            if !self.in_ranges.vote {
+                self.broadcast(CadenceWireMsg::signed_vote(
+                    self.ctx.slot,
+                    entries,
+                    &self.ctx.key,
+                ));
+            }
         }
-        if let Some(entries) = self.record.path_vote.clone() {
+        if let Some(entries) = self.record.path_vote.clone()
+            && !self.in_ranges.path_vote
+        {
             let message = CadenceWireMsg::signed_path_vote(self.ctx.slot, entries, &self.ctx.key);
             self.broadcast(message);
         }
         // deviation(F-recover-replay): the commit and the halt are replayed
         if let Some((metablock, path)) = self.record.finalized.clone() {
-            self.announce_finalized(metablock, path);
+            self.announce_finalized(metablock, path, true);
         }
         if self.record.halted {
             // the final pins keep no holders here; Chain Sync's proposal pull is the backstop
@@ -258,6 +318,7 @@ impl PqSlotConsensus for QuantumChorus {
         if self.record.halted {
             return;
         }
+        self.observe(now);
         self.deadline_reached = true;
         let delta = self.ctx.delta;
         self.push(PqSlotOutput::ScheduleAt(
@@ -283,7 +344,15 @@ impl PqSlotConsensus for QuantumChorus {
         let Some(sender) = self.ctx.validators.index_of(&sender) else {
             return;
         };
+        self.observe(now);
+        if !self.participating && !Self::owed_while_declined(&message) {
+            return;
+        }
         match message {
+            // the runtime verifies a range once and injects it
+            CadenceWireMsg::RangeVote { .. }
+            | CadenceWireMsg::RangePathVote { .. }
+            | CadenceWireMsg::RangeFinalized { .. } => return,
             CadenceWireMsg::Coda { message, .. } => {
                 self.coda.handle_message(now, sender, message);
             }
@@ -318,7 +387,11 @@ impl PqSlotConsensus for QuantumChorus {
                             self.path_votes.push((sender, entries));
                         }
                     }
-                    CadenceWireMsg::Finalized { .. } | CadenceWireMsg::Coda { .. } => {}
+                    CadenceWireMsg::Finalized { .. }
+                    | CadenceWireMsg::Coda { .. }
+                    | CadenceWireMsg::RangeVote { .. }
+                    | CadenceWireMsg::RangePathVote { .. }
+                    | CadenceWireMsg::RangeFinalized { .. } => {}
                 }
             }
         }
@@ -330,6 +403,7 @@ impl PqSlotConsensus for QuantumChorus {
         if self.record.halted {
             return;
         }
+        self.observe(now);
         match timer {
             ChorusTimer::Coda => {
                 self.coda_wake = None;
@@ -353,6 +427,7 @@ impl PqSlotConsensus for QuantumChorus {
         if usize::from(j) >= self.ctx.num_lanes() {
             return;
         }
+        self.observe(now);
         let in_time = now <= self.deadline;
         self.availability[j].ingest(event, in_time);
         self.progress(now);
@@ -380,31 +455,225 @@ fn tally<T: PartialEq + Copy>(entries: impl Iterator<Item = (ValidatorIndex, T)>
     tally
 }
 
-// The failed signature checks a slot remembers; past it a failure is checked
-// again each time, and still rejected.
+// The failed signature checks a slot remembers, the oldest forgotten when
+// full.
 const MAX_REJECTED: usize = 256;
 
-// Names (sender, message) for the failed checks. A cryptographic digest and
-// not a keyed 64-bit one: a collision would reject a valid message.
-fn check_digest(sender: ValidatorIndex, message: &CadenceWireMsg) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&(sender.get() as u64).to_le_bytes());
-    hasher.update(&alloy_rlp::encode(message));
-    hasher.finalize().into()
-}
-
 impl QuantumChorus {
-    // deviation(F-dedup-first): a message that fails its check takes no
-    // seat, so its sender, or anyone under its id, could have the same
-    // message verified again and again. The failures are remembered: the
-    // memory decides whether a check is made, never what it returns.
+    /// An instance for a slot the validator declined at its deadline and
+    /// has not opened: its all-⊥ vote is cast, in the validator's range. It
+    /// sends nothing that conflicts with the seed and does not commit again
+    /// what the seed finalized.
+    pub fn declined(ctx: ChorusContext, deadline: Timestamp, seed: DeclineSeed) -> Self {
+        let mut chorus = Self::new(ctx, deadline);
+        chorus.participating = false;
+        chorus.past_deadline = true;
+        let me = chorus.ctx.me;
+        let vote = chorus.empty();
+        chorus.votes.push((me, vote.clone()));
+        chorus.record.vote = Some(vote);
+        chorus.in_ranges.vote = true;
+        if seed.path_vote {
+            let path_vote = chorus.empty_path_vote();
+            chorus.path_votes.push((me, path_vote.clone()));
+            chorus.record.path_vote = Some(path_vote);
+            chorus.in_ranges.path_vote = true;
+        }
+        if let Some(path) = seed.finalized {
+            let empty = chorus.empty();
+            chorus.finalized.push((me, empty.clone()));
+            chorus.record.finalized = Some((empty, path));
+            chorus.in_ranges.finalized = true;
+            chorus.speculated = true;
+        }
+        chorus.dirty = true;
+        chorus
+    }
+
+    /// As `recover`, for the fixed schedule: the instance does not
+    /// participate until the gate opens the slot again, and `in_ranges`
+    /// names the own messages that the validator's persisted ranges cover.
+    /// A message a range covers and the record lacks was cast with every
+    /// entry ⊥: the record is completed, so the slot casts no other.
+    pub fn recovered(
+        ctx: ChorusContext,
+        deadline: Timestamp,
+        record: SlotPersist,
+        in_ranges: InRanges,
+        range_path: CommitPath,
+    ) -> Self {
+        let mut record = record;
+        let mut dirty = false;
+        let num_lanes = ctx.num_lanes();
+        if in_ranges.vote && record.vote.is_none() {
+            record.vote = Some(Lanes::new(num_lanes, |_| Entry::Excluded));
+            dirty = true;
+        }
+        if in_ranges.path_vote && record.path_vote.is_none() {
+            record.path_vote = Some(Lanes::new(num_lanes, |_| PathEntry::Fast(Entry::Excluded)));
+            dirty = true;
+        }
+        if in_ranges.finalized && record.finalized.is_none() {
+            record.finalized = Some((Lanes::new(num_lanes, |_| Entry::Excluded), range_path));
+            dirty = true;
+        }
+        let mut chorus = Self::recover(ctx, deadline, record);
+        chorus.participating = false;
+        chorus.in_ranges = in_ranges;
+        chorus.dirty = dirty;
+        chorus
+    }
+
+    pub fn is_participating(&self) -> bool {
+        self.participating
+    }
+
+    /// The gate opened the slot: every rule of Alg. 1 from now on. The time
+    /// guards stay relative to the deadline; after it, the caller follows
+    /// with `handle_deadline`.
+    pub fn participate(&mut self, now: Timestamp) {
+        if self.participating {
+            return;
+        }
+        self.participating = true;
+        if self.record.halted {
+            return;
+        }
+        self.observe(now);
+        if std::mem::take(&mut self.coda_deferred)
+            && let Some(coda) = self.record.coda.clone()
+        {
+            self.coda = Coda::recover(self.ctx.coda_config(), coda, now);
+        }
+        self.progress(now);
+        self.flush();
+    }
+
+    /// The deadline passed and the slot is not open: the all-⊥ vote, unless
+    /// the slot voted before.
+    pub fn decline(&mut self, now: Timestamp) {
+        if self.participating || self.record.halted {
+            return;
+        }
+        self.observe(now);
+        if self.record.vote.is_none() {
+            let entries = self.empty();
+            self.record.vote = Some(entries.clone());
+            self.dirty = true;
+            self.votes.push((self.ctx.me, entries));
+            self.in_ranges.vote = true;
+            self.push(PqSlotOutput::Ranged(RangeKind::Vote));
+        }
+        self.progress(now);
+        self.flush();
+    }
+
+    /// Messages with every entry ⊥ that the caller holds of other
+    /// validators, from their ranges: each counts as that sender's per-slot
+    /// message, the first of a sender kept. The caller verified them.
+    pub fn inject(
+        &mut self,
+        now: Timestamp,
+        casts: impl IntoIterator<Item = (ValidatorIndex, RangeKind)>,
+    ) {
+        if self.record.halted {
+            return;
+        }
+        self.observe(now);
+        for (sender, kind) in casts {
+            if sender == self.ctx.me || sender.get() >= self.ctx.validators.len() {
+                continue;
+            }
+            match kind {
+                RangeKind::Vote => self.add_vote(sender, self.empty()),
+                RangeKind::PathVote => {
+                    if self.path_votes.iter().all(|(voter, _)| *voter != sender) {
+                        self.path_votes.push((sender, self.empty_path_vote()));
+                    }
+                }
+                RangeKind::Finalized => {
+                    if self.finalized.iter().all(|(voter, _)| *voter != sender) {
+                        self.finalized.push((sender, self.empty()));
+                    }
+                }
+            }
+        }
+        self.progress(now);
+        self.flush();
+    }
+
+    /// Whether a range of `sender` of this kind would add its message to
+    /// the slot: the instance runs and holds no message of the sender of
+    /// that kind.
+    pub fn lacks(&self, sender: ValidatorIndex, kind: RangeKind) -> bool {
+        if self.record.halted || sender == self.ctx.me || sender.get() >= self.ctx.validators.len()
+        {
+            return false;
+        }
+        match kind {
+            RangeKind::Vote => self.votes.iter().all(|(voter, _)| *voter != sender),
+            RangeKind::PathVote => self.path_votes.iter().all(|(voter, _)| *voter != sender),
+            RangeKind::Finalized => self.finalized.iter().all(|(voter, _)| *voter != sender),
+        }
+    }
+
+    /// A `Finalized` the caller holds of another validator, received while
+    /// the slot had no instance.
+    pub fn inject_finalized(
+        &mut self,
+        now: Timestamp,
+        sender: ValidatorIndex,
+        metablock: Metablock,
+    ) {
+        if self.record.halted
+            || sender.get() >= self.ctx.validators.len()
+            || !self.ctx.lanes_valid(&metablock, |entry| entry.pid())
+        {
+            return;
+        }
+        self.observe(now);
+        if self.finalized.iter().all(|(voter, _)| *voter != sender) {
+            self.finalized.push((sender, metablock));
+        }
+        self.progress(now);
+        self.flush();
+    }
+
+    fn observe(&mut self, now: Timestamp) {
+        self.past_deadline |= now >= self.deadline;
+    }
+
+    fn empty(&self) -> Metablock {
+        Lanes::new(self.ctx.num_lanes(), |_| Entry::Excluded)
+    }
+
+    fn empty_path_vote(&self) -> Lanes<PathEntry> {
+        Lanes::new(self.ctx.num_lanes(), |_| PathEntry::Fast(Entry::Excluded))
+    }
+
+    // a declined slot takes the messages of the empty outcome and of the
+    // halting gadget only
+    fn owed_while_declined(message: &CadenceWireMsg) -> bool {
+        match message {
+            CadenceWireMsg::Vote { entries, .. } => {
+                entries.iter().all(|entry| *entry == Entry::Excluded)
+            }
+            CadenceWireMsg::PathVote { entries, .. } => entries
+                .iter()
+                .all(|entry| *entry == PathEntry::Fast(Entry::Excluded)),
+            CadenceWireMsg::Finalized { .. } => true,
+            _ => false,
+        }
+    }
+
+    // deviation(F-dedup-first): see FailedChecks
     fn signature_valid(&mut self, sender: ValidatorIndex, message: &CadenceWireMsg) -> bool {
         let digest = check_digest(sender, message);
         if self.rejected.contains(&digest) {
             return false;
         }
         let valid = message.signature_valid(self.ctx.validators.vote_key(sender));
-        if !valid && self.rejected.len() < MAX_REJECTED {
+        if !valid {
             self.rejected.insert(digest);
         }
         valid
@@ -614,7 +883,7 @@ impl QuantumChorus {
 
     // Step 2, at D, or early once every lane is positive (early voting)
     fn try_vote(&mut self, now: Timestamp) -> bool {
-        if self.record.vote.is_some() {
+        if self.record.vote.is_some() || !self.participating {
             return false;
         }
         let at_deadline = self.deadline_reached || now >= self.deadline;
@@ -632,6 +901,11 @@ impl QuantumChorus {
         // deviation(P-self-direct): own messages count when sent
         self.votes.push((self.ctx.me, entries.clone()));
         self.pin_vote(&entries);
+        if at_deadline && entries.iter().all(|entry| *entry == Entry::Excluded) {
+            self.in_ranges.vote = true;
+            self.push(PqSlotOutput::Ranged(RangeKind::Vote));
+            return true;
+        }
         self.broadcast(CadenceWireMsg::signed_vote(
             self.ctx.slot,
             entries,
@@ -678,6 +952,14 @@ impl QuantumChorus {
         if self.record.path_vote.is_some() {
             return false;
         }
+        if !self.participating {
+            // only the all-fast-⊥ path vote, from a quorum of ⊥ on every lane
+            let all_bot = self
+                .lanes()
+                .into_iter()
+                .all(|lane| self.ctx.is_quorum(&self.negative_votes(lane)));
+            return all_bot && self.cast_path_vote(self.empty_path_vote());
+        }
         let voted: ValidatorSet = self.votes.iter().map(|(voter, _)| *voter).collect();
         let round_over = now >= self.deadline + self.ctx.delta && self.ctx.is_quorum(&voted);
         // the D + Δ shortcut: every lane already has a matching quorum
@@ -697,9 +979,21 @@ impl QuantumChorus {
             entries.push(entry);
         }
         let entries = Lanes::from_vec(entries).expect("one entry per lane");
+        self.cast_path_vote(entries)
+    }
+
+    fn cast_path_vote(&mut self, entries: Lanes<PathEntry>) -> bool {
         self.record.path_vote = Some(entries.clone());
         self.dirty = true;
         self.path_votes.push((self.ctx.me, entries.clone()));
+        let all_fast_bot = entries
+            .iter()
+            .all(|entry| *entry == PathEntry::Fast(Entry::Excluded));
+        if self.past_deadline && all_fast_bot {
+            self.in_ranges.path_vote = true;
+            self.push(PqSlotOutput::Ranged(RangeKind::PathVote));
+            return true;
+        }
         let message = CadenceWireMsg::signed_path_vote(self.ctx.slot, entries, &self.ctx.key);
         self.broadcast(message);
         true
@@ -710,7 +1004,7 @@ impl QuantumChorus {
     // check of each root (which terminates: a quorum of positive votes has
     // f+1 correct chunk holders, whose relays let DA decode)
     fn try_speculate(&mut self) -> bool {
-        if self.speculated || self.record.finalized.is_some() {
+        if self.speculated || self.record.finalized.is_some() || !self.participating {
             return false;
         }
         let Some(entries) = &self.record.path_vote else {
@@ -767,6 +1061,10 @@ impl QuantumChorus {
             metablock.push(value);
         }
         let metablock = Lanes::from_vec(metablock).expect("one entry per lane");
+        // a declined slot finalizes only the empty metablock on the fast path
+        if !self.participating && metablock.iter().any(|entry| *entry != Entry::Excluded) {
+            return false;
+        }
         self.finalize(metablock, CommitPath::Fast);
         true
     }
@@ -823,6 +1121,9 @@ impl QuantumChorus {
     }
 
     fn try_clean_sets(&mut self) -> bool {
+        if !self.participating {
+            return false;
+        }
         let mut found = false;
         for lane in self.lanes() {
             if self.clean[lane].is_some() {
@@ -860,7 +1161,10 @@ impl QuantumChorus {
     }
 
     fn try_adopt(&mut self, now: Timestamp) -> bool {
-        if self.record.adopted.is_some() || now < self.deadline + self.ctx.delta * 2 {
+        if !self.participating
+            || self.record.adopted.is_some()
+            || now < self.deadline + self.ctx.delta * 2
+        {
             return false;
         }
         if self.clean.iter().any(Option::is_none) {
@@ -951,15 +1255,22 @@ impl QuantumChorus {
         self.record.finalized = Some((metablock.clone(), path));
         self.dirty = true;
         self.finalized.push((self.ctx.me, metablock.clone()));
-        self.announce_finalized(metablock, path);
+        self.announce_finalized(metablock, path, false);
     }
 
-    fn announce_finalized(&mut self, metablock: Metablock, path: CommitPath) {
+    // `replay`: after a restart; the runtime sends its ranges again itself
+    fn announce_finalized(&mut self, metablock: Metablock, path: CommitPath, replay: bool) {
         let slot = self.ctx.slot;
-        self.broadcast(CadenceWireMsg::Finalized {
-            slot,
-            metablock: metablock.clone(),
-        });
+        let empty = metablock.iter().all(|entry| *entry == Entry::Excluded);
+        if !replay && empty && self.past_deadline {
+            self.in_ranges.finalized = true;
+            self.push(PqSlotOutput::Ranged(RangeKind::Finalized));
+        } else if !(replay && self.in_ranges.finalized) {
+            self.broadcast(CadenceWireMsg::Finalized {
+                slot,
+                metablock: metablock.clone(),
+            });
+        }
         // the pin of each included lane, before the commit
         for (j, entry) in metablock.indexed_iter() {
             if let Entry::Included(pid) = *entry {
@@ -1197,7 +1508,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn past_the_bound_a_failed_check_is_made_again_and_still_fails() {
+    fn past_the_bound_the_oldest_failed_check_is_made_again_and_still_fails() {
         let mut chorus = instance(&fixed_epoch(4, 2));
         // one forgery more than is remembered, each under another key,
         // votes and path votes alternating
@@ -1213,14 +1524,21 @@ pub(crate) mod tests {
         assert_eq!(verifies() - start, MAX_REJECTED as u64 + 1);
         assert_eq!(chorus.rejected.len(), MAX_REJECTED);
 
-        // again: only the one past the bound is checked, and it fails
+        // again, the newest first: only the oldest was forgotten, and its
+        // check fails again
         let start = verifies();
-        for key in keys {
+        for key in keys.rev() {
             deliver(&mut chorus, 1, forged(key));
         }
         assert_eq!(verifies() - start, 1);
         assert_eq!(chorus.rejected.len(), MAX_REJECTED);
         assert!(chorus.votes.is_empty() && chorus.path_votes.is_empty());
+        // a new forgery is remembered too: the memory never stops learning
+        let start = verifies();
+        for _ in 0..3 {
+            deliver(&mut chorus, 1, forged(7));
+        }
+        assert_eq!(verifies() - start, 1);
 
         // a full memory does not keep a valid message out
         deliver(&mut chorus, 1, vote(1, vec![None, None]));
@@ -1884,5 +2202,476 @@ pub(crate) mod tests {
         assert_eq!(drain_pins(&mut chorus), vec![pin(0, root, [1])]);
         deliver(&mut chorus, 2, vote(2, vec![Some(root)]));
         assert_eq!(drain_pins(&mut chorus), vec![pin(0, root, [1, 2])]);
+    }
+
+    // ---- the declined mode and the range hand-off
+
+    fn context(epoch: &EpochHandle) -> ChorusContext {
+        let config = ChorusConfig {
+            delta: TimestampDelta::from_millis(50),
+            credential: NodeCredential::dummy(0),
+        };
+        QuantumChorus::context_at(&config, Slot(0), epoch).unwrap()
+    }
+
+    fn declined(epoch: &EpochHandle, seed: DeclineSeed) -> QuantumChorus {
+        QuantumChorus::declined(context(epoch), DEADLINE, seed)
+    }
+
+    #[derive(Default)]
+    struct Outs {
+        sent: Vec<CadenceWireMsg>,
+        ranged: Vec<RangeKind>,
+        commits: Vec<(Metablock, CommitPath)>,
+        wakes: Vec<Timestamp>,
+        persisted: usize,
+        halted: bool,
+    }
+
+    fn drain(chorus: &mut QuantumChorus) -> Outs {
+        let mut outs = Outs::default();
+        while let Some(output) = chorus.poll() {
+            match output {
+                PqSlotOutput::Send(outbound) => outs.sent.push(outbound.message),
+                PqSlotOutput::Ranged(kind) => outs.ranged.push(kind),
+                PqSlotOutput::Commit(metablock, path) => outs.commits.push((metablock, path)),
+                PqSlotOutput::ScheduleAt(at, _) => outs.wakes.push(at),
+                PqSlotOutput::Persist(_) => outs.persisted += 1,
+                PqSlotOutput::Halt => outs.halted = true,
+                PqSlotOutput::Local(_) | PqSlotOutput::SpeculativeCommit(_) => {}
+            }
+        }
+        outs
+    }
+
+    fn v(index: usize) -> ValidatorIndex {
+        ValidatorIndex::new_unchecked(index)
+    }
+
+    fn after(millis: u64) -> Timestamp {
+        DEADLINE + TimestampDelta::from_millis(millis)
+    }
+
+    fn empty() -> Metablock {
+        metablock_of(vec![None, None])
+    }
+
+    fn finalized(metablock: Metablock) -> CadenceWireMsg {
+        let slot = Slot(0);
+        CadenceWireMsg::Finalized { slot, metablock }
+    }
+
+    #[test]
+    fn a_declined_slot_takes_the_empty_outcome_steps() {
+        let epoch = fixed_epoch(4, 2);
+        let mut chorus = declined(&epoch, DeclineSeed::default());
+        assert!(!chorus.is_participating());
+        assert_eq!(chorus.record.vote, Some(empty()), "the vote is cast");
+        let outs = drain(&mut chorus);
+        assert!(outs.sent.is_empty() && outs.ranged.is_empty());
+
+        // a quorum of ⊥ on every lane: the all-fast-⊥ path vote, in the range
+        chorus.inject(after(5), [(v(1), RangeKind::Vote)]);
+        assert!(chorus.record.path_vote.is_none());
+        chorus.inject(after(5), [(v(2), RangeKind::Vote)]);
+        let outs = drain(&mut chorus);
+        assert_eq!(outs.ranged, vec![RangeKind::PathVote]);
+        assert!(outs.sent.is_empty());
+        let all_fast = lanes(vec![fast(None), fast(None)]);
+        assert_eq!(chorus.record.path_vote, Some(all_fast));
+
+        // a quorum of those: the empty metablock, on the fast path
+        let path_votes = [(v(1), RangeKind::PathVote), (v(2), RangeKind::PathVote)];
+        chorus.inject(after(6), path_votes);
+        let outs = drain(&mut chorus);
+        assert_eq!(outs.ranged, vec![RangeKind::Finalized]);
+        assert_eq!(outs.commits, vec![(empty(), CommitPath::Fast)]);
+        assert!(outs.sent.is_empty() && !outs.halted);
+
+        // the halting gadget
+        let finalized = [(v(1), RangeKind::Finalized), (v(2), RangeKind::Finalized)];
+        chorus.inject(after(7), finalized);
+        let outs = drain(&mut chorus);
+        assert!(outs.halted && outs.sent.is_empty() && outs.ranged.is_empty());
+        assert!(outs.wakes.is_empty(), "no timer in a declined slot");
+    }
+
+    // n = 7, declined: f+1 = 3 Finalized with a root finalize it and pin it
+    // with their senders; a quorum of 5 halts, which ends the pull on the
+    // lane without a root and asks every validator for the root.
+    #[test]
+    fn a_declined_slot_pins_what_the_gadget_finalizes_and_halts_da() {
+        let epoch = fixed_epoch(7, 2);
+        let mut chorus = declined(&epoch, DeclineSeed::default());
+        let root = pid(0, 0);
+        let metablock = metablock_of(vec![Some(root), None]);
+        // votes for the root are not taken: no candidate, no pin
+        for from in 1..6 {
+            let message = vote(from, vec![Some(root), None]);
+            chorus.handle_message(after(5), NodeId::dummy(from), message);
+        }
+        assert!(drain_pins(&mut chorus).is_empty());
+        for from in 1..4 {
+            chorus.handle_message(after(6), NodeId::dummy(from), finalized(metablock.clone()));
+        }
+        assert_eq!(
+            chorus.record.finalized.as_ref().map(|f| &f.0),
+            Some(&metablock)
+        );
+        assert_eq!(drain_pins(&mut chorus), vec![pin(0, root, [1, 2, 3])]);
+        chorus.handle_message(after(7), NodeId::dummy(4), finalized(metablock));
+        assert!(chorus.record.halted && !chorus.is_participating());
+        let halt = |lane: u8, pid| ChorusDACommand::Halt {
+            j: Lane::new_unchecked(lane),
+            pid,
+        };
+        let expected = vec![
+            halt(0, Some(root)),
+            pin(0, root, [1, 2, 3, 4, 5, 6]),
+            halt(1, None),
+        ];
+        assert_eq!(drain_pins(&mut chorus), expected);
+    }
+
+    // n = 7, f+1 = 3: a root with f+1 votes never decodes. The all-⊥ votes
+    // of two ranges and the own one are the f+1 votes against it, and the
+    // range that arrives after the data deadline ends the wait of Step 3.
+    #[test]
+    fn the_votes_of_ranges_count_against_a_root_without_data() {
+        let epoch = fixed_epoch(7, 1);
+        let mut chorus = instance(&epoch);
+        let root = pid(0, 2);
+        chorus.handle_deadline(DEADLINE);
+        for from in 1..4 {
+            let message = vote(from, vec![Some(root)]);
+            chorus.handle_message(after(10), NodeId::dummy(from), message);
+        }
+        chorus.inject(after(20), [(v(4), RangeKind::Vote)]);
+        assert_eq!(drain_pins(&mut chorus), vec![pin(0, root, [1, 2, 3])]);
+        chorus.handle_timer(after(150), ChorusTimer::DataDeadline);
+        assert!(chorus.record.path_vote.is_none(), "two votes against it");
+        assert!(chorus.lacks(v(5), RangeKind::Vote));
+        chorus.inject(after(160), [(v(5), RangeKind::Vote)]);
+        assert_eq!(chorus.record.path_vote, Some(lanes(vec![fallback(None)])));
+    }
+
+    #[test]
+    fn a_declined_slot_drops_positive_votes_and_never_enters_coda() {
+        let epoch = fixed_epoch(4, 2);
+        let mut chorus = declined(&epoch, DeclineSeed::default());
+        let root = pid(0, 0);
+        for from in 1..4 {
+            let message = vote(from, vec![Some(root), None]);
+            chorus.handle_message(after(5), NodeId::dummy(from), message);
+        }
+        assert_eq!(chorus.votes.len(), 1, "only the own vote");
+        for from in 1..4 {
+            let message = path_vote(from, vec![fallback(Some(root)), fast(None)]);
+            chorus.handle_message(after(60), NodeId::dummy(from), message);
+        }
+        assert!(chorus.path_votes.is_empty());
+        // the time-bound rules do not run
+        chorus.handle_timer(after(50), ChorusTimer::PathVote);
+        chorus.handle_timer(after(100), ChorusTimer::Adopt);
+        chorus.handle_timer(after(400), ChorusTimer::Coda);
+        assert!(chorus.record.path_vote.is_none() && chorus.record.adopted.is_none());
+        assert!(chorus.record.coda.is_none());
+        let outs = drain(&mut chorus);
+        assert!(outs.sent.is_empty() && outs.ranged.is_empty() && outs.commits.is_empty());
+
+        // a per-slot all-⊥ vote is taken, as one in a range
+        chorus.handle_message(after(110), NodeId::dummy(1), vote(1, vec![None, None]));
+        chorus.handle_message(after(110), NodeId::dummy(2), vote(2, vec![None, None]));
+        assert_eq!(drain(&mut chorus).ranged, vec![RangeKind::PathVote]);
+
+        // the halting gadget, for any metablock: f+1 finalize it, and with
+        // the own Finalized they are a quorum here
+        let decided = metablock_of(vec![Some(root), None]);
+        chorus.handle_message(after(120), NodeId::dummy(1), finalized(decided.clone()));
+        assert!(chorus.record.finalized.is_none());
+        chorus.handle_message(after(120), NodeId::dummy(2), finalized(decided.clone()));
+        let outs = drain(&mut chorus);
+        assert_eq!(
+            outs.commits,
+            vec![(decided.clone(), CommitPath::HaltingGadget)]
+        );
+        assert_eq!(outs.sent, vec![finalized(decided)]);
+        assert!(outs.ranged.is_empty() && outs.halted);
+    }
+
+    #[test]
+    fn a_seeded_path_vote_and_finalization_are_never_cast_again() {
+        let epoch = fixed_epoch(4, 2);
+        let seed = DeclineSeed {
+            path_vote: true,
+            finalized: Some(CommitPath::Fast),
+        };
+        let mut chorus = declined(&epoch, seed);
+        let casts = (1..4).flat_map(|i| {
+            [RangeKind::Vote, RangeKind::PathVote]
+                .into_iter()
+                .map(move |kind| (v(i), kind))
+        });
+        chorus.inject(after(5), casts);
+        let outs = drain(&mut chorus);
+        assert!(outs.sent.is_empty() && outs.ranged.is_empty());
+        assert!(outs.commits.is_empty(), "committed by the book already");
+        let finalized = [(v(1), RangeKind::Finalized), (v(2), RangeKind::Finalized)];
+        chorus.inject(after(6), finalized);
+        let outs = drain(&mut chorus);
+        assert!(outs.halted);
+        assert!(outs.sent.is_empty() && outs.ranged.is_empty() && outs.commits.is_empty());
+    }
+
+    // a declined slot the gate opens late: its vote stays, and the time
+    // guards count from the deadline, so those that passed hold at once
+    #[test]
+    fn a_late_opener_finds_the_time_guards_passed() {
+        let epoch = fixed_epoch(4, 2);
+        let mut chorus = declined(&epoch, DeclineSeed::default());
+        chorus.inject(after(5), [(v(1), RangeKind::Vote)]);
+        drain(&mut chorus);
+        let root = pid(0, 0);
+        let late = after(150);
+        chorus.participate(late);
+        chorus.handle_deadline(late);
+        assert!(chorus.is_participating());
+        // the positive votes are taken from the opening
+        for from in 2..4 {
+            let message = vote(from, vec![Some(root), None]);
+            chorus.handle_message(late, NodeId::dummy(from), message);
+        }
+        let outs = drain(&mut chorus);
+        assert_eq!(chorus.record.vote, Some(empty()), "no second vote");
+        assert!(
+            !outs
+                .sent
+                .iter()
+                .any(|m| matches!(m, CadenceWireMsg::Vote { .. }))
+        );
+        // the data deadline D + 3Δ passed and f+1 votes are against the
+        // unresolved root: it is not waited for
+        let expected = lanes(vec![fallback(None), fast(None)]);
+        assert_eq!(chorus.record.path_vote, Some(expected.clone()));
+        let sent = CadenceWireMsg::signed_path_vote(Slot(0), expected, &KeyPair::dummy(0));
+        assert!(outs.sent.contains(&sent), "a fallback entry goes per slot");
+        assert!(outs.ranged.is_empty());
+    }
+
+    #[test]
+    fn an_early_late_opener_waits_out_the_rest_of_the_guards() {
+        let epoch = fixed_epoch(4, 2);
+        let mut chorus = declined(&epoch, DeclineSeed::default());
+        chorus.inject(after(5), [(v(1), RangeKind::Vote)]);
+        let root = pid(0, 0);
+        let opened = after(20);
+        chorus.participate(opened);
+        chorus.handle_deadline(opened);
+        for from in 2..4 {
+            let message = vote(from, vec![Some(root), None]);
+            chorus.handle_message(opened, NodeId::dummy(from), message);
+        }
+        let outs = drain(&mut chorus);
+        for wake in [50, 100, 150] {
+            assert!(outs.wakes.contains(&after(wake)), "D + {wake} ms");
+        }
+        assert!(chorus.record.path_vote.is_none(), "before D + Δ");
+        chorus.handle_timer(after(50), ChorusTimer::PathVote);
+        assert!(chorus.record.path_vote.is_none(), "the root may resolve");
+        chorus.handle_timer(after(100), ChorusTimer::Adopt);
+        assert!(
+            chorus.record.path_vote.is_none(),
+            "before the data deadline"
+        );
+        chorus.handle_timer(after(150), ChorusTimer::DataDeadline);
+        let expected = lanes(vec![fallback(None), fast(None)]);
+        assert_eq!(chorus.record.path_vote, Some(expected));
+    }
+
+    #[test]
+    fn an_opened_slot_casts_its_empty_outcome_in_ranges() {
+        let epoch = fixed_epoch(4, 2);
+        let mut chorus = instance(&epoch);
+        chorus.handle_deadline(DEADLINE);
+        let outs = drain(&mut chorus);
+        assert_eq!(outs.ranged, vec![RangeKind::Vote]);
+        assert!(outs.sent.is_empty(), "no per-slot vote");
+        assert_eq!(chorus.record.vote, Some(empty()));
+        for from in 1..3 {
+            let message = vote(from, vec![None, None]);
+            chorus.handle_message(after(5), NodeId::dummy(from), message);
+        }
+        let outs = drain(&mut chorus);
+        assert_eq!(outs.ranged, vec![RangeKind::PathVote]);
+        assert!(outs.sent.is_empty());
+        for from in 1..3 {
+            let message = path_vote(from, vec![fast(None), fast(None)]);
+            chorus.handle_message(after(6), NodeId::dummy(from), message);
+        }
+        let outs = drain(&mut chorus);
+        assert_eq!(outs.ranged, vec![RangeKind::Finalized]);
+        assert_eq!(outs.commits, vec![(empty(), CommitPath::Fast)]);
+        assert!(outs.sent.is_empty());
+    }
+
+    #[test]
+    fn a_vote_with_a_root_and_a_partial_path_vote_stay_per_slot() {
+        let epoch = fixed_epoch(4, 2);
+        let mut chorus = instance(&epoch);
+        let root = pid(0, 0);
+        available(&mut chorus, proposal_header(0, 0, 0));
+        chorus.handle_deadline(DEADLINE);
+        let outs = drain(&mut chorus);
+        assert!(outs.ranged.is_empty());
+        assert_eq!(outs.sent, vec![vote(0, vec![Some(root), None])]);
+        for from in 1..3 {
+            let message = vote(from, vec![Some(root), None]);
+            chorus.handle_message(after(5), NodeId::dummy(from), message);
+        }
+        let outs = drain(&mut chorus);
+        assert!(outs.ranged.is_empty());
+        let expected = path_vote(0, vec![fast(Some(root)), fast(None)]);
+        assert!(outs.sent.contains(&expected));
+    }
+
+    // a range is an encoding of per-slot messages: the first message of a
+    // sender counts, in either form
+    #[test]
+    fn a_range_vote_counts_as_the_per_slot_vote_and_the_first_is_kept() {
+        let epoch = fixed_epoch(4, 2);
+        let mut chorus = instance(&epoch);
+        let root = pid(0, 0);
+        let before = Timestamp::from_millis(1);
+        chorus.inject(before, [(v(1), RangeKind::Vote)]);
+        let positive = vote(1, vec![Some(root), None]);
+        chorus.handle_message(before, NodeId::dummy(1), positive);
+        chorus.handle_message(before, NodeId::dummy(2), vote(2, vec![Some(root), None]));
+        chorus.inject(before, [(v(2), RangeKind::Vote), (v(2), RangeKind::Vote)]);
+        let of = |chorus: &QuantumChorus, index: usize| {
+            let mut votes = chorus.votes.iter().filter(|(voter, _)| *voter == v(index));
+            let first = votes.next().map(|(_, entries)| entries.clone());
+            assert!(votes.next().is_none(), "one seat per sender");
+            first
+        };
+        assert_eq!(of(&chorus, 1), Some(empty()));
+        assert_eq!(of(&chorus, 2), Some(metablock_of(vec![Some(root), None])));
+        // the own message is never taken from a range, nor a stranger's
+        chorus.inject(before, [(v(0), RangeKind::Vote), (v(9), RangeKind::Vote)]);
+        assert_eq!(chorus.votes.len(), 2);
+        // with the own ⊥ and one more, the injected vote makes the quorum
+        chorus.handle_deadline(after(3));
+        chorus.inject(after(4), [(v(3), RangeKind::Vote)]);
+        assert_eq!(
+            chorus.record.path_vote,
+            Some(lanes(vec![fast(None), fast(None)]))
+        );
+    }
+
+    #[test]
+    fn a_recovered_slot_does_not_send_per_slot_what_its_ranges_carry() {
+        let epoch = fixed_epoch(4, 2);
+        // the range of votes covers the slot and the record lacks the vote:
+        // the vote was the all-⊥ one
+        let in_ranges = InRanges {
+            vote: true,
+            ..InRanges::default()
+        };
+        let mut chorus = QuantumChorus::recovered(
+            context(&epoch),
+            DEADLINE,
+            SlotPersist::default(),
+            in_ranges,
+            CommitPath::Fast,
+        );
+        assert_eq!(chorus.record.vote, Some(empty()));
+        chorus.resume(after(5));
+        let outs = drain(&mut chorus);
+        assert!(outs.sent.is_empty() && outs.ranged.is_empty());
+        assert_eq!(outs.persisted, 1, "the completed record is written");
+        assert!(!chorus.is_participating());
+
+        // a vote with a root is sent again per slot; the finalization the
+        // range carries is committed again and not sent
+        let root = pid(0, 0);
+        let record = SlotPersist {
+            vote: Some(metablock_of(vec![Some(root), None])),
+            path_vote: Some(lanes(vec![fast(None), fast(None)])),
+            finalized: Some((empty(), CommitPath::Fast)),
+            ..SlotPersist::default()
+        };
+        let in_ranges = InRanges {
+            vote: false,
+            path_vote: true,
+            finalized: true,
+        };
+        let path = CommitPath::HaltingGadget;
+        let mut chorus =
+            QuantumChorus::recovered(context(&epoch), DEADLINE, record, in_ranges, path);
+        chorus.resume(after(5));
+        let outs = drain(&mut chorus);
+        assert_eq!(outs.sent, vec![vote(0, vec![Some(root), None])]);
+        assert_eq!(outs.commits, vec![(empty(), CommitPath::Fast)]);
+        assert!(outs.ranged.is_empty());
+    }
+
+    // A crash after the gate opened a slot late and Coda started in it,
+    // before the conductor's value was written: the restarted gate may
+    // decline the slot. Its recovered instance takes no Coda step and sends
+    // no Coda message until the gate opens it again.
+    #[test]
+    fn a_recovered_slot_resumes_coda_only_when_opened_again() {
+        let epoch = fixed_epoch(4, 2);
+        let mut chorus = QuantumChorus::new(context(&epoch), DEADLINE);
+        chorus.handle_deadline(after(0));
+        for from in 1..4 {
+            let message = path_vote(from, vec![fallback(None), fallback(None)]);
+            chorus.handle_message(after(60), NodeId::dummy(from), message);
+        }
+        chorus.handle_timer(after(100), ChorusTimer::Adopt);
+        let record = chorus.record.clone();
+        assert!(record.coda.is_some(), "Coda started");
+
+        let path = CommitPath::Fast;
+        let mut chorus =
+            QuantumChorus::recovered(context(&epoch), DEADLINE, record, InRanges::default(), path);
+        let is_coda = |message: &CadenceWireMsg| matches!(message, CadenceWireMsg::Coda { .. });
+        chorus.resume(after(500));
+        chorus.handle_timer(after(2_000), ChorusTimer::Coda);
+        chorus.decline(after(2_000));
+        let outs = drain(&mut chorus);
+        assert!(!outs.sent.iter().any(is_coda), "{:?}", outs.sent);
+        chorus.participate(after(2_100));
+        let outs = drain(&mut chorus);
+        assert!(outs.sent.iter().any(is_coda), "{:?}", outs.sent);
+    }
+
+    // the gate declines a slot whose instance is not open: after a restart
+    #[test]
+    fn a_decline_casts_the_empty_vote_unless_the_slot_voted() {
+        let epoch = fixed_epoch(4, 2);
+        let recover = |record| {
+            let in_ranges = InRanges::default();
+            let path = CommitPath::Fast;
+            QuantumChorus::recovered(context(&epoch), DEADLINE, record, in_ranges, path)
+        };
+        let mut chorus = recover(SlotPersist::default());
+        chorus.resume(after(5));
+        chorus.decline(after(5));
+        assert_eq!(drain(&mut chorus).ranged, vec![RangeKind::Vote]);
+        assert_eq!(chorus.record.vote, Some(empty()));
+        chorus.decline(after(6));
+        assert!(drain(&mut chorus).ranged.is_empty());
+
+        let root = pid(0, 0);
+        let voted = metablock_of(vec![Some(root), None]);
+        let mut chorus = recover(SlotPersist {
+            vote: Some(voted.clone()),
+            ..SlotPersist::default()
+        });
+        chorus.resume(after(5));
+        drain(&mut chorus);
+        chorus.decline(after(5));
+        assert!(drain(&mut chorus).ranged.is_empty());
+        assert_eq!(chorus.record.vote, Some(voted));
     }
 }

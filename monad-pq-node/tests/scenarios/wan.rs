@@ -167,12 +167,12 @@ const STALL_FROM: u64 = 50;
 const STALL: u64 = 300;
 const AFTER: u64 = 300;
 
-fn stall_with_large_votes(uplink_bps: u64) -> Swarm<SimNode> {
+fn stall_with_large_votes(uplink_bps: u64, seed: u64) -> Swarm<SimNode> {
     let (validators, delta) = (4, TimestampDelta::from_millis(200));
     let geo = geo(
         &RegionTable::public_internet_eu_na_heavy(),
         validators,
-        SEED,
+        seed,
     );
     let links = Links {
         uplink_bps: Some(uplink_bps),
@@ -186,40 +186,61 @@ fn stall_with_large_votes(uplink_bps: u64) -> Swarm<SimNode> {
         .partition(window, halves);
     let nodes = (0..validators)
         .map(|id| {
-            let config = factory(move || wan_config(SEED, id, validators, delta));
+            let config = factory(move || wan_config(seed, id, validators, delta));
             SimNode::new(NodeId::dummy(id), config)
         })
         .collect();
-    let mut swarm = start_swarm(SEED, network, nodes, None);
+    let mut swarm = start_swarm(seed, network, nodes, None);
     swarm.run_until_time(end_of(STALL_FROM + STALL + AFTER));
     swarm
 }
 
 // 30 s after the heal every validator has emitted every slot but the last
-// second's
+// second's, and within 2 s of the heal every validator opens a slot on time
+// that finalizes on the fast path: it is back on the slot clock
 fn assert_recovered(name: &str, swarm: &Swarm<SimNode>) {
     let summary = summarize(name, swarm);
     println!("{summary}");
     assert_commits_agree(swarm);
     assert_no_equivocation(swarm);
     assert_blocks_agree(swarm, Slot(STALL_FROM + STALL + AFTER - 10));
+    let heal = STALL_FROM + STALL;
+    let back = (heal..heal + AFTER).map(Slot).find(|slot| {
+        swarm.node_ids().iter().all(|id| {
+            swarm.with_node(id, |node| {
+                let on_time = node.slot_log().opened_on_time.contains(slot);
+                let fast = node.commits().get(slot).map(|(_, path)| *path);
+                on_time && fast == Some(CommitPath::Fast)
+            })
+        })
+    });
+    let back = back.unwrap_or_else(|| panic!("{name}: never back on the clock\n{summary}"));
+    assert!(back.0 < heal + 20, "{name}: back at {back:?}\n{summary}");
 }
 
 // with 40 Mbit/s the backlog of the stall clears and the validators are back
 // on the slot clock
 #[test]
 fn a_long_stall_with_large_votes_recovers_on_a_wide_uplink() {
-    let swarm = stall_with_large_votes(40_000_000);
+    let swarm = stall_with_large_votes(40_000_000, SEED);
     assert_recovered("stall, large votes, 40 Mbit/s", &swarm);
 }
 
-// with 16 Mbit/s, four times the steady load, they never are: after the heal
-// the window of open slots is full, the repeats of its votes alone are more
-// than the uplink carries, and the queues grow, so no slot closes in time
-// and the window stays full
+// with 16 Mbit/s, four times the steady load, as well, over several seeds
+// (F-repeat-overload). In the stall each validator has at most B slots
+// open; every later one it declines, and its all-⊥ votes of those go out in
+// one range per kind, which the repeater replaces as it grows rather than
+// adding a message per slot. So the repeats of a stall do not grow with its
+// length, and after the heal the ranges finalize the declined backlog at
+// once instead of a full set of open slots repeating its votes over the
+// uplink.
 #[test]
-#[ignore = "F-repeat-overload: after a long stall the repeats of a full window of open slots exceed a narrow uplink, and the validators never return to the slot clock"]
 fn a_long_stall_with_large_votes_recovers_on_a_narrow_uplink() {
-    let swarm = stall_with_large_votes(16_000_000);
-    assert_recovered("stall, large votes, 16 Mbit/s", &swarm);
+    for seed in [SEED, 8, 9, 10, 11] {
+        let swarm = stall_with_large_votes(16_000_000, seed);
+        assert_recovered(
+            &format!("stall, large votes, 16 Mbit/s, seed {seed}"),
+            &swarm,
+        );
+    }
 }

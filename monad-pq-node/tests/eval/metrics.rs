@@ -266,6 +266,7 @@ pub fn measure(scenario: &Scenario, outcome: &Outcome, params: &Params) -> Recor
             "opened_late": probe.opened_late,
             "last_opened_late": probe.last_opened_late,
             "completed": probe.completed_count,
+            "declined": probe.declined,
             "closed_unhalted": probe.closed_unhalted,
             "closed_uncommitted": probe.closed_uncommitted,
             "cap_jumps": probe.cap_jumps,
@@ -608,6 +609,7 @@ pub fn measure(scenario: &Scenario, outcome: &Outcome, params: &Params) -> Recor
             (path_name(*path).to_string(), json!(percent))
         })
         .collect();
+    let cadence = scenario.cadence();
     let mut json = json!({
         "label": params.label,
         "runtime": adapter::RUNTIME,
@@ -626,6 +628,10 @@ pub fn measure(scenario: &Scenario, outcome: &Outcome, params: &Params) -> Recor
             "lead_ms": scenario.lead_ms,
             "withhold_ms": scenario.withhold_ms,
             "repeater_ms": scenario.repeater_interval_ms(),
+            "gate_width": cadence.concurrency.get(),
+            "open_lead_ms": cadence.schedule.lead.as_millis(),
+            "clock_skew_bound_ms": cadence.clock_skew.as_millis(),
+            "book_window": cadence.book_window,
             "repeater_backoff_ms": scenario.repeater_backoff_ms(),
             "on_time_ms": scenario.on_time_ms,
             "network": scenario.network_json(),
@@ -661,6 +667,7 @@ pub fn measure(scenario: &Scenario, outcome: &Outcome, params: &Params) -> Recor
         "lanes": lanes,
         "phases": outcome.phases,
         "max_open": max_of("max_open"),
+        "declined_max": max_of("declined"),
         "cap_jumps_max": max_of("cap_jumps"),
         "closed_uncommitted_max": max_of("closed_uncommitted"),
         "latency_ms": latency_json,

@@ -66,6 +66,9 @@ thread count, either domain layout). Run large jobs under a memory cap
 | `EVAL_WARMUP_SLOTS` | unset | add `phases` checkpoints `warmup` at `D_w` and `measured` at the last measured deadline: steady-state counts without start-up and tail |
 | `EVAL_CATCHUP_STEP_MS` | unset | after a heal, step the run this much virtual time at a time until every correct node emitted every slot due by the heal; `phases` checkpoint `caught-up`; with `EVAL_CATCHUP_TRACE=1` also a `catch-up-step` checkpoint at every step before |
 | `EVAL_L_MS` | Δ | seal lead: proposals sealed this long before the deadline (`propose_before_deadline`) |
+| `EVAL_LEAD_MS` | unset: max(Δ, L + skew bound) | `[pq].lead_ms`: a slot opens this long before its deadline; `params.open_lead_ms` |
+| `EVAL_SKEW_BOUND_MS` | unset: 2Δ | `[pq].clock_skew_ms`: the clock skew the node is configured for (the bound on how far two correct clocks are apart; it enters the default lead and the window of messages kept for slots not open yet). The clocks themselves are `EVAL_SKEW_MS`; `params.clock_skew_bound_ms` |
+| `EVAL_B` | unset: the proven bound | `[pq].concurrency`, the gate width B: slot s opens only once the node halted in every slot up to s − B. Unset: ⌈(lead + Λ)/τ⌉, Λ = (16 + 9(f + 1))Δ; `params.gate_width`, with `params.book_window` |
 | `EVAL_WITHHOLD_MS` | 0 | `withhold_before_deadline`: a seal with less lead than this is withheld instead of disseminated (0, the node's default: never). See [Empty slots](#empty-slots-the-chaining-gate) |
 | `EVAL_PAYLOAD_BYTES` | unset | every occupied lane carries a proposal of exactly this many bytes (the node's `source = "fixed"`; 1 to 1 048 576, the most the DA scheme encodes) instead of the random payloads of at most 4 KiB; `params.payload_bytes`. See [Proposal size](#proposal-size) |
 | `EVAL_CUTOFF` | `remote` | the validators S5 cuts off: `remote` (the f most remote) or `regions:SGP+TYO` (every validator in these regions of the table: a regional outage); at least one and at most f, else the run panics. The variant name gains `-<regions>`. See [Partitions](#partitions) |
@@ -260,9 +263,16 @@ ledger of the metrics is the node's emitted blocks.
   emitted it, relative to the heal; `first_cadence_slot`: the first slot due
   after the heal that no correct node took from Chain Sync.
 - From the node's lifecycle events (`adapter.rs`): `nodes[].max_open` (most
-  slot instances open at once; Cadence opens windows of 100 slots),
-  `opened`, `opened_late` (opened after their deadline), `completed` (halted
-  on a quorum of Finalized), `closed_unhalted` (closed by CapAgreed before
+  slots open at once: Opened, neither Completed nor below a CapAgreed. The
+  gate opens slot s at `D_s − lead` once the node halted in every slot up to
+  s − B, so this stays at most `params.gate_width`, plus the slots
+  materialized in the decline book for a non-empty outcome, which the
+  lifecycle does not tell apart; `max_open` at the top is the largest),
+  `opened`, `opened_late` (opened after their deadline: a slot declined and
+  opened later by the gate, or materialized), `completed` (halted on a
+  quorum of Finalized), `declined` (halted without an Opened in that
+  incarnation: declined at its deadline and halted in the decline book,
+  never opened; `declined_max` at the top), `closed_unhalted` (closed by CapAgreed before
   they halted, which is common: a slot's chain cert often precedes its
   quorum of Finalized), `closed_uncommitted` (closed by CapAgreed without a
   Cadence commit here: skipped, to come by Chain Sync), `cap_jumps` (caps
@@ -288,8 +298,11 @@ ledger of the metrics is the node's emitted blocks.
   `*_per_slot` divides by the slots some correct node finalized during the
   whole run (`traffic.per_slot_divisor`); `traffic.sent_mbps_per_node`:
   payload bytes sent per validator and second of virtual time, in Mbit/s.
-  Kinds (harness `wire_kind`): `vote`, `path-vote`, `finalized`, `coda-*`,
-  `da-signed-header`, `da-chunk`, `da-pull`, `tx`, `chain-vote`,
+  Kinds (harness `wire_kind`): `vote`, `path-vote`, `finalized`,
+  `range-vote`, `range-path-vote`, `range-finalized` (one message for the
+  all-⊥ vote, path vote or Finalized of a run of slots, cast at or after
+  their deadlines; a range that grows is sent again, and repeats, in place of
+  the shorter one), `coda-*`, `da-signed-header`, `da-chunk`, `da-pull`, `tx`, `chain-vote`,
   `metablock-req` / `-resp`, `proposal-req` / `-resp`, `state-vote`,
   `state-req` / `-resp`. A hollow DA scheme sends less than it stands for:
   the uplink charges the nominal sizes, the byte meters count what was sent.
@@ -315,14 +328,15 @@ record field for field, apart from wall times, memory and `params.engine`.
 The node signs its votes with the stub signature type; there is no ML-DSA in
 this stack, and the suite adds none. `EVAL_SIG=ml-dsa-44-sized` models the
 size only: every Vote and PathVote (the two signed Cadence messages; one
-signature over the whole vector) is charged 2408 bytes on top of its
+signature over the whole vector) and every RangeVote and RangePathVote (one
+signature over the range) is charged 2408 bytes on top of its
 encoding, the 2420 bytes of an ML-DSA-44 signature less the 12 of the stub's
 (13 for a validator index over 127, which the model ignores). The uplink
-queues see the larger message, and so do the byte metrics of `vote` and
-`path-vote`. Nothing is signed or verified with ML-DSA, no CPU time is
+queues see the larger message, and so do the byte metrics of `vote`,
+`path-vote`, `range-vote` and `range-path-vote`. Nothing is signed or verified with ML-DSA, no CPU time is
 charged, and such a vote would not fit one datagram: its fragmentation (more
-packets, a lost fragment losing the vote) is not modelled. Finalized and
-Coda messages carry no signature here (the transport authenticates the
+packets, a lost fragment losing the vote) is not modelled. Finalized,
+RangeFinalized and Coda messages carry no signature here (the transport authenticates the
 sender), so the model leaves them as they are.
 
 There is no meter of signature operations in this stack: the records have no
@@ -368,9 +382,12 @@ the suite's throughput figures under faults.
   below its anchor: they count as `gaps` and `backlog_missing`.
 - A restart recovers from the node's persisted stores; there is no boot
   guard. A late node starts with empty stores.
-- Lifecycle: Opened, Completed, CapAgreed (closes slots), ExecAgreed. The
-  node reports no entry into Coda and no deciding view: `coda_views` is read
-  from the wire, and there is no `max_fallback`.
+- Lifecycle: Opened (by the gate, on time or late, or for a materialized
+  slot), Completed (also without an Opened, for a slot that halted in the
+  decline book: `declined`), CapAgreed (closes slots), ExecAgreed. The node
+  reports no entry into Coda and no deciding view: `coda_views` is read from
+  the wire, and there is no `max_fallback` (nor a count of Coda instances
+  against B).
 - The node emits no evidence records: an equivocation is visible in
   `equivocation` (from the faulty proposer's own router) only.
 - The selective proposer of `coda-mute-leader` is a network rule on DA
@@ -396,7 +413,8 @@ the suite's throughput figures under faults.
   `router::{Router, NodeRouter, Effect, Routed, Sink, Observation}`.
 - `Config` (`node`, with `node.proposal.source` and `max_payload_bytes` for
   the fixed proposal size, `pq.repeater_interval_ms`,
-  `pq.repeater_backoff_limit_ms`, `repeater()`).
+  `pq.repeater_backoff_limit_ms`, `pq.concurrency`, `pq.lead_ms`,
+  `pq.clock_skew_ms`, `repeater()`, `cadence()`).
 - `adapter.rs` is the file that knows the node: how lifecycle events and
   commit paths read (`life_of`, `path_name`), the signature size model, the
   DA scheme, node knobs (`tune`).

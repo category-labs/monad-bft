@@ -23,8 +23,13 @@
 //!   proposals never leave it), a liar (for every slot of the fault window
 //!   the others get, ahead of what it really sends, its signed vote of ⊥
 //!   for every lane, its signed path vote of fast ⊥, its `Finalized` of the
-//!   empty metablock and its chain vote for a chain that does not exist)
-//!   or, at most once, an equivocating proposer (two signed proposals per
+//!   empty metablock, its chain vote for a chain that does not exist, and
+//!   its ranges of each kind over that slot and the next two, so that its
+//!   ranges overlap and contradict the per-slot votes its node really
+//!   sends; once, ranges of each kind from the fault window to a million
+//!   slots on, far past any horizon; and garbage under its name: range
+//!   votes signed by a key outside the set, and signatures over another
+//!   range) or, at most once, an equivocating proposer (two signed proposals per
 //!   lane, one for each half of the others),
 //! - faults of the network and of the hosts, all over by `GST_SLOT`: random
 //!   loss, a partition of the validators into two groups, one validator
@@ -73,11 +78,12 @@ use std::{
     time::Duration,
 };
 
+use monad_mcp_common::stub::KeyPair;
 use monad_pq_api::{
     Entry, Lanes, Metablock, NodeId, Slot, TimestampDelta,
     chain_sync::{ChainHash, ChainSyncMessage, ChainVote},
 };
-use monad_pq_cadence::{CadenceWireMsg, PathEntry};
+use monad_pq_cadence::{CadenceWireMsg, PathEntry, SlotRange};
 use monad_pq_node::config::Config;
 use monad_sim::ClockDiff;
 use monad_sim_swarm::{Parallel, RegionTable, Swarm};
@@ -86,7 +92,7 @@ use rapidhash::v3::rapidhash_v3;
 use crate::{
     equivocator::{Equivocations, equivocator},
     harness::{
-        DropRule, SimNode, assert_blocks_agree_from, assert_commits_agree,
+        DropRule, SimMessage, SimNode, assert_blocks_agree_from, assert_commits_agree,
         assert_emitted_blocks_agree, assert_no_equivocation, at_deadline, cadence_message,
         chain_sync_message, crash_at, describe, drop_any, end_of, factory, geo, geo_network,
         lane_slots, mute, node_config, reliable, restart_at, run_digest, silent_proposers,
@@ -107,8 +113,12 @@ const GEO_DELTA: TimestampDelta = TimestampDelta::from_millis(150);
 const JITTER: Duration = Duration::from_millis(3);
 // clocks are off by at most this much either way
 const MAX_SKEW: Duration = Duration::from_millis(75);
-// a lie is told this long before its slot's deadline: the slot is open and
-// none of its proposals is out
+// A lie is told this long before its slot's deadline, before any of its
+// proposals is out. With the default config (lead 800 ms) the slot is open
+// then; with the geographic one (seal lead delta, so lead 450 ms) it opens
+// 150 ms later, within the clock skew of 300 ms, so a receiver keeps what
+// it gets (the messages of the empty outcome in its decline book, a vote
+// with a root until the slot opens).
 const LIE_LEAD: Duration = Duration::from_millis(600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +165,15 @@ impl Draw {
     fn one_in(&mut self, k: u64) -> bool {
         self.next().is_multiple_of(k)
     }
+}
+
+// a validator's ranges of every kind over `range`, signed with `key`
+fn range_lies(range: SlotRange, key: &KeyPair) -> [SimMessage; 3] {
+    [
+        cadence_message(CadenceWireMsg::signed_range_vote(range, key)),
+        cadence_message(CadenceWireMsg::signed_range_path_vote(range, key)),
+        cadence_message(CadenceWireMsg::RangeFinalized { range }),
+    ]
 }
 
 impl Case {
@@ -330,10 +349,37 @@ impl Case {
                 chain_sync_message(ChainSyncMessage::ChainVote(vote)),
             ];
             let at = at_deadline(slot.0) - LIE_LEAD;
-            for to in (0..self.n).filter(|to| *to != liar) {
-                for lie in &lies {
+            let range = SlotRange::new(slot.0..slot.0 + 3).expect("not empty");
+            let lies = lies.into_iter().chain(range_lies(range, &key));
+            for lie in lies {
+                for to in (0..self.n).filter(|to| *to != liar) {
                     swarm.inject(at, &NodeId::dummy(to), NodeId::dummy(liar), lie.clone());
                 }
+            }
+        }
+        // once: ranges far past every horizon, and garbage
+        let at = at_deadline(FAULTS_FROM) - LIE_LEAD;
+        let far = SlotRange::new(FAULTS_FROM..FAULTS_FROM + 1_000_000).expect("not empty");
+        let stranger = NodeId::dummy(self.n + 7).keypair();
+        let short = SlotRange::new(FAULTS_FROM..FAULTS_FROM + 2).expect("not empty");
+        let resigned = |message: CadenceWireMsg| match message {
+            CadenceWireMsg::RangeVote { sig, .. } => {
+                CadenceWireMsg::RangeVote { range: short, sig }
+            }
+            CadenceWireMsg::RangePathVote { sig, .. } => {
+                CadenceWireMsg::RangePathVote { range: short, sig }
+            }
+            other => other,
+        };
+        let lies = range_lies(far, &key).into_iter().chain([
+            cadence_message(CadenceWireMsg::signed_range_vote(short, &stranger)),
+            cadence_message(CadenceWireMsg::signed_range_path_vote(short, &stranger)),
+            cadence_message(resigned(CadenceWireMsg::signed_range_vote(far, &key))),
+            cadence_message(resigned(CadenceWireMsg::signed_range_path_vote(far, &key))),
+        ]);
+        for lie in lies {
+            for to in (0..self.n).filter(|to| *to != liar) {
+                swarm.inject(at, &NodeId::dummy(to), NodeId::dummy(liar), lie.clone());
             }
         }
     }
