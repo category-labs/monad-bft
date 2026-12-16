@@ -85,6 +85,13 @@ impl SlotScoped for CadenceWireMsg {
     }
 }
 
+// No message of a slot is replaced by a later one.
+impl monad_pq_api::network::Superseding for CadenceWireMsg {
+    fn repeat_key(&self) -> Option<monad_pq_api::network::RepeatKey> {
+        None
+    }
+}
+
 struct VoteDomain;
 
 impl SigningDomain for VoteDomain {

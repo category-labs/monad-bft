@@ -19,7 +19,7 @@ use monad_mcp_common::{SlotScoped, spec::ValidatorData as _};
 use monad_pq_api::{
     Component, EpochHandle, Inbound, NodeId, Outbound, Qos, Recipients, RepeatUntil, Slot,
     Timestamp, WirePriority,
-    network::{AppMessage, NetworkInput, NetworkOutput, WireInbound},
+    network::{AppMessage, NetworkInput, NetworkOutput, RepeatKey, Superseding, WireInbound},
 };
 
 pub use crate::repeater::RepeaterConfig;
@@ -58,6 +58,7 @@ impl<C, W> Network<C, W> {
 
     fn send(&mut self, now: Timestamp, outbound: Outbound<AppMessage<C>>)
     where
+        C: Superseding,
         W: Wire<AppMessage<C>>,
     {
         let Outbound { to, message, qos } = outbound;
@@ -68,9 +69,14 @@ impl<C, W> Network<C, W> {
             return;
         };
 
+        // deviation(F-repeat-supersede): only a Cadence message has a key
+        let key = match &message {
+            AppMessage::Cadence(cadence) => cadence.repeat_key(),
+            _ => None,
+        };
         if !to.is_empty() {
             for wire in W::to_wire(&message) {
-                self.deliver(now, Recipients::Nodes(to.clone()), wire, qos);
+                self.deliver(now, Recipients::Nodes(to.clone()), wire, qos, key);
             }
         }
         if loopback {
@@ -79,8 +85,14 @@ impl<C, W> Network<C, W> {
         }
     }
 
-    fn deliver(&mut self, now: Timestamp, to: Recipients, message: W, qos: Qos)
-    where
+    fn deliver(
+        &mut self,
+        now: Timestamp,
+        to: Recipients,
+        message: W,
+        qos: Qos,
+        key: Option<RepeatKey>,
+    ) where
         W: Clone + PartialEq + Datagram,
     {
         // deviation(F-repeat): both events end at the cap; see the repeater
@@ -96,7 +108,7 @@ impl<C, W> Network<C, W> {
                 message: message.clone(),
                 qos: WirePriority::Regular,
             };
-            repeater.record(now, slot, repeat);
+            repeater.record_keyed(now, slot, repeat, key);
         }
         let to_wire = Outbound {
             to,
@@ -184,7 +196,7 @@ pub fn node_ids(to: &Recipients, epoch_handle: &EpochHandle) -> Option<Vec<NodeI
     Some(nodes)
 }
 
-impl<C: SlotScoped, W: Wire<AppMessage<C>>> Component for Network<C, W> {
+impl<C: SlotScoped + Superseding, W: Wire<AppMessage<C>>> Component for Network<C, W> {
     type Input = NetworkInput<AppMessage<C>, W>;
     type Output = NetworkOutput<AppMessage<C>, W>;
     // the repeater is not persisted: Cadence re-sends from its own recovered
@@ -492,6 +504,32 @@ mod tests {
         }
     }
 
+    // deviation(F-repeat-supersede): a run that grows is repeated in its
+    // last form only
+    #[test]
+    fn a_keyed_cadence_message_replaces_its_predecessor() {
+        let mut network: Typed = network();
+        // runs from slot 2: [2, 4], then [2, 7]; and an unkeyed message
+        for (at_ms, value) in [(0, 204), (0, 5), (1_000, 207)] {
+            let until = RepeatUntil::CapAdvanced(Slot(value));
+            let send = outbound(validators(&[1, 2]), value).repeat_until(until);
+            network.handle(at(at_ms), NetworkInput::Send(send));
+        }
+        outputs(&mut network);
+
+        let repeated = |network: &mut Typed| -> Vec<Msg> {
+            let wires = outputs(network).into_iter().map(|output| match output {
+                NetworkOutput::ToWire(outbound) => outbound.message,
+                NetworkOutput::Received(_) => panic!("a repeat is not a loopback"),
+            });
+            wires.collect()
+        };
+        network.handle_due(at(5_000));
+        assert_eq!(repeated(&mut network), vec![message(5)]);
+        network.handle_due(at(6_000));
+        assert_eq!(repeated(&mut network), vec![message(207)]);
+    }
+
     #[test]
     fn a_fragmentable_message_repeats_and_one_past_the_maximum_does_not() {
         use crate::wire::{MAX_FRAME_LEN, MAX_MESSAGE_LEN};
@@ -509,7 +547,7 @@ mod tests {
             };
             let vote = vote.repeat_until(RepeatUntil::CapAdvanced(SLOT));
             // a raw wire message cannot be sent through `Send`; deliver directly
-            network.deliver(at(0), vote.to, vote.message, vote.qos);
+            network.deliver(at(0), vote.to, vote.message, vote.qos, None);
             assert_eq!(outputs(&mut network).len(), 1);
             let completed = SlotLifecycle::Completed { slot: SLOT };
             network.handle(at(0), NetworkInput::Lifecycle(completed));
