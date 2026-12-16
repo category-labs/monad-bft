@@ -2853,4 +2853,95 @@ mod test {
         }
         Ok(decoded)
     }
+
+    // Deterministic splitmix64 so any failure reproduces from its seed.
+    fn sm64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    // Randomized adversarial stress of the decoder cache: one byzantine author floods
+    // many partial (never-decodable) messages while honest authors send complete ones,
+    // symbols interleaved/dropped/duplicated at random. Across every step the universal
+    // invariants must hold: no panic, no internal consistency breach, and pending slot
+    // and byte counts stay within the configured caps for each tier.
+    #[test]
+    fn fuzz_byzantine_flood_invariants() {
+        let seeds: u64 = std::env::var("RC_FUZZ_SEEDS")
+            .ok()
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(400);
+        for seed in 1..=seeds {
+            let mut rng = seed.wrapping_mul(0x2545_F491_4F6C_DD1D);
+
+            // Small cache so eviction fires constantly.
+            let total_slots = 8 + (sm64(&mut rng) % 9) as usize; // 8..=16
+            let mut config = DecoderCacheConfig::default();
+            config.p2p_tier.total_slots = total_slots;
+            config.p2p_tier.min_slots_per_author = 1 + (sm64(&mut rng) % 3) as usize;
+            let mut cache = DecoderCache::new(config);
+            let context = DecodingContext::new(None, UNIX_TS_MS);
+
+            // Build a shuffled stream of symbols.
+            let mut stream: Vec<ValidatedChunk<PT>> = Vec::new();
+
+            // Honest authors: a handful, each one complete message.
+            let honest = 2 + (sm64(&mut rng) % 5) as usize; // 2..=6
+            for a in 0..honest {
+                let app = Bytes::from(vec![(a as u8).wrapping_add(1); APP_MESSAGE_LEN]);
+                stream.extend(make_symbols(&app, node_id(a as u64), UNIX_TS_MS));
+            }
+            // Byzantine author floods many distinct messages, each missing symbols so it
+            // can never finish decoding (keeps pending entries alive to force eviction).
+            let byz_id = node_id(1000);
+            let byz_msgs = 10 + (sm64(&mut rng) % 40) as usize; // 10..=49
+            for m in 0..byz_msgs {
+                let app = Bytes::from(vec![0xB0u8.wrapping_add(m as u8); APP_MESSAGE_LEN]);
+                let mut syms = make_symbols(&app, byz_id, UNIX_TS_MS);
+                // keep only a few symbols (< MIN_DECODABLE_SYMBOLS) -> never decodable
+                let keep = (sm64(&mut rng) % (MIN_DECODABLE_SYMBOLS as u64 - 1)).max(1) as usize;
+                syms.truncate(keep);
+                stream.extend(syms);
+            }
+
+            // Fisher-Yates shuffle, then inject random duplicates.
+            for i in (1..stream.len()).rev() {
+                let j = (sm64(&mut rng) as usize) % (i + 1);
+                stream.swap(i, j);
+            }
+            let mut feed: Vec<ValidatedChunk<PT>> = Vec::with_capacity(stream.len());
+            for s in &stream {
+                feed.push(s.clone());
+                if sm64(&mut rng) % 7 == 0 {
+                    feed.push(s.clone()); // duplicate symbol
+                }
+            }
+
+            for sym in &feed {
+                // Panics here (unwrap/index/overflow) fail the test.
+                let _ = cache.try_decode(sym, &context);
+
+                // Invariant 1: internal structures stay consistent.
+                let breaches = cache.consistency_breaches();
+                assert!(
+                    breaches.is_empty(),
+                    "seed {seed}: consistency breach: {breaches:?}"
+                );
+                // Invariant 2: never exceed the configured slot cap.
+                let pending = cache.pending_len(MessageTier::P2P);
+                assert!(
+                    pending <= total_slots,
+                    "seed {seed}: pending {pending} > total_slots {total_slots}"
+                );
+                // Invariant 3: never exceed the configured byte cap for the tier.
+                assert!(
+                    cache.total_size(MessageTier::P2P) <= cache.max_total_size(MessageTier::P2P),
+                    "seed {seed}: tier total_size exceeded max_total_size"
+                );
+            }
+        }
+    }
 }
