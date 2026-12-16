@@ -28,6 +28,11 @@ pub struct NodeNetworkConfig {
     pub direct_udp_bind_address_port: Option<u16>,
     pub encrypted_tcp_bind_address_port: Option<u16>,
 
+    /// Enable Direct UDP sending and advertise support in the signed name record.
+    /// Receive support remains available when false.
+    #[serde(default)]
+    pub enable_direct_udp: bool,
+
     pub max_rtt_ms: u64,
 
     /// Global UDP egress bandwidth limit in megabits per second.

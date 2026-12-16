@@ -474,7 +474,9 @@ impl Decodable for NameRecord {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Capability {}
+pub enum Capability {
+    DirectUdp = 0,
+}
 
 #[derive(Debug, Clone, PartialEq, RlpEncodable, RlpDecodable, Eq)]
 pub struct MonadNameRecord<ST: CertificateSignatureRecoverable> {
