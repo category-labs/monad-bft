@@ -14,8 +14,9 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 //! Vote facts for proposing: a proposing component hears the vote of each
-//! validator for each lane once, with the arrival time. A component that
-//! records them changes nothing in the run.
+//! validator for each lane once, with the arrival time, also when the vote
+//! arrives after the slot finalized. A component that records them changes
+//! nothing in the run.
 
 use std::{
     collections::BTreeMap,
@@ -31,10 +32,10 @@ use monad_mcp_node::{
     common::NodeId,
     component::{Proposing, ProposingInput, ProposingOutput},
 };
-use monad_sim_swarm::Network;
+use monad_sim_swarm::{Network, RegionTable};
 
 use crate::harness::{
-    SLOT_INTERVAL, SimNode, assert_progress, deadline_of_slot, node_config, run_digest,
+    SLOT_INTERVAL, SimNode, assert_progress, deadline_of_slot, geo, node_config, run_digest,
     start_swarm, time_of,
 };
 
@@ -47,6 +48,8 @@ struct Seen {
     // per slot, lane and voter, the arrival time of each vote
     votes: BTreeMap<Slot, BTreeMap<Lane, BTreeMap<ValidatorIndex, Vec<Timestamp>>>>,
     paths: BTreeMap<Slot, FinalizationPath>,
+    // when each slot finalized at the node
+    finalized_at: BTreeMap<Slot, Timestamp>,
 }
 
 // a proposing component that records the facts it is given
@@ -70,6 +73,7 @@ impl Component for Recording {
                 }
                 ProposingInput::Finalized(slot, _, path) => {
                     seen.paths.insert(*slot, *path);
+                    seen.finalized_at.insert(*slot, now);
                 }
                 _ => {}
             }
@@ -143,4 +147,51 @@ fn proposing_sees_each_vote_for_each_lane_once() {
 
     // recording changes nothing
     assert_eq!(run(false).0, digest);
+}
+
+// On a wide-area network a slot finalizes at a node before the batch votes
+// of the farthest validators arrive: its instance is closed by then.
+// Proposing still hears each of them, once.
+#[test]
+fn proposing_sees_the_votes_that_arrive_after_the_slot_finalized() {
+    const VALIDATORS: u64 = 16;
+
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let geo = geo(&RegionTable::public_internet(), VALIDATORS, SEED);
+    let nodes = (0..VALIDATORS)
+        .map(|id| {
+            let node_id = NodeId::dummy(id);
+            let config = node_config(SEED, id, VALIDATORS);
+            let mut node = Node::new(&config).expect("config builds");
+            if id == 0 {
+                let seen = seen.clone();
+                node = node.map_proposing(|inner| Box::new(Recording { inner, seen }));
+            }
+            (node_id, SimNode::new(node_id, node))
+        })
+        .collect();
+    let mut swarm = start_swarm(SEED, geo.network, nodes, None);
+    // the votes of a slot are in well within 10 slots of its deadline
+    let margin = SLOT_INTERVAL.checked_mul(10).expect("in range");
+    swarm.run_until_time(time_of(deadline_of_slot(SLOTS) + margin));
+    assert_progress(&swarm, Slot(SLOTS / 2));
+
+    let seen = seen.lock().expect("not poisoned");
+    let mut late = 0;
+    let mut slots = 0;
+    for (slot, finalized_at) in seen.finalized_at.range(..Slot(SLOTS)) {
+        slots += 1;
+        let lanes = seen.votes.get(slot).expect("votes for a finalized slot");
+        for voters in lanes.values() {
+            assert_eq!(voters.len() as u64, VALIDATORS, "slot {slot:?}");
+            for arrivals in voters.values() {
+                let [at] = arrivals[..] else {
+                    panic!("a vote reported twice at slot {slot:?}");
+                };
+                late += usize::from(at > *finalized_at);
+            }
+        }
+    }
+    assert!(slots as u64 >= SLOTS / 2, "{slots} slots");
+    assert!(late > 0, "no vote arrived after its slot finalized");
 }

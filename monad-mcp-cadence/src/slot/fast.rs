@@ -636,7 +636,7 @@ impl BatchVoteMsg {
     /// The voter's entry for each lane. Read off the message as sent, its
     /// signatures unchecked: for observers outside consensus (the proposal
     /// planner), never for a decision that needs the vote to be authentic.
-    pub(crate) fn entries(&self) -> impl Iterator<Item = (Lane, &Entry)> {
+    pub fn entries(&self) -> impl Iterator<Item = (Lane, &Entry)> {
         let votes = self.votes.as_ref().into_indexed_iter();
         votes.map(|(lane, signed)| (lane, &signed.entry))
     }
