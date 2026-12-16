@@ -17,6 +17,7 @@ monad-eth-types = { workspace = true }
 monad-secp = { workspace = true }
 monad-testutil = { workspace = true }
 monad-tfm = { workspace = true }
+monad-transaction = { workspace = true }
 monad-types = { workspace = true }
 monad-validator = { workspace = true }
 
@@ -46,7 +47,7 @@ alloy-sol-types = { workspace = true }
 alloy-transport = { workspace = true }
 alloy-transport-http = { workspace = true }
 async-channel = { workspace = true }
-chrono = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
 clap = { workspace = true, features = ["derive"] }
 dashmap = { workspace = true }
 eyre = { workspace = true }

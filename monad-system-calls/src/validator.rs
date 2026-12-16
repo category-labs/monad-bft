@@ -23,7 +23,7 @@
 
 use std::collections::VecDeque;
 
-use alloy_consensus::{Transaction, TxEnvelope, transaction::Recovered};
+use alloy_consensus::{Transaction, transaction::Recovered};
 use alloy_primitives::{Address, Bytes, TxKind, U256};
 use monad_chain_config::{ChainConfig, revision::ChainRevision};
 use monad_consensus_types::block::ConsensusBlockHeader;
@@ -31,6 +31,7 @@ use monad_crypto::certificate_signature::{
     CertificateSignaturePubKey, CertificateSignatureRecoverable,
 };
 use monad_eth_types::{EthExecutionProtocol, ExtractEthAddress, ValidatedTx};
+use monad_transaction::TxEnvelope;
 use monad_types::Epoch;
 use monad_validator::signature_collection::SignatureCollection;
 use tracing::{debug, info, warn};
@@ -108,7 +109,7 @@ impl SystemTransactionValidator {
             return Err(SystemTransactionError::InvalidTxSignature);
         }
 
-        if txn.inner().gas_price() != Some(0) {
+        if txn.inner().gas_price() != Some(Default::default()) {
             return Err(SystemTransactionError::NonZeroGasPrice);
         }
 
@@ -265,10 +266,7 @@ impl SystemTransactionValidator {
 
 #[cfg(test)]
 mod test {
-    use alloy_consensus::{
-        SignableTransaction, TxEip1559, TxEnvelope,
-        transaction::{Recovered, SignerRecoverable},
-    };
+    use alloy_consensus::{SignableTransaction, TxEip1559, transaction::Recovered};
     use alloy_eips::eip2930::AccessList;
     use alloy_primitives::{Address, B256, Bytes, TxKind};
     use alloy_signer::SignerSync;
@@ -283,6 +281,7 @@ mod test {
     use monad_eth_testutil::make_legacy_tx;
     use monad_eth_types::{EthExecutionProtocol, ProposedEthHeader, ValidatedTx};
     use monad_testutil::signing::MockSignatures;
+    use monad_transaction::TxEnvelope;
     use monad_types::{Epoch, GENESIS_SEQ_NUM, Hash, NodeId, Round, SeqNum};
 
     use crate::{
@@ -346,6 +345,46 @@ mod test {
                 &MockChainConfig::DEFAULT
             ),
             Err(SystemTransactionError::InvalidTxType)
+        ));
+    }
+
+    #[test]
+    fn native_transactions_cannot_act_as_system_calls() {
+        use monad_transaction::TxMonad;
+
+        use crate::staking_contract::StakingContractCall;
+
+        let config = MockChainConfig::DEFAULT;
+        let native = TxMonad {
+            chain_id: config.chain_id(),
+            to: StakingContractCall::STAKING_CONTRACT_ADDRESS.into(),
+            input: Bytes::copy_from_slice(StakingContractCall::REWARD_FUNCTION_SELECTOR.as_slice()),
+            ..Default::default()
+        };
+        let signed_by = |key| {
+            let signer = LocalSigner::from_bytes(key).unwrap();
+            let signature = signer.sign_hash_sync(&native.signature_hash()).unwrap();
+            let tx = TxEnvelope::from(native.clone().into_signed(signature));
+            let recovered = tx.recover_signer().unwrap();
+            Recovered::new_unchecked(tx, recovered)
+        };
+        assert!(matches!(
+            SystemTransactionValidator::static_validate_system_transaction(
+                &signed_by(&SYSTEM_SENDER_PRIV_KEY),
+                &config
+            ),
+            Err(SystemTransactionError::InvalidTxType)
+        ));
+
+        let header = test_header();
+        let user = signed_by(&monad_eth_testutil::S1);
+        assert!(matches!(
+            SystemTransactionValidator::extract_system_transactions(
+                &header,
+                [user].into(),
+                &config
+            ),
+            Err(SystemTransactionValidationError::UnexpectedSystemTransaction)
         ));
     }
 
@@ -415,6 +454,26 @@ mod test {
         ));
     }
 
+    fn test_header()
+    -> ConsensusBlockHeader<NopSignature, MockSignatures<NopSignature>, EthExecutionProtocol> {
+        let nop_keypair = NopKeyPair::from_bytes(&mut [0_u8; 32]).unwrap();
+        ConsensusBlockHeader::new(
+            NodeId::new(nop_keypair.pubkey()),
+            Epoch(1),
+            Round(1),
+            Vec::new(), // delayed_execution_results
+            ProposedEthHeader::default(),
+            ConsensusBlockBodyId(Hash([0_u8; 32])),
+            QuorumCertificate::genesis_qc(),
+            GENESIS_SEQ_NUM + SeqNum(1),
+            1,
+            RoundSignature::new(Round(1), &nop_keypair),
+            BASE_FEE,
+            BASE_FEE_TREND,
+            BASE_FEE_MOMENT,
+        )
+    }
+
     #[test]
     fn test_unexpected_system_txn() {
         let unsigned_tx1 = make_legacy_tx(B256::repeat_byte(0xAu8), 0, 0, 0, 10);
@@ -430,28 +489,7 @@ mod test {
 
         let txs = vec![tx1, tx2];
 
-        // no expected system calls generated with this block header
-        let nop_keypair = NopKeyPair::from_bytes(&mut [0_u8; 32]).unwrap();
-        let block_header: ConsensusBlockHeader<
-            NopSignature,
-            MockSignatures<NopSignature>,
-            EthExecutionProtocol,
-        > = ConsensusBlockHeader::new(
-            NodeId::new(nop_keypair.pubkey()),
-            Epoch(1),
-            Round(1),
-            Vec::new(), // delayed_execution_results
-            ProposedEthHeader::default(),
-            ConsensusBlockBodyId(Hash([0_u8; 32])),
-            QuorumCertificate::genesis_qc(),
-            GENESIS_SEQ_NUM + SeqNum(1),
-            1,
-            RoundSignature::new(Round(1), &nop_keypair),
-            BASE_FEE,
-            BASE_FEE_TREND,
-            BASE_FEE_MOMENT,
-        );
-
+        let block_header = test_header();
         let result = SystemTransactionValidator::validate_system_transactions_input(
             &block_header,
             Epoch(1),

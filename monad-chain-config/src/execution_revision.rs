@@ -20,6 +20,7 @@ pub enum MonadExecutionRevision {
     V_ONE,
     V_TWO,
     V_FOUR,
+    V_NEXT,
 }
 
 impl MonadExecutionRevision {
@@ -33,6 +34,7 @@ impl MonadExecutionRevision {
             Self::V_ONE => &EXECUTION_CHAIN_PARAMS_V_ONE,
             Self::V_TWO => &EXECUTION_CHAIN_PARAMS_V_TWO,
             Self::V_FOUR => &EXECUTION_CHAIN_PARAMS_V_FOUR,
+            Self::V_NEXT => &EXECUTION_CHAIN_PARAMS_V_NEXT,
         }
     }
 }
@@ -41,29 +43,39 @@ impl MonadExecutionRevision {
 pub struct ExecutionChainParams {
     pub max_code_size: usize,
     pub prague_enabled: bool,
+    pub monad_tx_enabled: bool,
     pub validate_system_txs: bool,
 }
 
 const EXECUTION_CHAIN_PARAMS_V_ZERO: ExecutionChainParams = ExecutionChainParams {
     max_code_size: 24 * 1024,
+    monad_tx_enabled: false,
     prague_enabled: false,
     validate_system_txs: false,
 };
 
 const EXECUTION_CHAIN_PARAMS_V_ONE: ExecutionChainParams = ExecutionChainParams {
     max_code_size: 24 * 1024,
+    monad_tx_enabled: false,
     prague_enabled: false,
     validate_system_txs: false,
 };
 
 const EXECUTION_CHAIN_PARAMS_V_TWO: ExecutionChainParams = ExecutionChainParams {
     max_code_size: 128 * 1024,
+    monad_tx_enabled: false,
     prague_enabled: false,
     validate_system_txs: false,
 };
 
 const EXECUTION_CHAIN_PARAMS_V_FOUR: ExecutionChainParams = ExecutionChainParams {
     max_code_size: 128 * 1024,
+    monad_tx_enabled: false,
     prague_enabled: true,
     validate_system_txs: true,
+};
+
+const EXECUTION_CHAIN_PARAMS_V_NEXT: ExecutionChainParams = ExecutionChainParams {
+    monad_tx_enabled: true,
+    ..EXECUTION_CHAIN_PARAMS_V_FOUR
 };
