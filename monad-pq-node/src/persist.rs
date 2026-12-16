@@ -420,6 +420,7 @@ mod tests {
             log.apply(vec![persist(1, false), persist(2, false)]);
             let cap = PersistValue::Conductor(ConductorPersist {
                 agreed_cap: Slot(2),
+                ..ConductorPersist::default()
             });
             log.apply(vec![
                 persist(2, true),

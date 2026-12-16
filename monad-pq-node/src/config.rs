@@ -19,20 +19,21 @@
 //! the mcp parser ignores.
 //!
 //! deviation(F-config-unused): of the mcp tables, `cadence.lag_threshold`
-//! (no peer-trusted CapAdvance, F-conductor-cap) and
-//! `repeater.certificate_retention` (no certificates, F-repeat) are unused.
+//! (no peer-trusted CapAdvance, F-conductor-cap),
+//! `cadence.slots_per_window` and `cadence.sync_boundary_slots` (no windows:
+//! the slots run on a fixed schedule, opened by a gate of width
+//! `[pq].concurrency`) and `repeater.certificate_retention` (no
+//! certificates, F-repeat) are unused.
 
 use std::{
     fs,
+    num::NonZeroU64,
     path::{Path, PathBuf},
 };
 
 use monad_mcp_node::config::NodeConfig;
 use monad_pq_api::{EpochHandle, NodeId, TimestampDelta, da::Scheme, transport::PeerTable};
-use monad_pq_cadence::{
-    CadenceConfig,
-    conductor::{ConductorConfig, InvalidConductorConfig},
-};
+use monad_pq_cadence::{CadenceConfig, Schedule};
 use monad_pq_ledger::LedgerConfig;
 use monad_pq_net::network::RepeaterConfig;
 use monad_pq_proposing::ForwardConfig;
@@ -105,6 +106,9 @@ impl Config {
         if self.pq.repeater_interval_ms == Some(0) {
             return Err("[pq].repeater_interval_ms must be positive".into());
         }
+        // the schedule and the gate: a node that cannot keep them refuses to
+        // start
+        self.cadence()?;
         let repeater = self.repeater();
         if repeater.backoff_limit < repeater.interval {
             return Err(
@@ -177,22 +181,91 @@ impl Config {
         }
     }
 
-    pub fn cadence(&self) -> Result<CadenceConfig, InvalidConductorConfig> {
-        Ok(CadenceConfig {
-            credential: self.node.credential(),
-            delta: self.node.cadence.delta,
-            conductor: self.conductor()?,
-        })
+    // The bound on the difference of two correct clocks. Absent: twice
+    // delta, which is every correct clock within delta of the true time.
+    pub fn clock_skew(&self) -> TimestampDelta {
+        match self.pq.clock_skew_ms {
+            Some(ms) => TimestampDelta::from_millis(ms),
+            None => self.node.cadence.delta.checked_mul(2).expect("in range"),
+        }
     }
 
-    pub fn conductor(&self) -> Result<ConductorConfig, InvalidConductorConfig> {
+    // The fixed slot schedule: slot s has the deadline genesis_deadline +
+    // s · slot_interval and opens `lead` before it. The default lead lets a
+    // proposal sealed `propose_before_deadline` ahead, by a proposer whose
+    // clock is a skew ahead, find the slot open.
+    pub fn schedule(&self) -> Result<Schedule, ConfigError> {
         let cadence = &self.node.cadence;
-        ConductorConfig::new(
-            cadence.slots_per_window,
-            cadence.sync_boundary_slots,
-            cadence.slot_interval,
+        if cadence.slot_interval == TimestampDelta::ZERO {
+            return Err("cadence.slot_interval must be positive".into());
+        }
+        let seal_lead = self.node.proposal.propose_before_deadline;
+        let lead = match self.pq.lead_ms {
+            Some(ms) => TimestampDelta::from_millis(ms),
+            None => CadenceConfig::default_lead(cadence.delta, seal_lead, self.clock_skew()),
+        };
+        Ok(Schedule::new(
             self.node.genesis_deadline,
-        )
+            cadence.slot_interval,
+            lead,
+        ))
+    }
+
+    pub fn cadence(&self) -> Result<CadenceConfig, ConfigError> {
+        let delta = self.node.cadence.delta;
+        let schedule = self.schedule()?;
+        let clock_skew = self.clock_skew();
+        let seal_lead = self.node.proposal.propose_before_deadline;
+        if schedule.lead < seal_lead {
+            return Err(
+                "[pq].lead_ms is below proposal.propose_before_deadline: a proposal would be \
+                 sealed for a slot that is not open"
+                    .into(),
+            );
+        }
+        if schedule.lead < seal_lead + clock_skew {
+            tracing::warn!(
+                lead_ms = schedule.lead.as_millis(),
+                "[pq].lead_ms is below propose_before_deadline + clock skew: a proposal of a \
+                 proposer with a fast clock may find the slot closed"
+            );
+        }
+        let stakes: Vec<u64> = self.node.validators.iter().map(|v| v.stake).collect();
+        let bound = CadenceConfig::default_concurrency(&schedule, delta, &stakes);
+        let concurrency = match self.pq.concurrency {
+            Some(concurrency) => {
+                let concurrency =
+                    NonZeroU64::new(concurrency).ok_or("[pq].concurrency must be positive")?;
+                // accepted above the hard minimum that validate() checks
+                if concurrency < bound {
+                    tracing::warn!(
+                        concurrency,
+                        bound,
+                        "[pq].concurrency is below the proven bound: after GST a slot may be \
+                         declined while Coda still runs, and the bound on the recovery is not \
+                         covered"
+                    );
+                }
+                concurrency
+            }
+            None => bound,
+        };
+        let book_window = match self.pq.book_window {
+            Some(window) => window,
+            None => CadenceConfig::default_book_window(concurrency),
+        };
+        let config = CadenceConfig {
+            credential: self.node.credential(),
+            delta,
+            schedule,
+            concurrency,
+            clock_skew,
+            book_window,
+        };
+        config
+            .validate()
+            .map_err(|error| format!("[pq] concurrency {concurrency}: {error}"))?;
+        Ok(config)
     }
 
     // deviation(F-coda-repeat-interval): the repeater is always on, and its
@@ -218,11 +291,14 @@ impl Config {
 
     // deviation(F-udp-laneless): a mempool validator forwards a tx it holds
     // no lane for soon (2 slots after the first unsealed one) to the
-    // upcoming holder with the longest tenure over 16 slots
+    // upcoming holder with the longest tenure over 16 slots; the slots'
+    // deadlines come from the fixed schedule
     pub fn forward(&self, me: NodeId, epoch: EpochHandle) -> ForwardConfig {
         ForwardConfig {
             me,
             epoch,
+            genesis_deadline: self.node.genesis_deadline,
+            slot_interval: self.node.cadence.slot_interval,
             lead: self.node.proposal.propose_before_deadline,
             margin_slots: 2,
             horizon: 16,
@@ -296,6 +372,21 @@ pub struct PqSection {
     pub persist_dir: Option<PathBuf>,
     // in memory only: a restart starts from genesis and may equivocate
     pub ephemeral: bool,
+    // the bound on the difference of two correct clocks; absent: 2 delta
+    pub clock_skew_ms: Option<u64>,
+    // a slot opens this long before its deadline; absent: the larger of
+    // delta and propose_before_deadline + clock skew
+    pub lead_ms: Option<u64>,
+    // B, the gate width: slot s opens once the validator halted in every
+    // slot up to s - B. Absent: the bound that never blocks a slot after
+    // GST, ceil((lead + lambda) / slot_interval), lambda = (14 + 9 k) delta,
+    // k the views until a correct Coda leader, taken from the stakes (f + 1
+    // for equal stakes). An explicit value below it is accepted with a
+    // warning, down to the least B with B slot_interval >= lead + delta
+    pub concurrency: Option<u64>,
+    // the decline book decides nothing at or beyond cap + book_window;
+    // absent: max(2 B, 1024); at least 2 B
+    pub book_window: Option<u64>,
     pub chain_sync: ChainSyncSection,
     pub state_sync: StateSyncSection,
 }
@@ -391,7 +482,7 @@ statesync_to_live = 1500
         assert_eq!(config.state_sync().statesync_to_live, 1500);
         assert_eq!(config.state_sync().live_to_statesync, 3000);
         assert_eq!(config.peers().len(), 2);
-        config.cadence().expect("a valid conductor");
+        config.cadence().expect("a valid schedule");
     }
 
     #[test]
@@ -408,6 +499,70 @@ statesync_to_live = 1500
 
         let typo = format!("{without}\n[pq]\nrepeater_interval = 5\n");
         assert!(Config::from_toml(&typo).is_err());
+    }
+
+    // The schedule and the gate: the defaults follow delta, the seal lead
+    // and the validator count; a width that would decline slots in the
+    // fault-free case is refused.
+    #[test]
+    fn the_schedule_and_the_gate_default_and_validate() {
+        let without = CONFIG.split("[pq]").next().expect("a prefix");
+        let with = |pq: &str| {
+            let text = format!("{without}\n[pq]\n{pq}\n");
+            Config::from_toml(&text).expect("parses")
+        };
+        let config = with("");
+        let delta = config.node.cadence.delta;
+        let tau = config.node.cadence.slot_interval;
+        let seal_lead = config.node.proposal.propose_before_deadline;
+        let cadence = config.cadence().expect("the defaults are valid");
+        let skew = delta.checked_mul(2).unwrap();
+        assert_eq!(cadence.clock_skew, skew);
+        assert_eq!(
+            cadence.schedule.genesis_deadline,
+            config.node.genesis_deadline
+        );
+        assert_eq!(cadence.schedule.slot_interval, tau);
+        assert_eq!(cadence.schedule.lead, delta.max(seal_lead + skew));
+        // two validators of equal stake: k = 1, lambda = 23 delta
+        let span = cadence.schedule.lead.as_nanos() + 23 * delta.as_nanos();
+        assert_eq!(cadence.concurrency.get(), span.div_ceil(tau.as_nanos()));
+        assert_eq!(
+            cadence.book_window,
+            (2 * cadence.concurrency.get()).max(1024)
+        );
+
+        let set = with("clock_skew_ms = 7\nlead_ms = 900\nconcurrency = 40\nbook_window = 80");
+        let cadence = set.cadence().expect("valid");
+        assert_eq!(cadence.clock_skew, TimestampDelta::from_millis(7));
+        assert_eq!(cadence.schedule.lead, TimestampDelta::from_millis(900));
+        assert_eq!((cadence.concurrency.get(), cadence.book_window), (40, 80));
+
+        assert!(with("concurrency = 0").cadence().is_err());
+        // B · tau < lead + delta
+        let narrow = (cadence.schedule.lead + delta)
+            .as_nanos()
+            .div_ceil(tau.as_nanos())
+            - 1;
+        let pq = format!("lead_ms = 900\nconcurrency = {narrow}");
+        assert!(with(&pq).cadence().is_err());
+        let pq = format!("lead_ms = 900\nconcurrency = {}", narrow + 1);
+        assert!(with(&pq).cadence().is_ok());
+        // W < 2 B
+        assert!(
+            with("concurrency = 40\nbook_window = 79")
+                .cadence()
+                .is_err()
+        );
+        // a lead below the seal lead
+        if seal_lead > TimestampDelta::ZERO {
+            assert!(with("lead_ms = 0").cadence().is_err());
+        }
+        // the binary refuses such a file
+        let mut bad = with("concurrency = 0\nephemeral = true");
+        assert!(bad.validate().is_err());
+        bad.pq.concurrency = None;
+        assert!(bad.validate().is_ok());
     }
 
     // leanSig unless [proposal].encoding_scheme names a scheme

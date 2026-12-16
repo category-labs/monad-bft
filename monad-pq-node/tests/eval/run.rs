@@ -25,6 +25,7 @@ use std::{
 
 use monad_mcp_node::config::SourceKind;
 use monad_pq_api::{CommitPath, NodeId, Slot, Timestamp, TimestampDelta};
+use monad_pq_cadence::CadenceConfig;
 use monad_pq_node::{NodeOutput, config::Config, router::Observation};
 use monad_sim::{ClockDiff, Time};
 use monad_sim_swarm::{Geo, Links, Network, Parallel, RegionTable, Swarm, normal_clock_offsets};
@@ -234,6 +235,12 @@ impl Scenario {
         config.pq.repeater_backoff_limit_ms = self.repeater_backoff_ms;
         adapter::tune(&mut config);
         config
+    }
+
+    // Cadence's schedule, gate width, clock skew and book window as the
+    // nodes run them
+    pub fn cadence(&self) -> CadenceConfig {
+        self.config(0).cadence().expect("a valid schedule")
     }
 
     // the repeater interval the nodes run with
@@ -505,12 +512,16 @@ pub struct ProbeLog {
     // the first emission of a slot's BlockEntry
     pub block_at: BTreeMap<Slot, Time>,
     open: BTreeSet<Slot>,
+    // opened in this incarnation, at or above the cap
+    opened_here: BTreeSet<Slot>,
     completed: BTreeSet<Slot>,
     cap: u64,
     // after a reboot, until the first close: the lowest slot the new
     // incarnation reported; it starts there (e.g. at its ledger's end), so
     // the slots below are not skipped by it
     rebooted_from: Option<u64>,
+    // the most slots open at once (Opened, neither Completed nor closed):
+    // the gate keeps it at B, apart from materialized slots
     pub max_open: usize,
     pub opened: u64,
     // opened after their deadline had passed
@@ -518,6 +529,10 @@ pub struct ProbeLog {
     // the highest of them
     pub last_opened_late: Option<u64>,
     pub completed_count: u64,
+    // completed without an Opened: declined and halted in the decline book,
+    // never opened (a declined slot the gate opened late, or that was
+    // materialized, counts as opened)
+    pub declined: u64,
     // slots a cap closed before they halted here: the chain cert of a slot
     // often comes before its quorum of Finalized
     pub closed_unhalted: u64,
@@ -543,6 +558,9 @@ impl ProbeLog {
         }
         match life {
             Life::Opened { slot, deadline } => {
+                if slot.0 >= self.cap {
+                    self.opened_here.insert(slot);
+                }
                 if slot.0 >= self.cap && self.open.insert(slot) {
                     self.opened += 1;
                     if deadline < now {
@@ -556,6 +574,9 @@ impl ProbeLog {
                 self.open.remove(&slot);
                 if slot.0 >= self.cap && self.completed.insert(slot) {
                     self.completed_count += 1;
+                    if !self.opened_here.contains(&slot) {
+                        self.declined += 1;
+                    }
                 }
             }
             Life::Closed { cap } => {
@@ -574,6 +595,7 @@ impl ProbeLog {
                 }
                 self.cap = cap.0;
                 self.open = self.open.split_off(&cap);
+                self.opened_here = self.opened_here.split_off(&cap);
                 self.completed = self.completed.split_off(&cap);
             }
         }
@@ -582,6 +604,7 @@ impl ProbeLog {
     // a new incarnation reports its slots again, from what it recovered
     fn reboot(&mut self) {
         self.open.clear();
+        self.opened_here.clear();
         self.completed.clear();
         self.cap = 0;
         self.rebooted_from = Some(u64::MAX);
@@ -873,4 +896,41 @@ fn per_node_domains() -> bool {
 
 fn domains_suffix() -> &'static str {
     if per_node_domains() { "" } else { "-region" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Slots 0 and 1 open and halt; 2 and 3 halt without an Opened (declined
+    // and halted in the decline book); 4 is opened after its deadline and
+    // halts (a late opening, not a decline). A cap closes them all.
+    #[test]
+    fn probe_counts_slots_halted_unopened_as_declined() {
+        let mut log = ProbeLog::default();
+        let at = Timestamp::from_millis;
+        let opened = |slot, deadline_ms| Life::Opened {
+            slot: Slot(slot),
+            deadline: at(deadline_ms),
+        };
+        let completed = |slot| Life::Completed { slot: Slot(slot) };
+        log.observe(at(0), opened(0, 100));
+        log.observe(at(0), opened(1, 200));
+        assert_eq!(log.max_open, 2);
+        log.observe(at(150), completed(0));
+        log.observe(at(250), completed(1));
+        log.observe(at(450), completed(2));
+        log.observe(at(450), completed(3));
+        log.observe(at(600), opened(4, 500));
+        log.observe(at(600), completed(4));
+        assert_eq!((log.opened, log.opened_late), (3, 1));
+        assert_eq!((log.completed_count, log.declined), (5, 2));
+        log.observe(at(700), Life::Closed { cap: Slot(5) });
+        assert_eq!((log.closed_unhalted, log.max_open), (0, 2));
+        // a new incarnation knows nothing it opened before
+        log.reboot();
+        log.observe(at(800), Life::Closed { cap: Slot(5) });
+        log.observe(at(800), completed(5));
+        assert_eq!((log.completed_count, log.declined), (6, 3));
+    }
 }

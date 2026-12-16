@@ -50,7 +50,7 @@ use monad_pq_api::{
     state_sync::StateSyncMessage,
     transport::TransportInput,
 };
-use monad_pq_cadence::CadenceWireMsg;
+use monad_pq_cadence::{CadenceWireMsg, PathEntry, RangeKind};
 use monad_pq_coda::{CodaMessage, View};
 use monad_pq_net::{network::node_ids, wire::WireMessage};
 use monad_pq_node::{
@@ -126,12 +126,45 @@ pub fn cadence_of(message: &WireMessage) -> Option<CadenceWireMsg> {
     }
 }
 
+// a range is filed under its last slot, as the network files it
 pub fn cadence_slot(message: &CadenceWireMsg) -> Slot {
     match message {
         CadenceWireMsg::Vote { slot, .. }
         | CadenceWireMsg::PathVote { slot, .. }
         | CadenceWireMsg::Finalized { slot, .. }
         | CadenceWireMsg::Coda { slot, .. } => *slot,
+        CadenceWireMsg::RangeVote { range, .. }
+        | CadenceWireMsg::RangePathVote { range, .. }
+        | CadenceWireMsg::RangeFinalized { range } => range.last(),
+    }
+}
+
+// The kind and the slots of a range message. A range stands for the
+// message with every entry ⊥ in each of its slots; a grown range is not a
+// second vote, so ranges have no `VoteKey`.
+fn range_of(message: &WireMessage) -> Option<(&'static str, std::ops::Range<u64>)> {
+    let (kind, range) = cadence_of(message)?.range()?;
+    let kind = match kind {
+        RangeKind::Vote => "vote",
+        RangeKind::PathVote => "path-vote",
+        RangeKind::Finalized => "finalized",
+    };
+    Some((kind, range.as_range()))
+}
+
+// whether a per-slot vote, path vote or Finalized has every entry ⊥
+fn is_empty_outcome(bytes: &[u8]) -> bool {
+    match CadenceWireMsg::decode(&mut &bytes[..]) {
+        Ok(CadenceWireMsg::Vote { entries, .. }) => {
+            entries.iter().all(|entry| *entry == Entry::Excluded)
+        }
+        Ok(CadenceWireMsg::PathVote { entries, .. }) => entries
+            .iter()
+            .all(|entry| *entry == PathEntry::Fast(Entry::Excluded)),
+        Ok(CadenceWireMsg::Finalized { metablock, .. }) => {
+            metablock.iter().all(|entry| *entry == Entry::Excluded)
+        }
+        _ => false,
     }
 }
 
@@ -159,6 +192,9 @@ fn vote_key(message: &WireMessage) -> Option<VoteKey> {
             // a validator may echo several values per lane and view
             CodaMessage::Echo { .. } => return None,
         },
+        CadenceWireMsg::RangeVote { .. }
+        | CadenceWireMsg::RangePathVote { .. }
+        | CadenceWireMsg::RangeFinalized { .. } => return None,
     };
     Some(key)
 }
@@ -170,6 +206,9 @@ pub fn wire_kind(message: &WireMessage) -> &'static str {
             Ok(CadenceWireMsg::Vote { .. }) => "vote",
             Ok(CadenceWireMsg::PathVote { .. }) => "path-vote",
             Ok(CadenceWireMsg::Finalized { .. }) => "finalized",
+            Ok(CadenceWireMsg::RangeVote { .. }) => "range-vote",
+            Ok(CadenceWireMsg::RangePathVote { .. }) => "range-path-vote",
+            Ok(CadenceWireMsg::RangeFinalized { .. }) => "range-finalized",
             Ok(CadenceWireMsg::Coda { message, .. }) => match message {
                 CodaMessage::Prepare { .. } => "coda-prepare",
                 CodaMessage::Vote1 { .. } => "coda-vote1",
@@ -366,6 +405,10 @@ pub struct SimNode {
     traffic: BTreeMap<&'static str, KindTraffic>,
     // every distinct own vote sent, over all incarnations
     own_votes: BTreeMap<VoteKey, BTreeSet<Vec<u8>>>,
+    // the slots of the ranges this node sent, per kind
+    own_ranges: BTreeMap<&'static str, BTreeSet<(u64, u64)>>,
+    // what Cadence's lifecycle events say about the slots
+    slot_log: SlotLog,
     // Cadence messages sent again to the same recipient (the repeater)
     sent_cadence: BTreeSet<u64>,
     resent: u64,
@@ -413,6 +456,8 @@ impl SimNode {
             delivery_hasher: RapidStreamHasherV3::new(&DEFAULT_RAPID_SECRETS),
             traffic: BTreeMap::new(),
             own_votes: BTreeMap::new(),
+            own_ranges: BTreeMap::new(),
+            slot_log: SlotLog::default(),
             sent_cadence: BTreeSet::new(),
             resent: 0,
             crash_on: None,
@@ -486,6 +531,7 @@ impl SimNode {
         self.node = Some(node);
         self.down = false;
         self.incarnation += 1;
+        self.slot_log.reboot();
         self.executed_at_boot = None;
         if let Some((_, token)) = self.due_alarm.take() {
             token.cancel();
@@ -555,6 +601,11 @@ impl SimNode {
         self.unroutable
     }
 
+    // what the lifecycle events said about the slots, over all incarnations
+    pub fn slot_log(&self) -> &SlotLog {
+        &self.slot_log
+    }
+
     // the highest CapAgreed (from a chain cert) this node saw
     pub fn agreed_cap(&self) -> Slot {
         self.agreed_cap
@@ -602,7 +653,7 @@ impl SimNode {
                 NodeOutput::Peers(_) => {}
                 NodeOutput::Epoch(epoch_handle) => self.epoch_handle = epoch_handle,
                 NodeOutput::Block(record) => self.record_block(record),
-                NodeOutput::Observed(observation) => self.observe(observation),
+                NodeOutput::Observed(observation) => self.observe(local, observation),
             }
             // the rest of this step's outputs are lost with the node
             if let Some(down_for) = self.crash_now.take() {
@@ -615,6 +666,9 @@ impl SimNode {
                 return;
             }
         }
+        // between inputs: within one, a slot may open before the one it
+        // waits for reports its halt
+        self.slot_log.settle();
         self.arm_due_alarm(ctx);
     }
 
@@ -643,12 +697,31 @@ impl SimNode {
     }
 
     // every key under which this node sent two different votes, over all
-    // its incarnations
+    // its incarnations: two per-slot messages, or one with a root in a slot
+    // that a range of the node covers
     pub fn equivocations(&self) -> Vec<VoteKey> {
+        let in_range = |(slot, kind, _): &VoteKey| {
+            let ranges = self.own_ranges.get(kind).into_iter().flatten();
+            ranges
+                .into_iter()
+                .any(|(from, to)| (*from..*to).contains(&slot.0))
+        };
         self.own_votes
             .iter()
-            .filter(|(_, sent)| sent.len() > 1)
+            .filter(|(key, sent)| {
+                sent.len() > 1
+                    || (in_range(key) && sent.iter().any(|bytes| !is_empty_outcome(bytes)))
+            })
             .map(|(key, _)| *key)
+            .collect()
+    }
+
+    // the slots of the ranges of `kind` ("vote", "path-vote", "finalized")
+    // this node sent, over all its incarnations
+    pub fn range_slots(&self, kind: &str) -> BTreeSet<Slot> {
+        let ranges = self.own_ranges.get(kind).into_iter().flatten();
+        ranges
+            .flat_map(|(from, to)| (*from..*to).map(Slot))
             .collect()
     }
 
@@ -718,7 +791,10 @@ impl SimNode {
         self.blocks.insert(slot, record);
     }
 
-    fn observe(&mut self, observation: Observation) {
+    fn observe(&mut self, now: Timestamp, observation: Observation) {
+        if let Observation::Lifecycle(event) = &observation {
+            self.slot_log.observe(now, *event);
+        }
         match observation {
             Observation::Commit(slot, metablock, path) => {
                 if let Some((previous, _)) = self.commits.get(&slot) {
@@ -767,6 +843,10 @@ impl SimNode {
         if let Some(key) = vote_key(&message.message) {
             let bytes = message.message.payload().to_vec();
             self.own_votes.entry(key).or_default().insert(bytes);
+        }
+        if let Some((kind, range)) = range_of(&message.message) {
+            let ranges = self.own_ranges.entry(kind).or_default();
+            ranges.insert((range.start, range.end));
         }
         let mut deliveries = Vec::with_capacity(to.len());
         for node in to {
@@ -912,6 +992,88 @@ impl SimClient for SimNode {
     }
 }
 
+// What a validator's lifecycle events say about its slots. A slot is open
+// from its `Opened` until its `Completed` or a `CapAgreed` above it; an
+// `Opened` of a slot materialized for a non-empty outcome it never voted on
+// looks the same as a late opening by the gate.
+#[derive(Clone, Debug)]
+pub struct SlotLog {
+    // this incarnation
+    opened: BTreeSet<Slot>,
+    open: BTreeSet<Slot>,
+    cap: Slot,
+    // over all incarnations: the most slots open at once between two
+    // inputs
+    pub max_open: usize,
+    // opened before the deadline on the node's clock, and at or after it
+    pub opened_on_time: BTreeSet<Slot>,
+    pub opened_late: BTreeSet<Slot>,
+    // completed without an `Opened` in the same incarnation: halted in the
+    // decline book, never opened
+    pub halted_unopened: BTreeSet<Slot>,
+    pub completed: BTreeSet<Slot>,
+}
+
+impl Default for SlotLog {
+    fn default() -> Self {
+        Self {
+            opened: BTreeSet::new(),
+            open: BTreeSet::new(),
+            cap: Slot::FIRST,
+            max_open: 0,
+            opened_on_time: BTreeSet::new(),
+            opened_late: BTreeSet::new(),
+            halted_unopened: BTreeSet::new(),
+            completed: BTreeSet::new(),
+        }
+    }
+}
+
+impl SlotLog {
+    fn observe(&mut self, now: Timestamp, event: SlotLifecycle) {
+        match event {
+            SlotLifecycle::Opened { slot, deadline } => {
+                self.opened.insert(slot);
+                if slot >= self.cap && !self.completed.contains(&slot) {
+                    self.open.insert(slot);
+                }
+                if now >= deadline {
+                    self.opened_late.insert(slot);
+                } else {
+                    self.opened_on_time.insert(slot);
+                }
+            }
+            SlotLifecycle::Completed { slot } => {
+                self.open.remove(&slot);
+                if !self.opened.contains(&slot) {
+                    self.halted_unopened.insert(slot);
+                }
+                self.completed.insert(slot);
+            }
+            SlotLifecycle::CapAgreed { cap } => {
+                self.cap = self.cap.max(cap);
+                self.open = self.open.split_off(&self.cap);
+            }
+            SlotLifecycle::ExecAgreed { .. } => {}
+        }
+    }
+
+    fn settle(&mut self) {
+        self.max_open = self.max_open.max(self.open.len());
+    }
+
+    fn reboot(&mut self) {
+        self.opened.clear();
+        self.open.clear();
+        self.cap = Slot::FIRST;
+    }
+
+    // the slots open now (Opened, neither Completed nor below the cap)
+    pub fn open(&self) -> &BTreeSet<Slot> {
+        &self.open
+    }
+}
+
 // a node's seed: a function of the simulation seed and the node id
 pub fn node_seed(seed: u64, id: u64) -> u64 {
     rapidhash_v3(&[seed.to_le_bytes(), id.to_le_bytes()].concat())
@@ -1010,7 +1172,9 @@ pub fn ml_dsa_44_surcharge(kind: &str) -> usize {
     // 13 for a validator index over 127, which the model ignores
     const STUB_SIGNATURE_LEN: usize = 12;
     match kind {
-        "vote" | "path-vote" => ML_DSA_44_SIGNATURE_LEN - STUB_SIGNATURE_LEN,
+        "vote" | "path-vote" | "range-vote" | "range-path-vote" => {
+            ML_DSA_44_SIGNATURE_LEN - STUB_SIGNATURE_LEN
+        }
         _ => 0,
     }
 }

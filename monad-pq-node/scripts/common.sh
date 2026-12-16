@@ -8,7 +8,18 @@
 # default, well under Coda's 5 delta view timeout). Override with
 # PQ_DELTA_MS, PQ_SLOT_MS, PQ_LEAD_MS, PQ_REPEAT_MS, PQ_ROTATION_SLACK
 # (0 leaves one lane always vacant: e2e.sh's all-lanes wait then times out
-# at N >= 5). Run dirs default to $TMPDIR (/tmp is tmpfs here, so fsync is
+# at N >= 5).
+#
+# The slots run on a fixed schedule: slot s has the deadline genesis_deadline
+# + s * slot_interval and opens a lead before it. The [pq] defaults follow
+# delta and the seal lead: clock skew 2 delta (100 ms), open lead
+# max(delta, propose_before_deadline + clock skew) (300 ms), gate width B
+# the bound that never holds a slot back after a fault (19 slots at N = 4),
+# book window max(2 B, 1024). Set PQ_SKEW_MS ([pq].clock_skew_ms),
+# PQ_OPEN_LEAD_MS ([pq].lead_ms), PQ_GATE_WIDTH ([pq].concurrency) or
+# PQ_BOOK_WINDOW ([pq].book_window) to override them; a node refuses a
+# config whose B * slot_interval is below the open lead + delta, whose book
+# window is below 2 B, or whose open lead is below the seal lead. Run dirs default to $TMPDIR (/tmp is tmpfs here, so fsync is
 # free); pass --dir on a disk to measure with real fsyncs.
 
 scripts_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -111,6 +122,11 @@ EOF
 repeater_interval_ms = $repeat_ms
 persist_dir = "$run_dir/persist-$i"
 EOF
+            [[ -n ${PQ_SKEW_MS:-} ]] && echo "clock_skew_ms = $PQ_SKEW_MS"
+            [[ -n ${PQ_OPEN_LEAD_MS:-} ]] && echo "lead_ms = $PQ_OPEN_LEAD_MS"
+            [[ -n ${PQ_GATE_WIDTH:-} ]] && echo "concurrency = $PQ_GATE_WIDTH"
+            [[ -n ${PQ_BOOK_WINDOW:-} ]] && echo "book_window = $PQ_BOOK_WINDOW"
+            true
         } > "$run_dir/node-$i.toml"
     done
     log "genesis in ${genesis_delay_ms} ms, $nodes node(s), configs in $run_dir"

@@ -188,9 +188,8 @@ impl<W> Node<NodeRouter, W> {
             return Err("this node is not a validator".into());
         }
 
-        let cadence_config = config
-            .cadence()
-            .map_err(|_| "cadence.sync_boundary_slots exceeds slots_per_window")?;
+        let cadence_config = config.cadence()?;
+        let schedule = cadence_config.schedule;
         let cadence = Cadence::new(cadence_config, epoch_handle.clone());
         let da_config = node_config.da.runtime(node_config.cadence.delta);
         let da = Da::new(da_config, credential, epoch_handle.clone());
@@ -231,9 +230,8 @@ impl<W> Node<NodeRouter, W> {
             ledger: Part::new(Ledger::new(config.ledger()), ledger_store),
             state_sync: Part::new(StateSync::new(config.state_sync(), me), Unit::default()),
         };
-        let conductor = config.conductor().expect("checked with the cadence config");
         Ok(Self {
-            meta: LedgerMeta::new(conductor, epoch_handle.clone()),
+            meta: LedgerMeta::new(schedule, epoch_handle.clone()),
             epoch_handle,
             router: NodeRouter::new(node_config.proposal.encoding_scheme),
             parts,

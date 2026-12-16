@@ -36,7 +36,7 @@ use monad_pq_api::{
     CommitPath, Entry, Lane, Lanes, Metablock, NodeId, Slot,
     chain_sync::{ChainHash, ChainSyncMessage, ChainVote},
 };
-use monad_pq_cadence::{CadenceWireMsg, PathEntry};
+use monad_pq_cadence::{CadenceWireMsg, PathEntry, SlotRange};
 use monad_pq_coda::{CodaMessage, CodaMetablock, CodaValue};
 use monad_pq_net::wire::WireMessage;
 use monad_sim::Time;
@@ -52,10 +52,11 @@ const SEED: u64 = 0x5900F;
 const SLOTS: u64 = 60;
 // the slot the forged Cadence messages speak of
 const SLOT: Slot = Slot(20);
-// They arrive this long before the slot's deadline: the slot is open (its
-// window is), and nothing of it is on the wire yet (proposals are sealed
-// 500 ms before the deadline, deviation(F-early-commit)).
-const LEAD: Duration = Duration::from_millis(800);
+// They arrive this long before the slot's deadline: 50 ms after the gate
+// opened it (the lead is 800 ms, the seal lead of 500 ms plus the clock
+// skew of 2 delta), and before anything of it is on the wire (proposals
+// are sealed 500 ms before the deadline, deviation(F-early-commit)).
+const LEAD: Duration = Duration::from_millis(750);
 // the forged chain votes name this cap, far past the run
 const FORGED_CAP: Slot = Slot(100_000);
 
@@ -308,7 +309,7 @@ fn forge_finalized_at_the_target() -> Swarm<SimNode> {
 
 // What an authenticated channel gives: three messages nobody sent decide
 // nothing. Today validator 3 finalizes the forged metablock through the
-// halting gadget, 800 ms before the deadline, and the test fails with
+// halting gadget, 750 ms before the deadline, and the test fails with
 // "NodeId(3) disagrees on Slot(20)" (the next test pins the details).
 #[test]
 #[ignore = "F-sender-auth, F-cadence-unsigned: Finalized is unsigned and the sender unauthenticated, so f+1 forged senders make a validator finalize their metablock"]
@@ -417,4 +418,93 @@ fn chain_votes_forged_from_f_plus_one_senders_stop_the_chain_today() {
             );
         });
     }
+}
+
+// `RangeFinalized` stands for `Finalized(⊥)` of each slot it covers and is
+// unsigned as that is (deviation(F-cadence-unsigned)): the same thresholds
+// hold. The forged range covers the slot of the forgeries and the two after
+// it, which are not open yet when it arrives.
+const RANGE: std::ops::Range<u64> = SLOT.0..SLOT.0 + 3;
+
+fn range_finalized() -> SimMessage {
+    let range = SlotRange::new(RANGE).expect("not empty");
+    cadence(CadenceWireMsg::RangeFinalized { range })
+}
+
+#[test]
+fn range_finalized_forged_from_f_senders_changes_nothing() {
+    for validators in [4, 7] {
+        let message = range_finalized();
+        let senders = f(validators);
+        let swarm = run(validators, |swarm| {
+            forge_from_validators(swarm, validators, senders, forge_time(), &message);
+        });
+        let name = format!("spoofing range finalized f {validators}");
+        assert_untouched(&name, &swarm);
+        let blocks = swarm.with_node(&NodeId::dummy(0), |node| node.blocks().clone());
+        for slot in RANGE.map(Slot) {
+            let included = blocks[&slot]
+                .entry
+                .entries
+                .iter()
+                .filter(|e| e.is_included());
+            assert!(included.count() > 0, "{name}: {slot:?} is empty");
+        }
+    }
+}
+
+// the forged range as from validators 0, 1 and 2, to validator 3 alone:
+// f+1 = 3 senders at n = 7
+fn forge_range_finalized_at_the_target() -> Swarm<SimNode> {
+    let validators = 7;
+    let message = range_finalized();
+    run(validators, |swarm| {
+        for from in 0..f(validators) + 1 {
+            let (to, from) = (NodeId::dummy(TARGET), NodeId::dummy(from));
+            swarm.inject(forge_time(), &to, from, message.clone());
+        }
+    })
+}
+
+// What an authenticated channel gives: a range nobody sent decides nothing.
+// Today validator 3 takes it as three senders' Finalized(⊥) in each slot
+// it covers (the next test pins the details).
+#[test]
+#[ignore = "F-sender-auth, F-cadence-unsigned: RangeFinalized is unsigned and the sender unauthenticated, so f+1 forged senders make a validator finalize the empty metablock in every slot of the range"]
+fn range_finalized_forged_from_f_plus_one_senders_changes_nothing() {
+    let swarm = forge_range_finalized_at_the_target();
+    assert_untouched("spoofing range finalized f+1", &swarm);
+}
+
+// The same run, pinned as it is today: validator 3 finalizes ⊥ through the
+// halting gadget in every slot of the range, open or not yet open when the
+// range arrived, the six others commit the proposals on the fast path, and
+// validator 3's chain forks from the first slot of the range on, as with
+// the per-slot forgery.
+#[test]
+fn range_finalized_forged_from_f_plus_one_senders_forks_the_target_today() {
+    let swarm = forge_range_finalized_at_the_target();
+    let summary = summarize("spoofing range finalized f+1 today", &swarm);
+    let target = NodeId::dummy(TARGET);
+    for slot in RANGE.map(Slot) {
+        let (forged, path) = swarm.with_node(&target, |node| node.commits()[&slot].clone());
+        assert_eq!(forged, bottom(7), "{slot:?}\n{summary}");
+        assert_eq!(path, CommitPath::HaltingGadget, "{slot:?}\n{summary}");
+        for id in swarm.node_ids().into_iter().filter(|id| *id != target) {
+            let (metablock, path) = swarm.with_node(&id, |node| node.commits()[&slot].clone());
+            assert_ne!(metablock, forged, "{id:?} {slot:?}\n{summary}");
+            assert_eq!(path, CommitPath::Fast, "{id:?} {slot:?}\n{summary}");
+        }
+    }
+    let honest = swarm.with_node(&NodeId::dummy(0), |node| node.blocks().clone());
+    swarm.with_node(&target, |node| {
+        for slot in (0..SLOTS).map(Slot) {
+            let (own, other) = (&node.blocks()[&slot].entry, &honest[&slot].entry);
+            if slot < SLOT {
+                assert_eq!(own, other, "{slot:?}\n{summary}");
+            } else {
+                assert_ne!(own.chain_hash, other.chain_hash, "{slot:?}\n{summary}");
+            }
+        }
+    });
 }

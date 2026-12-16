@@ -19,7 +19,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeSet, VecDeque},
 };
 
 use bytes::Bytes;
@@ -51,6 +51,12 @@ pub struct Proposing {
 pub struct ForwardConfig {
     pub me: NodeId,
     pub epoch: EpochHandle,
+    // The slot schedule: slot s has the deadline genesis_deadline + s ·
+    // slot_interval. Forwarding takes deadlines from it rather than from
+    // `Opened`: a slot opens only shortly before its proposals are sealed,
+    // too late to aim a tx at it.
+    pub genesis_deadline: Timestamp,
+    pub slot_interval: TimestampDelta,
     // the planner's lead: a slot is still open for a tx while
     // now < deadline - lead (its proposal is not yet sealed)
     pub lead: TimestampDelta,
@@ -66,8 +72,8 @@ type TxHash = [u8; 32];
 
 struct Forwarding {
     config: ForwardConfig,
-    // opened slots whose proposals may not be sealed yet
-    deadlines: BTreeMap<Slot, Timestamp>,
+    // the agreed cap: every slot below it is finished, never a target
+    cap: Slot,
     recent: VecDeque<TxHash>,
     recent_set: BTreeSet<TxHash>,
 }
@@ -82,30 +88,61 @@ enum Route {
 pub const DEFAULT_LINK_MARGIN: TimestampDelta = TimestampDelta::from_millis(100);
 
 impl Forwarding {
-    fn observe(&mut self, event: SlotLifecycle, now: Timestamp) {
-        match event {
-            SlotLifecycle::Opened { slot, deadline } => {
-                self.deadlines.insert(slot, deadline);
-            }
-            SlotLifecycle::CapAgreed { cap } => self.deadlines = self.deadlines.split_off(&cap),
-            SlotLifecycle::Completed { .. } | SlotLifecycle::ExecAgreed { .. } => {}
+    fn new(config: ForwardConfig) -> Self {
+        Self {
+            config,
+            cap: Slot::FIRST,
+            recent: VecDeque::new(),
+            recent_set: BTreeSet::new(),
         }
-        self.deadlines.retain(|_, deadline| *deadline > now);
     }
 
-    // the first slot whose proposal is not sealed by now, and the margin after
-    // that a tx sent now reaches before the seal (link_margin later)
+    // Only the agreed cap matters: deadlines come from the schedule, so an
+    // `Opened` (on time, late, or for a slot materialized after its
+    // deadline) and a `Completed` without one change nothing here.
+    fn observe(&mut self, event: SlotLifecycle) {
+        if let SlotLifecycle::CapAgreed { cap } = event {
+            self.cap = self.cap.max(cap);
+        }
+    }
+
+    fn deadline(&self, slot: Slot) -> Option<Timestamp> {
+        self.config
+            .genesis_deadline
+            .checked_add_deltas(self.config.slot_interval, slot.get())
+    }
+
+    // the first slot at or above the agreed cap whose proposal is not
+    // sealed when a tx sent now arrives (link_margin later), and the margin
+    // after it. The chaining gate stays the holder's planner's: a tx aimed
+    // at a slot that the gate holds back waits in the holder's mempool for
+    // its next sealed lane.
     fn window(&self, now: Timestamp, link_margin: TimestampDelta) -> Option<(Slot, Slot)> {
-        let lead = self.config.lead;
-        let arrival = now + link_margin;
-        let (first, _) = self
-            .deadlines
-            .iter()
-            .find(|(_, deadline)| deadline.saturating_sub_delta(lead) > arrival)?;
+        let ForwardConfig {
+            genesis_deadline,
+            slot_interval,
+            lead,
+            ..
+        } = self.config;
+        if slot_interval == TimestampDelta::ZERO {
+            return None;
+        }
+        // the seal of slot s is at D_s - lead; the first slot with
+        // D_s - lead > arrival, i.e. D_s > arrival + lead
+        let after = now
+            .checked_add_delta(link_margin)?
+            .checked_add_delta(lead)?;
+        let by_time = match after.as_nanos().checked_sub(genesis_deadline.as_nanos()) {
+            None => 0,
+            Some(since) => u64::try_from(since / u128::from(slot_interval.as_nanos()) + 1).ok()?,
+        };
+        let first = Slot(by_time).max(self.cap);
+        // a slot past the representable schedule is never sealed
+        self.deadline(first)?;
         let last = first
             .checked_add(self.config.margin_slots)
             .unwrap_or(Slot::MAX);
-        Some((*first, last))
+        Some((first, last))
     }
 
     fn holds_lane(&self, first: Slot, last: Slot) -> bool {
@@ -239,12 +276,7 @@ impl Proposing {
 
     // forward txs this node cannot propose soon to an upcoming lane holder
     pub fn with_forwarding(mut self, config: ForwardConfig) -> Self {
-        self.forwarding = Some(Forwarding {
-            config,
-            deadlines: BTreeMap::new(),
-            recent: VecDeque::new(),
-            recent_set: BTreeSet::new(),
-        });
+        self.forwarding = Some(Forwarding::new(config));
         self
     }
 
@@ -285,7 +317,7 @@ impl Component for Proposing {
     fn handle(&mut self, now: Timestamp, input: ProposingInput) {
         if let (Some(forwarding), ProposingInput::Lifecycle(event)) = (&mut self.forwarding, &input)
         {
-            forwarding.observe(*event, now);
+            forwarding.observe(*event);
         }
         let input = match input {
             ProposingInput::Tx { at, from, tx } => match self.route(now, tx) {
@@ -376,6 +408,9 @@ mod tests {
     use super::*;
 
     const LEAD: TimestampDelta = TimestampDelta::from_millis(60);
+    // slot s has the deadline 1 s + s · 100 ms
+    const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(1_000);
+    const SLOT_INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
 
     fn planner() -> FixedLeadPlanner {
         let config = FixedLeadConfig {
@@ -403,6 +438,8 @@ mod tests {
         let forward = ForwardConfig {
             me: NodeId::dummy(me),
             epoch,
+            genesis_deadline: GENESIS_DEADLINE,
+            slot_interval: SLOT_INTERVAL,
             lead: LEAD,
             margin_slots: 2,
             horizon: 16,
@@ -532,31 +569,21 @@ mod tests {
         let schedule = RotatingProposerSchedule::new(cfg, algorithm, &ValidatorData::dummy(8))
             .expect("a valid schedule");
         let epoch = EpochHandle::new(ValidatorData::dummy(8), schedule);
-        // 100 ms slots, deadlines 1 s ahead
+        // 100 ms slots, deadlines 1 s ahead; no slot is ever opened
         let deadline = |slot: u64| Timestamp::from_millis(1_000 + 100 * slot);
         let mut forwards = 0;
         for me in 0..8 {
             let config = ForwardConfig {
                 me: NodeId::dummy(me),
                 epoch: epoch.clone(),
+                genesis_deadline: GENESIS_DEADLINE,
+                slot_interval: SLOT_INTERVAL,
                 lead: LEAD,
                 margin_slots: 2,
                 horizon: 16,
                 recent: 64,
             };
-            let mut forwarding = Forwarding {
-                config,
-                deadlines: BTreeMap::new(),
-                recent: VecDeque::new(),
-                recent_set: BTreeSet::new(),
-            };
-            for slot in 0..120 {
-                let opened = SlotLifecycle::Opened {
-                    slot: Slot(slot),
-                    deadline: deadline(slot),
-                };
-                forwarding.observe(opened, Timestamp::GENESIS);
-            }
+            let mut forwarding = Forwarding::new(config);
             for step in 0..100 {
                 let now = Timestamp::from_millis(1_000 + 100 * step + 30);
                 let arrival = now + DEFAULT_LINK_MARGIN;
@@ -568,12 +595,10 @@ mod tests {
                 forwards += 1;
                 assert_ne!(holder, NodeId::dummy(me));
                 // the first slot still unsealed when the tx arrives
-                let (first, _) = forwarding
-                    .deadlines
-                    .iter()
-                    .find(|(_, deadline)| deadline.saturating_sub_delta(LEAD) > arrival)
-                    .map(|(slot, deadline)| (*slot, *deadline))
-                    .expect("an open slot");
+                let first = (0..)
+                    .map(Slot)
+                    .find(|slot| deadline(slot.get()).saturating_sub_delta(LEAD) > arrival)
+                    .expect("a later slot");
                 let set = epoch.proposers_at(first).unwrap();
                 assert!(set.lane_of(&holder).is_some(), "me {me} step {step}");
                 // and this node holds no lane in the window it forwarded from
@@ -587,10 +612,63 @@ mod tests {
         assert!(forwards > 0);
     }
 
+    // With the gate a slot opens only a lead before its deadline, after the
+    // last moment a forwarded tx could reach its holder in time: the target
+    // comes from the schedule, and no `Opened` is needed.
     #[test]
-    fn without_an_open_slot_a_laneless_node_admits() {
+    fn a_laneless_node_forwards_before_any_slot_opens() {
         let mut proposing = forwarding_node(6);
-        assert!(forwarded(&send_tx(&mut proposing, a_tx(0))).is_empty());
+        assert_eq!(
+            forwarded(&send_tx(&mut proposing, a_tx(0))),
+            vec![(Recipients::Node(NodeId::dummy(0)), a_tx(0))]
+        );
+    }
+
+    // The target is the first slot whose seal (D_s - lead) is after the
+    // tx's arrival, never one below the agreed cap; `Opened` after the
+    // deadline (a late or materialized slot) and `Completed` without an
+    // `Opened` (a slot that halted declined) change nothing.
+    #[test]
+    fn the_target_follows_the_schedule_and_the_agreed_cap() {
+        let mut proposing = forwarding_node(6);
+        let window = |proposing: &Proposing, now_ms: u64| {
+            let forwarding = proposing.forwarding.as_ref().expect("configured");
+            forwarding.window(Timestamp::from_millis(now_ms), DEFAULT_LINK_MARGIN)
+        };
+        // before genesis: slot 0, sealed at 940 ms
+        assert_eq!(window(&proposing, 0), Some((Slot(0), Slot(2))));
+        assert_eq!(window(&proposing, 739), Some((Slot(0), Slot(2))));
+        // a tx sent at 840 ms arrives at 940 ms, the seal of slot 0
+        assert_eq!(window(&proposing, 840), Some((Slot(1), Slot(3))));
+        // at 5 s: D_s > 5.16 s, s = 42
+        assert_eq!(window(&proposing, 5_000), Some((Slot(42), Slot(44))));
+        let at = Timestamp::from_millis(5_000);
+        for event in [
+            SlotLifecycle::Completed { slot: Slot(43) },
+            SlotLifecycle::Opened {
+                slot: Slot(30),
+                deadline: Timestamp::from_millis(4_000),
+            },
+            SlotLifecycle::ExecAgreed { cap: Slot(20) },
+        ] {
+            proposing.handle(at, ProposingInput::Lifecycle(event));
+            assert_eq!(window(&proposing, 5_000), Some((Slot(42), Slot(44))));
+        }
+        // a cap ahead of the local clock (this node's clock is behind)
+        proposing.handle(
+            at,
+            ProposingInput::Lifecycle(SlotLifecycle::CapAgreed { cap: Slot(50) }),
+        );
+        assert_eq!(window(&proposing, 5_000), Some((Slot(50), Slot(52))));
+        // a lower cap never moves it back
+        proposing.handle(
+            at,
+            ProposingInput::Lifecycle(SlotLifecycle::CapAgreed { cap: Slot(45) }),
+        );
+        assert_eq!(window(&proposing, 5_000), Some((Slot(50), Slot(52))));
+        assert_eq!(window(&proposing, 6_000), Some((Slot(52), Slot(54))));
+        // the forward itself: to the holder of the target
+        assert_eq!(forwarded(&send_tx(&mut proposing, a_tx(0))).len(), 1);
     }
 
     fn propose_at_slot_zero(proposing: &mut Proposing) -> (ProposalScope, Bytes) {
@@ -671,6 +749,47 @@ mod tests {
                 with_tx.len()
             };
             assert_eq!(next.len(), expected, "committed = {committed}");
+        }
+    }
+
+    // The gate's two late shapes: a slot opened after its seal time but
+    // before its deadline is sealed at once; one opened at or after its
+    // deadline (opened late after a decline, or materialized) proposes
+    // nothing, and a slot completed without an `Opened` neither.
+    #[test]
+    fn a_slot_opened_late_is_sealed_at_once_and_one_past_its_deadline_never() {
+        let source = RandomSource::fixed_size(16, ChaCha8Rng::seed_from_u64(7));
+        let mut proposing = Proposing::random(planner(), source);
+        let opened = |slot: u64, deadline_ms: u64| {
+            ProposingInput::Lifecycle(SlotLifecycle::Opened {
+                slot: Slot(slot),
+                deadline: Timestamp::from_millis(deadline_ms),
+            })
+        };
+        // seal time 940 ms, opened at 970 ms: sealed at once
+        let now = Timestamp::from_millis(970);
+        proposing.handle(now, opened(0, 1_000));
+        let Some(ProposingOutput::Propose(scope, _)) = proposing.poll() else {
+            panic!("a proposal for the slot opened before its deadline");
+        };
+        assert_eq!(scope.slot, Slot(0));
+
+        // completed without an `Opened`: nothing
+        let now = Timestamp::from_millis(1_150);
+        let completed = SlotLifecycle::Completed { slot: Slot(1) };
+        proposing.handle(now, ProposingInput::Lifecycle(completed));
+        assert!(proposing.poll().is_none());
+        assert_eq!(proposing.next_due(), None);
+
+        // opened at and after the deadline: dropped, never proposed
+        for (slot, deadline_ms, now_ms) in [(2, 1_200, 1_200), (3, 1_300, 1_900)] {
+            let now = Timestamp::from_millis(now_ms);
+            proposing.handle(now, opened(slot, deadline_ms));
+            if let Some(due) = proposing.next_due() {
+                proposing.handle_due(due.max(now));
+            }
+            assert!(proposing.poll().is_none(), "slot {slot}");
+            assert_eq!(proposing.next_due(), None, "slot {slot}");
         }
     }
 

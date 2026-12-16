@@ -26,8 +26,8 @@ use monad_sim_swarm::{Parallel, Swarm};
 
 use crate::harness::{
     SimNode, assert_blocks_agree, assert_commits_agree, assert_no_equivocation,
-    assert_parallel_matches, at_deadline, end_of, reliable, run_digest, start_swarm, summarize,
-    timestamp_of, validator,
+    assert_parallel_matches, at_deadline, end_of, factory, node_config, reliable, run_digest,
+    start_swarm, summarize, timestamp_of, validator,
 };
 
 const SEED: u64 = 0x5717;
@@ -130,5 +130,64 @@ fn eight_validators_split_in_halves() {
             assert!(after > 0, "{id:?} did not resume\n{summary}");
         }
         run_digest(&swarm)
+    });
+}
+
+// The gate's two late shapes at every component. With the narrowest gate
+// the config allows (B = 10: B·τ ≥ lead + Δ), validator 3, cut off for 30
+// slots, opens 10 of them and declines the rest at their deadlines. At the
+// heal the others still repeat the `Finalized` of their last slots, above
+// their agreed cap: validator 3 opens such a slot it declined after its
+// deadline, for a non-empty outcome it never voted on, and its DA pulls the
+// payloads; the slots below come by Chain Sync. Every slot is emitted
+// everywhere, with every payload, and nobody equivocates.
+#[test]
+fn a_minority_behind_a_narrow_gate_opens_declined_slots_late() {
+    let validators = 4;
+    let cut = NodeId::dummy(3);
+    let narrow = move |id| {
+        move || {
+            let mut config = node_config(SEED, id, validators);
+            config.pq.concurrency = Some(10);
+            config
+        }
+    };
+    let window = at_deadline(SPLIT.0)..at_deadline(SPLIT.0 + 30);
+    let others: Vec<NodeId> = (0..3).map(NodeId::dummy).collect();
+    let network = reliable().partition(window, [vec![cut], others]);
+    let nodes = (0..validators)
+        .map(|id| SimNode::new(NodeId::dummy(id), factory(narrow(id))))
+        .collect();
+    let mut swarm = start_swarm(SEED, network, nodes, None);
+    swarm.run_until_time(end_of(SLOTS));
+    let summary = summarize("partition narrow gate", &swarm);
+    let blocks = assert_blocks_agree(&swarm, Slot(SLOTS));
+    assert_commits_agree(&swarm);
+    assert_no_equivocation(&swarm);
+    for (slot, entry) in &blocks {
+        for (lane, included) in entry.entries.iter().enumerate() {
+            if included.is_included() {
+                assert!(entry.proposals.as_slice()[lane].is_some(), "{slot:?}");
+            }
+        }
+    }
+    swarm.with_node(&cut, |node| {
+        // the slots it opened after their deadlines: each finalized
+        // non-empty here, through the halting gadget
+        let late = &node.slot_log().opened_late;
+        assert!(!late.is_empty(), "{summary}");
+        let gadget = node.committed_on(CommitPath::HaltingGadget);
+        for slot in late {
+            assert!(gadget.contains(slot), "{slot:?}\n{summary}");
+            let included = blocks[slot].entries.iter().filter(|e| e.is_included());
+            assert!(included.count() > 0, "{slot:?}\n{summary}");
+        }
+        // and most of the cut came by Chain Sync
+        let pulled = node.blocks_on(CommitPath::ChainSync);
+        let cut_slots = (SPLIT.0 + 5..SPLIT.0 + 20).map(Slot);
+        assert!(
+            cut_slots.into_iter().all(|slot| pulled.contains(&slot)),
+            "{summary}"
+        );
     });
 }

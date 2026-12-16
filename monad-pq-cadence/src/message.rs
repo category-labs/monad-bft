@@ -13,9 +13,17 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! The Cadence wire message: Quantum Chorus (Alg. 1) and Coda, per slot.
-//! deviation(F-no-conductor-msg): the conductor sends nothing, since its
-//! deadline agreement is a NopAcs and its cap comes from Chain Sync.
+//! The Cadence wire message: Quantum Chorus (Alg. 1) and Coda, per slot,
+//! and the range forms of the messages of the empty outcome.
+//! deviation(F-no-conductor-msg): the conductor sends nothing of its own.
+//! The schedule is fixed, so no deadline is agreed, and the cap comes from
+//! Chain Sync. A range message is an encoding of per-slot messages of
+//! Alg. 1, one for every slot it covers, and decides nothing by itself.
+//! deviation(F-range-scope): `SlotScoped::slot` of a range is its last
+//! slot, under which Network files and repeats it; the trait asks the slots
+//! of a message to agree.
+
+use std::ops::Range;
 
 use alloy_rlp::{Decodable, Encodable, Header};
 use bytes::{BufMut, Bytes};
@@ -25,7 +33,7 @@ use monad_mcp_common::{
     spec::vote::{KeyPair as _, Signature as _},
     stub::{KeyPair, PubKey, Signature},
 };
-use monad_pq_api::{Entry, Lanes, Metablock, Slot};
+use monad_pq_api::{Entry, Lanes, Metablock, Slot, network::RepeatKey};
 use monad_pq_coda::CodaMessage;
 
 // A second-round entry (paper Step 3): a fast entry claims a 2f+1 quorum of
@@ -47,6 +55,42 @@ impl PathEntry {
     pub fn is_fast(&self) -> bool {
         matches!(self, Self::Fast(_))
     }
+}
+
+// A run of consecutive slots `[from, to)`, never empty.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SlotRange {
+    from: u64,
+    to: u64,
+}
+
+impl SlotRange {
+    pub fn new(range: Range<u64>) -> Option<Self> {
+        (range.start < range.end).then_some(Self {
+            from: range.start,
+            to: range.end,
+        })
+    }
+
+    pub fn as_range(&self) -> Range<u64> {
+        self.from..self.to
+    }
+
+    pub fn first(&self) -> Slot {
+        Slot(self.from)
+    }
+
+    pub fn last(&self) -> Slot {
+        Slot(self.to - 1)
+    }
+}
+
+// The kinds of message that travel as ranges.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum RangeKind {
+    Vote,
+    PathVote,
+    Finalized,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -72,6 +116,21 @@ pub enum CadenceWireMsg {
         slot: Slot,
         message: CodaMessage,
     },
+    // the deadline vote with every entry ⊥, for every slot of the range
+    RangeVote {
+        range: SlotRange,
+        sig: Signature,
+    },
+    // the path vote with every entry fast ⊥, for every slot of the range
+    RangePathVote {
+        range: SlotRange,
+        sig: Signature,
+    },
+    // Finalized of the empty metablock, for every slot of the range;
+    // unsigned as the per-slot form
+    RangeFinalized {
+        range: SlotRange,
+    },
 }
 
 impl SlotScoped for CadenceWireMsg {
@@ -81,14 +140,37 @@ impl SlotScoped for CadenceWireMsg {
             | Self::PathVote { slot, .. }
             | Self::Finalized { slot, .. }
             | Self::Coda { slot, .. } => *slot,
+            Self::RangeVote { range, .. }
+            | Self::RangePathVote { range, .. }
+            | Self::RangeFinalized { range } => range.last(),
         }
     }
 }
 
-// No message of a slot is replaced by a later one.
+impl CadenceWireMsg {
+    pub fn range(&self) -> Option<(RangeKind, SlotRange)> {
+        match self {
+            Self::RangeVote { range, .. } => Some((RangeKind::Vote, *range)),
+            Self::RangePathVote { range, .. } => Some((RangeKind::PathVote, *range)),
+            Self::RangeFinalized { range } => Some((RangeKind::Finalized, *range)),
+            _ => None,
+        }
+    }
+}
+
+// A range of a sender that starts where an earlier one of the same kind
+// did contains it (own runs only grow), so the later one replaces the
+// earlier in the repeater. A range is filed under its last slot
+// (F-range-scope), so the repeater also sees that it contains an earlier
+// range of the kind that starts later and ends no later, which a run that
+// grew at its start or a merge of two runs leaves behind.
 impl monad_pq_api::network::Superseding for CadenceWireMsg {
-    fn repeat_key(&self) -> Option<monad_pq_api::network::RepeatKey> {
-        None
+    fn repeat_key(&self) -> Option<RepeatKey> {
+        let (kind, range) = self.range()?;
+        Some(RepeatKey {
+            kind: kind as u8,
+            from: range.first(),
+        })
     }
 }
 
@@ -104,8 +186,28 @@ impl SigningDomain for PathVoteDomain {
     const PREFIX: &'static [u8] = b"\x0dpq-chorus-p1\n";
 }
 
+// the range forms sign under domains of their own: a range of one slot
+// does not verify as that slot's vote, nor the reverse
+struct RangeVoteDomain;
+
+impl SigningDomain for RangeVoteDomain {
+    const PREFIX: &'static [u8] = b"\x0epq-chorus-rv1\n";
+}
+
+struct RangePathVoteDomain;
+
+impl SigningDomain for RangePathVoteDomain {
+    const PREFIX: &'static [u8] = b"\x0epq-chorus-rp1\n";
+}
+
 const _: () = assert_signing_prefix::<VoteDomain>();
 const _: () = assert_signing_prefix::<PathVoteDomain>();
+const _: () = assert_signing_prefix::<RangeVoteDomain>();
+const _: () = assert_signing_prefix::<RangePathVoteDomain>();
+
+fn range_signing_bytes<D: SigningDomain>(range: &SlotRange) -> Bytes {
+    signing_bytes_of::<D>(&[&range.from, &range.to])
+}
 
 fn vote_signing_bytes(slot: Slot, entries: &Metablock) -> Bytes {
     signing_bytes_of::<VoteDomain>(&[&slot, entries])
@@ -126,6 +228,16 @@ impl CadenceWireMsg {
         Self::PathVote { slot, entries, sig }
     }
 
+    pub fn signed_range_vote(range: SlotRange, key: &KeyPair) -> Self {
+        let sig = key.sign(&range_signing_bytes::<RangeVoteDomain>(&range));
+        Self::RangeVote { range, sig }
+    }
+
+    pub fn signed_range_path_vote(range: SlotRange, key: &KeyPair) -> Self {
+        let sig = key.sign(&range_signing_bytes::<RangePathVoteDomain>(&range));
+        Self::RangePathVote { range, sig }
+    }
+
     // Finalized and Coda carry no signature; the transport authenticates them
     pub fn signature_valid(&self, key: &PubKey) -> bool {
         match self {
@@ -135,7 +247,13 @@ impl CadenceWireMsg {
             Self::PathVote { slot, entries, sig } => {
                 sig.verify(&path_vote_signing_bytes(*slot, entries), key)
             }
-            Self::Finalized { .. } | Self::Coda { .. } => true,
+            Self::RangeVote { range, sig } => {
+                sig.verify(&range_signing_bytes::<RangeVoteDomain>(range), key)
+            }
+            Self::RangePathVote { range, sig } => {
+                sig.verify(&range_signing_bytes::<RangePathVoteDomain>(range), key)
+            }
+            Self::Finalized { .. } | Self::Coda { .. } | Self::RangeFinalized { .. } => true,
         }
     }
 }
@@ -192,6 +310,10 @@ const TAG_VOTE: u8 = 1;
 const TAG_PATH_VOTE: u8 = 2;
 const TAG_FINALIZED: u8 = 3;
 const TAG_CODA: u8 = 4;
+// a range encodes as [tag, from, to, ..], `to` exclusive
+const TAG_RANGE_VOTE: u8 = 5;
+const TAG_RANGE_PATH_VOTE: u8 = 6;
+const TAG_RANGE_FINALIZED: u8 = 7;
 
 impl CadenceWireMsg {
     fn with_fields<R>(&self, f: impl FnOnce(&[&dyn Encodable]) -> R) -> R {
@@ -200,6 +322,11 @@ impl CadenceWireMsg {
             Self::PathVote { slot, entries, sig } => f(&[&TAG_PATH_VOTE, slot, entries, sig]),
             Self::Finalized { slot, metablock } => f(&[&TAG_FINALIZED, slot, metablock]),
             Self::Coda { slot, message } => f(&[&TAG_CODA, slot, message]),
+            Self::RangeVote { range, sig } => f(&[&TAG_RANGE_VOTE, &range.from, &range.to, sig]),
+            Self::RangePathVote { range, sig } => {
+                f(&[&TAG_RANGE_PATH_VOTE, &range.from, &range.to, sig])
+            }
+            Self::RangeFinalized { range } => f(&[&TAG_RANGE_FINALIZED, &range.from, &range.to]),
         }
     }
 }
@@ -219,6 +346,10 @@ impl Decodable for CadenceWireMsg {
         let mut payload = Header::decode_bytes(buf, true)?;
         let tag = u8::decode(&mut payload)?;
         let slot = Slot::decode(&mut payload)?;
+        let range = |payload: &mut &[u8]| {
+            let to = u64::decode(payload)?;
+            SlotRange::new(slot.get()..to).ok_or(alloy_rlp::Error::Custom("empty slot range"))
+        };
         let message = match tag {
             TAG_VOTE => Self::Vote {
                 slot,
@@ -237,6 +368,17 @@ impl Decodable for CadenceWireMsg {
             TAG_CODA => Self::Coda {
                 slot,
                 message: CodaMessage::decode(&mut payload)?,
+            },
+            TAG_RANGE_VOTE => Self::RangeVote {
+                range: range(&mut payload)?,
+                sig: Signature::decode(&mut payload)?,
+            },
+            TAG_RANGE_PATH_VOTE => Self::RangePathVote {
+                range: range(&mut payload)?,
+                sig: Signature::decode(&mut payload)?,
+            },
+            TAG_RANGE_FINALIZED => Self::RangeFinalized {
+                range: range(&mut payload)?,
             },
             _ => return Err(alloy_rlp::Error::Custom("unknown cadence message tag")),
         };
@@ -338,6 +480,10 @@ pub(crate) mod tests {
                     value: CodaValue::Empty,
                 },
             },
+            CadenceWireMsg::signed_range_vote(range(17..18), &key),
+            CadenceWireMsg::signed_range_vote(range(0..u64::MAX), &key),
+            CadenceWireMsg::signed_range_path_vote(range(3..40_000), &key),
+            CadenceWireMsg::RangeFinalized { range: range(5..9) },
         ]
     }
 
@@ -395,6 +541,89 @@ pub(crate) mod tests {
             sig,
         };
         assert!(!as_path.signature_valid(&pubkey));
+    }
+
+    fn range(slots: Range<u64>) -> SlotRange {
+        SlotRange::new(slots).unwrap()
+    }
+
+    #[test]
+    fn an_empty_range_neither_exists_nor_decodes() {
+        assert!(SlotRange::new(4..4).is_none());
+        let reversed = Range { start: 5, end: 4 };
+        assert!(SlotRange::new(reversed).is_none());
+        let finalized = CadenceWireMsg::RangeFinalized { range: range(4..5) };
+        assert_eq!(finalized.slot(), Slot(4));
+        let mut tampered = alloy_rlp::encode(&finalized);
+        // [list header, tag, from, to]
+        assert_eq!(tampered[3], 5);
+        tampered[3] = 4;
+        assert!(alloy_rlp::decode_exact::<CadenceWireMsg>(&tampered).is_err());
+    }
+
+    #[test]
+    fn a_range_signature_binds_kind_and_range() {
+        let key = KeyPair::dummy(1);
+        let pubkey = key.pubkey();
+        let vote = CadenceWireMsg::signed_range_vote(range(3..9), &key);
+        assert!(vote.signature_valid(&pubkey));
+        assert!(!vote.signature_valid(&KeyPair::dummy(2).pubkey()));
+        let CadenceWireMsg::RangeVote { sig, .. } = vote else {
+            unreachable!()
+        };
+        for other in [3..10, 2..9, 4..9] {
+            let other = CadenceWireMsg::RangeVote {
+                range: range(other),
+                sig: sig.clone(),
+            };
+            assert!(!other.signature_valid(&pubkey));
+        }
+        let as_path = CadenceWireMsg::RangePathVote {
+            range: range(3..9),
+            sig,
+        };
+        assert!(!as_path.signature_valid(&pubkey));
+
+        // a range of one slot is not that slot's all-⊥ vote, nor the reverse
+        let one = CadenceWireMsg::signed_range_vote(range(3..4), &key);
+        let CadenceWireMsg::RangeVote { sig: range_sig, .. } = one else {
+            unreachable!()
+        };
+        let empty = lanes(vec![Entry::Excluded; 2]);
+        let as_slot = CadenceWireMsg::Vote {
+            slot: Slot(3),
+            entries: empty.clone(),
+            sig: range_sig,
+        };
+        assert!(!as_slot.signature_valid(&pubkey));
+        let CadenceWireMsg::Vote { sig: slot_sig, .. } =
+            CadenceWireMsg::signed_vote(Slot(3), empty, &key)
+        else {
+            unreachable!()
+        };
+        let as_range = CadenceWireMsg::RangeVote {
+            range: range(3..4),
+            sig: slot_sig,
+        };
+        assert!(!as_range.signature_valid(&pubkey));
+    }
+
+    #[test]
+    fn a_range_is_filed_under_its_last_slot_and_keyed_by_its_start() {
+        use monad_pq_api::network::Superseding as _;
+        let key = KeyPair::dummy(1);
+        let short = CadenceWireMsg::signed_range_vote(range(3..9), &key);
+        let grown = CadenceWireMsg::signed_range_vote(range(3..12), &key);
+        assert_eq!((short.slot(), grown.slot()), (Slot(8), Slot(11)));
+        assert_eq!(short.repeat_key(), grown.repeat_key());
+        assert!(short.repeat_key().is_some());
+        let path = CadenceWireMsg::signed_range_path_vote(range(3..9), &key);
+        assert_ne!(short.repeat_key(), path.repeat_key());
+        let slot = CadenceWireMsg::Finalized {
+            slot: Slot(3),
+            metablock: lanes(vec![Entry::Excluded]),
+        };
+        assert_eq!(slot.repeat_key(), None);
     }
 
     #[test]
