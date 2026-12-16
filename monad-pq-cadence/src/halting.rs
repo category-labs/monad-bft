@@ -13,9 +13,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! The halting gadget (paper, "On halting"), shared by a slot and by the
-//! deadline agreement of a window: every validator broadcasts what it
-//! finalized, once. f+1 matching values finalize, 2f+1 halt.
+//! The halting gadget (paper, "On halting"): every validator broadcasts what
+//! it finalized, once. f+1 matching values finalize, 2f+1 halt.
 
 use monad_pq_api::{ValidatorIndex, ValidatorSet};
 use monad_pq_coda::{Quorums, VotePool};
@@ -45,9 +44,8 @@ impl<V: Clone + PartialEq> HaltingGadget<V> {
         agreement.map(|agreement| agreement.into_verdict())
     }
 
-    // f+1 correct validators repeat the value, so every correct one gets it
-    pub fn may_halt(&self, quorums: &Quorums) -> bool {
-        self.finalized.strong(quorums).is_some()
+    pub fn has_recorded(&self, voter: ValidatorIndex) -> bool {
+        self.finalized.has_voted(voter)
     }
 
     pub fn voters_of(&self, value: &V) -> ValidatorSet {

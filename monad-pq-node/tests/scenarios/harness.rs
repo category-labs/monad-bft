@@ -25,8 +25,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
-    num::NonZeroU64,
-    ops::{Range, RangeInclusive},
+    ops::Range,
     time::Duration,
 };
 
@@ -51,7 +50,7 @@ use monad_pq_api::{
     state_sync::StateSyncMessage,
     transport::TransportInput,
 };
-use monad_pq_cadence::{CadenceWireMsg, LaneMessage, WindowMessage};
+use monad_pq_cadence::{CadenceWireMsg, LaneMessage, PathEntry, RangeKind};
 use monad_pq_coda::{CodaMessage, DUMMY_VIEW, Step, View};
 use monad_pq_net::wire::WireMessage;
 use monad_pq_node::{
@@ -129,14 +128,45 @@ pub fn cadence_of(message: &WireMessage) -> Option<CadenceWireMsg> {
     }
 }
 
-// the slot whose consensus a message belongs to; None for the Conductor's
-pub fn consensus_slot(message: &CadenceWireMsg) -> Option<Slot> {
+// a range is filed under its last slot, as the network files it
+pub fn cadence_slot(message: &CadenceWireMsg) -> Slot {
     match message {
         CadenceWireMsg::Vote { slot, .. }
         | CadenceWireMsg::PathVote { slot, .. }
         | CadenceWireMsg::Finalized { slot, .. }
-        | CadenceWireMsg::Coda { slot, .. } => Some(*slot),
-        CadenceWireMsg::Window { .. } => None,
+        | CadenceWireMsg::Coda { slot, .. } => *slot,
+        CadenceWireMsg::RangeVote { range, .. }
+        | CadenceWireMsg::RangePathVote { range, .. }
+        | CadenceWireMsg::RangeFinalized { range } => range.last(),
+    }
+}
+
+// The kind and the slots of a range message. A range stands for the
+// message with every entry ⊥ in each of its slots; a grown range is not a
+// second vote, so ranges have no `VoteKey`.
+fn range_of(message: &WireMessage) -> Option<(&'static str, std::ops::Range<u64>)> {
+    let (kind, range) = cadence_of(message)?.range()?;
+    let kind = match kind {
+        RangeKind::Vote => "vote",
+        RangeKind::PathVote => "path-vote",
+        RangeKind::Finalized => "finalized",
+    };
+    Some((kind, range.as_range()))
+}
+
+// whether a per-slot vote, path vote or Finalized has every entry ⊥
+fn is_empty_outcome(bytes: &[u8]) -> bool {
+    match CadenceWireMsg::decode(&mut &bytes[..]) {
+        Ok(CadenceWireMsg::Vote { entries, .. }) => {
+            entries.iter().all(|entry| *entry == Entry::Excluded)
+        }
+        Ok(CadenceWireMsg::PathVote { entries, .. }) => entries
+            .iter()
+            .all(|entry| *entry == PathEntry::Fast(Entry::Excluded)),
+        Ok(CadenceWireMsg::Finalized { metablock, .. }) => {
+            metablock.iter().all(|entry| *entry == Entry::Excluded)
+        }
+        _ => false,
     }
 }
 
@@ -157,7 +187,6 @@ pub fn is_dummy_second_vote(LaneMessage { message, .. }: &LaneMessage) -> bool {
 // key is equivocation.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct VoteKey {
-    // the first slot of its window for a `window-*` kind
     pub slot: Slot,
     pub kind: &'static str,
     // 0 for a kind without views
@@ -179,7 +208,6 @@ impl VoteKey {
 
 // the kinds of PROPOSAL, VOTE-1 and VOTE-2
 const LANE_KINDS: [&str; 3] = ["coda-proposal", "coda-vote1", "coda-vote2"];
-const WINDOW_KINDS: [&str; 3] = ["window-proposal", "window-vote1", "window-vote2"];
 
 // None: a validator may name several values in one view
 fn vote_kind(step: Step, [proposal, vote1, vote2]: [&'static str; 3]) -> Option<&'static str> {
@@ -215,19 +243,10 @@ pub fn votes_of(message: &WireMessage) -> Vec<(VoteKey, Vec<u8>)> {
                 Some((key, alloy_rlp::encode(message)))
             })
             .collect(),
-        Some(CadenceWireMsg::Window { slot, message }) => match message {
-            WindowMessage::Finalized(_) => whole(slot, "window-finalized"),
-            WindowMessage::Coda(vote) => vote_kind(vote.step, WINDOW_KINDS)
-                .map(|kind| {
-                    let key = VoteKey {
-                        view: vote.view,
-                        ..VoteKey::of_slot(slot, kind)
-                    };
-                    (key, alloy_rlp::encode(vote))
-                })
-                .into_iter()
-                .collect(),
-        },
+        // a range that grows is not a second vote (see `range_of`)
+        Some(CadenceWireMsg::RangeVote { .. })
+        | Some(CadenceWireMsg::RangePathVote { .. })
+        | Some(CadenceWireMsg::RangeFinalized { .. }) => Vec::new(),
     }
 }
 
@@ -240,10 +259,9 @@ pub fn wire_kind(message: &WireMessage) -> &'static str {
             Ok(CadenceWireMsg::Finalized { .. }) => "finalized",
             // a batch may hold several steps
             Ok(CadenceWireMsg::Coda { .. }) => "coda",
-            Ok(CadenceWireMsg::Window { message, .. }) => match message {
-                WindowMessage::Coda(_) => "window-coda",
-                WindowMessage::Finalized(_) => "window-finalized",
-            },
+            Ok(CadenceWireMsg::RangeVote { .. }) => "range-vote",
+            Ok(CadenceWireMsg::RangePathVote { .. }) => "range-path-vote",
+            Ok(CadenceWireMsg::RangeFinalized { .. }) => "range-finalized",
             Err(_) => "cadence-malformed",
         },
         WireMessage::SignedHeader(_) => "da-signed-header",
@@ -291,11 +309,6 @@ impl SimMessage {
 pub fn cadence_message(message: CadenceWireMsg) -> SimMessage {
     let bytes = alloy_rlp::encode(message);
     SimMessage::new(WireMessage::Cadence(bytes.into()), WirePriority::High)
-}
-
-// a window message on the wire, to inject; slot: the first of its window
-pub fn window_message(slot: Slot, message: WindowMessage) -> SimMessage {
-    cadence_message(CadenceWireMsg::Window { slot, message })
 }
 
 // Every step for `value`, in the views an instance reaches and far ahead;
@@ -469,6 +482,10 @@ pub struct SimNode {
     traffic: BTreeMap<&'static str, KindTraffic>,
     // every distinct own vote sent, over all incarnations
     own_votes: BTreeMap<VoteKey, BTreeSet<Vec<u8>>>,
+    // the slots of the ranges this node sent, per kind
+    own_ranges: BTreeMap<&'static str, BTreeSet<(u64, u64)>>,
+    // what Cadence's lifecycle events say about the slots
+    slot_log: SlotLog,
     // Cadence messages sent again to the same recipient (the repeater)
     sent_cadence: BTreeSet<u64>,
     resent: u64,
@@ -515,6 +532,8 @@ impl SimNode {
             delivery_hasher: RapidStreamHasherV3::new(&DEFAULT_RAPID_SECRETS),
             traffic: BTreeMap::new(),
             own_votes: BTreeMap::new(),
+            own_ranges: BTreeMap::new(),
+            slot_log: SlotLog::default(),
             sent_cadence: BTreeSet::new(),
             resent: 0,
             crash_on: None,
@@ -588,6 +607,7 @@ impl SimNode {
         self.node = Some(node);
         self.down = false;
         self.incarnation += 1;
+        self.slot_log.reboot();
         self.executed_at_boot = None;
         if let Some((_, token)) = self.due_alarm.take() {
             token.cancel();
@@ -652,27 +672,14 @@ impl SimNode {
         }
     }
 
-    // The deadlines of the slots Cadence opened here. A delay moves those of
-    // the later windows past `deadline_of_slot`.
+    // the deadlines of the slots Cadence opened here
     pub fn deadlines(&self) -> &BTreeMap<Slot, Timestamp> {
         &self.deadlines
     }
 
-    // What this node gave to the deadline agreements, by the first slot of
-    // the window: its VOTE-1 in the dummy view.
-    pub fn window_inputs(&self) -> BTreeMap<Slot, Timestamp> {
-        let inputs = self
-            .own_votes
-            .iter()
-            .filter(|(key, _)| key.kind == "window-vote1" && key.view == DUMMY_VIEW);
-        inputs
-            .map(|(key, sent)| {
-                let vote = sent.first().expect("a key has a vote");
-                let vote: CodaMessage<Timestamp> =
-                    alloy_rlp::decode_exact(vote).expect("an own vote decodes");
-                (key.slot, vote.value)
-            })
-            .collect()
+    // what the lifecycle events said about the slots, over all incarnations
+    pub fn slot_log(&self) -> &SlotLog {
+        &self.slot_log
     }
 
     // the highest CapAgreed (from a chain cert) this node saw
@@ -721,7 +728,7 @@ impl SimNode {
                 // the sim network routes by node id; no whitelist
                 NodeOutput::Peers(_) | NodeOutput::Epoch(_) => {}
                 NodeOutput::Block(record) => self.record_block(record),
-                NodeOutput::Observed(observation) => self.observe(observation),
+                NodeOutput::Observed(observation) => self.observe(local, observation),
             }
             // the rest of this step's outputs are lost with the node
             if let Some(down_for) = self.crash_now.take() {
@@ -734,6 +741,9 @@ impl SimNode {
                 return;
             }
         }
+        // between inputs: within one, a slot may open before the one it
+        // waits for reports its halt
+        self.slot_log.settle();
         self.arm_due_alarm(ctx);
     }
 
@@ -769,12 +779,31 @@ impl SimNode {
     }
 
     // every key under which this node sent two different votes, over all
-    // its incarnations
+    // its incarnations: two per-slot messages, or one with a root in a slot
+    // that a range of the node covers
     pub fn equivocations(&self) -> Vec<VoteKey> {
+        let in_range = |key: &VoteKey| {
+            let ranges = self.own_ranges.get(key.kind).into_iter().flatten();
+            ranges
+                .into_iter()
+                .any(|(from, to)| (*from..*to).contains(&key.slot.0))
+        };
         self.own_votes
             .iter()
-            .filter(|(_, sent)| sent.len() > 1)
+            .filter(|(key, sent)| {
+                sent.len() > 1
+                    || (in_range(key) && sent.iter().any(|bytes| !is_empty_outcome(bytes)))
+            })
             .map(|(key, _)| *key)
+            .collect()
+    }
+
+    // the slots of the ranges of `kind` ("vote", "path-vote", "finalized")
+    // this node sent, over all its incarnations
+    pub fn range_slots(&self, kind: &str) -> BTreeSet<Slot> {
+        let ranges = self.own_ranges.get(kind).into_iter().flatten();
+        ranges
+            .flat_map(|(from, to)| (*from..*to).map(Slot))
             .collect()
     }
 
@@ -845,7 +874,10 @@ impl SimNode {
         self.blocks.insert(slot, record);
     }
 
-    fn observe(&mut self, observation: Observation) {
+    fn observe(&mut self, now: Timestamp, observation: Observation) {
+        if let Observation::Lifecycle(event) = &observation {
+            self.slot_log.observe(now, *event);
+        }
         match observation {
             Observation::Commit(slot, metablock, path) => {
                 if let Some((previous, _)) = self.commits.get(&slot) {
@@ -899,6 +931,10 @@ impl SimNode {
             Some(lost) => without_lost(&message, lost),
             None => Some(message.clone()),
         };
+        if let Some((kind, range)) = range_of(&message.message) {
+            let ranges = self.own_ranges.entry(kind).or_default();
+            ranges.insert((range.start, range.end));
+        }
         let mut deliveries = Vec::with_capacity(to.len());
         for node in to {
             let mut copy = on_wire.clone();
@@ -970,8 +1006,7 @@ impl SimNode {
                 let mut key = u64::from(from).to_le_bytes().to_vec();
                 key.extend_from_slice(bytes);
                 let first = self.received_cadence.insert(rapidhash_v3(&key));
-                let Some(slot) = cadence_of(&message.message).and_then(|m| consensus_slot(&m))
-                else {
+                let Some(slot) = cadence_of(&message.message).map(|m| cadence_slot(&m)) else {
                     return;
                 };
                 if first && message.resend && !self.commits.contains_key(&slot) {
@@ -1043,6 +1078,88 @@ impl SimClient for SimNode {
         let now = self.local_now(ctx);
         self.node_mut().handle(now, inbound);
         self.process(ctx);
+    }
+}
+
+// What a validator's lifecycle events say about its slots. A slot is open
+// from its `Opened` until its `Completed` or a `CapAgreed` above it; an
+// `Opened` of a slot materialized for a non-empty outcome it never voted on
+// looks the same as a late opening by the gate.
+#[derive(Clone, Debug)]
+pub struct SlotLog {
+    // this incarnation
+    opened: BTreeSet<Slot>,
+    open: BTreeSet<Slot>,
+    cap: Slot,
+    // over all incarnations: the most slots open at once between two
+    // inputs
+    pub max_open: usize,
+    // opened before the deadline on the node's clock, and at or after it
+    pub opened_on_time: BTreeSet<Slot>,
+    pub opened_late: BTreeSet<Slot>,
+    // completed without an `Opened` in the same incarnation: halted in the
+    // decline book, never opened
+    pub halted_unopened: BTreeSet<Slot>,
+    pub completed: BTreeSet<Slot>,
+}
+
+impl Default for SlotLog {
+    fn default() -> Self {
+        Self {
+            opened: BTreeSet::new(),
+            open: BTreeSet::new(),
+            cap: Slot::FIRST,
+            max_open: 0,
+            opened_on_time: BTreeSet::new(),
+            opened_late: BTreeSet::new(),
+            halted_unopened: BTreeSet::new(),
+            completed: BTreeSet::new(),
+        }
+    }
+}
+
+impl SlotLog {
+    fn observe(&mut self, now: Timestamp, event: SlotLifecycle) {
+        match event {
+            SlotLifecycle::Opened { slot, deadline } => {
+                self.opened.insert(slot);
+                if slot >= self.cap && !self.completed.contains(&slot) {
+                    self.open.insert(slot);
+                }
+                if now >= deadline {
+                    self.opened_late.insert(slot);
+                } else {
+                    self.opened_on_time.insert(slot);
+                }
+            }
+            SlotLifecycle::Completed { slot } => {
+                self.open.remove(&slot);
+                if !self.opened.contains(&slot) {
+                    self.halted_unopened.insert(slot);
+                }
+                self.completed.insert(slot);
+            }
+            SlotLifecycle::CapAgreed { cap } => {
+                self.cap = self.cap.max(cap);
+                self.open = self.open.split_off(&self.cap);
+            }
+            SlotLifecycle::ExecAgreed { .. } => {}
+        }
+    }
+
+    fn settle(&mut self) {
+        self.max_open = self.max_open.max(self.open.len());
+    }
+
+    fn reboot(&mut self) {
+        self.opened.clear();
+        self.open.clear();
+        self.cap = Slot::FIRST;
+    }
+
+    // the slots open now (Opened, neither Completed nor below the cap)
+    pub fn open(&self) -> &BTreeSet<Slot> {
+        &self.open
     }
 }
 
@@ -1145,7 +1262,9 @@ pub fn ml_dsa_44_surcharge(kind: &str) -> usize {
     // 13 for a validator index over 127, which the model ignores
     const STUB_SIGNATURE_LEN: usize = 12;
     match kind {
-        "vote" | "path-vote" => ML_DSA_44_SIGNATURE_LEN - STUB_SIGNATURE_LEN,
+        "vote" | "path-vote" | "range-vote" | "range-path-vote" => {
+            ML_DSA_44_SIGNATURE_LEN - STUB_SIGNATURE_LEN
+        }
         _ => 0,
     }
 }
@@ -1181,14 +1300,6 @@ pub fn wan_config(seed: u64, id: u64, validators: u64, delta: TimestampDelta) ->
     let mut config = node_config(seed, id, validators);
     config.node.cadence.delta = delta;
     config.node.proposal.propose_before_deadline = delta;
-    config
-}
-
-// the config with windows of `slots`, the sync boundary after `boundary`
-pub fn with_windows(mut config: Config, slots: u64, boundary: u64) -> Config {
-    let count = |slots| NonZeroU64::new(slots).expect("at least a slot");
-    config.node.cadence.slots_per_window = count(slots);
-    config.node.cadence.sync_boundary_slots = count(boundary);
     config
 }
 
@@ -1447,57 +1558,6 @@ pub fn assert_commits_agree(swarm: &Swarm<SimNode>) {
             }
         });
     }
-}
-
-// The agreement on the first deadline of a window, as a run shows it.
-#[derive(Clone, Debug)]
-pub struct WindowOutcome {
-    pub deadline: Timestamp,
-    // from the smallest to the largest input of the `correct` validators
-    pub inputs: RangeInclusive<Timestamp>,
-}
-
-// Every window has one first deadline, in the range of the `correct` inputs.
-// Returns the windows after the first that some node opened, by first slot.
-pub fn assert_windows_agree(
-    swarm: &Swarm<SimNode>,
-    slots_per_window: u64,
-    correct: impl Fn(NodeId) -> bool,
-) -> BTreeMap<Slot, WindowOutcome> {
-    let mut opened: BTreeMap<Slot, (NodeId, Timestamp)> = BTreeMap::new();
-    let mut inputs: BTreeMap<Slot, Vec<Timestamp>> = BTreeMap::new();
-    for id in swarm.node_ids() {
-        swarm.with_node(&id, |node| {
-            for (slot, deadline) in &node.deadlines {
-                let offset = slot.0 % slots_per_window;
-                let since_first = SLOT_INTERVAL.checked_mul(offset).expect("in range");
-                let first = deadline.saturating_sub_delta(since_first);
-                let window = Slot(slot.0 - offset);
-                let (other, agreed) = opened.entry(window).or_insert((id, first));
-                assert_eq!(*agreed, first, "{id:?} and {other:?} at {slot:?}");
-            }
-            if correct(id) {
-                for (window, input) in node.window_inputs() {
-                    inputs.entry(window).or_default().push(input);
-                }
-            }
-        });
-    }
-    if let Some((id, deadline)) = opened.remove(&Slot::FIRST) {
-        assert_eq!(deadline, GENESIS_DEADLINE, "{id:?}");
-    }
-    let outcomes = opened.into_iter().map(|(window, (id, deadline))| {
-        let given = inputs.get(&window).into_iter().flatten().copied();
-        let smallest = given.clone().min().expect("a correct input");
-        let largest = given.max().expect("a correct input");
-        let inputs = smallest..=largest;
-        assert!(
-            inputs.contains(&deadline),
-            "{id:?} opened {window:?} at {deadline:?}, out of {inputs:?}"
-        );
-        (window, WindowOutcome { deadline, inputs })
-    });
-    outcomes.collect()
 }
 
 // no node sent two different votes under one key, over all incarnations

@@ -6138,6 +6138,7 @@ dependencies = [
  "monad-pq-api",
  "monad-pq-coda",
  "monad-pq-test-util",
+ "proptest",
  "tracing",
 ]
 

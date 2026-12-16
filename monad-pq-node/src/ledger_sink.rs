@@ -23,7 +23,7 @@
 //! block time), Commit (time on the node clock, path), and the EpochHandle
 //! (proposers). A slot committed by Chain Sync has no Commit: its path is
 //! `CommitPath::ChainSync` and its time the emission time; a slot this node
-//! never opened takes the deadline the conductor's formula gives.
+//! never opened takes its deadline from the schedule.
 
 use std::collections::BTreeMap;
 
@@ -32,7 +32,7 @@ use monad_mcp_ledger::{CommittedLane, NewBlock, NewLane};
 use monad_pq_api::{
     CommitPath, EpochHandle, NodeId, Slot, SlotLifecycle, Timestamp, chain_sync::BlockEntry,
 };
-use monad_pq_cadence::conductor::ConductorConfig;
+use monad_pq_cadence::Schedule;
 use monad_pq_proposing::finalization_path;
 
 use super::router::Observation;
@@ -60,7 +60,7 @@ struct SlotMeta {
 }
 
 pub struct LedgerMeta {
-    conductor: ConductorConfig,
+    schedule: Schedule,
     epoch_handle: EpochHandle,
     slots: BTreeMap<Slot, SlotMeta>,
     // every slot below is recorded; later events for them are stale
@@ -68,9 +68,9 @@ pub struct LedgerMeta {
 }
 
 impl LedgerMeta {
-    pub fn new(conductor: ConductorConfig, epoch_handle: EpochHandle) -> Self {
+    pub fn new(schedule: Schedule, epoch_handle: EpochHandle) -> Self {
         Self {
-            conductor,
+            schedule,
             epoch_handle,
             slots: BTreeMap::new(),
             next: Slot::FIRST,
@@ -135,7 +135,7 @@ impl LedgerMeta {
         LedgerRecord {
             deadline: meta
                 .deadline
-                .unwrap_or_else(|| self.conductor.deadline_of(slot)),
+                .unwrap_or_else(|| self.schedule.deadline(slot.get())),
             finalized_at,
             path,
             fast_block_at: meta.speculated_at.filter(|_| path == CommitPath::Fast),
@@ -212,7 +212,7 @@ mod tests {
         let node = NodeConfig::single_node(0, Timestamp::from_millis(1_000), "unused");
         let config = Config::new(node);
         let epoch_handle = config.node.epoch_manager().unwrap().genesis();
-        LedgerMeta::new(config.conductor().unwrap(), epoch_handle)
+        LedgerMeta::new(config.schedule().unwrap(), epoch_handle)
     }
 
     fn entry(slot: u64) -> BlockEntry {

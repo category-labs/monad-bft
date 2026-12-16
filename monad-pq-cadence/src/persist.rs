@@ -14,53 +14,130 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 //! What Cadence writes to its store. deviation(F-persist-key): the page's
-//! default key is `Slot`; the conductor's agreed cap and the window
-//! agreements need keys of their own that `Forget { below: Slot(cap) }` never
-//! drops, so they sort last.
+//! default key is `Slot`; the conductor's agreed cap needs a key of its own
+//! that `Forget { below: Slot(cap) }` never drops, so it sorts last. The same
+//! value holds what the validator sent without a slot record: its ranges of
+//! messages with every entry ⊥ and what it decided in declined slots. A
+//! restarted validator must neither vote again in a slot it declined nor
+//! send a range that lacks a slot it sent before; the two are written as one
+//! value, so they never disagree.
 //! deviation(P-persist-received): received messages are not persisted (Alg. 1
 //! persists them); peers' repeats, alive until CapAgreed, deliver them again.
 
 use alloy_rlp::{Decodable, EMPTY_LIST_CODE, Encodable, Header};
 use bytes::BufMut;
-use monad_pq_api::{CommitPath, Entry, Lanes, Metablock, Slot, Timestamp};
+use monad_pq_api::{CommitPath, Entry, Lanes, Metablock, Slot};
 use monad_pq_coda::{Choice, CodaPersist};
 
-use super::message::{PathEntry, encode_fields, fields_length};
+use super::{
+    book::OwnRanges,
+    interval::IntervalSet,
+    message::{PathEntry, encode_fields, fields_length},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum PersistKey {
     Slot(Slot),
     Conductor,
-    Windows,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum PersistValue {
     Slot(SlotPersist),
     Conductor(ConductorPersist),
-    Windows(WindowsPersist),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ConductorPersist {
     pub agreed_cap: Slot,
+    pub own: OwnRanges,
 }
 
-// The deadline agreement of one window.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub struct WindowPersist {
-    pub window: u64,
-    pub coda: CodaPersist<Timestamp>,
-    // finalized (and Finalized broadcast) with this first deadline
-    pub deadline: Option<Timestamp>,
-    pub halted: bool,
+impl Default for ConductorPersist {
+    fn default() -> Self {
+        Self {
+            agreed_cap: Slot::FIRST,
+            own: OwnRanges::default(),
+        }
+    }
 }
 
-// The windows that a peer can still need, in order; the record is rewritten
-// whole, and a window leaves it once its messages stop repeating.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub struct WindowsPersist {
-    pub windows: Vec<WindowPersist>,
+// the runs of a set, as the flat list of their bounds
+struct Runs<'a>(&'a IntervalSet);
+
+impl Runs<'_> {
+    fn bounds(&self) -> Vec<u64> {
+        self.0.iter().flat_map(|run| [run.start, run.end]).collect()
+    }
+}
+
+impl Encodable for Runs<'_> {
+    fn encode(&self, out: &mut dyn BufMut) {
+        self.bounds().encode(out)
+    }
+
+    fn length(&self) -> usize {
+        self.bounds().length()
+    }
+}
+
+// rejects what `Runs` does not write: an empty, overlapping, touching or
+// unordered run
+fn decode_runs(buf: &mut &[u8]) -> alloy_rlp::Result<IntervalSet> {
+    let bounds = Vec::<u64>::decode(buf)?;
+    let mut set = IntervalSet::new();
+    let mut floor = None;
+    for run in bounds.chunks(2) {
+        let &[start, end] = run else {
+            return Err(alloy_rlp::Error::Custom("odd run bounds"));
+        };
+        if start >= end || floor.is_some_and(|floor| start <= floor) {
+            return Err(alloy_rlp::Error::Custom("runs out of order"));
+        }
+        floor = Some(end);
+        set.insert(start..end);
+    }
+    Ok(set)
+}
+
+impl ConductorPersist {
+    fn with_fields<R>(&self, f: impl FnOnce(&[&dyn Encodable]) -> R) -> R {
+        let own = &self.own;
+        f(&[
+            &KEY_CONDUCTOR,
+            &self.agreed_cap,
+            &Runs(&own.votes),
+            &Runs(&own.path_votes),
+            &Runs(&own.finalized),
+            &Runs(&own.fast),
+            &Runs(&own.halted),
+        ])
+    }
+
+    fn decode_fields(payload: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let agreed_cap = Slot::decode(payload)?;
+        // The form of a store written before the own ranges existed: the
+        // agreed cap alone. Its own sets are empty, which is safe: such a
+        // store holds a slot record for every own message (nothing was
+        // sent in a range), so a restart casts no second message in a slot
+        // it voted in, and the slots without a record sent nothing.
+        if payload.is_empty() {
+            return Ok(Self {
+                agreed_cap,
+                own: OwnRanges::default(),
+            });
+        }
+        Ok(Self {
+            agreed_cap,
+            own: OwnRanges {
+                votes: decode_runs(payload)?,
+                path_votes: decode_runs(payload)?,
+                finalized: decode_runs(payload)?,
+                fast: decode_runs(payload)?,
+                halted: decode_runs(payload)?,
+            },
+        })
+    }
 }
 
 // One slot's record, rewritten whole on every change, so a handler's effects
@@ -205,49 +282,14 @@ impl Decodable for SlotPersist {
     }
 }
 
-impl WindowPersist {
-    fn with_fields<R>(&self, f: impl FnOnce(&[&dyn Encodable]) -> R) -> R {
-        let deadline = Opt(self.deadline.as_ref().map(|v| v as &dyn Encodable));
-        f(&[&self.window, &self.coda, &deadline, &self.halted])
-    }
-}
-
-impl Encodable for WindowPersist {
-    fn encode(&self, out: &mut dyn BufMut) {
-        self.with_fields(|fields| encode_fields(fields, out));
-    }
-
-    fn length(&self) -> usize {
-        self.with_fields(|fields| fields_length(fields))
-    }
-}
-
-impl Decodable for WindowPersist {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let mut payload = Header::decode_bytes(buf, true)?;
-        let record = Self {
-            window: u64::decode(&mut payload)?,
-            coda: CodaPersist::decode(&mut payload)?,
-            deadline: decode_opt(&mut payload)?,
-            halted: bool::decode(&mut payload)?,
-        };
-        if !payload.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
-        }
-        Ok(record)
-    }
-}
-
 const KEY_SLOT: u8 = 0;
 const KEY_CONDUCTOR: u8 = 1;
-const KEY_WINDOWS: u8 = 2;
 
 impl Encodable for PersistKey {
     fn encode(&self, out: &mut dyn BufMut) {
         match self {
             Self::Slot(slot) => encode_fields(&[&KEY_SLOT, slot], out),
             Self::Conductor => encode_fields(&[&KEY_CONDUCTOR], out),
-            Self::Windows => encode_fields(&[&KEY_WINDOWS], out),
         }
     }
 
@@ -255,7 +297,6 @@ impl Encodable for PersistKey {
         match self {
             Self::Slot(slot) => fields_length(&[&KEY_SLOT, slot]),
             Self::Conductor => fields_length(&[&KEY_CONDUCTOR]),
-            Self::Windows => fields_length(&[&KEY_WINDOWS]),
         }
     }
 }
@@ -266,7 +307,6 @@ impl Decodable for PersistKey {
         let key = match u8::decode(&mut payload)? {
             KEY_SLOT => Self::Slot(Slot::decode(&mut payload)?),
             KEY_CONDUCTOR => Self::Conductor,
-            KEY_WINDOWS => Self::Windows,
             _ => return Err(alloy_rlp::Error::Custom("unknown persist key")),
         };
         if !payload.is_empty() {
@@ -280,11 +320,8 @@ impl Encodable for PersistValue {
     fn encode(&self, out: &mut dyn BufMut) {
         match self {
             Self::Slot(record) => encode_fields(&[&KEY_SLOT, record], out),
-            Self::Conductor(ConductorPersist { agreed_cap }) => {
-                encode_fields(&[&KEY_CONDUCTOR, agreed_cap], out)
-            }
-            Self::Windows(WindowsPersist { windows }) => {
-                encode_fields(&[&KEY_WINDOWS, windows], out)
+            Self::Conductor(conductor) => {
+                conductor.with_fields(|fields| encode_fields(fields, out))
             }
         }
     }
@@ -292,10 +329,7 @@ impl Encodable for PersistValue {
     fn length(&self) -> usize {
         match self {
             Self::Slot(record) => fields_length(&[&KEY_SLOT, record]),
-            Self::Conductor(ConductorPersist { agreed_cap }) => {
-                fields_length(&[&KEY_CONDUCTOR, agreed_cap])
-            }
-            Self::Windows(WindowsPersist { windows }) => fields_length(&[&KEY_WINDOWS, windows]),
+            Self::Conductor(conductor) => conductor.with_fields(|fields| fields_length(fields)),
         }
     }
 }
@@ -305,12 +339,7 @@ impl Decodable for PersistValue {
         let mut payload = Header::decode_bytes(buf, true)?;
         let value = match u8::decode(&mut payload)? {
             KEY_SLOT => Self::Slot(SlotPersist::decode(&mut payload)?),
-            KEY_CONDUCTOR => Self::Conductor(ConductorPersist {
-                agreed_cap: Slot::decode(&mut payload)?,
-            }),
-            KEY_WINDOWS => Self::Windows(WindowsPersist {
-                windows: Vec::decode(&mut payload)?,
-            }),
+            KEY_CONDUCTOR => Self::Conductor(ConductorPersist::decode_fields(&mut payload)?),
             _ => return Err(alloy_rlp::Error::Custom("unknown persist value")),
         };
         if !payload.is_empty() {
@@ -335,10 +364,8 @@ mod tests {
     #[test]
     fn keys_order_the_conductor_after_every_slot() {
         assert!(PersistKey::Slot(Slot::MAX) < PersistKey::Conductor);
-        assert!(PersistKey::Slot(Slot::MAX) < PersistKey::Windows);
         assert_roundtrip(&PersistKey::Slot(Slot(7)));
         assert_roundtrip(&PersistKey::Conductor);
-        assert_roundtrip(&PersistKey::Windows);
     }
 
     #[test]
@@ -382,25 +409,76 @@ mod tests {
         }
         assert_roundtrip(&PersistValue::Conductor(ConductorPersist {
             agreed_cap: Slot(42),
+            own: OwnRanges::default(),
         }));
+    }
 
-        let deadline = Timestamp::from_millis(1234);
-        let agreed = WindowPersist {
-            window: 3,
-            coda: CodaPersist {
-                sent: vec![CodaMessage {
-                    step: Step::Vote2,
-                    view: 0,
-                    value: deadline,
-                }],
-                counted: Vec::new(),
-                decided: Some(deadline),
-            },
-            deadline: Some(deadline),
-            halted: true,
+    fn set(runs: &[std::ops::Range<u64>]) -> IntervalSet {
+        runs.iter().cloned().collect()
+    }
+
+    #[test]
+    fn the_own_ranges_round_trip() {
+        let own = OwnRanges {
+            votes: set(&[0..3, 5..9, 20..u64::MAX]),
+            path_votes: set(&[0..3, 6..9]),
+            finalized: set(&[0..2, 7..8]),
+            fast: IntervalSet::from_range(0..1),
+            halted: IntervalSet::from_range(0..2),
         };
-        let windows = vec![agreed, WindowPersist::default()];
-        assert_roundtrip(&PersistValue::Windows(WindowsPersist { windows }));
-        assert_roundtrip(&PersistValue::Windows(WindowsPersist::default()));
+        assert_roundtrip(&PersistValue::Conductor(ConductorPersist {
+            agreed_cap: Slot(3),
+            own,
+        }));
+    }
+
+    // The conductor's value as it was written before the own ranges: the
+    // agreed cap alone, read with empty own sets.
+    #[test]
+    fn the_value_of_the_agreed_cap_alone_decodes() {
+        let mut out = Vec::new();
+        encode_fields(&[&KEY_CONDUCTOR, &Slot(42)], &mut out);
+        let value = PersistValue::decode(&mut out.as_slice()).expect("decodes");
+        let expected = ConductorPersist {
+            agreed_cap: Slot(42),
+            own: OwnRanges::default(),
+        };
+        assert_eq!(value, PersistValue::Conductor(expected));
+        // a value cut inside the own sets does not decode
+        let mut out = Vec::new();
+        let empty: Vec<u64> = Vec::new();
+        encode_fields(&[&KEY_CONDUCTOR, &Slot(42), &empty], &mut out);
+        assert!(PersistValue::decode(&mut out.as_slice()).is_err());
+    }
+
+    #[test]
+    fn runs_that_are_not_a_set_do_not_decode() {
+        let value = |bounds: Vec<u64>| {
+            let empty: Vec<u64> = Vec::new();
+            let mut out = Vec::new();
+            encode_fields(
+                &[
+                    &KEY_CONDUCTOR,
+                    &Slot(0),
+                    &bounds,
+                    &empty,
+                    &empty,
+                    &empty,
+                    &empty,
+                ],
+                &mut out,
+            );
+            PersistValue::decode(&mut out.as_slice())
+        };
+        assert!(value(vec![1, 4, 6, 9]).is_ok());
+        for bad in [
+            vec![1],
+            vec![4, 4],
+            vec![5, 4],
+            vec![1, 4, 4, 6],
+            vec![6, 9, 1, 4],
+        ] {
+            assert!(value(bad).is_err());
+        }
     }
 }

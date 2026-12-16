@@ -26,12 +26,15 @@ use crate::harness::{ml_dsa_44_surcharge, scheme_from_env};
 
 pub const RUNTIME: &str = "pq-components";
 
-// a slot instance's life at one node, as far as the node tells it
+// a slot's life at one node, as far as the node tells it
 #[derive(Clone, Copy, Debug)]
 pub enum Life {
-    // an instance exists for the slot, which runs against `deadline`
+    // an instance exists for the slot, which runs against `deadline`: the
+    // gate opened it (on time, or late after declining it), or it was
+    // materialized in the decline book for a non-empty outcome
     Opened { slot: Slot, deadline: Timestamp },
-    // the instance halted
+    // the slot halted; without an `Opened` before, it halted in the decline
+    // book, never opened
     Completed { slot: Slot },
     // every slot below `cap` is closed, completed here or not (CapAgreed,
     // from a chain cert)
@@ -86,8 +89,9 @@ impl SigModel {
     }
 
     // the bytes a message of `kind` (harness `wire_kind`) costs beyond its
-    // encoding: Vote and PathVote carry the node's only signatures;
-    // Finalized and Coda messages are authenticated by the transport
+    // encoding: Vote and PathVote and their ranges carry the node's only
+    // signatures; Finalized, RangeFinalized and Coda messages are
+    // authenticated by the transport
     pub fn surcharge(self, kind: &str) -> usize {
         match self {
             SigModel::MlDsa44Sized => ml_dsa_44_surcharge(kind),
@@ -102,5 +106,25 @@ pub fn scheme() -> Scheme {
     scheme_from_env("PQ_SIM_SCHEME")
 }
 
-// knobs a scenario does not set; the defaults of the config here
-pub fn tune(_config: &mut Config) {}
+// knobs a scenario does not set, from the environment; unset, the node's
+// defaults: EVAL_B ([pq].concurrency, the gate width), EVAL_LEAD_MS
+// ([pq].lead_ms, how long before its deadline a slot opens) and
+// EVAL_SKEW_BOUND_MS ([pq].clock_skew_ms, the configured clock skew; the
+// clocks themselves are EVAL_SKEW_MS). An unparsable value panics.
+pub fn tune(config: &mut Config) {
+    let knob = |name: &str| -> Option<u64> {
+        let value = std::env::var(name).ok()?;
+        let parsed = value.trim().parse();
+        Some(parsed.unwrap_or_else(|_| panic!("{name}={value}: a number")))
+    };
+    if let Some(width) = knob("EVAL_B") {
+        assert!(width > 0, "EVAL_B > 0");
+        config.pq.concurrency = Some(width);
+    }
+    if let Some(ms) = knob("EVAL_LEAD_MS") {
+        config.pq.lead_ms = Some(ms);
+    }
+    if let Some(ms) = knob("EVAL_SKEW_BOUND_MS") {
+        config.pq.clock_skew_ms = Some(ms);
+    }
+}

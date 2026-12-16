@@ -17,6 +17,8 @@ monad-pq-api = { path = "../monad-pq-api" }
 monad-pq-coda = { path = "../monad-pq-coda" }
 
 [dev-dependencies]
+proptest = { workspace = true }
+
 monad-pq-test-util = { path = "../monad-pq-test-util" }
 
 [lints.clippy]

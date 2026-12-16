@@ -370,6 +370,47 @@ mod tests {
         assert_eq!(without_feeder.len(), with_feeder.len());
     }
 
+    // The gate's two late shapes: a slot opened after its seal time but
+    // before its deadline is sealed at once; one opened at or after its
+    // deadline (opened late after a decline, or materialized) proposes
+    // nothing, and a slot completed without an `Opened` neither.
+    #[test]
+    fn a_slot_opened_late_is_sealed_at_once_and_one_past_its_deadline_never() {
+        let source = RandomSource::fixed_size(16, ChaCha8Rng::seed_from_u64(7));
+        let mut proposing = Proposing::random(planner(), source);
+        let opened = |slot: u64, deadline_ms: u64| {
+            ProposingInput::Lifecycle(SlotLifecycle::Opened {
+                slot: Slot(slot),
+                deadline: Timestamp::from_millis(deadline_ms),
+            })
+        };
+        // seal time 940 ms, opened at 970 ms: sealed at once
+        let now = Timestamp::from_millis(970);
+        proposing.handle(now, opened(0, 1_000));
+        let Some(ProposingOutput::Propose(scope, _)) = proposing.poll() else {
+            panic!("a proposal for the slot opened before its deadline");
+        };
+        assert_eq!(scope.slot, Slot(0));
+
+        // completed without an `Opened`: nothing
+        let now = Timestamp::from_millis(1_150);
+        let completed = SlotLifecycle::Completed { slot: Slot(1) };
+        proposing.handle(now, ProposingInput::Lifecycle(completed));
+        assert!(proposing.poll().is_none());
+        assert_eq!(proposing.next_due(), None);
+
+        // opened at and after the deadline: dropped, never proposed
+        for (slot, deadline_ms, now_ms) in [(2, 1_200, 1_200), (3, 1_300, 1_900)] {
+            let now = Timestamp::from_millis(now_ms);
+            proposing.handle(now, opened(slot, deadline_ms));
+            if let Some(due) = proposing.next_due() {
+                proposing.handle_due(due.max(now));
+            }
+            assert!(proposing.poll().is_none(), "slot {slot}");
+            assert_eq!(proposing.next_due(), None, "slot {slot}");
+        }
+    }
+
     #[test]
     fn every_non_fast_path_is_an_mcp_fallback() {
         assert_eq!(finalization_path(CommitPath::Fast), FinalizationPath::Fast);

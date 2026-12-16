@@ -14,24 +14,26 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 //! Cadence of the Quantum Cadence validator: Quantum Chorus slot consensus
-//! (paper Alg. 1) with Coda as its fallback, under a conductor, behind
+//! (paper Alg. 1) with Coda as its fallback, on a fixed slot schedule, behind
 //! monad_pq_api::Component. Deviations are tagged `deviation(F-*/P-*)` and
 //! indexed in docs/pq-node-api/findings.md.
 
+mod book;
 mod cadence;
-pub mod conductor;
+pub mod gate;
 mod halting;
+mod interval;
 mod message;
 pub mod persist;
+mod rejected;
 mod runtime;
 pub mod slot;
-mod slot_manager;
 #[cfg(test)]
 mod tests;
 mod timers;
-mod window;
 
 pub use self::{
-    cadence::{Cadence, CadenceConfig},
-    message::{CadenceWireMsg, LaneMessage, PathEntry, SlotCodaMessage, WindowMessage},
+    cadence::{Cadence, CadenceConfig, InvalidCadenceConfig},
+    gate::Schedule,
+    message::{CadenceWireMsg, LaneMessage, PathEntry, RangeKind, SlotCodaMessage, SlotRange},
 };
