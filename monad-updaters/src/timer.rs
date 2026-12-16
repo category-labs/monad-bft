@@ -75,7 +75,6 @@ where
                     }
                 }
                 TimerCommand::ScheduleReset(variant) => {
-                    wake = false;
                     if let Some(abort_handle) = self.aborts.remove(&variant) {
                         abort_handle.abort();
                     }
@@ -130,9 +129,16 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, time::Duration};
+    use std::{
+        collections::HashSet,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
 
-    use futures::StreamExt;
+    use futures::{task::ArcWake, StreamExt};
     use monad_blocksync::messages::message::BlockSyncRequestMessage;
     use monad_consensus_types::{block::BlockRange, payload::ConsensusBlockBodyId};
     use monad_crypto::hasher::Hash;
@@ -280,6 +286,44 @@ mod tests {
                 on_timeout: (),
             },
         ]);
+
+        assert_eq!(timer.next().await, Some(()));
+        assert_eq!(futures::poll!(timer.next()), Poll::Pending);
+    }
+
+    #[derive(Default)]
+    struct WakeFlag(AtomicBool);
+
+    impl ArcWake for WakeFlag {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    #[timeout(200)]
+    async fn test_inline_schedule_then_unrelated_reset_wakes() {
+        // A reset later in the batch must not suppress the wake requested by
+        // an earlier schedule. Otherwise a poller parked on an empty timer
+        // set is never notified that a new timer exists.
+        let mut timer = TokioTimer::default();
+
+        let wake_flag = Arc::new(WakeFlag::default());
+        let waker = futures::task::waker(wake_flag.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut timer).poll_next(&mut cx).is_pending());
+
+        timer.exec(vec![
+            TimerCommand::Schedule {
+                duration: Duration::from_millis(0),
+                variant: TimeoutVariant::Pacemaker,
+                on_timeout: (),
+            },
+            TimerCommand::ScheduleReset(TimeoutVariant::BlockSync(
+                BlockSyncRequestMessage::Payload(ConsensusBlockBodyId(Hash([0x05_u8; 32]))),
+            )),
+        ]);
+        assert!(wake_flag.0.load(Ordering::SeqCst));
 
         assert_eq!(timer.next().await, Some(()));
         assert_eq!(futures::poll!(timer.next()), Poll::Pending);
