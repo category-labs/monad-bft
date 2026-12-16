@@ -335,7 +335,15 @@ where
         let mut high_commit_qc: Option<QuorumCertificate<SCT>> = None;
         let mut iter: VecDeque<BlockId> = self.root.children_blocks.clone().into();
         while let Some(bid) = iter.pop_front() {
-            let block = self.tree.get(&bid).expect("block in tree");
+            // Defensive: skip ids that are not in the tree rather than panicking.
+            // Today every id reachable from `root.children_blocks` is present, but
+            // `Tree::remove` does not prune the removed id from its parent's
+            // `children_blocks`, so a dangling id could in principle be enqueued.
+            // The sibling traversals (e.g. `get_canonical_coherent_tip`) already
+            // skip-and-continue; match that here instead of aborting the node.
+            let Some(block) = self.tree.get(&bid) else {
+                continue;
+            };
 
             // queue up children
             iter.extend(block.children_blocks.iter().cloned());
@@ -395,8 +403,20 @@ where
             }
             maybe_unknown_bid = known_block_entry.validated_block.get_parent_id();
             // FIXME replace with below once null blocks are deleted
-            num_blocks = (known_block_entry.validated_block.get_seq_num() - self.root.info.seq_num)
-                .max(SeqNum(2))
+            // `SeqNum - SeqNum` panics on underflow. The `.max(SeqNum(2)) - SeqNum(1)`
+            // already guards the final subtraction, but the inner
+            // `get_seq_num() - root.seq_num` would panic if an in-tree ancestor ever
+            // had seq_num < root.seq_num. That cannot happen today (coherency enforces
+            // seq_num == parent + 1), but make it saturating so a future regression
+            // degrades gracefully instead of halting the node.
+            num_blocks = SeqNum(
+                known_block_entry
+                    .validated_block
+                    .get_seq_num()
+                    .0
+                    .saturating_sub(self.root.info.seq_num.0),
+            )
+            .max(SeqNum(2))
                 - SeqNum(1);
             // num_blocks = known_block_entry.validated_block.get_seq_num() - self.root.info.seq_num - SeqNum(1);
         }

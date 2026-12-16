@@ -109,7 +109,14 @@ impl<SCT: SignatureCollection> QuorumCertificate<SCT> {
         EPT: ExecutionProtocol,
     {
         assert_eq!(self.info.id, qc_parent_block.get_id());
-        if self.info.round == qc_parent_block.qc.info.round + Round(1) {
+        // `round + Round(1)` panics on overflow (only at Round::MAX, unreachable in
+        // practice). Use the overflow-safe `immediately_follows` helper, matching the
+        // consecutive-round pattern used elsewhere (e.g. block/tip validation).
+        if self
+            .info
+            .round
+            .immediately_follows(qc_parent_block.qc.info.round)
+        {
             Some(qc_parent_block.get_parent_id())
         } else {
             None
