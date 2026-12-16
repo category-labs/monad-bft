@@ -15,6 +15,11 @@ true. Paths without a crate are in `monad-pq-node`.
 | forged senders, clock skew | scenario tests | `tests/scenarios/spoofing.rs`, `skew.rs` |
 | a rule of Quantum Chorus or Coda in isolation, with a scripted DA | consensus-level simulator | `monad-pq-cadence/src/tests.rs` |
 
+The consensus-level simulator gives every validator stake 1 unless it is built with
+`Sim::with_stakes`; its fake DA and its checks weigh stake with the protocol's thresholds (f+1:
+more than a third of the stake, 2f+1: more than two thirds), so unit stakes reproduce the
+unweighted runs.
+
 All run on the deterministic simulator `monad-sim` / `monad-sim-swarm` in virtual time. Use what
 exists before adding anything. In the simulator: the geographic network (`Geo`, `Links`,
 `RegionTable`), clock offsets (`normal_clock_offsets`, `ClockDiff`), delivery under a forged

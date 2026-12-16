@@ -19,11 +19,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
+    sync::Arc,
 };
 
 use monad_mcp_common::{
     SlotScoped,
-    spec::{ProposalHeader as _, ValidatorData as _},
+    spec::{ProposalHeader as _, Stake as _, ValidatorData as _},
     stub::{NodeCredential, ValidatorData},
 };
 use monad_mcp_epoch::stub::election::FixedProposerSchedule;
@@ -93,7 +94,7 @@ enum Ev {
 }
 
 // what the harness saw of a node, across its restarts
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Trace {
     commits: Vec<(Timestamp, Slot, Metablock, CommitPath)>,
     speculative: Vec<(Timestamp, Slot, Metablock)>,
@@ -102,8 +103,10 @@ struct Trace {
     da: Vec<(Slot, ChorusDACommand)>,
     // Finalized deliveries per slot, by sender
     finalized_from: BTreeMap<Slot, BTreeSet<u64>>,
-    // finalized_from size at the node's Completed
-    finalized_at_completion: BTreeMap<Slot, usize>,
+    // the stake of finalized_from and the node itself at its Completed:
+    // its own Finalized counts and is not a delivery when it completes
+    // from the others'
+    finalized_at_completion: BTreeMap<Slot, u64>,
 }
 
 struct Node {
@@ -119,6 +122,12 @@ type DropRule = Box<dyn Fn(u64, u64, &CadenceWireMsg) -> bool>;
 struct Sim {
     n: u64,
     num_lanes: u8,
+    // the validators of the epoch, the stake of node i, and, as in Chorus,
+    // the thresholds of "f+1" and "2f+1": more than this much stake
+    validators: Arc<ValidatorData>,
+    stake_of: Vec<u64>,
+    small_stake: u64,
+    quorum_stake: u64,
     now: Timestamp,
     seq: u64,
     queue: BTreeMap<(Timestamp, u64), Ev>,
@@ -135,14 +144,46 @@ struct Sim {
 
 impl Sim {
     fn new(n: u64, num_lanes: u8) -> Self {
-        let proposers = (0..u64::from(num_lanes)).map(NodeId::dummy).collect();
-        let epoch = EpochHandle::new(
-            ValidatorData::dummy(n),
-            FixedProposerSchedule::new(proposers),
-        );
+        Self::with(n, num_lanes, None)
+    }
+
+    // validator i has stake stakes[i]; the first num_lanes propose
+    fn with_stakes(stakes: &[u64], num_lanes: u8) -> Self {
+        Self::with(stakes.len() as u64, num_lanes, Some(stakes))
+    }
+
+    // without stakes, every validator has stake 1
+    fn with(n: u64, num_lanes: u8, stakes: Option<&[u64]>) -> Self {
+        let epoch = match stakes {
+            None => {
+                let proposers = (0..u64::from(num_lanes)).map(NodeId::dummy).collect();
+                EpochHandle::new(
+                    ValidatorData::dummy(n),
+                    FixedProposerSchedule::new(proposers),
+                )
+            }
+            Some(stakes) => {
+                assert!(u64::from(num_lanes) <= n);
+                monad_pq_test_util::epoch_with_stakes(stakes, u64::from(num_lanes))
+            }
+        };
+        let validators = epoch.validators_at(Slot(0)).unwrap();
+        let stake_of = (0..n)
+            .map(|id| {
+                let index = validators.index_of(&NodeId::dummy(id)).unwrap();
+                validators.stake(index).amount()
+            })
+            .collect();
+        let total = validators.total_stake();
+        let small_stake = total.honest_threshold().amount();
+        let quorum_stake = total.supermajority_threshold().amount();
         let mut sim = Self {
             n,
             num_lanes,
+            validators,
+            stake_of,
+            small_stake,
+            quorum_stake,
             now: Timestamp::GENESIS,
             seq: 0,
             queue: BTreeMap::new(),
@@ -165,12 +206,19 @@ impl Sim {
         sim
     }
 
-    fn f(&self) -> usize {
-        ((self.n - 1) / 3) as usize
+    // the stake of the validators `ids`
+    fn stake<'a>(&self, ids: impl IntoIterator<Item = &'a u64>) -> u64 {
+        ids.into_iter().map(|id| self.stake_of[*id as usize]).sum()
     }
 
-    fn quorum(&self) -> usize {
-        self.n as usize - self.f()
+    // "f+1" of Chorus: more than a third of the stake
+    fn is_small(&self, ids: &[u64]) -> bool {
+        self.stake(ids) > self.small_stake
+    }
+
+    // "2f+1" of Chorus: more than two thirds of the stake
+    fn is_quorum(&self, ids: &[u64]) -> bool {
+        self.stake(ids) > self.quorum_stake
     }
 
     fn cadence(&self, id: u64) -> Cadence {
@@ -357,10 +405,7 @@ impl Sim {
                 trace.lifecycle.push((now, event));
                 match event {
                     SlotLifecycle::Opened { slot, deadline } => self.da_opened(id, slot, deadline),
-                    SlotLifecycle::Completed { slot } => {
-                        let count = trace.finalized_from.get(&slot).map_or(0, BTreeSet::len);
-                        trace.finalized_at_completion.insert(slot, count);
-                    }
+                    SlotLifecycle::Completed { slot } => self.completed(id, slot),
                     SlotLifecycle::CapAgreed { cap } => {
                         self.nodes[id as usize]
                             .live
@@ -394,6 +439,18 @@ impl Sim {
                     .push((now, slot, metablock, path));
             }
         }
+    }
+
+    // the stake of the Finalized a node completed a slot with. Out of line:
+    // inlined into handle_output, it made every output about 4 % dearer.
+    #[inline(never)]
+    fn completed(&mut self, id: u64, slot: Slot) {
+        let trace = &self.nodes[id as usize].trace;
+        let from = trace.finalized_from.get(&slot).into_iter().flatten();
+        let others: Vec<u64> = from.copied().filter(|from| *from != id).collect();
+        let stake = self.stake(&others) + self.stake_of[id as usize];
+        let trace = &mut self.nodes[id as usize].trace;
+        trace.finalized_at_completion.insert(slot, stake);
     }
 
     fn send(&mut self, from: u64, to: &Recipients, message: CadenceWireMsg) {
@@ -463,8 +520,7 @@ impl Sim {
     }
 
     fn index(&self, id: u64) -> ValidatorIndex {
-        let validators = self.epoch.validators_at(Slot(0)).unwrap();
-        validators
+        self.validators
             .index_of(&NodeId::dummy(id))
             .expect("a validator")
     }
@@ -476,7 +532,10 @@ impl Sim {
     }
 
     // DA relays on arrival, so a root that reached f+1 holders decodes at a
-    // node that admitted or pinned it, unless its holders never relay
+    // node that admitted or pinned it, unless its holders never relay. As in
+    // Chorus, f+1 is by stake: DA assigns the chunks by stake, and a root
+    // that one heavy validator voted for alone is a candidate, which Step 3
+    // waits for until it decodes or f+1 vote against it.
     fn da_decode(&mut self, to: u64, slot: u64, lane: u8, pid: ProposalId, time: Timestamp) {
         let Some(root) = self
             .roots(slot, lane)
@@ -489,7 +548,7 @@ impl Sim {
             .resolved
             .iter()
             .any(|(n, s, l, p, _)| (*n, *s, *l, *p) == (to, slot, lane, pid));
-        if root.reach.len() <= self.f() || self.unrelayed.contains(&pid) || seen {
+        if !self.is_small(&root.reach) || self.unrelayed.contains(&pid) || seen {
             return;
         }
         self.resolved.push((to, slot, lane, pid, root.valid));
@@ -584,12 +643,10 @@ impl Sim {
                         trace.commits.iter().any(|c| c.1 == *slot),
                         "node {id}: Completed without Commit at {slot:?}"
                     );
-                    // own Finalized counts and is not a delivery when it
-                    // completes from the others'
-                    let seen = trace.finalized_at_completion[slot];
+                    let stake = trace.finalized_at_completion[slot];
                     assert!(
-                        seen + 1 >= self.quorum(),
-                        "node {id}: Completed {slot:?} after {seen} Finalized"
+                        stake > self.quorum_stake,
+                        "node {id}: Completed {slot:?} after Finalized of stake {stake}"
                     );
                 }
             }
@@ -910,7 +967,7 @@ fn a_node_missing_the_votes_finalizes_through_the_halting_gadget() {
     let (_, _, metablock, path) = sim.commit(3, 0).expect("committed");
     assert_eq!(*path, CommitPath::HaltingGadget);
     assert_eq!(*metablock, sim.full_metablock(0));
-    assert!(sim.trace(3).finalized_at_completion[&Slot(0)] >= sim.quorum() - 1);
+    assert!(sim.trace(3).finalized_at_completion[&Slot(0)] > sim.quorum_stake);
     for id in 0..3 {
         assert_eq!(sim.commit(id, 0).unwrap().3, CommitPath::Fast);
     }
@@ -1345,5 +1402,163 @@ fn eight_validators_with_f_byzantine_agree_on_the_full_metablock() {
         assert_eq!(*metablock, sim.full_metablock(0), "node {id}");
         assert_eq!(*path, CommitPath::Fast, "node {id}");
         assert!(sim.commit(id, 2).is_some());
+    }
+}
+
+// Unequal stakes. Every scenario checks agreement (check_invariants) and
+// that the slots after the scenario's slot commit.
+
+// Unit stakes are the default: a run with stake 1 each, given explicitly,
+// is the run without stakes, event for event
+#[test]
+fn unit_stakes_reproduce_the_unweighted_run() {
+    let run = |stakes: Option<&[u64]>| {
+        let mut sim = Sim::with(8, 3, stakes);
+        // an equivocating proposer, an f+1 lane, a silent and a restarted node
+        let rivals = vec![
+            Root {
+                header: header(0, 0, 1),
+                reach: vec![0, 1, 2],
+                valid: true,
+            },
+            Root {
+                header: header(0, 0, 2),
+                reach: vec![3, 4, 5, 6, 7],
+                valid: true,
+            },
+        ];
+        sim.plan(0, 0, rivals);
+        let lane = Root {
+            header: header(1, 1, 0),
+            reach: vec![0, 1, 2],
+            valid: true,
+        };
+        sim.plan(1, 1, vec![lane]);
+        sim.drop = Box::new(|from, _, _| from == 7);
+        sim.schedule_at(deadline(1), Ev::Crash(6));
+        sim.schedule_at(deadline(2), Ev::Restart(6));
+        sim.start();
+        sim.run_until(deadline(6));
+        sim.check_invariants();
+        assert!(sim.commit(0, 4).is_some());
+        let traces: Vec<Trace> = sim.nodes.into_iter().map(|node| node.trace).collect();
+        (sim.seq, traces)
+    };
+    assert!(run(None) == run(Some(&[1; 8])));
+}
+
+// Validator 0 holds just under a third of the stake and is silent: the
+// others hold more than two thirds and commit on the fast path
+#[test]
+fn a_silent_validator_with_just_under_a_third_of_the_stake_keeps_the_fast_path() {
+    let mut sim = Sim::with_stakes(&[32, 17, 17, 17, 17], 3);
+    assert!(sim.stake(&[0]) * 3 < sim.stake(&[0, 1, 2, 3, 4]));
+    sim.drop = Box::new(|from, _, _| from == 0);
+    sim.start();
+    sim.run_until(deadline(5));
+    sim.check_invariants();
+    for id in 0..5 {
+        for slot in 0..3 {
+            let (_, _, metablock, path) = sim.commit(id, slot).expect("committed");
+            assert_eq!(
+                *metablock,
+                sim.full_metablock(slot),
+                "node {id} slot {slot}"
+            );
+            assert_eq!(*path, CommitPath::Fast, "node {id} slot {slot}");
+        }
+    }
+}
+
+// Validator 0 holds two thirds of the stake. Lane 1's root reaches it alone:
+// one holder, at most f by count, but more than a third of the stake, so it
+// is a candidate that the light validators cannot outvote (their stake is a
+// third). DA decodes it from the heavy holder, and Coda includes it.
+#[test]
+fn a_root_held_by_one_heavy_validator_decodes_and_is_included() {
+    let mut sim = Sim::with_stakes(&[6, 1, 1, 1], 2);
+    sim.plan(
+        1,
+        1,
+        vec![Root {
+            header: header(1, 1, 0),
+            reach: vec![0],
+            valid: true,
+        }],
+    );
+    // a candidate, neither a quorum nor outvoted
+    assert!(sim.is_small(&[0]) && !sim.is_quorum(&[0]));
+    assert!(!sim.is_small(&[1, 2, 3]));
+    sim.start();
+    sim.run_until(deadline(6));
+    sim.check_invariants();
+    for id in 0..4 {
+        let (_, _, metablock, path) = sim.commit(id, 1).expect("committed");
+        assert_eq!(*metablock, sim.full_metablock(1), "node {id}");
+        assert_ne!(*path, CommitPath::Fast, "node {id}");
+        assert!(sim.commit(id, 4).is_some(), "node {id} kept going");
+    }
+}
+
+// Four light validators crash at the start: more than f by count, less
+// than a third of the stake. The heavy rest commits on the fast path.
+#[test]
+fn many_light_validators_crashing_keep_the_fast_path() {
+    let mut sim = Sim::with_stakes(&[10, 10, 10, 1, 1, 1, 1], 3);
+    let light = [3, 4, 5, 6];
+    assert!(light.len() > (7 - 1) / 3 && !sim.is_small(&light));
+    for id in light {
+        sim.schedule_at(at(1), Ev::Crash(id));
+    }
+    sim.start();
+    sim.run_until(deadline(5));
+    sim.check_invariants();
+    for id in 0..3 {
+        for slot in 0..3 {
+            let (_, _, metablock, path) = sim.commit(id, slot).expect("committed");
+            assert_eq!(
+                *metablock,
+                sim.full_metablock(slot),
+                "node {id} slot {slot}"
+            );
+            assert_eq!(*path, CommitPath::Fast, "node {id} slot {slot}");
+        }
+    }
+}
+
+// Proposer 0 equivocates: root A reaches the heavy validator 1 alone
+// (one holder, more than a third of the stake), root B the three others.
+// Both are candidates and decode; Coda picks one, the same at every node.
+#[test]
+fn an_equivocating_proposer_does_not_split_validators_of_unequal_stake() {
+    let mut sim = Sim::with_stakes(&[2, 4, 2, 1], 2);
+    let (a, b) = (header(0, 0, 1), header(0, 0, 2));
+    let roots = vec![
+        Root {
+            header: a.clone(),
+            reach: vec![1],
+            valid: true,
+        },
+        Root {
+            header: b.clone(),
+            reach: vec![0, 2, 3],
+            valid: true,
+        },
+    ];
+    sim.plan(0, 0, roots);
+    assert!(sim.is_small(&[1]) && sim.is_small(&[0, 2, 3]));
+    sim.start();
+    sim.run_until(deadline(6));
+    sim.check_invariants();
+    let lane = Lane::new_unchecked(0);
+    let committed = sim.commit(0, 0).expect("committed").2[lane];
+    assert!(
+        [Entry::Included(a.pid()), Entry::Included(b.pid())].contains(&committed),
+        "{committed:?}"
+    );
+    for id in 0..4 {
+        let (_, _, _, path) = sim.commit(id, 0).expect("committed");
+        assert_ne!(*path, CommitPath::Fast, "node {id}");
+        assert!(sim.commit(id, 4).is_some(), "node {id} kept going");
     }
 }
