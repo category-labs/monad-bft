@@ -27,7 +27,7 @@ use monad_mcp_common::{
     spec::ProposalHeader as _,
     stub::{
         KeyPair, LeanSigProposalKeyPair, NodeCredential, NodeId, Scheme, SecpProposalKeyPair,
-        ValidatorData,
+        TransportKeyPair, ValidatorData,
     },
 };
 use monad_mcp_da::stub::{
@@ -268,6 +268,7 @@ pub fn check_proposal(
 fn credential_of(node: NodeId) -> NodeCredential {
     NodeCredential {
         node_id: node,
+        transport_key: Arc::new(TransportKeyPair::dummy(node)),
         vote_key: Arc::new(KeyPair::dummy(0)),
         secp_proposal_key: Arc::new(SecpProposalKeyPair::dummy(node)),
         leansig_proposal_key: Arc::new(LeanSigProposalKeyPair::dummy(node)),

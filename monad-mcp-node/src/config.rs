@@ -31,7 +31,7 @@ use crate::{
     },
     common::{
         KeyPair, LeanSigProposalKeyPair, NodeCredential, NodeId, PubKey, SecpProposalKeyPair,
-        Stake, ValidatorData,
+        Stake, TransportKeyPair, ValidatorData,
     },
     da,
     election::{
@@ -163,6 +163,7 @@ impl NodeConfig {
     pub fn credential(&self) -> NodeCredential {
         NodeCredential {
             node_id: self.node_id,
+            transport_key: Arc::new(TransportKeyPair::dummy(self.node_id)),
             vote_key: Arc::new(self.cadence_key_pair.clone()),
             secp_proposal_key: Arc::new(self.proposal_key_pairs.secp.clone()),
             leansig_proposal_key: Arc::new(self.proposal_key_pairs.leansig.clone()),

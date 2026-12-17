@@ -24,7 +24,7 @@ use monad_mcp_common::{
     ProposalScope,
     stub::{
         KeyPair, LeanSigProposalKeyPair, NodeCredential, NodeId, Scheme, SecpProposalKeyPair,
-        Stake, ValidatorData,
+        Stake, TransportKeyPair, ValidatorData,
     },
 };
 use monad_mcp_da::stub::FirstHopDissemination;
@@ -78,6 +78,7 @@ pub fn single_proposer_epoch(n: u64) -> EpochHandle {
 pub fn credential(node: NodeId) -> NodeCredential {
     NodeCredential {
         node_id: node,
+        transport_key: Arc::new(TransportKeyPair::dummy(node)),
         // unused by proposals
         vote_key: Arc::new(KeyPair::dummy(0)),
         secp_proposal_key: Arc::new(SecpProposalKeyPair::dummy(node)),

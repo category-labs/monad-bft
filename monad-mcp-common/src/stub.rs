@@ -907,10 +907,26 @@ mod credential {
         vote::KeyPair,
     };
 
+    // The secret that a node proves its id with to a peer. A stub: the id
+    // stands for the secret.
+    #[derive(Clone)]
+    pub struct TransportKeyPair(NodeId);
+
+    impl TransportKeyPair {
+        pub fn dummy(node_id: NodeId) -> Self {
+            Self(node_id)
+        }
+
+        pub fn node_id(&self) -> NodeId {
+            self.0
+        }
+    }
+
     // What this node proves itself with: its id and its secret keys.
     #[derive(Clone)]
     pub struct NodeCredential {
         pub node_id: NodeId,
+        pub transport_key: Arc<TransportKeyPair>,
         pub vote_key: Arc<KeyPair>,
         pub secp_proposal_key: Arc<SecpProposalKeyPair>,
         pub leansig_proposal_key: Arc<LeanSigProposalKeyPair>,
@@ -922,6 +938,7 @@ mod credential {
             let node_id = NodeId::dummy(id);
             Self {
                 node_id,
+                transport_key: Arc::new(TransportKeyPair::dummy(node_id)),
                 vote_key: Arc::new(KeyPair::dummy(id)),
                 secp_proposal_key: Arc::new(SecpProposalKeyPair::dummy(node_id)),
                 leansig_proposal_key: Arc::new(LeanSigProposalKeyPair::dummy(node_id)),

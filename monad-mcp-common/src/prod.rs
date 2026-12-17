@@ -17,7 +17,7 @@ pub use crate::stub::{
     KeyPair, LeanSigProposalKeyPair, LeanSigProposalPubKey, LeanSigProposalSignature, MerkleHash,
     MerkleRoot, NodeCredential, NodeId, ProposalHeader, ProposalId, ProposalSignatureBytes, PubKey,
     Scheme, SecpProposalKeyPair, SecpProposalPubKey, SecpProposalSignature, Seed, Signature,
-    SignedProposalHeader, Stake, ValidatorData,
+    SignedProposalHeader, Stake, TransportKeyPair, ValidatorData,
 };
 
 // TODO: fill in the actual production implementation for above types
