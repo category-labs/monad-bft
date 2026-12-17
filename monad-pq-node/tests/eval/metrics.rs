@@ -249,7 +249,6 @@ pub fn measure(scenario: &Scenario, outcome: &Outcome, params: &Params) -> Recor
                 "exec_cap": node.exec_cap().0,
                 "max_coda_view": node.max_coda_view(),
                 "vote_equivocations": node.equivocations().len(),
-                "unroutable": node.unroutable(),
             })
         });
         let mut json = json!({

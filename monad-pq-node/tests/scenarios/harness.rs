@@ -40,8 +40,8 @@ use monad_mcp_node::{
     da,
 };
 use monad_pq_api::{
-    CommitPath, Component, Entry, EpochHandle, Metablock, NodeId, ProposalScope, Slot,
-    SlotLifecycle, Timestamp, TimestampDelta, WirePriority,
+    CommitPath, Component, Entry, Metablock, NodeId, ProposalScope, Slot, SlotLifecycle, Timestamp,
+    TimestampDelta, WirePriority,
     chain_sync::{BlockEntry, ChainSyncMessage},
     da::Scheme,
     ledger::ExecState,
@@ -52,7 +52,7 @@ use monad_pq_api::{
 };
 use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_coda::{CodaMessage, View};
-use monad_pq_net::{network::node_ids, wire::WireMessage};
+use monad_pq_net::wire::WireMessage;
 use monad_pq_node::{
     Node, NodeOutput, NodeStores,
     config::Config,
@@ -251,16 +251,10 @@ pub type SimOutput = NodeOutput<WireMessage>;
 pub trait Validator:
     Component<Input = SimInbound, Output = SimOutput, PersistK = (), PersistV = ()> + Send
 {
-    fn epoch_handle(&self) -> &EpochHandle;
-
     fn into_stores(self: Box<Self>) -> NodeStores;
 }
 
 impl<R: Router<WireMessage> + Send + 'static> Validator for Node<R, WireMessage> {
-    fn epoch_handle(&self) -> &EpochHandle {
-        Node::epoch_handle(self)
-    }
-
     fn into_stores(self: Box<Self>) -> NodeStores {
         Node::into_stores(*self)
     }
@@ -330,8 +324,6 @@ pub struct SimNode {
     // None while down after a crash; its stores are kept in `stores`
     node: Option<Box<dyn Validator>>,
     stores: Option<NodeStores>,
-    // the table of a slot names the recipients of a wire message
-    epoch_handle: EpochHandle,
 
     // per slot, the first Commit of each incarnation must agree
     commits: BTreeMap<Slot, (Metablock, CommitPath)>,
@@ -351,8 +343,6 @@ pub struct SimNode {
     last_block_at_crash: Option<Slot>,
     // the last block emitted when the boot's first state was reported
     last_block_at_boot_state: Option<Slot>,
-    // sends whose recipients the epoch could not resolve
-    unroutable: u64,
     // Cadence messages received, by (sender, bytes) hash
     received_cadence: BTreeSet<u64>,
     // slots a repeat carried here: the first copy of a message to arrive was
@@ -388,13 +378,11 @@ pub struct SimNode {
 impl SimNode {
     pub fn new(id: NodeId, mut factory: Factory) -> Self {
         let node = factory(NodeStores::in_memory());
-        let epoch_handle = node.epoch_handle().clone();
         Self {
             id,
             factory,
             node: Some(node),
             stores: None,
-            epoch_handle,
             commits: BTreeMap::new(),
             speculated: BTreeMap::new(),
             blocks: BTreeMap::new(),
@@ -404,7 +392,6 @@ impl SimNode {
             executed_at_boot: None,
             last_block_at_crash: None,
             last_block_at_boot_state: None,
-            unroutable: 0,
             received_cadence: BTreeSet::new(),
             carried: BTreeSet::new(),
             chunk_pids: BTreeMap::new(),
@@ -482,7 +469,6 @@ impl SimNode {
         }
         let stores = self.stores.take().unwrap_or_else(NodeStores::in_memory);
         let node = (self.factory)(stores);
-        self.epoch_handle = node.epoch_handle().clone();
         self.node = Some(node);
         self.down = false;
         self.incarnation += 1;
@@ -550,11 +536,6 @@ impl SimNode {
         }
     }
 
-    // sends dropped because their recipients did not resolve
-    pub fn unroutable(&self) -> u64 {
-        self.unroutable
-    }
-
     // the highest CapAgreed (from a chain cert) this node saw
     pub fn agreed_cap(&self) -> Slot {
         self.agreed_cap
@@ -599,8 +580,7 @@ impl SimNode {
             match output {
                 NodeOutput::Transport(outbound) => self.transmit(outbound, ctx),
                 // the sim network routes by node id; no whitelist
-                NodeOutput::Peers(_) => {}
-                NodeOutput::Epoch(epoch_handle) => self.epoch_handle = epoch_handle,
+                NodeOutput::Peers(_) | NodeOutput::Epoch(_) => {}
                 NodeOutput::Block(record) => self.record_block(record),
                 NodeOutput::Observed(observation) => self.observe(observation),
             }
@@ -755,10 +735,6 @@ impl SimNode {
     fn transmit(&mut self, outbound: WireOutbound<WireMessage>, ctx: &mut Ctx) {
         let net = self.net.expect("node not wired");
         let WireOutbound { to, message, qos } = outbound;
-        let Some(to) = node_ids(&to, &self.epoch_handle) else {
-            self.unroutable += 1;
-            return;
-        };
         let message = SimMessage::new(message, qos);
         let sent = &mut self.traffic.entry(message.kind).or_default().sent;
         for _ in &to {
@@ -1224,7 +1200,6 @@ pub fn run_digest(swarm: &Swarm<SimNode>) -> u64 {
                 hasher.write(&state.slot.0.to_le_bytes());
                 hasher.write(&state.state_root.0);
             }
-            hasher.write(&node.unroutable.to_le_bytes());
             hasher.write(&node.delivery_hasher.finish().to_le_bytes());
         });
     }
@@ -1246,8 +1221,6 @@ pub fn assert_blocks_agree_from(
     let mut seen: BTreeMap<Slot, BlockEntry> = BTreeMap::new();
     for id in swarm.node_ids() {
         swarm.with_node(&id, |node| {
-            // every send resolved to recipients (none silently dropped)
-            assert_eq!(node.unroutable, 0, "node {id:?} dropped unroutable sends");
             for slot in (first(id).0..horizon.0).map(Slot) {
                 let record = node
                     .blocks

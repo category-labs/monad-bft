@@ -260,7 +260,7 @@ impl<W> Repeater<W> {
 #[cfg(test)]
 mod tests {
     use monad_mcp_common::{Outbound, WirePriority};
-    use monad_pq_api::{NodeId, Recipients};
+    use monad_pq_api::NodeId;
 
     use super::*;
 
@@ -287,7 +287,7 @@ mod tests {
     fn note_to_nodes(nodes: &[u64], body: u64) -> WireOutbound<u64> {
         let nodes = nodes.iter().copied().map(NodeId::dummy).collect();
         Outbound {
-            to: Recipients::Nodes(nodes),
+            to: nodes,
             message: body,
             qos: WirePriority::Regular,
         }

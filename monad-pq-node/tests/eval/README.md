@@ -273,8 +273,7 @@ ledger of the metrics is the node's emitted blocks.
   first copy of a message was a resend, before the commit), `reemitted`
   (blocks emitted again after a restart), `incarnation`, `max_coda_view`,
   `vote_equivocations` (keys under which the node sent two different votes;
-  `vote_equivocations` at the top sums the correct nodes and must be 0),
-  `unroutable`.
+  `vote_equivocations` at the top sums the correct nodes and must be 0).
 - `timing`, for the multi-slot timing claims: `gst_ms` / `gst_slot` (the
   heal, else the last (re)boot, else none: genesis); `halt_after_gst_max_ms`
   (the most any slot took, at the last correct node, past max(GST, its

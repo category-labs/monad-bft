@@ -37,10 +37,7 @@ use monad_pq_api::{
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use self::reassembly::{DEFAULT_TIMEOUT, Reassembly};
-use crate::{
-    network::node_ids,
-    wire::{Frame, MAX_FRAME_LEN, WireMessage, decode_any_frame, frames_of},
-};
+use crate::wire::{Frame, MAX_FRAME_LEN, WireMessage, decode_any_frame, frames_of};
 
 // the end of a channel pair: receives I, sends O
 pub struct Link<I, O> {
@@ -145,12 +142,8 @@ impl Transport {
         if frames.len() > 1 {
             self.next_msg_id = msg_id.wrapping_add(1);
         }
-        let Some(nodes) = node_ids(&outbound.to, &self.epoch_handle) else {
-            tracing::debug!("recipients of an unknown slot, dropped");
-            return Vec::new();
-        };
         let mut sends = Vec::new();
-        for to in nodes {
+        for to in outbound.to {
             if to == self.self_id {
                 continue;
             }
@@ -219,9 +212,7 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use monad_pq_api::{
-        Outbound, Recipients, Slot, ValidatorSet, WirePriority, da::Scheme, network::AppMessage,
-    };
+    use monad_pq_api::{Outbound, WirePriority, da::Scheme, network::AppMessage};
 
     use super::*;
     use crate::{
@@ -233,7 +224,7 @@ mod tests {
         SocketAddr::from(([127, 0, 0, 1], port))
     }
 
-    fn outbound(to: Recipients) -> TransportInput<WireMessage> {
+    fn outbound(to: Vec<NodeId>) -> TransportInput<WireMessage> {
         let message = WireMessage::Cadence(Bytes::from_static(b"m"));
         TransportInput::ToWire(Outbound {
             to,
@@ -248,26 +239,23 @@ mod tests {
         let mut transport = Transport::new(node(0), peers, epoch(3));
         let frame = encode_frame(node(0), &WireMessage::Cadence(Bytes::from_static(b"m")));
 
-        let validators = Recipients::Validators(Slot(1), ValidatorSet::full(3));
         // node 0 has no address of its own in the table
-        let sent = transport.handle(outbound(validators));
+        let sent = transport.handle(outbound(vec![node(0), node(1), node(2)]));
         assert_eq!(
             sent,
             vec![(address(1), frame.clone()), (address(2), frame.clone())]
         );
 
-        let sent = transport.handle(outbound(Recipients::Nodes(vec![node(2), node(7)])));
+        let sent = transport.handle(outbound(vec![node(2), node(7)]));
         assert_eq!(sent, vec![(address(2), frame.clone())]);
 
-        // Peers replaces the table, and Epoch the validators
+        // Peers replaces the table
         transport.handle(TransportInput::Peers(PeerTable::from([(
             node(2),
             address(9),
         )])));
-        let sent = transport.handle(outbound(Recipients::Node(node(2))));
+        let sent = transport.handle(outbound(vec![node(2)]));
         assert_eq!(sent, vec![(address(9), frame)]);
-        let slot_out = Recipients::Validators(Slot::MAX_CAP, ValidatorSet::full(3));
-        assert!(transport.handle(outbound(slot_out)).is_empty());
     }
 
     #[test]
@@ -281,7 +269,7 @@ mod tests {
             transport.receive(Timestamp::from_millis(0), datagram, from)
         };
         // this node's own id is never an address to send to
-        let to_self = Recipients::Nodes(vec![node(0)]);
+        let to_self = vec![node(0)];
         let peers = PeerTable::from([(node(0), address(3))]);
         transport.handle(TransportInput::Peers(peers));
         assert!(transport.handle(outbound(to_self)).is_empty());
@@ -343,7 +331,7 @@ mod tests {
 
     // the datagrams a transport sends to node 1 for a message
     fn datagrams(sender: &mut Transport, message: WireMessage) -> Vec<Bytes> {
-        let to = Recipients::Node(node(1));
+        let to = vec![node(1)];
         let outbound = Outbound {
             to,
             message,

@@ -14,13 +14,14 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use crate::{
-    EpochHandle, Inbound, NodeId, Outbound, Recipients, SlotLifecycle, Tx, WirePriority,
+    EpochHandle, Inbound, NodeId, Outbound, SlotLifecycle, Tx, WirePriority,
     chain_sync::ChainSyncMessage,
     da::{Dissemination, Pull, SignedHeaderMsg},
     state_sync::StateSyncMessage,
 };
 
-pub type WireOutbound<W> = Outbound<W, Recipients, WirePriority>;
+// what the transport takes: the node ids of the recipients, without this node
+pub type WireOutbound<W> = Outbound<W, Vec<NodeId>, WirePriority>;
 pub type WireInbound<W> = Inbound<W, NodeId>;
 
 // M is the app message, W its form on the wire.

@@ -112,7 +112,7 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use monad_pq_api::{Outbound, Recipients, WirePriority, transport::TransportInput};
+    use monad_pq_api::{Outbound, WirePriority, transport::TransportInput};
     use tokio::time::timeout;
 
     use super::*;
@@ -137,7 +137,7 @@ mod tests {
     }
 
     fn to_node(id: u64, message: WireMessage) -> TransportInput<WireMessage> {
-        let to = Recipients::Node(node(id));
+        let to = vec![node(id)];
         TransportInput::ToWire(Outbound {
             to,
             message,
@@ -172,7 +172,7 @@ mod tests {
         assert_eq!(next(&mut node_0).await, Some((node(1), sync)));
 
         // a recipient outside the peer table is skipped, the rest are sent
-        let to = Recipients::Nodes(vec![node(2), node(1)]);
+        let to = vec![node(2), node(1)];
         let message = WireMessage::StateSync(Bytes::from_static(b"state"));
         let qos = WirePriority::High;
         let outbound = Outbound {

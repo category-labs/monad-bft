@@ -70,7 +70,7 @@ impl<C, W> Network<C, W> {
 
         if !to.is_empty() {
             for wire in W::to_wire(&message) {
-                self.deliver(now, Recipients::Nodes(to.clone()), wire, qos);
+                self.deliver(now, to.clone(), wire, qos);
             }
         }
         if loopback {
@@ -79,7 +79,7 @@ impl<C, W> Network<C, W> {
         }
     }
 
-    fn deliver(&mut self, now: Timestamp, to: Recipients, message: W, qos: Qos)
+    fn deliver(&mut self, now: Timestamp, to: Vec<NodeId>, message: W, qos: Qos)
     where
         W: Clone + PartialEq + Datagram,
     {
@@ -108,9 +108,7 @@ impl<C, W> Network<C, W> {
 
     // The node ids of the recipients without this node, in the order of the
     // table for validators, and whether the message loops back. None for a
-    // slot out of the bound of the handle. deviation(F-net-recipients): the
-    // page gives this job to the Network, and `WireOutbound` still admits
-    // `Validators`, which this component never emits.
+    // slot out of the bound of the handle.
     fn resolve(&self, to: &Recipients) -> Option<(Vec<NodeId>, bool)> {
         let me = self.node_id;
         let mut nodes = node_ids(to, &self.epoch_handle)?;
@@ -170,7 +168,7 @@ impl<C, W> Network<C, W> {
 
 // The node id of each recipient, validators in the order of the table of
 // their slot. None for a slot out of the bound of the handle.
-pub fn node_ids(to: &Recipients, epoch_handle: &EpochHandle) -> Option<Vec<NodeId>> {
+fn node_ids(to: &Recipients, epoch_handle: &EpochHandle) -> Option<Vec<NodeId>> {
     let nodes = match to {
         Recipients::Validators(slot, validators) => {
             let table = epoch_handle.validators_at(*slot).ok()?;
@@ -270,8 +268,12 @@ mod tests {
         }
     }
 
-    fn nodes(ids: &[u64]) -> Recipients {
-        Recipients::Nodes(ids.iter().copied().map(node).collect())
+    fn ids(ids: &[u64]) -> Vec<NodeId> {
+        ids.iter().copied().map(node).collect()
+    }
+
+    fn nodes(nodes: &[u64]) -> Recipients {
+        Recipients::Nodes(ids(nodes))
     }
 
     fn wire(value: u64) -> WireMessage {
@@ -279,7 +281,7 @@ mod tests {
         WireMessage::Cadence(bytes.into())
     }
 
-    fn to_wire<W>(to: Recipients, message: W) -> NetworkOutput<Msg, W> {
+    fn to_wire<W>(to: Vec<NodeId>, message: W) -> NetworkOutput<Msg, W> {
         let qos = WirePriority::Regular;
         NetworkOutput::ToWire(Outbound { to, message, qos })
     }
@@ -321,7 +323,7 @@ mod tests {
         let NetworkOutput::ToWire(sent) = &outputs[0] else {
             panic!("the wire message first");
         };
-        assert_eq!(sent.to, nodes(&[1, 2]));
+        assert_eq!(sent.to, ids(&[1, 2]));
         assert_eq!(sent.message, wire(1));
         assert_eq!(sent.qos, WirePriority::Regular);
         assert!(matches!(&outputs[1], NetworkOutput::Received(received)
@@ -336,7 +338,7 @@ mod tests {
         let [NetworkOutput::ToWire(sent), NetworkOutput::Received(_)] = outputs.as_slice() else {
             panic!("a send and a loopback");
         };
-        assert_eq!(sent.to, nodes(&[2]));
+        assert_eq!(sent.to, ids(&[2]));
         assert_eq!(sent.message, message(1));
     }
 
@@ -358,12 +360,12 @@ mod tests {
         let mut network: Bytes_ = network();
         let cases = [
             // validators in index order, without this node
-            (validators(&[2, 1]), Some(nodes(&[1, 2]))),
+            (validators(&[2, 1]), Some(ids(&[1, 2]))),
             // a node and a list pass through, without this node
-            (Recipients::Node(node(7)), Some(nodes(&[7]))),
-            (nodes(&[9, 0, 8]), Some(nodes(&[9, 8]))),
+            (Recipients::Node(node(7)), Some(ids(&[7]))),
+            (nodes(&[9, 0, 8]), Some(ids(&[9, 8]))),
             // an index past the table is skipped
-            (validators(&[1, 200]), Some(nodes(&[1]))),
+            (validators(&[1, 200]), Some(ids(&[1]))),
             // no recipient: nothing on the wire
             (validators(&[]), None),
             // a slot outside the epoch has no table
@@ -462,14 +464,14 @@ mod tests {
             network.handle(at(0), NetworkInput::Send(vote));
             assert_eq!(
                 summary(outputs(&mut network)),
-                summary(vec![to_wire(nodes(&[1]), wire(1)), own(1)])
+                summary(vec![to_wire(ids(&[1]), wire(1)), own(1)])
             );
 
             assert_eq!(network.next_due(), Some(at(5_000)));
             network.handle_due(at(5_000));
             assert_eq!(
                 summary(outputs(&mut network)),
-                summary(vec![to_wire(nodes(&[1]), wire(1))])
+                summary(vec![to_wire(ids(&[1]), wire(1))])
             );
 
             // the slot halts locally, and the repeats go on
@@ -500,7 +502,7 @@ mod tests {
             let mut network: Bytes_ = network();
             let large = WireMessage::Cadence(Bytes::from(vec![0; len]));
             assert_eq!(large.fits(), repeats);
-            let to = nodes(&[1]);
+            let to = ids(&[1]);
             let qos = Qos::default();
             let vote = Outbound {
                 to,
