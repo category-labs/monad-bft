@@ -38,10 +38,14 @@ use monad_pq_api::{
 };
 use monad_pq_cadence::{CadenceWireMsg, PathEntry};
 use monad_pq_coda::{CodaMessage, CodaMetablock, CodaValue};
-use monad_pq_harness::sim::{
-    DropRule, SimMessage, SimNode, assert_blocks_agree, assert_commits_agree, assert_committed_on,
-    assert_emitted_blocks_agree, assert_no_equivocation, at_deadline, cadence_message,
-    chain_sync_message, drop_any, end_of, node_config, reliable, start_swarm, summarize, validator,
+use monad_pq_harness::{
+    configgen::ConfigGen,
+    sim::{
+        DropRule, SimMessage, SimNode, assert_blocks_agree, assert_commits_agree,
+        assert_committed_on, assert_emitted_blocks_agree, assert_no_equivocation, at_deadline,
+        cadence_message, chain_sync_message, drop_any, end_of, reliable, start_swarm, summarize,
+        validator,
+    },
 };
 use monad_pq_net::wire::WireMessage;
 use monad_sim::Time;
@@ -73,7 +77,11 @@ fn chain_vote(vote: ChainVote) -> SimMessage {
 // the metablock that excludes every lane: valid in shape, and never what a
 // slot of this run decides
 fn bottom(validators: u64) -> Metablock {
-    let lanes = node_config(SEED, 0, validators).node.proposal.num_lanes;
+    let lanes = ConfigGen::sim(validators, SEED)
+        .node(0)
+        .node
+        .proposal
+        .num_lanes;
     Lanes::new(lanes, |_| Entry::Excluded)
 }
 

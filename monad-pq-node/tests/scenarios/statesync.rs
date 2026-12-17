@@ -19,10 +19,13 @@
 use std::time::Duration;
 
 use monad_pq_api::{CommitPath, NodeId, Slot};
-use monad_pq_harness::sim::{
-    DropRule, SimNode, assert_blocks_agree, assert_blocks_agree_from, assert_no_equivocation,
-    assert_parallel_matches, at_deadline, crash_at, drop_any, end_of, factory, node_config,
-    reliable, restart_at, restart_without_ledger_at, run_digest, start_swarm, summarize, wire_kind,
+use monad_pq_harness::{
+    configgen::{ConfigGen, SyncProfile},
+    sim::{
+        DropRule, SimNode, assert_blocks_agree, assert_blocks_agree_from, assert_no_equivocation,
+        assert_parallel_matches, at_deadline, crash_at, drop_any, end_of, factory, reliable,
+        restart_at, restart_without_ledger_at, run_digest, start_swarm, summarize, wire_kind,
+    },
 };
 use monad_pq_net::wire::WireMessage;
 use monad_sim_swarm::{Parallel, Swarm};
@@ -34,9 +37,7 @@ const STALE: Duration = Duration::from_millis(1_500);
 
 #[derive(Clone, Copy)]
 struct Case {
-    // the defaults (sync past 3000) or a tenth of them (sync past 300,
-    // hand-off within 200, reach 300, retention 1200), for shorter runs
-    small: bool,
+    sync: SyncProfile,
     // the node (re)boots at this slot, past the sync threshold
     boot: u64,
     // Cadence messages to the node are dropped this long after its boot, so
@@ -63,7 +64,7 @@ impl Case {
 }
 
 const LATE: Case = Case {
-    small: false,
+    sync: SyncProfile::Default,
     boot: 3_050,
     deaf: 30,
     crash: None,
@@ -71,28 +72,16 @@ const LATE: Case = Case {
     stale_state: false,
 };
 
-fn validator(id: u64, small: bool) -> SimNode {
-    SimNode::new(
-        NodeId::dummy(id),
-        factory(move || {
-            let mut config = node_config(SEED, id, VALIDATORS);
-            if small {
-                let pq = &mut config.pq;
-                pq.state_sync.live_to_statesync = Some(300);
-                pq.state_sync.statesync_to_live = Some(200);
-                pq.chain_sync.max_catch_up = Some(300);
-                pq.chain_sync.retention = Some(1_200);
-            }
-            config
-        }),
-    )
+fn validator(id: u64, sync: SyncProfile) -> SimNode {
+    let config = ConfigGen::sim(VALIDATORS, SEED).sync_profile(sync);
+    SimNode::new(NodeId::dummy(id), factory(move || config.node(id)))
 }
 
 fn swarm(case: Case, parallel: Option<Parallel<NodeId>>) -> Swarm<SimNode> {
     let behind = NodeId::dummy(NODE);
     let nodes = (0..VALIDATORS)
         .map(|id| {
-            let mut node = validator(id, case.small);
+            let mut node = validator(id, case.sync);
             if id != NODE {
                 if !case.stale_state {
                     return node;
@@ -232,7 +221,7 @@ fn a_late_validator_state_syncs_with_cadence_live() {
 #[test]
 fn a_crash_right_after_the_anchor_resumes_from_the_kept_stores() {
     let case = Case {
-        small: true,
+        sync: SyncProfile::Small,
         boot: 350,
         deaf: 5,
         crash_on_pull: true,
@@ -252,7 +241,7 @@ fn a_restart_without_the_ledger_store_resyncs_the_ledger() {
     const SLOTS: u64 = BOOT + 100;
     assert_parallel_matches(|parallel| {
         let case = Case {
-            small: true,
+            sync: SyncProfile::Small,
             boot: BOOT,
             deaf: 0,
             crash: Some(CRASH),

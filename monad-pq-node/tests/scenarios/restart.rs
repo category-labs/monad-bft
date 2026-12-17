@@ -24,11 +24,14 @@ use std::time::Duration;
 use monad_pq_api::{CommitPath, NodeId, Slot, Timestamp};
 use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_coda::CodaMessage;
-use monad_pq_harness::sim::{
-    DropRule, SimMessage, SimNode, assert_blocks_agree, assert_blocks_agree_from,
-    assert_commits_agree, assert_emitted_blocks_agree, assert_no_equivocation,
-    assert_parallel_matches, at_deadline, cadence_of, coda_of, crash_at, drop_any, end_of, mute,
-    node_config, reliable, restart_at, run_digest, start_swarm, summarize, timestamp_of, validator,
+use monad_pq_harness::{
+    configgen::ConfigGen,
+    sim::{
+        DropRule, SimMessage, SimNode, assert_blocks_agree, assert_blocks_agree_from,
+        assert_commits_agree, assert_emitted_blocks_agree, assert_no_equivocation,
+        assert_parallel_matches, at_deadline, cadence_of, coda_of, crash_at, drop_any, end_of,
+        mute, reliable, restart_at, run_digest, start_swarm, summarize, timestamp_of, validator,
+    },
 };
 use monad_pq_net::wire::WireMessage;
 use monad_sim_swarm::{Network, Parallel, Swarm};
@@ -290,7 +293,8 @@ fn restart_beside_f_silent(parallel: Option<Parallel<NodeId>>) -> u64 {
     let nodes = (0..validators)
         .map(|id| {
             if id >= 6 {
-                let config = move || node_config(SEED, id, validators);
+                let config = ConfigGen::sim(validators, SEED);
+                let config = move || config.node(id);
                 SimNode::new(NodeId::dummy(id), mute(config))
             } else {
                 validator(SEED, id, validators)

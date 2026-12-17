@@ -387,11 +387,14 @@ the suite's throughput figures under faults.
 
 - `monad_pq_harness::sim`: `SimNode` (`new`, `with_clock_offset`,
   `tap_outputs`, `start_down`, `crash`, `restart`, `blocks`, `commits`,
-  `traffic`, `own_votes`, the counters), `factory`, `wan_config`,
-  `scheme_from_env`, `start_swarm`, `crash_at`, `geo`, `sim_wire_size`,
-  `priority_class`, `assert_commits_agree`, the faulty validators (`mute`,
+  `traffic`, `own_votes`, the counters), `factory`, `start_swarm`,
+  `crash_at`, `geo`, `sim_wire_size`, `priority_class`,
+  `assert_commits_agree`, the faulty validators (`mute`,
   `silent_proposers`, `lane_slots`, `da_scope`);
   `monad_pq_harness::sim::equivocator`.
+- `monad_pq_harness::configgen`: `ConfigGen` (`sim`, `timing`, `scheme`,
+  `source`, `max_payload_bytes`, `node`), `Timing`, `GENESIS_DEADLINE`,
+  `scheme_from_env`.
 - `Node::new`, `map_router`, `epoch_handle`; `NodeOutput::{Block,
   Observed}`; `LedgerRecord` (`entry`, `path`, `proposers`);
   `router::{Router, NodeRouter, Effect, Routed, Sink, Observation}`.

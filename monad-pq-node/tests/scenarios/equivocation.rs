@@ -22,11 +22,14 @@
 use std::{collections::BTreeMap, ops::Range, time::Duration};
 
 use monad_pq_api::{CommitPath, NodeId, Slot};
-use monad_pq_harness::sim::{
-    LATENCY, SimMessage, SimNode, assert_blocks_agree, assert_commits_agree,
-    assert_no_equivocation, assert_parallel_matches, end_of,
-    equivocator::{Equivocations, equivocator},
-    node_config, run_digest, start_swarm, summarize, validator,
+use monad_pq_harness::{
+    configgen::ConfigGen,
+    sim::{
+        LATENCY, SimMessage, SimNode, assert_blocks_agree, assert_commits_agree,
+        assert_no_equivocation, assert_parallel_matches, end_of,
+        equivocator::{Equivocations, equivocator},
+        run_digest, start_swarm, summarize, validator,
+    },
 };
 use monad_sim_swarm::{Network, Parallel, Swarm};
 use rapidhash::v3::rapidhash_v3;
@@ -40,9 +43,10 @@ const WINDOW: Range<Slot> = Slot(10)..Slot(30);
 fn byzantine(validators: u64, seen: Equivocations) -> SimNode {
     let ids: Vec<NodeId> = (1..validators).map(NodeId::dummy).collect();
     let half_b = ids[ids.len() / 2..].to_vec();
+    let config = ConfigGen::sim(validators, SEED);
     equivocator(
         NodeId::dummy(0),
-        move || node_config(SEED, 0, validators),
+        move || config.node(0),
         half_b,
         |slot| WINDOW.contains(&slot),
         seen,

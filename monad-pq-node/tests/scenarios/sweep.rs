@@ -78,13 +78,16 @@ use monad_pq_api::{
     chain_sync::{ChainHash, ChainSyncMessage, ChainVote},
 };
 use monad_pq_cadence::{CadenceWireMsg, PathEntry};
-use monad_pq_harness::sim::{
-    DropRule, SimNode, assert_blocks_agree_from, assert_commits_agree, assert_emitted_blocks_agree,
-    assert_no_equivocation, at_deadline, cadence_message, chain_sync_message, crash_at, describe,
-    drop_any, end_of,
-    equivocator::{Equivocations, equivocator},
-    factory, geo, geo_network, lane_slots, mute, node_config, reliable, restart_at, run_digest,
-    silent_proposers, start_swarm, summarize, wan_config, wan_links,
+use monad_pq_harness::{
+    configgen::{ConfigGen, Timing},
+    sim::{
+        DropRule, SimNode, assert_blocks_agree_from, assert_commits_agree,
+        assert_emitted_blocks_agree, assert_no_equivocation, at_deadline, cadence_message,
+        chain_sync_message, crash_at, describe, drop_any, end_of,
+        equivocator::{Equivocations, equivocator},
+        factory, geo, geo_network, lane_slots, mute, reliable, restart_at, run_digest,
+        silent_proposers, start_swarm, summarize, wan_links,
+    },
 };
 use monad_pq_node::config::Config;
 use monad_sim::ClockDiff;
@@ -227,10 +230,11 @@ impl Case {
     }
 
     fn config(&self, id: u64) -> Config {
+        let config = ConfigGen::sim(self.n, self.seed);
         if self.geo {
-            wan_config(self.seed, id, self.n, GEO_DELTA)
+            config.timing(Timing::wan(GEO_DELTA)).node(id)
         } else {
-            node_config(self.seed, id, self.n)
+            config.node(id)
         }
     }
 

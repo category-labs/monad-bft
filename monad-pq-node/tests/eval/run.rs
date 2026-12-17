@@ -25,10 +25,13 @@ use std::{
 
 use monad_mcp_node::config::SourceKind;
 use monad_pq_api::{CommitPath, NodeId, Slot, Timestamp, TimestampDelta};
-use monad_pq_harness::sim::{
-    self, GENESIS_DEADLINE, SimMessage, SimNode, SimOutput,
-    equivocator::{Equivocations, equivocator},
-    priority_class, sim_wire_size, start_swarm, time_of, wan_config,
+use monad_pq_harness::{
+    configgen::{ConfigGen, GENESIS_DEADLINE, Timing},
+    sim::{
+        self, SimMessage, SimNode, SimOutput,
+        equivocator::{Equivocations, equivocator},
+        priority_class, sim_wire_size, start_swarm, time_of,
+    },
 };
 use monad_pq_node::{NodeOutput, config::Config, router::Observation};
 use monad_sim::{ClockDiff, Time};
@@ -219,19 +222,21 @@ impl Scenario {
     }
 
     pub fn config(&self, id: u64) -> Config {
-        let delta = TimestampDelta::from_millis(self.delta_ms);
-        let mut config = wan_config(self.seed, id, self.n, delta);
-        let node = &mut config.node;
-        node.cadence.slot_interval = TimestampDelta::from_millis(self.tau_ms);
-        node.proposal.propose_before_deadline = TimestampDelta::from_millis(self.lead_ms);
-        node.proposal.withhold_before_deadline = TimestampDelta::from_millis(self.withhold_ms);
-        node.proposal.encoding_scheme = adapter::scheme();
+        let timing = Timing {
+            delta: TimestampDelta::from_millis(self.delta_ms),
+            slot_interval: TimestampDelta::from_millis(self.tau_ms),
+            propose_before_deadline: TimestampDelta::from_millis(self.lead_ms),
+            withhold_before_deadline: TimestampDelta::from_millis(self.withhold_ms),
+            repeater_interval_ms: self.repeater_ms,
+            repeater_backoff_limit_ms: self.repeater_backoff_ms,
+        };
+        let mut generator = ConfigGen::sim(self.n, self.seed)
+            .timing(timing)
+            .scheme(adapter::scheme());
         if let Some(bytes) = self.payload_bytes {
-            node.proposal.source = SourceKind::Fixed;
-            node.proposal.max_payload_bytes = Some(bytes);
+            generator = generator.source(SourceKind::Fixed).max_payload_bytes(bytes);
         }
-        config.pq.repeater_interval_ms = self.repeater_ms;
-        config.pq.repeater_backoff_limit_ms = self.repeater_backoff_ms;
+        let mut config = generator.node(id);
         adapter::tune(&mut config);
         config
     }

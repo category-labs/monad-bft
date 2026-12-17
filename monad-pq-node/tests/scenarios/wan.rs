@@ -19,10 +19,13 @@
 use std::time::Duration;
 
 use monad_pq_api::{CommitPath, NodeId, Slot, TimestampDelta};
-use monad_pq_harness::sim::{
-    SimMessage, SimNode, assert_blocks_agree, assert_commits_agree, assert_no_equivocation,
-    at_deadline, end_of, factory, geo, geo_network, ml_dsa_44_surcharge, priority_class,
-    run_digest, sim_wire_size, start_swarm, summarize, wan_config, wan_links,
+use monad_pq_harness::{
+    configgen::{ConfigGen, Timing},
+    sim::{
+        SimMessage, SimNode, assert_blocks_agree, assert_commits_agree, assert_no_equivocation,
+        at_deadline, end_of, factory, geo, geo_network, ml_dsa_44_surcharge, priority_class,
+        run_digest, sim_wire_size, start_swarm, summarize, wan_links,
+    },
 };
 use monad_sim::ClockDiff;
 use monad_sim_swarm::{Geo, Links, Parallel, RegionTable, Swarm, normal_clock_offsets};
@@ -53,7 +56,8 @@ impl Wan {
         let (validators, delta) = (self.validators, self.delta);
         let nodes = (0..self.live)
             .map(|id| {
-                let config = factory(move || wan_config(SEED, id, validators, delta));
+                let config = ConfigGen::sim(validators, SEED).timing(Timing::wan(delta));
+                let config = factory(move || config.node(id));
                 SimNode::new(NodeId::dummy(id), config).with_clock_offset(offsets[id as usize])
             })
             .collect();
@@ -185,7 +189,8 @@ fn stall_with_large_votes(uplink_bps: u64) -> Swarm<SimNode> {
         .partition(window, halves);
     let nodes = (0..validators)
         .map(|id| {
-            let config = factory(move || wan_config(SEED, id, validators, delta));
+            let config = ConfigGen::sim(validators, SEED).timing(Timing::wan(delta));
+            let config = factory(move || config.node(id));
             SimNode::new(NodeId::dummy(id), config)
         })
         .collect();

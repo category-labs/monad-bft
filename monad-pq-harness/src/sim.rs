@@ -24,26 +24,18 @@ pub mod equivocator;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::SocketAddr,
     ops::Range,
     time::Duration,
 };
 
 use alloy_rlp::Decodable as _;
 use bytes::Bytes;
-use monad_mcp_common::spec::{KeyPair as _, ProposalHeader as _};
-use monad_mcp_node::{
-    config::{
-        CadenceConfig, DAConfig, LedgerConfig, NetworkConfig, NodeConfig, ProposalConfig,
-        ProposalKeyPairs, ValidatorConfig,
-    },
-    da,
-};
+use monad_mcp_common::spec::ProposalHeader as _;
+use monad_mcp_node::da;
 use monad_pq_api::{
     CommitPath, Component, Entry, EpochHandle, Metablock, NodeId, ProposalScope, Slot,
-    SlotLifecycle, Timestamp, TimestampDelta, WirePriority,
+    SlotLifecycle, Timestamp, WirePriority,
     chain_sync::{BlockEntry, ChainSyncMessage},
-    da::Scheme,
     ledger::ExecState,
     network::{WireInbound, WireOutbound},
     persist::PersistStore,
@@ -66,11 +58,9 @@ use monad_sim_swarm::{
 };
 use rapidhash::v3::{DEFAULT_RAPID_SECRETS, RapidStreamHasherV3, rapidhash_v3};
 
-pub const SLOT_INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
-pub const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(200);
+use crate::configgen::{ConfigGen, GENESIS_DEADLINE, SLOT_INTERVAL};
+
 pub const LATENCY: Duration = Duration::from_millis(10);
-// small proposals keep the runs fast; d33 chunks them as any other
-pub const MAX_PROPOSAL_LEN: usize = 4 << 10;
 
 pub fn time_of(at: Timestamp) -> Time {
     Time(i128::try_from(at.as_nanos()).expect("timestamp fits the sim clock"))
@@ -912,72 +902,10 @@ impl SimClient for SimNode {
     }
 }
 
-// a node's seed: a function of the simulation seed and the node id
-pub fn node_seed(seed: u64, id: u64) -> u64 {
-    rapidhash_v3(&[seed.to_le_bytes(), id.to_le_bytes()].concat())
-}
-
-// validator `id` of `validators`, seeded from the simulation seed, with the
-// mcp harness's timing (100 ms slots, the default delta)
-pub fn node_config(seed: u64, id: u64, validators: u64) -> Config {
-    let node_id = NodeId::dummy(id);
-    let address: SocketAddr = "127.0.0.1:0".parse().expect("valid");
-    let validators = (0..validators)
-        .map(|id| ValidatorConfig {
-            node_id: NodeId::dummy(id),
-            stake: 1,
-            chorus_pubkey: NodeId::dummy(id).keypair().pubkey(),
-            address,
-        })
-        .collect();
-    let node = NodeConfig {
-        node_id,
-        proposal_key_pairs: ProposalKeyPairs::dummy(node_id),
-        cadence_key_pair: node_id.keypair(),
-        validators,
-        genesis_deadline: GENESIS_DEADLINE,
-        network: NetworkConfig { port: 0 },
-        cadence: CadenceConfig {
-            slot_interval: SLOT_INTERVAL,
-            ..CadenceConfig::default()
-        },
-        da: DAConfig::default(),
-        proposal: ProposalConfig {
-            max_payload_bytes: Some(MAX_PROPOSAL_LEN),
-            encoding_scheme: scheme_from_env("PQ_SIM_SCHEME"),
-            ..ProposalConfig::default()
-        },
-        leader_election: Default::default(),
-        // unused: the [pq] repeater interval applies (twice the delta)
-        repeater: None,
-        mempool: Default::default(),
-        ledger: LedgerConfig {
-            dir: "unused-ledger".into(),
-        },
-        seed: Some(node_seed(seed, id)),
-    };
-    Config::new(node)
-}
-
-// a plain validator of the default config
+// a plain validator of the sim config
 pub fn validator(seed: u64, id: u64, validators: u64) -> SimNode {
-    SimNode::new(
-        NodeId::dummy(id),
-        factory(move || node_config(seed, id, validators)),
-    )
-}
-
-// the scheme from the environment variable `var`: `d33` (default, leanSig) or
-// `d33_secp`; `d33_hollow` and `d33_hollow_secp` send the same sizes without the
-// data. The config spellings (`d33_leansig`, `d33_hollow_leansig`) work too.
-pub fn scheme_from_env(var: &str) -> Scheme {
-    match std::env::var(var).as_deref() {
-        Err(_) | Ok("d33") | Ok("d33_leansig") => Scheme::D33LeanSig,
-        Ok("d33_secp") => Scheme::D33Secp,
-        Ok("d33_hollow") | Ok("d33_hollow_leansig") => Scheme::D33HollowLeanSig,
-        Ok("d33_hollow_secp") => Scheme::D33HollowSecp,
-        Ok(other) => panic!("{var} names no scheme: {other}"),
-    }
+    let config = ConfigGen::sim(validators, seed);
+    SimNode::new(NodeId::dummy(id), factory(move || config.node(id)))
 }
 
 // PQ_SIM_THREADS=n runs a swarm in parallel on n threads, one domain per
@@ -1038,15 +966,6 @@ pub fn wan_links(jitter_max: Duration) -> Links {
         priority_depth: Some(1),
         loss: 0.0,
     }
-}
-
-// the timing of a wide-area run: `delta` covers the longest one-way delay,
-// and proposals are sealed a delta before the deadline
-pub fn wan_config(seed: u64, id: u64, validators: u64, delta: TimestampDelta) -> Config {
-    let mut config = node_config(seed, id, validators);
-    config.node.cadence.delta = delta;
-    config.node.proposal.propose_before_deadline = delta;
-    config
 }
 
 // drops every message of `kind` (see `wire_kind`) from `from`. A network
