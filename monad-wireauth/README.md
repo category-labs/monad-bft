@@ -179,7 +179,7 @@ session_decrypt         time:   [166.11 ns 168.75 ns 171.20 ns]
 | `keepalive_jitter` | Duration | 300ms | randomization to spread keepalive traffic |
 | `rekey_interval` | Duration | 6h | time before initiating new handshake to rotate keys |
 | `rekey_jitter` | Duration | 60s | randomization to avoid synchronized rekey storms |
-| `max_session_duration` | Duration | 6h5m | absolute session lifetime regardless of activity (forces rekey) |
+| `max_session_duration` | Duration | 14d | absolute session lifetime regardless of activity |
 | `handshake_cookie_unverified_rate_limit` | u64 | 500 | max handshake initiations per second without a valid cookie |
 | `handshake_cookie_verified_rate_limit` | u64 | 1000 | max handshake initiations per second with a valid cookie |
 | `handshake_rate_reset_interval` | Duration | 1s | window for handshake rate limiting |

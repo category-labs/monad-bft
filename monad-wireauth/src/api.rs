@@ -263,7 +263,14 @@ impl<C: Context, K: AsRef<monad_secp::KeyPair>, M> API<C, K, M> {
             }
 
             // TODO: Enforce the pending initiated sessions limit for retries and rekeys.
-            if let Some(rekey) = rekey {
+            if let Some(rekey) = rekey.filter(|rekey| {
+                // A timeout retry replaces a terminated attempt. A scheduled renewal
+                // comes from the current initiator transport and must not overlap a handshake.
+                terminated.is_some()
+                    || self
+                        .state
+                        .can_rekey_transport(&rekey.remote_public_key, session_id)
+            }) {
                 let stored_cookie = self.state.lookup_cookie(&rekey.remote_public_key);
                 if let Ok((new_session_index, timer, message)) = self.init_session_with_cookie(
                     rekey.remote_public_key,
