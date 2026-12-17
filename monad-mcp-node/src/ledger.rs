@@ -16,6 +16,11 @@
 //! Finalized slots into the on-disk ledger, on a thread of their own so
 //! disk writes never stall the node's event loop.
 
+#[cfg(feature = "harness_seams")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{path::Path, sync::mpsc, thread};
 
 use monad_mcp_ledger::{
@@ -111,6 +116,25 @@ pub fn log_finalized(finalized: &FinalizedSlot) {
 pub struct LedgerSink {
     blocks: mpsc::SyncSender<NewBlock>,
     dropped: u64,
+    #[cfg(feature = "harness_seams")]
+    writer_crash: Option<WriterCrash>,
+}
+
+#[cfg(feature = "harness_seams")]
+pub struct WriterCrash {
+    crashed: Arc<AtomicBool>,
+    writer: thread::JoinHandle<()>,
+}
+
+#[cfg(feature = "harness_seams")]
+impl WriterCrash {
+    pub fn crash(&self) {
+        self.crashed.store(true, Ordering::Relaxed);
+    }
+
+    pub fn join(self) -> thread::Result<()> {
+        self.writer.join()
+    }
 }
 
 impl LedgerSink {
@@ -132,11 +156,19 @@ impl LedgerSink {
         tracing::info!(dir = %blocks_dir.display(), "ledger opened");
         let (blocks, received) = mpsc::sync_channel::<NewBlock>(queue_blocks);
         let span = tracing::Span::current();
-        thread::Builder::new()
+        #[cfg(feature = "harness_seams")]
+        let crashed = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "harness_seams")]
+        let writer_crashed = crashed.clone();
+        let writer_thread = thread::Builder::new()
             .name("ledger-writer".into())
             .spawn(move || {
                 let _entered = span.enter();
                 for block in received {
+                    #[cfg(feature = "harness_seams")]
+                    if writer_crashed.load(Ordering::Relaxed) {
+                        break;
+                    }
                     write(&writer, &block);
                 }
             })
@@ -145,7 +177,22 @@ impl LedgerSink {
                 path: blocks_dir,
                 source,
             })?;
-        Ok(Self { blocks, dropped: 0 })
+        #[cfg(not(feature = "harness_seams"))]
+        drop(writer_thread);
+        Ok(Self {
+            blocks,
+            dropped: 0,
+            #[cfg(feature = "harness_seams")]
+            writer_crash: Some(WriterCrash {
+                crashed,
+                writer: writer_thread,
+            }),
+        })
+    }
+
+    #[cfg(feature = "harness_seams")]
+    pub fn take_writer_crash(&mut self) -> Option<WriterCrash> {
+        self.writer_crash.take()
     }
 
     // never blocks the caller on disk; a block the writer has no room for
@@ -274,5 +321,38 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
         assert_eq!(LedgerReader::new(dir.path()).scan().unwrap(), vec![1, 2, 3]);
+    }
+
+    #[cfg(feature = "harness_seams")]
+    #[test]
+    fn a_crashed_writer_discards_its_queue_and_joins() {
+        let dir = tempfile::tempdir().unwrap();
+        let (started, on_start) = mpsc::channel();
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let mut sink = LedgerSink::spawn_with(
+            LedgerWriter::open(dir.path()).unwrap(),
+            4,
+            move |writer, block| {
+                started.send(block.slot).unwrap();
+                gate.lock().unwrap().recv().unwrap();
+                write(writer, block);
+            },
+        )
+        .unwrap();
+        let writer_crash = sink.take_writer_crash().unwrap();
+
+        sink.write(block(1));
+        assert_eq!(on_start.recv_timeout(Duration::from_secs(5)), Ok(1));
+        for slot in 2..=4 {
+            sink.write(block(slot));
+        }
+
+        writer_crash.crash();
+        drop(sink);
+        release.send(()).unwrap();
+        writer_crash.join().unwrap();
+        assert_eq!(on_start.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert_eq!(LedgerReader::new(dir.path()).scan().unwrap(), vec![1]);
     }
 }

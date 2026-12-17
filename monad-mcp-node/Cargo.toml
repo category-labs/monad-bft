@@ -18,6 +18,7 @@ enable_stub = [
 ]
 # a node that speaks the hollow scheme, for a network inside one process.
 enable_hollow = ["enable_stub", "monad-mcp-cadence/enable_hollow", "monad-mcp-da/enable_hollow"]
+harness_seams = []
 
 [dependencies]
 alloy-rlp = { workspace = true, features = ["derive"] }
