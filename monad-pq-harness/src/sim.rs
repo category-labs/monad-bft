@@ -25,6 +25,7 @@ pub mod equivocator;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    sync::Arc,
     time::Duration,
 };
 
@@ -256,33 +257,106 @@ impl<R: Router<WireMessage> + Send + 'static> Validator for Node<R, WireMessage>
     }
 }
 
-pub struct CrashTrigger {
+pub(crate) struct CrashTrigger {
     trigger: Box<dyn Fn(&WireMessage) -> bool + Send>,
     down_for: Duration,
 }
 
-pub type SendDelay = Box<dyn Fn(Time, &WireMessage) -> Option<Duration> + Send>;
+pub(crate) type SendDelay = Box<dyn Fn(Time, &WireMessage) -> Option<Duration> + Send>;
 
 // sees every output of the node as the harness takes it: the sim time, the
 // node's clock, the output
-pub type OutputTap = Box<dyn FnMut(Time, Timestamp, &SimOutput) + Send>;
+pub(crate) type OutputTap = Box<dyn FnMut(Time, Timestamp, &SimOutput) + Send>;
 
-// builds a node over the given stores: at boot and at every restart
-pub type Factory = Box<dyn FnMut(NodeStores) -> Box<dyn Validator> + Send>;
+// builds a node over the given stores: at boot and at every restart, with
+// the incarnation it boots as
+pub type Factory = Box<dyn FnMut(NodeStores, u32) -> Box<dyn Validator> + Send>;
+
+pub trait ConfigSource: Send + 'static {
+    fn config_for(&self, incarnation: u32) -> Config;
+}
+
+impl<F: Fn() -> Config + Send + 'static> ConfigSource for F {
+    fn config_for(&self, _incarnation: u32) -> Config {
+        self()
+    }
+}
+
+type ConfigTweak = Arc<dyn Fn(&mut Config) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct NodeSpec {
+    generator: ConfigGen,
+    id: u64,
+    tweaks: Vec<ConfigTweak>,
+}
+
+impl NodeSpec {
+    pub(crate) fn new(generator: ConfigGen, id: u64) -> Self {
+        Self {
+            generator,
+            id,
+            tweaks: Vec::new(),
+        }
+    }
+
+    pub fn id(&self) -> NodeId {
+        NodeId::dummy(self.id)
+    }
+
+    pub fn with_config(mut self, tweak: impl Fn(&mut Config) + Send + Sync + 'static) -> Self {
+        self.tweaks.push(Arc::new(tweak));
+        self
+    }
+
+    pub fn validator(self) -> SimNode {
+        SimNode::new(self.id(), factory(self))
+    }
+
+    pub fn wrap_router<R: Router<WireMessage> + Send + 'static>(
+        self,
+        wrap: impl FnMut(NodeRouter, &Config, &EpochHandle) -> R + Send + 'static,
+    ) -> SimNode {
+        SimNode::new(self.id(), wrapped_factory(self, wrap))
+    }
+}
+
+impl ConfigSource for NodeSpec {
+    fn config_for(&self, incarnation: u32) -> Config {
+        let mut config = self.generator.node_incarnation(self.id, incarnation);
+        for tweak in &self.tweaks {
+            tweak(&mut config);
+        }
+        config
+    }
+}
 
 // the factory of a plain validator of this config
-pub fn factory(config: impl Fn() -> Config + Send + 'static) -> Factory {
-    Box::new(move |stores| {
-        let node: Node = Node::new(&config(), stores).expect("config builds");
+pub fn factory(config: impl ConfigSource) -> Factory {
+    Box::new(move |stores, incarnation| {
+        let node: Node = Node::new(&config.config_for(incarnation), stores).expect("config builds");
         Box::new(node)
+    })
+}
+
+// the factory of a validator whose router `wrap` wraps, at every incarnation
+pub fn wrapped_factory<R: Router<WireMessage> + Send + 'static>(
+    config: impl ConfigSource,
+    mut wrap: impl FnMut(NodeRouter, &Config, &EpochHandle) -> R + Send + 'static,
+) -> Factory {
+    Box::new(move |stores, incarnation| {
+        let config = config.config_for(incarnation);
+        let node: Node = Node::new(&config, stores).expect("config builds");
+        let epoch_handle = node.epoch_handle().clone();
+        Box::new(node.map_router(|router| wrap(router, &config, &epoch_handle)))
     })
 }
 
 // A validator that receives and computes as a correct one, but none of its
 // messages reaches the wire: no votes, no Coda messages, no proposals, no
 // answers to pulls.
-struct Mute {
-    inner: NodeRouter,
+pub(crate) struct Mute {
+    pub(crate) inner: NodeRouter,
 }
 
 struct NoWire<'a, S>(&'a mut S);
@@ -302,16 +376,8 @@ impl<W> Router<W> for Mute {
 }
 
 // the factory of a mute validator of this config
-pub fn mute(config: impl Fn() -> Config + Send + 'static) -> Factory {
-    Box::new(move |stores| {
-        let config = config();
-        let node: Node = Node::new(&config, stores).expect("config builds");
-        let router = Mute {
-            inner: NodeRouter::new(config.node.proposal.encoding_scheme),
-        };
-        let node: Box<dyn Validator> = Box::new(node.map_router(|_| router));
-        node
-    })
+pub fn mute(config: impl ConfigSource) -> Factory {
+    wrapped_factory(config, |inner, _, _| Mute { inner })
 }
 
 pub struct SimNode {
@@ -377,7 +443,7 @@ pub struct SimNode {
 
 impl SimNode {
     pub fn new(id: NodeId, mut factory: Factory) -> Self {
-        let node = factory(NodeStores::in_memory());
+        let node = factory(NodeStores::in_memory(), 0);
         let epoch_handle = node.epoch_handle().clone();
         Self {
             id,
@@ -418,6 +484,10 @@ impl SimNode {
         }
     }
 
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
     // the node's clock runs `offset` ahead of sim time (behind if negative)
     pub fn with_clock_offset(mut self, offset: ClockDiff) -> Self {
         self.clock_offset = offset;
@@ -441,7 +511,7 @@ impl SimNode {
     }
 
     // boots the node: recovery from its stores, then the first step
-    pub fn init(&mut self, ctx: &mut Ctx) {
+    pub(crate) fn init(&mut self, ctx: &mut Ctx) {
         let _span = self.span().entered();
         if self.down {
             return;
@@ -471,11 +541,11 @@ impl SimNode {
             self.stores = Some(node.into_stores());
         }
         let stores = self.stores.take().unwrap_or_else(NodeStores::in_memory);
-        let node = (self.factory)(stores);
+        self.incarnation += 1;
+        let node = (self.factory)(stores, self.incarnation);
         self.epoch_handle = node.epoch_handle().clone();
         self.node = Some(node);
         self.down = false;
-        self.incarnation += 1;
         self.executed_at_boot = None;
         if let Some((_, token)) = self.due_alarm.take() {
             token.cancel();
@@ -533,11 +603,17 @@ impl SimNode {
     }
 
     // while down: the next boot finds an empty Ledger store, the others kept
-    pub fn wipe_ledger_store(&mut self) {
+    pub(crate) fn wipe_ledger_store(&mut self) {
         assert!(self.down, "wipe a store only while down");
         if let Some(stores) = &mut self.stores {
             stores.ledger = Box::new(PersistStore::default());
         }
+    }
+
+    // the next boot finds every store empty, its persist lost
+    pub(crate) fn wipe_stores(&mut self) {
+        assert!(self.down, "wipe stores only while down");
+        self.stores = Some(NodeStores::in_memory());
     }
 
     // sends dropped because their recipients did not resolve
@@ -911,9 +987,16 @@ pub fn validator(seed: u64, id: u64, validators: u64) -> SimNode {
 // PQ_SIM_THREADS=n runs a swarm in parallel on n threads, one domain per
 // node; unset, sequentially. The results are the same either way.
 pub fn parallel_from_env() -> Option<Parallel<NodeId>> {
+    sim_threads().map(|threads| Parallel::default().threads(threads))
+}
+
+pub fn parallel_check_threads() -> usize {
+    sim_threads().unwrap_or(4)
+}
+
+fn sim_threads() -> Option<usize> {
     let threads = std::env::var("PQ_SIM_THREADS").ok()?;
-    let threads = threads.parse().expect("PQ_SIM_THREADS is a thread count");
-    Some(Parallel::default().threads(threads))
+    Some(threads.parse().expect("PQ_SIM_THREADS is a thread count"))
 }
 
 pub fn reliable() -> Network<NodeId, SimMessage> {
@@ -926,7 +1009,7 @@ pub fn priority_class(message: &SimMessage) -> u8 {
     message.priority as u8
 }
 
-pub const GBIT: u64 = 1_000_000_000;
+pub(crate) const GBIT: u64 = 1_000_000_000;
 
 // What a post-quantum vote signature adds to a message of `kind` (see
 // `wire_kind`) on the wire: Vote and PathVote carry the node's only
@@ -1081,6 +1164,16 @@ pub fn restart_without_ledger_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Tim
         .sim()
         .schedule(handle, at, "restart", |node: &mut SimNode, ctx| {
             node.wipe_ledger_store();
+            node.restart(ctx)
+        });
+}
+
+pub(crate) fn restart_lost_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Time) {
+    let handle = swarm.handle(&id).expect("a node");
+    swarm
+        .sim()
+        .schedule(handle, at, "restart", |node: &mut SimNode, ctx| {
+            node.wipe_stores();
             node.restart(ctx)
         });
 }

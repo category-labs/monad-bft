@@ -15,7 +15,7 @@
 
 //! One config generator for the sim and the scripts' binaries.
 
-use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
+use std::{collections::BTreeMap, fmt, net::SocketAddr, path::PathBuf};
 
 use monad_mcp_common::spec::KeyPair as _;
 use monad_mcp_node::config::{
@@ -25,11 +25,14 @@ use monad_mcp_node::config::{
 use monad_pq_api::{NodeId, Timestamp, TimestampDelta, da::Scheme};
 use monad_pq_node::config::{Config, DEFAULT_SCHEME, PqSection};
 use rapidhash::v3::rapidhash_v3;
+use serde::Serialize;
 
-pub const SLOT_INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
+pub const SIM_SCHEME_ENV: &str = "PQ_SIM_SCHEME";
+
+pub(crate) const SLOT_INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
 pub const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(200);
 // small proposals keep the runs fast; d33 chunks them as any other
-pub const MAX_PROPOSAL_LEN: usize = 4 << 10;
+pub(crate) const MAX_PROPOSAL_LEN: usize = 4 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timing {
@@ -56,7 +59,7 @@ impl Timing {
         }
     }
 
-    pub const SCRIPTS: Self = Self {
+    pub(crate) const SCRIPTS: Self = Self {
         delta: TimestampDelta::from_millis(50),
         slot_interval: TimestampDelta::from_millis(100),
         propose_before_deadline: TimestampDelta::from_millis(200),
@@ -74,11 +77,31 @@ impl Timing {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SyncProfile {
     #[default]
     Default,
     Small,
+}
+
+impl fmt::Display for SyncProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Default => "default",
+            Self::Small => "small",
+        })
+    }
+}
+
+impl SyncProfile {
+    pub fn live_to_statesync(self) -> u64 {
+        ConfigGen::sim_with(1, 0, DEFAULT_SCHEME)
+            .sync_profile(self)
+            .node(0)
+            .state_sync()
+            .live_to_statesync
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,7 +126,7 @@ pub struct ConfigGen {
 }
 
 impl ConfigGen {
-    fn sim_with(validators: u64, seed: u64, scheme: Scheme) -> Self {
+    pub(crate) fn sim_with(validators: u64, seed: u64, scheme: Scheme) -> Self {
         Self {
             seed,
             validators,
@@ -120,7 +143,7 @@ impl ConfigGen {
     }
 
     pub fn sim(validators: u64, seed: u64) -> Self {
-        Self::sim_with(validators, seed, scheme_from_env("PQ_SIM_SCHEME"))
+        Self::sim_with(validators, seed, scheme_from_env(SIM_SCHEME_ENV))
     }
 
     pub fn scripts(
@@ -172,6 +195,10 @@ impl ConfigGen {
     }
 
     pub fn node(&self, id: u64) -> Config {
+        self.node_incarnation(id, 0)
+    }
+
+    pub(crate) fn node_incarnation(&self, id: u64, incarnation: u32) -> Config {
         let node_id = NodeId::dummy(id);
         let address_of = |id: u64| match &self.addresses {
             Some(addresses) => addresses[id as usize],
@@ -221,7 +248,7 @@ impl ConfigGen {
             repeater: None,
             mempool: Default::default(),
             ledger: LedgerConfig { dir: ledger_dir },
-            seed: Some(node_seed(self.seed, id)),
+            seed: Some(node_seed(self.seed, id, incarnation)),
         };
         let mut pq = PqSection {
             repeater_interval_ms: timing.repeater_interval_ms,
@@ -240,22 +267,70 @@ impl ConfigGen {
     }
 }
 
-// a node's seed: a function of the simulation seed and the node id
-pub fn node_seed(seed: u64, id: u64) -> u64 {
-    rapidhash_v3(&[seed.to_le_bytes(), id.to_le_bytes()].concat())
+// a node's seed: a function of the simulation seed, the node id and its
+// incarnation
+pub(crate) fn node_seed(seed: u64, id: u64, incarnation: u32) -> u64 {
+    let mut bytes = [seed.to_le_bytes(), id.to_le_bytes()].concat();
+    if incarnation > 0 {
+        bytes.extend_from_slice(&incarnation.to_le_bytes());
+    }
+    rapidhash_v3(&bytes)
 }
+
+const SCHEME_NAMES: [(&str, Scheme); 4] = [
+    ("d33_leansig", Scheme::D33LeanSig),
+    ("d33_secp", Scheme::D33Secp),
+    ("d33_hollow_leansig", Scheme::D33HollowLeanSig),
+    ("d33_hollow_secp", Scheme::D33HollowSecp),
+];
+
+const SCHEME_ALIASES: [(&str, Scheme); 2] = [
+    ("d33", Scheme::D33LeanSig),
+    ("d33_hollow", Scheme::D33HollowLeanSig),
+];
 
 // the scheme from the environment variable `var`: `d33` (default, leanSig) or
 // `d33_secp`; `d33_hollow` and `d33_hollow_secp` send the same sizes without the
 // data. The config spellings (`d33_leansig`, `d33_hollow_leansig`) work too.
 pub fn scheme_from_env(var: &str) -> Scheme {
-    match std::env::var(var).as_deref() {
-        Err(_) | Ok("d33") | Ok("d33_leansig") => Scheme::D33LeanSig,
-        Ok("d33_secp") => Scheme::D33Secp,
-        Ok("d33_hollow") | Ok("d33_hollow_leansig") => Scheme::D33HollowLeanSig,
-        Ok("d33_hollow_secp") => Scheme::D33HollowSecp,
-        Ok(other) => panic!("{var} names no scheme: {other}"),
+    match std::env::var(var) {
+        Err(_) => Scheme::D33LeanSig,
+        Ok(name) => parse_scheme(&name).unwrap_or_else(|| {
+            panic!(
+                "{var} names no scheme: {name}; one of {}",
+                scheme_spellings()
+            )
+        }),
     }
+}
+
+pub(crate) fn parse_scheme(name: &str) -> Option<Scheme> {
+    SCHEME_NAMES
+        .iter()
+        .chain(&SCHEME_ALIASES)
+        .find(|(spelling, _)| *spelling == name)
+        .map(|(_, scheme)| *scheme)
+}
+
+pub(crate) fn scheme_name(scheme: Scheme) -> &'static str {
+    SCHEME_NAMES
+        .iter()
+        .find(|(_, each)| *each == scheme)
+        .map(|(name, _)| *name)
+        .expect("every scheme is named")
+}
+
+pub(crate) fn scheme_spellings() -> String {
+    let names: Vec<&str> = SCHEME_NAMES
+        .iter()
+        .chain(&SCHEME_ALIASES)
+        .map(|(name, _)| *name)
+        .collect();
+    names.join(", ")
+}
+
+pub(crate) fn schemes() -> impl Iterator<Item = Scheme> {
+    SCHEME_NAMES.iter().map(|(_, scheme)| *scheme)
 }
 
 #[cfg(test)]
@@ -283,7 +358,12 @@ mod tests {
         assert_eq!(node.proposal.source, SourceKind::Random);
         assert_eq!(node.proposal.max_payload_bytes, Some(MAX_PROPOSAL_LEN));
         assert_eq!(node.genesis_deadline, GENESIS_DEADLINE);
-        assert_eq!(node.seed, Some(node_seed(7, 2)));
+        assert_eq!(
+            node.seed,
+            Some(rapidhash_v3(
+                &[7u64.to_le_bytes(), 2u64.to_le_bytes()].concat()
+            ))
+        );
         assert_eq!(node.validators.len(), 4);
         assert!(config.pq.persist_dir.is_none());
         assert_eq!(config.repeater().interval, TimestampDelta::from_millis(300));
@@ -317,6 +397,8 @@ mod tests {
         config.validate().expect("valid");
         assert_eq!(config.state_sync().live_to_statesync, 300);
         assert_eq!(config.chain_sync().retention, 1_200);
+        assert_eq!(SyncProfile::Small.live_to_statesync(), 300);
+        assert_eq!(SyncProfile::Default.live_to_statesync(), 3_000);
     }
 
     #[test]
@@ -331,5 +413,18 @@ mod tests {
         assert_eq!(a.node.proposal.propose_before_deadline, delta);
         assert_eq!(a.node.cadence.slot_interval, SLOT_INTERVAL);
         assert_ne!(a.node.seed, b.node.seed);
+        let reborn = generator.node_incarnation(0, 1);
+        assert_ne!(reborn.node.seed, a.node.seed);
+        assert_eq!(generator.node_incarnation(0, 0).node.seed, a.node.seed);
+    }
+
+    #[test]
+    fn every_scheme_has_one_name() {
+        for scheme in schemes() {
+            assert_eq!(parse_scheme(scheme_name(scheme)), Some(scheme));
+        }
+        assert_eq!(schemes().count(), 4);
+        assert_eq!(parse_scheme("d33"), Some(Scheme::D33LeanSig));
+        assert_eq!(parse_scheme("rot13"), None);
     }
 }

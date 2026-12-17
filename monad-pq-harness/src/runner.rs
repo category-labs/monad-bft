@@ -13,54 +13,162 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! The scenario entry point and its env-var contract with the runner.
+use std::{collections::BTreeMap, env, ffi::OsStr, fs::OpenOptions, io::Write, thread};
 
-use std::{env, ffi::OsStr, fs::OpenOptions, io::Write, thread};
-
+use monad_pq_api::NodeId;
+use monad_sim_swarm::{Parallel, Swarm};
 use serde::Serialize;
+
+use crate::{
+    configgen::ConfigGen,
+    scenario::{Needs, Op, Persist, Scenario, SimHatches, SimNodeBuild, Stores},
+    select::{Backend, Env, Refusal, Selection, select},
+    sim::{
+        NodeSpec, SimNode, at_deadline, crash_at, end_of, parallel_check_threads, reliable,
+        restart_at, restart_lost_at, run_digest, start_swarm,
+    },
+};
 
 pub const DESCRIBE_ENV: &str = "PQ_HARNESS_DESCRIBE";
 pub const CHILD_ENV: &str = "PQ_HARNESS_CHILD";
 
-pub struct Scenario {
-    nodes: u64,
-    body: Box<dyn FnOnce()>,
-}
-
-impl Scenario {
-    pub fn sim(nodes: u64, body: impl FnOnce() + 'static) -> Self {
-        Self {
-            nodes,
-            body: Box::new(body),
-        }
-    }
-
-    pub fn needs(&self) -> Needs {
-        Needs { nodes: self.nodes }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Needs {
-    pub nodes: u64,
-}
-
 #[derive(Serialize)]
 struct Description<'a> {
     test: &'a str,
-    needs: Needs,
+    needs: Option<&'a Needs>,
+    selection: Option<&'a Selection>,
+    refusal: Option<&'a Refusal>,
+    env: &'a Env,
 }
 
-pub fn run(scenario: Scenario) {
+#[doc(hidden)]
+pub fn run(mut scenario: Scenario) {
     let test = current_test();
     if let Some(spec) = env::var_os(CHILD_ENV) {
         panic!("{CHILD_ENV}={spec:?} in {test}: hosted children are not implemented");
     }
+    let env = Env::ambient();
+    let needs = scenario.needs();
+    let planned = needs.clone().and_then(|needs| select(needs, env.clone()));
     if let Some(path) = env::var_os(DESCRIBE_ENV) {
-        describe(&path, &test, scenario.needs());
+        let description = Description {
+            test: &test,
+            needs: needs.as_ref().ok(),
+            selection: planned.as_ref().ok(),
+            refusal: planned.as_ref().err(),
+            env: &env,
+        };
+        describe(&path, &description);
         return;
     }
-    (scenario.body)();
+    let selection = planned.unwrap_or_else(|refusal| panic!("{test}: {refusal}"));
+    println!("{test} on {selection}");
+    match selection.backend {
+        Backend::Sim => run_sim(&mut scenario, &selection.needs),
+        other => panic!("{test}: the {other} backend is not built"),
+    }
+}
+
+fn run_sim(scenario: &mut Scenario, needs: &Needs) {
+    let generator = scenario.config_gen(needs);
+    let mut hatches = scenario.take_sim_hatches();
+    hatches.at.sort_by_key(|(at, _)| *at);
+    let sequential = run_swarm(&generator, &hatches, needs, None);
+    for check in hatches.checks.drain(..) {
+        check(&sequential, needs);
+    }
+    if needs.sim_parallel_check {
+        let digest = run_digest(&sequential);
+        drop(sequential);
+        let parallel = Parallel::default().threads(parallel_check_threads());
+        let parallel = run_swarm(&generator, &hatches, needs, Some(parallel));
+        assert_eq!(
+            run_digest(&parallel),
+            digest,
+            "the parallel run differs from the sequential run: a hatch or the node is not \
+             deterministic, or a hatch keeps state across the two runs: build per-run state \
+             inside the closure"
+        );
+    }
+}
+
+fn run_swarm(
+    generator: &ConfigGen,
+    hatches: &SimHatches,
+    needs: &Needs,
+    parallel: Option<Parallel<NodeId>>,
+) -> Swarm<SimNode> {
+    let builds: BTreeMap<u64, &SimNodeBuild> = hatches
+        .nodes
+        .iter()
+        .map(|(id, build)| (*id, build))
+        .collect();
+    let unborn = |id: u64| {
+        needs
+            .schedule
+            .iter()
+            .any(|step| matches!(step.op, Op::Join { node, stores: Stores::Empty } if node == id))
+    };
+    let nodes: Vec<SimNode> = (0..needs.nodes)
+        .map(|id| {
+            let spec = NodeSpec::new(generator.clone(), id);
+            let node = match builds.get(&id) {
+                Some(build) => {
+                    let node = build(spec);
+                    assert_eq!(
+                        node.id(),
+                        NodeId::dummy(id),
+                        ".sim_node({id}, ..) built another node: build it from the NodeSpec it \
+                         is given"
+                    );
+                    node
+                }
+                None => spec.validator(),
+            };
+            if unborn(id) { node.start_down() } else { node }
+        })
+        .collect();
+    let network = match hatches.networks.first() {
+        Some(network) => network(&generator.node(0)),
+        None => reliable(),
+    };
+    let mut swarm = start_swarm(needs.seed, network, nodes, parallel);
+    for step in &needs.schedule {
+        let id = NodeId::dummy(step.op.node());
+        let at = at_deadline(step.at.0);
+        match &step.op {
+            Op::Crash { .. } => crash_at(&mut swarm, id, at),
+            Op::Restart {
+                persist: Persist::Kept,
+                ..
+            } => restart_at(&mut swarm, id, at),
+            Op::Restart {
+                persist: Persist::Lost,
+                ..
+            } => restart_lost_at(&mut swarm, id, at),
+            Op::Restart {
+                persist: Persist::Torn { .. },
+                ..
+            } => panic!("{step} was selected for the sim, which cannot tear a log"),
+            Op::Join {
+                stores: Stores::Empty,
+                ..
+            } => restart_at(&mut swarm, id, at),
+            Op::Join {
+                stores: Stores::Stale { frozen_at },
+                ..
+            } => {
+                crash_at(&mut swarm, id, at_deadline(frozen_at.0));
+                restart_at(&mut swarm, id, at);
+            }
+        }
+    }
+    for (at, act) in &hatches.at {
+        swarm.run_until_time(at_deadline(at.0));
+        act(&mut swarm, needs);
+    }
+    swarm.run_until_time(end_of(needs.slots));
+    swarm
 }
 
 fn current_test() -> String {
@@ -70,9 +178,8 @@ fn current_test() -> String {
     }
 }
 
-fn describe(path: &OsStr, test: &str, needs: Needs) {
-    let mut line =
-        serde_json::to_string(&Description { test, needs }).expect("a description serializes");
+fn describe(path: &OsStr, description: &Description<'_>) {
+    let mut line = serde_json::to_string(description).expect("a description serializes");
     line.push('\n');
     OpenOptions::new()
         .create(true)
@@ -80,4 +187,208 @@ fn describe(path: &OsStr, test: &str, needs: Needs) {
         .open(path)
         .and_then(|mut file| file.write_all(line.as_bytes()))
         .unwrap_or_else(|err| panic!("{DESCRIBE_ENV}={path:?}: {err}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    use monad_pq_api::{Slot, da::Scheme, ledger::ExecState};
+
+    use super::*;
+    use crate::{
+        configgen::node_seed,
+        scenario::{Loses, Question},
+        sim::{ConfigSource as _, DropRule, Mute, drop_any, factory},
+    };
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Seen {
+        incarnation: u32,
+        down: bool,
+        recovered: bool,
+    }
+
+    fn lower(scenario: Scenario) -> Vec<Seen> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let mut scenario = scenario.sim_check(move |swarm, needs| {
+            for id in 0..needs.nodes {
+                swarm.with_node(&NodeId::dummy(id), |node| {
+                    let at_crash: Option<ExecState> = node.executed_at_crash();
+                    record.lock().expect("not poisoned").push(Seen {
+                        incarnation: node.incarnation(),
+                        down: node.is_down(),
+                        recovered: at_crash.is_some() && node.executed_at_boot() == at_crash,
+                    });
+                });
+            }
+        });
+        sim(&mut scenario);
+        seen.lock().expect("not poisoned").clone()
+    }
+
+    fn sim(scenario: &mut Scenario) {
+        let needs = scenario.needs().expect("needs");
+        let selection = select(needs, Env::default()).expect("selected");
+        run_sim(scenario, &selection.needs);
+    }
+
+    fn short() -> Scenario {
+        Scenario::new(Question::Protocol, 4)
+            .seed(5)
+            .slots(12)
+            .scheme(Scheme::D33Secp)
+    }
+
+    fn counter() -> (Arc<AtomicU64>, Arc<AtomicU64>) {
+        let count = Arc::new(AtomicU64::new(0));
+        (Arc::clone(&count), count)
+    }
+
+    fn up(incarnation: u32, recovered: bool) -> Seen {
+        Seen {
+            incarnation,
+            down: false,
+            recovered,
+        }
+    }
+
+    #[test]
+    fn the_sim_lowers_crash_and_both_restarts() {
+        let seen = lower(
+            Scenario::new(Question::Protocol, 4)
+                .seed(3)
+                .slots(40)
+                .scheme(Scheme::D33Secp)
+                .crash(Slot(8), 1, Loses::Memory)
+                .restart(Slot(12), 1, Persist::Kept)
+                .crash(Slot(20), 2, Loses::Memory)
+                .restart(Slot(24), 2, Persist::Lost),
+        );
+        assert_eq!(
+            seen,
+            [up(0, false), up(1, true), up(1, false), up(0, false)]
+        );
+    }
+
+    #[test]
+    fn the_sim_lowers_a_join_with_empty_stores() {
+        let seen = lower(
+            Scenario::new(Question::Protocol, 4)
+                .seed(3)
+                .slots(370)
+                .scheme(Scheme::D33Secp)
+                .join(Slot(320), 3, Stores::Empty),
+        );
+        assert_eq!(seen[3], up(1, false));
+    }
+
+    #[test]
+    fn the_sim_runs_sequential_then_parallel_and_checks_once() {
+        let (builds, built) = counter();
+        let (checks, checked) = counter();
+        let mut scenario = short()
+            .sim_node(1, move |spec| {
+                builds.fetch_add(1, Ordering::Relaxed);
+                spec.validator()
+            })
+            .sim_check(move |_, _| {
+                checks.fetch_add(1, Ordering::Relaxed);
+            });
+        sim(&mut scenario);
+        assert_eq!(built.load(Ordering::Relaxed), 2);
+        assert_eq!(checked.load(Ordering::Relaxed), 1);
+        let (builds, built) = counter();
+        let mut scenario = short().sim_sequential().sim_node(1, move |spec| {
+            builds.fetch_add(1, Ordering::Relaxed);
+            spec.validator()
+        });
+        sim(&mut scenario);
+        assert_eq!(built.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "the parallel run differs from the sequential run")]
+    fn a_parallel_run_that_differs_fails() {
+        let (calls, _) = counter();
+        let mut scenario = short().sim_at(Slot(4), move |swarm, _| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                let deaf: DropRule = Box::new(|link, _| link.to == NodeId::dummy(3));
+                swarm.set_network(drop_any(reliable(), vec![deaf]));
+            }
+        });
+        sim(&mut scenario);
+    }
+
+    #[test]
+    fn every_sim_check_runs() {
+        let (checks, checked) = counter();
+        let again = Arc::clone(&checks);
+        let mut scenario = short()
+            .sim_check(move |_, _| {
+                checks.fetch_add(1, Ordering::Relaxed);
+            })
+            .sim_check(move |_, _| {
+                again.fetch_add(10, Ordering::Relaxed);
+            });
+        sim(&mut scenario);
+        assert_eq!(checked.load(Ordering::Relaxed), 11);
+    }
+
+    #[test]
+    fn a_router_wrapped_mute_sends_nothing() {
+        let mut scenario = short()
+            .sim_node(2, |spec| spec.wrap_router(|inner, _, _| Mute { inner }))
+            .sim_check(|swarm, _| {
+                swarm.with_node(&NodeId::dummy(2), |node| {
+                    let sent: u64 = node.traffic().values().map(|t| t.sent.messages).sum();
+                    assert_eq!(sent, 0);
+                });
+                swarm.with_node(&NodeId::dummy(0), |node| assert!(node.sent("vote") > 0));
+            });
+        sim(&mut scenario);
+    }
+
+    #[test]
+    fn a_config_tweak_keeps_the_incarnation_seed() {
+        let seeds = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seeds);
+        let mut scenario = Scenario::new(Question::Protocol, 4)
+            .seed(3)
+            .slots(30)
+            .scheme(Scheme::D33Secp)
+            .sim_sequential()
+            .crash(Slot(8), 1, Loses::Memory)
+            .restart(Slot(12), 1, Persist::Lost)
+            .sim_node(1, move |spec| {
+                let record = Arc::clone(&record);
+                spec.with_config(move |config| {
+                    config.node.proposal.max_payload_bytes = Some(1 << 10);
+                    record.lock().expect("not poisoned").push(config.node.seed);
+                })
+                .validator()
+            });
+        sim(&mut scenario);
+        assert_eq!(
+            *seeds.lock().expect("not poisoned"),
+            [Some(node_seed(3, 1, 0)), Some(node_seed(3, 1, 1))]
+        );
+        let spec = NodeSpec::new(ConfigGen::sim_with(4, 3, Scheme::D33Secp), 1)
+            .with_config(|config| config.node.proposal.max_payload_bytes = Some(1 << 10));
+        let reborn = spec.config_for(1);
+        assert_eq!(reborn.node.seed, Some(node_seed(3, 1, 1)));
+        assert_eq!(reborn.node.proposal.max_payload_bytes, Some(1 << 10));
+    }
+
+    #[test]
+    #[should_panic(expected = ".sim_node(1, ..) built another node")]
+    fn a_sim_node_build_must_keep_its_id() {
+        let mut scenario =
+            short().sim_node(1, |spec| SimNode::new(NodeId::dummy(2), factory(spec)));
+        sim(&mut scenario);
+    }
 }

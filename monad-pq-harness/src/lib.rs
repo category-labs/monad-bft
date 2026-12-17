@@ -17,4 +17,39 @@
 
 pub mod configgen;
 pub mod runner;
+pub mod scenario;
+pub mod select;
 pub mod sim;
+
+pub mod prelude {
+    pub use std::time::Duration;
+
+    pub use monad_pq_api::{CommitPath, EpochHandle, NodeId, Slot, Timestamp, da::Scheme};
+    pub use monad_pq_cadence::CadenceWireMsg;
+    pub use monad_pq_net::wire::WireMessage;
+    pub use monad_pq_node::{
+        config::Config,
+        router::{Effect, NodeRouter, Routed, Router, Sink},
+    };
+    pub use monad_sim::Time;
+    pub use monad_sim_swarm::{Network, Swarm};
+
+    pub use crate::{
+        configgen::SyncProfile,
+        scenario,
+        scenario::{
+            Loses, Needs, OpKind, Outcome, Persist, PersistLog, Question, Scenario, Source, Stores,
+            TimingPreset,
+        },
+        select::Backend,
+        sim::{
+            ConfigSource, DropRule, Factory, NodeSpec, SimMessage, SimNode, Validator,
+            assert_blocks_agree, assert_blocks_agree_from, assert_commits_agree,
+            assert_committed_on, assert_emitted_blocks_agree, assert_no_equivocation, at_deadline,
+            cadence_of, coda_of, drop_any, drop_kind, end_of,
+            equivocator::{Equivocations, equivocator},
+            factory, isolate, lane_slots, mute, reliable, silent_proposers, summarize, wire_kind,
+            wrapped_factory,
+        },
+    };
+}

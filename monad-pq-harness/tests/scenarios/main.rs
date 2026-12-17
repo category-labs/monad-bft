@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! Scenarios run through the harness entry point. Only scenarios belong in
-//! this binary: the describe pre-pass runs every test in it.
+//! Only scenarios belong here: the describe pre-pass runs every test in this binary.
 
 mod fast;
+mod hatches;

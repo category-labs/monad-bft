@@ -34,13 +34,9 @@ use monad_pq_api::{
     proposing::ProposingOutput,
 };
 use monad_pq_da::Da;
-use monad_pq_node::{
-    Node,
-    config::Config,
-    router::{Effect, NodeRouter, Routed, Router, Sink},
-};
+use monad_pq_node::router::{Effect, NodeRouter, Routed, Router, Sink};
 
-use crate::sim::{Factory, SimNode, Validator};
+use crate::sim::{ConfigSource, SimNode, wrapped_factory};
 
 pub type Pid = [u8; 32];
 
@@ -176,31 +172,27 @@ impl<W> Router<W> for Equivocator {
 // collects the two pids of every equivocated scope.
 pub fn equivocator(
     id: NodeId,
-    config: impl Fn() -> Config + Send + 'static,
+    config: impl ConfigSource,
     half_b: Vec<NodeId>,
     targets: impl Fn(Slot) -> bool + Send + Sync + 'static,
     seen: Equivocations,
 ) -> SimNode {
     let targets: Targets = Arc::new(targets);
-    let factory: Factory = Box::new(move |stores| {
-        let config = config();
-        let node: Node = Node::new(&config, stores).expect("config builds");
+    let factory = wrapped_factory(config, move |inner, config, epoch_handle| {
         let delta = config.node.cadence.delta;
         let twin = Da::new(
             config.node.da.runtime(delta),
             config.node.credential(),
-            node.epoch_handle().clone(),
+            epoch_handle.clone(),
         );
-        let router = Equivocator {
-            inner: NodeRouter::new(config.node.proposal.encoding_scheme),
+        Equivocator {
+            inner,
             scheme: config.node.proposal.encoding_scheme,
             twin,
             half_b: half_b.clone(),
             targets: targets.clone(),
             seen: seen.clone(),
-        };
-        let node: Box<dyn Validator> = Box::new(node.map_router(|_| router));
-        node
+        }
     });
     SimNode::new(id, factory)
 }

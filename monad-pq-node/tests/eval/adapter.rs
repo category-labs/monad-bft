@@ -20,7 +20,10 @@
 //! from the ledger records, these events and the network meters.
 
 use monad_pq_api::{CommitPath, Slot, SlotLifecycle, Timestamp, da::Scheme};
-use monad_pq_harness::{configgen::scheme_from_env, sim::ml_dsa_44_surcharge};
+use monad_pq_harness::{
+    configgen::{SIM_SCHEME_ENV, scheme_from_env},
+    sim::ml_dsa_44_surcharge,
+};
 use monad_pq_node::{config::Config, router::Observation};
 
 pub const RUNTIME: &str = "pq-components";
@@ -98,7 +101,7 @@ impl SigModel {
 // the DA scheme of the suite: PQ_SIM_SCHEME as in the scenario harness, and
 // without it the node's default
 pub fn scheme() -> Scheme {
-    scheme_from_env("PQ_SIM_SCHEME")
+    scheme_from_env(SIM_SCHEME_ENV)
 }
 
 // knobs a scenario does not set; the defaults of the config here
