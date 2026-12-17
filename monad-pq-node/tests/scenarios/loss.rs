@@ -19,13 +19,12 @@
 use std::ops::Range;
 
 use monad_pq_api::{CommitPath, NodeId, Slot};
-use monad_sim_swarm::Parallel;
-
-use crate::harness::{
+use monad_pq_harness::sim::{
     SimMessage, assert_blocks_agree, assert_commits_agree, assert_no_equivocation,
     assert_parallel_matches, cadence_of, cadence_slot, end_of, reliable, run_digest, start_swarm,
     summarize, validator,
 };
+use monad_sim_swarm::Parallel;
 
 const SEED: u64 = 0x1055;
 const SLOTS: u64 = 60;

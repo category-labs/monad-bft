@@ -6180,6 +6180,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "monad-pq-harness"
+version = "0.1.0"
+dependencies = [
+ "alloy-rlp",
+ "bytes",
+ "monad-mcp-common",
+ "monad-mcp-node",
+ "monad-pq-api",
+ "monad-pq-cadence",
+ "monad-pq-coda",
+ "monad-pq-da",
+ "monad-pq-net",
+ "monad-pq-node",
+ "monad-sim",
+ "monad-sim-swarm",
+ "rapidhash",
+ "tracing",
+]
+
+[[package]]
 name = "monad-pq-ledger"
 version = "0.1.0"
 dependencies = [
@@ -6222,6 +6242,7 @@ dependencies = [
  "monad-pq-da",
  "monad-pq-discovery",
  "monad-pq-epoch",
+ "monad-pq-harness",
  "monad-pq-ledger",
  "monad-pq-net",
  "monad-pq-proposing",

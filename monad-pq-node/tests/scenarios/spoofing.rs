@@ -38,15 +38,14 @@ use monad_pq_api::{
 };
 use monad_pq_cadence::{CadenceWireMsg, PathEntry};
 use monad_pq_coda::{CodaMessage, CodaMetablock, CodaValue};
-use monad_pq_net::wire::WireMessage;
-use monad_sim::Time;
-use monad_sim_swarm::Swarm;
-
-use crate::harness::{
+use monad_pq_harness::sim::{
     DropRule, SimMessage, SimNode, assert_blocks_agree, assert_commits_agree, assert_committed_on,
     assert_emitted_blocks_agree, assert_no_equivocation, at_deadline, cadence_message,
     chain_sync_message, drop_any, end_of, node_config, reliable, start_swarm, summarize, validator,
 };
+use monad_pq_net::wire::WireMessage;
+use monad_sim::Time;
+use monad_sim_swarm::Swarm;
 
 const SEED: u64 = 0x5900F;
 const SLOTS: u64 = 60;

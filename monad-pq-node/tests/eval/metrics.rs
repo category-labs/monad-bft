@@ -23,13 +23,13 @@ use std::{
 };
 
 use monad_pq_api::{CommitPath, Entry, NodeId, Slot, Timestamp, TimestampDelta};
+use monad_pq_harness::sim::{KindTraffic, SimNode, Traffic, assert_commits_agree};
 use monad_sim::Time;
 use monad_sim_swarm::Swarm;
 use serde_json::{Value, json};
 
 use crate::{
     adapter::{self, SigModel, path_name},
-    harness::{KindTraffic, SimNode, Traffic, assert_commits_agree},
     params::Params,
     run::{Outcome, Scenario},
 };

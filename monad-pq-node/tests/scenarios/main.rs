@@ -18,9 +18,7 @@
 mod catchup;
 mod coda;
 mod equivocation;
-mod equivocator;
 mod fast;
-mod harness;
 mod loss;
 mod partition;
 mod restart;

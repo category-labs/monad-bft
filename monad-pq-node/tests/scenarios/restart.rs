@@ -24,15 +24,14 @@ use std::time::Duration;
 use monad_pq_api::{CommitPath, NodeId, Slot, Timestamp};
 use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_coda::CodaMessage;
-use monad_pq_net::wire::WireMessage;
-use monad_sim_swarm::{Network, Parallel, Swarm};
-
-use crate::harness::{
+use monad_pq_harness::sim::{
     DropRule, SimMessage, SimNode, assert_blocks_agree, assert_blocks_agree_from,
     assert_commits_agree, assert_emitted_blocks_agree, assert_no_equivocation,
     assert_parallel_matches, at_deadline, cadence_of, coda_of, crash_at, drop_any, end_of, mute,
     node_config, reliable, restart_at, run_digest, start_swarm, summarize, timestamp_of, validator,
 };
+use monad_pq_net::wire::WireMessage;
+use monad_sim_swarm::{Network, Parallel, Swarm};
 
 const VALIDATORS: u64 = 4;
 const SLOTS: u64 = 60;

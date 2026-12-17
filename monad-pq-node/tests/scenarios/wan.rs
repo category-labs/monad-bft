@@ -19,14 +19,13 @@
 use std::time::Duration;
 
 use monad_pq_api::{CommitPath, NodeId, Slot, TimestampDelta};
-use monad_sim::ClockDiff;
-use monad_sim_swarm::{Geo, Links, Parallel, RegionTable, Swarm, normal_clock_offsets};
-
-use crate::harness::{
+use monad_pq_harness::sim::{
     SimMessage, SimNode, assert_blocks_agree, assert_commits_agree, assert_no_equivocation,
     at_deadline, end_of, factory, geo, geo_network, ml_dsa_44_surcharge, priority_class,
     run_digest, sim_wire_size, start_swarm, summarize, wan_config, wan_links,
 };
+use monad_sim::ClockDiff;
+use monad_sim_swarm::{Geo, Links, Parallel, RegionTable, Swarm, normal_clock_offsets};
 
 const SEED: u64 = 7;
 const JITTER: Duration = Duration::from_millis(3);

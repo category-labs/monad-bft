@@ -40,7 +40,7 @@ use monad_pq_node::{
     router::{Effect, NodeRouter, Routed, Router, Sink},
 };
 
-use crate::harness::{Factory, SimNode, Validator};
+use crate::sim::{Factory, SimNode, Validator};
 
 pub type Pid = [u8; 32];
 

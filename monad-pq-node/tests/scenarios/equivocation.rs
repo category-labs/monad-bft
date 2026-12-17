@@ -13,25 +13,23 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! An equivocating proposer (`equivocator.rs`): validator 0 signs two
-//! headers for each of its proposals in a window of slots. Signed header and
-//! chunks A go to one half of the validators, B to the other. Every correct
-//! validator must commit the same entry for that lane, one of A, B or none.
+//! An equivocating proposer (`monad_pq_harness::sim::equivocator`):
+//! validator 0 signs two headers for each of its proposals in a window of
+//! slots. Signed header and chunks A go to one half of the validators, B to
+//! the other. Every correct validator must commit the same entry for that
+//! lane, one of A, B or none.
 
 use std::{collections::BTreeMap, ops::Range, time::Duration};
 
 use monad_pq_api::{CommitPath, NodeId, Slot};
+use monad_pq_harness::sim::{
+    LATENCY, SimMessage, SimNode, assert_blocks_agree, assert_commits_agree,
+    assert_no_equivocation, assert_parallel_matches, end_of,
+    equivocator::{Equivocations, equivocator},
+    node_config, run_digest, start_swarm, summarize, validator,
+};
 use monad_sim_swarm::{Network, Parallel, Swarm};
 use rapidhash::v3::rapidhash_v3;
-
-use crate::{
-    equivocator::{Equivocations, equivocator},
-    harness::{
-        LATENCY, SimMessage, SimNode, assert_blocks_agree, assert_commits_agree,
-        assert_no_equivocation, assert_parallel_matches, end_of, node_config, run_digest,
-        start_swarm, summarize, validator,
-    },
-};
 
 const SEED: u64 = 0xE901;
 const SLOTS: u64 = 60;

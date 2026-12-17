@@ -20,7 +20,7 @@
 //! drops the node and keeps its `NodeStores`, and a restart builds a fresh
 //! node from them inside the restart step.
 
-#![allow(dead_code)]
+pub mod equivocator;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

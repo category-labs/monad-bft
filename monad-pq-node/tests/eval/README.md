@@ -109,7 +109,7 @@ The protocol runs in production only on a WAN: validators distributed
 globally over public IPs, the larger clusters in Europe and North America,
 a fraction at the edges. Every scenario runs on that network unless
 `EVAL_NETWORK` says otherwise (`monad_sim_swarm::Geo`, built with
-`tests/scenarios/harness.rs` `geo`):
+`monad_pq_harness::sim::geo`):
 
 | | `global` (default) | `mcp_testnet` |
 |---|---|---|
@@ -179,7 +179,7 @@ network.
 | `s6_silent_and_mute` | S6-silent/proposers | f proposers, spread evenly over the indices (`i·n/f`), never disseminate: the network drops the signed headers and chunks of their own lanes at the source (their lanes are ⊥) |
 | | S6-silent/mute | the same f validators put nothing on the wire at all (their router drops every send) |
 | | S6-silent/coda-mute-leader | validator 0 is byzantine: it talks to f others only, and the signed headers and chunks of its proposals reach no one else, from anyone, until `D_s + 4Δ`. Votes on its lanes split between its pid and ⊥, with too few of either for the fast path, so its slots go to Coda; the last f − 1 validators are mute |
-| `s7_equivocation` | S7-equivocation | validator 0 equivocates (the proposer of `tests/scenarios/equivocator.rs`: a twin DA signs a second header) in every 3rd slot of its lanes from slot 20: envelope A to the lower half, B to the upper half |
+| `s7_equivocation` | S7-equivocation | validator 0 equivocates (the proposer of `monad_pq_harness::sim::equivocator`: a twin DA signs a second header) in every 3rd slot of its lanes from slot 20: envelope A to the lower half, B to the upper half |
 | `s8_restart_and_late_join` | S8-rejoin/restart | the last validator crashes at `D_100` and boots at `D_130` from its kept stores (Cadence, Chain Sync, Ledger) |
 | | S8-rejoin/late-join | the last validator boots for the first time at `D_100`, with empty stores |
 | `s9_scale` (`_heavy`) | S9-scale | all honest, 200 slots, n and signature model swept |
@@ -385,13 +385,13 @@ the suite's throughput figures under faults.
 
 ## What the suite needs from the node (keep these working)
 
-- `tests/scenarios/harness.rs`: `SimNode` (`new`, `with_clock_offset`,
+- `monad_pq_harness::sim`: `SimNode` (`new`, `with_clock_offset`,
   `tap_outputs`, `start_down`, `crash`, `restart`, `blocks`, `commits`,
   `traffic`, `own_votes`, the counters), `factory`, `wan_config`,
   `scheme_from_env`, `start_swarm`, `crash_at`, `geo`, `sim_wire_size`,
   `priority_class`, `assert_commits_agree`, the faulty validators (`mute`,
   `silent_proposers`, `lane_slots`, `da_scope`);
-  `tests/scenarios/equivocator.rs`.
+  `monad_pq_harness::sim::equivocator`.
 - `Node::new`, `map_router`, `epoch_handle`; `NodeOutput::{Block,
   Observed}`; `LedgerRecord` (`entry`, `path`, `proposers`);
   `router::{Router, NodeRouter, Effect, Routed, Sink, Observation}`.

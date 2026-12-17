@@ -19,12 +19,11 @@
 //! sequential run.
 
 use monad_pq_api::{CommitPath, NodeId, Slot};
-use monad_sim_swarm::Parallel;
-
-use crate::harness::{
+use monad_pq_harness::sim::{
     SimNode, assert_blocks_agree, assert_committed_on, end_of, parallel_from_env, reliable,
     run_digest, start_swarm, validator,
 };
+use monad_sim_swarm::Parallel;
 
 const SEED: u64 = 0xFA57;
 const SLOTS: u64 = 48;

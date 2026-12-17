@@ -21,14 +21,13 @@
 use std::time::Duration;
 
 use monad_pq_api::{CommitPath, NodeId, Slot};
-use monad_sim::Time;
-use monad_sim_swarm::{Parallel, Swarm};
-
-use crate::harness::{
+use monad_pq_harness::sim::{
     SimNode, assert_blocks_agree, assert_commits_agree, assert_no_equivocation,
     assert_parallel_matches, at_deadline, end_of, reliable, run_digest, start_swarm, summarize,
     timestamp_of, validator,
 };
+use monad_sim::Time;
+use monad_sim_swarm::{Parallel, Swarm};
 
 const SEED: u64 = 0x5717;
 const SLOTS: u64 = 80;

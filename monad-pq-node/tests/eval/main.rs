@@ -18,13 +18,6 @@
 //! README.md. Run with
 //! `cargo test --release -p monad-pq-node --test eval -- --nocapture --test-threads 1`.
 
-// the scenario harness and the equivocating proposer, shared with
-// tests/scenarios
-#[path = "../scenarios/equivocator.rs"]
-mod equivocator;
-#[path = "../scenarios/harness.rs"]
-mod harness;
-
 mod adapter;
 mod metrics;
 mod params;

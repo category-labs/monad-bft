@@ -25,17 +25,17 @@ use std::{
 
 use monad_mcp_node::config::SourceKind;
 use monad_pq_api::{CommitPath, NodeId, Slot, Timestamp, TimestampDelta};
+use monad_pq_harness::sim::{
+    self, GENESIS_DEADLINE, SimMessage, SimNode, SimOutput,
+    equivocator::{Equivocations, equivocator},
+    priority_class, sim_wire_size, start_swarm, time_of, wan_config,
+};
 use monad_pq_node::{NodeOutput, config::Config, router::Observation};
 use monad_sim::{ClockDiff, Time};
 use monad_sim_swarm::{Geo, Links, Network, Parallel, RegionTable, Swarm, normal_clock_offsets};
 
 use crate::{
     adapter::{self, Life, SigModel},
-    equivocator::{Equivocations, equivocator},
-    harness::{
-        self, GENESIS_DEADLINE, SimMessage, SimNode, SimOutput, priority_class, sim_wire_size,
-        start_swarm, time_of, wan_config,
-    },
     metrics::{self, Record},
     params::{Cutoff, NetworkKind, PARALLEL_FROM_N, Params, Split, Weights},
 };
@@ -250,7 +250,7 @@ impl Scenario {
     // run's seed; none for the lan
     pub fn geo(&self) -> Option<Geo<NodeId>> {
         let table = self.net.table()?;
-        Some(harness::geo(&table, self.n, self.seed))
+        Some(sim::geo(&table, self.n, self.seed))
     }
 
     // per validator, its clock offset: normal(0, skew), seeded
@@ -455,7 +455,7 @@ impl Scenario {
         let tau = TimestampDelta::from_millis(self.tau_ms);
         let hidden_for = TimestampDelta::from_millis(4 * self.delta_ms);
         // a silent proposer's own envelopes never leave it
-        let silenced = harness::silent_proposers(&self.config(0), silent);
+        let silenced = sim::silent_proposers(&self.config(0), silent);
         // the signer of a header is the proposer of its lane
         let epoch = self
             .config(0)
@@ -474,7 +474,7 @@ impl Scenario {
             if silenced(link, message) {
                 return true;
             }
-            let Some(scope) = harness::da_scope(&message.message) else {
+            let Some(scope) = sim::da_scope(&message.message) else {
                 return false;
             };
             let Some(proposer) = epoch
@@ -638,7 +638,7 @@ pub fn run(scenario: &Scenario) -> Outcome {
             let node = match &scenario.equivocator {
                 Some((who, from, every, gets_b)) if *who == id => {
                     let targets: BTreeSet<Slot> =
-                        harness::lane_slots(&config(), node_id, *from, scenario.slots, *every)
+                        sim::lane_slots(&config(), node_id, *from, scenario.slots, *every)
                             .into_iter()
                             .collect();
                     let gets_b = gets_b.iter().copied().map(NodeId::dummy).collect();
@@ -650,8 +650,8 @@ pub fn run(scenario: &Scenario) -> Outcome {
                         equivocated.clone(),
                     )
                 }
-                _ if scenario.mute.contains(&id) => SimNode::new(node_id, harness::mute(config)),
-                _ => SimNode::new(node_id, harness::factory(config)),
+                _ if scenario.mute.contains(&id) => SimNode::new(node_id, sim::mute(config)),
+                _ => SimNode::new(node_id, sim::factory(config)),
             };
             let node = node
                 .with_clock_offset(offsets[id as usize])
@@ -695,7 +695,7 @@ pub fn run(scenario: &Scenario) -> Outcome {
         boot_at(&mut swarm, id, boot);
     }
     for &(id, crash, boot) in &scenario.restarts {
-        harness::crash_at(&mut swarm, NodeId::dummy(id), time_of(crash));
+        sim::crash_at(&mut swarm, NodeId::dummy(id), time_of(crash));
         boot_at(&mut swarm, id, boot);
     }
     let end = scenario

@@ -1,0 +1,27 @@
+[package]
+name = "monad-pq-harness"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+alloy-rlp = { workspace = true }
+bytes = { workspace = true }
+rapidhash = { workspace = true }
+tracing = { workspace = true }
+
+monad-mcp-common = { workspace = true }
+# enable_hollow, for scenarios that opt into the hollow scheme
+monad-mcp-node = { path = "../monad-mcp-node", features = ["enable_stub", "enable_hollow"] }
+monad-pq-api = { path = "../monad-pq-api" }
+monad-pq-cadence = { path = "../monad-pq-cadence" }
+# Coda's messages, to name and inspect them on the wire
+monad-pq-coda = { path = "../monad-pq-coda" }
+monad-pq-da = { path = "../monad-pq-da" }
+monad-pq-net = { path = "../monad-pq-net" }
+monad-pq-node = { path = "../monad-pq-node" }
+monad-sim = { workspace = true }
+monad-sim-swarm = { workspace = true }
+
+[lints.clippy]
+iter_over_hash_type = "deny"

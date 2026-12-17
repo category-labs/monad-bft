@@ -78,21 +78,18 @@ use monad_pq_api::{
     chain_sync::{ChainHash, ChainSyncMessage, ChainVote},
 };
 use monad_pq_cadence::{CadenceWireMsg, PathEntry};
+use monad_pq_harness::sim::{
+    DropRule, SimNode, assert_blocks_agree_from, assert_commits_agree, assert_emitted_blocks_agree,
+    assert_no_equivocation, at_deadline, cadence_message, chain_sync_message, crash_at, describe,
+    drop_any, end_of,
+    equivocator::{Equivocations, equivocator},
+    factory, geo, geo_network, lane_slots, mute, node_config, reliable, restart_at, run_digest,
+    silent_proposers, start_swarm, summarize, wan_config, wan_links,
+};
 use monad_pq_node::config::Config;
 use monad_sim::ClockDiff;
 use monad_sim_swarm::{Parallel, RegionTable, Swarm};
 use rapidhash::v3::rapidhash_v3;
-
-use crate::{
-    equivocator::{Equivocations, equivocator},
-    harness::{
-        DropRule, SimNode, assert_blocks_agree_from, assert_commits_agree,
-        assert_emitted_blocks_agree, assert_no_equivocation, at_deadline, cadence_message,
-        chain_sync_message, crash_at, describe, drop_any, end_of, factory, geo, geo_network,
-        lane_slots, mute, node_config, reliable, restart_at, run_digest, silent_proposers,
-        start_swarm, summarize, wan_config, wan_links,
-    },
-};
 
 const SLOTS: u64 = 100;
 // every correct validator emits the slots below it by the end of the run

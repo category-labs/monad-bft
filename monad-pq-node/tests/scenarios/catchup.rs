@@ -20,12 +20,11 @@
 //! same BlockEntries, committed by Chain Sync.
 
 use monad_pq_api::{CommitPath, NodeId, Slot};
-use monad_sim_swarm::Parallel;
-
-use crate::harness::{
+use monad_pq_harness::sim::{
     assert_blocks_agree, assert_no_equivocation, assert_parallel_matches, at_deadline, end_of,
     reliable, restart_at, run_digest, start_swarm, summarize, validator,
 };
+use monad_sim_swarm::Parallel;
 
 const SEED: u64 = 0xCA7C;
 const BOOT: u64 = 130;

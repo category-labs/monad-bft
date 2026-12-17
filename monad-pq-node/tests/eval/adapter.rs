@@ -20,9 +20,8 @@
 //! from the ledger records, these events and the network meters.
 
 use monad_pq_api::{CommitPath, Slot, SlotLifecycle, Timestamp, da::Scheme};
+use monad_pq_harness::sim::{ml_dsa_44_surcharge, scheme_from_env};
 use monad_pq_node::{config::Config, router::Observation};
-
-use crate::harness::{ml_dsa_44_surcharge, scheme_from_env};
 
 pub const RUNTIME: &str = "pq-components";
 

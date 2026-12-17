@@ -39,13 +39,12 @@
 //!   live, but include next to no proposal.
 
 use monad_pq_api::{CommitPath, NodeId, Slot};
-use monad_sim::ClockDiff;
-use monad_sim_swarm::{Parallel, Swarm};
-
-use crate::harness::{
+use monad_pq_harness::sim::{
     SimNode, assert_blocks_agree, assert_commits_agree, assert_no_equivocation,
     assert_parallel_matches, end_of, reliable, run_digest, start_swarm, summarize, validator,
 };
+use monad_sim::ClockDiff;
+use monad_sim_swarm::{Parallel, Swarm};
 
 const SEED: u64 = 0x5CE3;
 const SLOTS: u64 = 80;

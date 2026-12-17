@@ -42,10 +42,8 @@ monad-pq-translation = { path = "../monad-pq-translation" }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 
-# enable_hollow, for scenarios that opt into the hollow scheme
-monad-mcp-node = { path = "../monad-mcp-node", features = ["enable_stub", "enable_hollow"] }
-# Coda's messages, to name and inspect them on the wire
 monad-pq-coda = { path = "../monad-pq-coda" }
+monad-pq-harness = { path = "../monad-pq-harness" }
 monad-sim = { workspace = true }
 monad-sim-swarm = { workspace = true }
 

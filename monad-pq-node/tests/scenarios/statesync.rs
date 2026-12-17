@@ -19,14 +19,13 @@
 use std::time::Duration;
 
 use monad_pq_api::{CommitPath, NodeId, Slot};
-use monad_pq_net::wire::WireMessage;
-use monad_sim_swarm::{Parallel, Swarm};
-
-use crate::harness::{
+use monad_pq_harness::sim::{
     DropRule, SimNode, assert_blocks_agree, assert_blocks_agree_from, assert_no_equivocation,
     assert_parallel_matches, at_deadline, crash_at, drop_any, end_of, factory, node_config,
     reliable, restart_at, restart_without_ledger_at, run_digest, start_swarm, summarize, wire_kind,
 };
+use monad_pq_net::wire::WireMessage;
+use monad_sim_swarm::{Parallel, Swarm};
 
 const VALIDATORS: u64 = 4;
 const SEED: u64 = 0x57A7;
