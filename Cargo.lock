@@ -6196,6 +6196,8 @@ dependencies = [
  "monad-sim",
  "monad-sim-swarm",
  "rapidhash",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 
