@@ -7,6 +7,9 @@ edition = "2024"
 name = "monad-pq-node"
 path = "src/main.rs"
 
+[features]
+harness_seams = ["monad-mcp-node/harness_seams"]
+
 [dependencies]
 alloy-rlp = { workspace = true }
 bytes = { workspace = true }
@@ -45,6 +48,10 @@ monad-mcp-node = { path = "../monad-mcp-node", features = ["enable_stub", "enabl
 monad-pq-coda = { path = "../monad-pq-coda" }
 monad-sim = { workspace = true }
 monad-sim-swarm = { workspace = true }
+
+[[test]]
+name = "seams"
+required-features = ["harness_seams"]
 
 [lints.clippy]
 iter_over_hash_type = "deny"

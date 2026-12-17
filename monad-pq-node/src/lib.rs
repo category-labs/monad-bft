@@ -21,23 +21,34 @@
 mod async_node;
 mod clock;
 pub mod config;
+#[cfg(feature = "harness_seams")]
+pub mod harness;
 pub mod ledger_sink;
 mod node;
 pub mod persist;
 pub mod router;
 
-use std::{error::Error, fs, net::SocketAddr};
+use std::{convert::identity, error::Error, fs, net::SocketAddr};
 
 use monad_mcp_ledger::LedgerReader;
 use monad_mcp_node::ledger::LedgerSink;
-use monad_pq_net::transport::{Link, udp::UdpTransport};
+use monad_pq_api::EpochHandle;
+use monad_pq_net::{
+    transport::{Link, TransportHandle, udp::UdpTransport},
+    wire::WireMessage,
+};
 use tracing::Instrument as _;
 
 pub use self::{
     async_node::AsyncNode,
     node::{Node, NodeOutput, NodeStores},
 };
-use self::{clock::Clock, config::Config, persist::FileStore};
+use self::{
+    clock::Clock,
+    config::Config,
+    persist::FileStore,
+    router::{NodeRouter, Router},
+};
 
 pub type RunError = Box<dyn Error + Send + Sync>;
 
@@ -60,8 +71,52 @@ fn stores(config: &Config) -> Result<NodeStores, RunError> {
 }
 
 async fn run(config: Config) -> Result<(), RunError> {
+    let address = SocketAddr::from(([0, 0, 0, 0], config.node.network.port));
+    boot_node(
+        &config,
+        identity,
+        identity,
+        |epoch_handle| bind_udp(&config, address, epoch_handle),
+        Clock::start,
+    )
+    .await?
+    .run()
+    .await;
+    Ok(())
+}
+
+struct Booted<R> {
+    node: AsyncNode<R>,
+    ledger: LedgerSink,
+    ledger_tip: Option<u64>,
+}
+
+impl<R: Router<WireMessage>> Booted<R> {
+    async fn run(self) {
+        self.node
+            .with_ledger(self.ledger, self.ledger_tip)
+            .run()
+            .await
+    }
+}
+
+async fn boot_node<Q, R, S, T, F, C>(
+    config: &Config,
+    wrap_router: R,
+    wrap_stores: S,
+    transport: T,
+    clock: C,
+) -> Result<Booted<Q>, RunError>
+where
+    Q: Router<WireMessage>,
+    R: FnOnce(NodeRouter) -> Q,
+    S: FnOnce(NodeStores) -> NodeStores,
+    T: FnOnce(EpochHandle) -> F,
+    F: Future<Output = Result<TransportHandle, RunError>>,
+    C: FnOnce() -> Clock,
+{
     config.validate()?;
-    let node = Node::new(&config, stores(&config)?)?;
+    let node = Node::new(config, wrap_stores(stores(config)?))?.map_router(wrap_router);
     let epoch_handle = node.epoch_handle().clone();
     let ledger = LedgerSink::spawn(&config.node.ledger.dir)?;
     let ledger_tip = LedgerReader::new(&config.node.ledger.dir)
@@ -69,15 +124,22 @@ async fn run(config: Config) -> Result<(), RunError> {
         .into_iter()
         .max();
 
-    let address = SocketAddr::from(([0, 0, 0, 0], config.node.network.port));
+    let transport = transport(epoch_handle).await?;
+    Ok(Booted {
+        node: AsyncNode::new(node, clock(), transport),
+        ledger,
+        ledger_tip,
+    })
+}
+
+async fn bind_udp(
+    config: &Config,
+    address: SocketAddr,
+    epoch_handle: EpochHandle,
+) -> Result<TransportHandle, RunError> {
     let udp =
         UdpTransport::bind(config.node.node_id, address, config.peers(), epoch_handle).await?;
     let (handle, link) = Link::pair();
-    let _udp = udp.spawn(link);
-
-    AsyncNode::new(node, Clock::start(), handle)
-        .with_ledger(ledger, ledger_tip)
-        .run()
-        .await;
-    Ok(())
+    udp.spawn(link);
+    Ok(handle)
 }
