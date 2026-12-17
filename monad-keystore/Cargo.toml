@@ -19,15 +19,18 @@ monad-secp = { workspace = true }
 monad-version = { workspace = true }
 
 aes = { workspace = true }
+aes-siv = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 ctr = { workspace = true }
 hex = { workspace = true }
+hkdf = { workspace = true }
 pbkdf2 = { workspace = true, features = ["simple"] }
 rand = { workspace = true }
 scrypt = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+subtle = { workspace = true }
 unicode-normalization = { workspace = true }
 zeroize = { workspace = true }
 
