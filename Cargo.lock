@@ -6253,6 +6253,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "monad-pq-harness"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "monad-mcp-common",
+ "monad-mcp-node",
+ "monad-pq-chorus",
+ "monad-pq-node",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "monad-pq-node"
 version = "0.1.0"
 dependencies = [

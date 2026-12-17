@@ -1,0 +1,21 @@
+[package]
+name = "monad-pq-harness"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "pq-spike"
+path = "src/main.rs"
+
+[dependencies]
+libc = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "macros"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+monad-mcp-common = { workspace = true }
+monad-mcp-node = { workspace = true, features = ["enable_stub"] }
+monad-pq-chorus = { workspace = true }
+monad-pq-node = { workspace = true, features = ["harness_seams"] }

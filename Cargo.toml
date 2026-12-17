@@ -42,6 +42,7 @@ monad-mcp-common = { path = "./monad-mcp-common" }
 monad-mcp-da = { path = "./monad-mcp-da" }
 monad-mcp-epoch = { path = "./monad-mcp-epoch" }
 monad-mcp-ledger = { path = "./monad-mcp-ledger" }
+monad-mcp-node = { path = "./monad-mcp-node" }
 monad-mcp-proposing = { path = "./monad-mcp-proposing" }
 monad-merkle = { path = "./monad-merkle" }
 monad-mock-swarm = { path = "./monad-mock-swarm" }
@@ -52,6 +53,8 @@ monad-peer-discovery = { path = "./monad-peer-discovery" }
 monad-peer-score = { path = "./monad-peer-score" }
 monad-perf-util = { path = "./monad-perf-util" }
 monad-pprof = { path = "./monad-pprof" }
+monad-pq-chorus = { path = "./monad-pq-chorus" }
+monad-pq-node = { path = "./monad-pq-node" }
 monad-raptor = { path = "./monad-raptor" }
 monad-raptorcast = { path = "./monad-raptorcast" }
 monad-router-multi = { path = "./monad-router-multi" }
@@ -246,3 +249,8 @@ overflow-checks = false
 debug = true
 lto = "thin"
 panic = "abort"
+
+[profile.harness]
+inherits = "release"
+debug = false
+lto = false

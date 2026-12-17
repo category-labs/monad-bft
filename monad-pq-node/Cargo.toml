@@ -7,6 +7,9 @@ edition = "2024"
 name = "monad-pq-node"
 path = "src/main.rs"
 
+[features]
+harness_seams = []
+
 [dependencies]
 alloy-rlp = { workspace = true }
 bytes = { workspace = true }

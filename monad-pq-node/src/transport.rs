@@ -52,7 +52,7 @@ use tracing::{Instrument as _, Span};
 use crate::common::NodeId;
 
 // the transport's end of the link to the node
-type NodeLink = Link<WireInbound<WireAppMessage>, WireOutbound<WireAppMessage>>;
+pub(crate) type NodeLink = Link<WireInbound<WireAppMessage>, WireOutbound<WireAppMessage>>;
 
 const CADENCE: u8 = 1;
 const CHUNK: u8 = 2;

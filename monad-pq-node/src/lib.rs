@@ -26,6 +26,8 @@ pub mod config;
 pub mod evidence;
 pub mod finalization;
 pub mod forward;
+#[cfg(feature = "harness_seams")]
+pub mod harness;
 pub mod ledger;
 mod node;
 pub mod router;
@@ -34,21 +36,28 @@ pub mod wire;
 
 use std::{
     fs::{self, File},
+    future::Future,
     io::{self, Write as _},
     path::Path,
+    pin::Pin,
 };
 
 pub use monad_mcp_cadence::stub as cadence;
 pub use monad_mcp_common::stub as common;
 use monad_mcp_common::{Timestamp, TimestampDelta};
-use monad_mcp_node::{RunError, ledger::LedgerSink, transport::TransportHandle};
+use monad_mcp_node::{EpochHandle, RunError, ledger::LedgerSink, transport::TransportHandle};
 pub use monad_pq_da::stub as da;
 use tokio::task::JoinSet;
 use tracing::Instrument as _;
 
 use self::{
-    async_node::PqAsyncNode, clock::Clock, config::PqNodeConfig, evidence::EvidenceSink,
-    ledger::PqRecorder, transport::UdpTransport,
+    async_node::PqAsyncNode,
+    clock::Clock,
+    config::PqNodeConfig,
+    evidence::EvidenceSink,
+    ledger::PqRecorder,
+    router::{PqNodeRouter, PqRouter},
+    transport::{NodeLink, UdpTransport},
 };
 pub use self::{
     finalization::PqFinalizedSlot,
@@ -63,10 +72,17 @@ const BOOT_MARKER: &str = "pq-booted";
 // transport.
 pub async fn run_node(config: PqNodeConfig) -> Result<(), RunError> {
     let span = tracing::info_span!("node", id = u64::from(config.base.node_id));
-    run(config).instrument(span).await
+    run(config, |router| router, None).instrument(span).await
 }
 
-async fn run(config: PqNodeConfig) -> Result<(), RunError> {
+pub(crate) type StartTransport =
+    Box<dyn FnOnce(NodeLink, EpochHandle) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+async fn run<R: PqRouter>(
+    config: PqNodeConfig,
+    wrap_router: impl FnOnce(PqNodeRouter) -> R,
+    start_transport: Option<StartTransport>,
+) -> Result<(), RunError> {
     let mut node = PqNode::new(&config)?;
     let epoch_handle = node.epoch_handle().clone();
     let sink = LedgerSink::spawn(&config.base.ledger.dir)?;
@@ -90,7 +106,7 @@ async fn run(config: PqNodeConfig) -> Result<(), RunError> {
         tracing::info!("first boot: no guard");
     }
 
-    let mut node = PqAsyncNode::spawn(node, clock);
+    let mut node = PqAsyncNode::spawn(node.map_router(wrap_router), clock);
     let (handle, transport) = TransportHandle::pair();
     node.set_transport(handle);
     let mut recorder = PqRecorder::new(epoch_handle.clone(), sink, config.quantum.ledger_proof);
@@ -101,9 +117,17 @@ async fn run(config: PqNodeConfig) -> Result<(), RunError> {
 
     let mut tasks = JoinSet::new();
     let base = &config.base;
-    let udp =
-        UdpTransport::bind(base.node_id, base.network.port, base.peers(), epoch_handle).await?;
-    tasks.spawn(udp.run(transport).in_current_span());
+    match start_transport {
+        Some(start) => {
+            tasks.spawn(start(transport, epoch_handle).in_current_span());
+        }
+        None => {
+            let udp =
+                UdpTransport::bind(base.node_id, base.network.port, base.peers(), epoch_handle)
+                    .await?;
+            tasks.spawn(udp.run(transport).in_current_span());
+        }
+    }
 
     node.run().await;
     Ok(())
