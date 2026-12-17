@@ -246,3 +246,8 @@ overflow-checks = false
 debug = true
 lto = "thin"
 panic = "abort"
+
+[profile.harness]
+inherits = "release"
+debug = false
+lto = false
