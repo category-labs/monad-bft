@@ -16,7 +16,7 @@ core protocol implementation including:
 session management layer:
 - initiator and responder state machines
 - transport state with replay protection
-- automatic session timeout and rekeying
+- automatic session timeout and handshake retries
 
 ### API
 
@@ -35,7 +35,7 @@ the filter operates using two global handshake rate limits plus transport and pe
 
 defaults: `total_transport_sessions`=40,000, `max_pending_accepted_sessions`=20,000, `max_pending_initiated_sessions`=1,000, `max_established_peers_per_ip`=8, `session_timeout`=10s (plus jitter), `handshake_cookie_unverified_rate_limit`=500/sec, `handshake_cookie_verified_rate_limit`=1,000/sec, `ip_rate_limit_window`=10s, `ip_history_capacity`=1,000,000, `connect_rate_limit`=300/sec
 
-the `total_transport_sessions` limit only counts established transport sessions. the filter drops new handshakes at this threshold, and promotion checks it again so already-pending handshakes cannot exceed it. accepted and initiated pending handshakes have separate admission budgets, so an incoming flood cannot consume the slots reserved for outgoing connections. Responses may complete existing pending sessions even when either budget is full, subject to the other filters. the per-IP cap counts distinct authenticated public keys when a handshake becomes established. Rekeys and opposite-direction sessions for the same key share one allowance; it is released only after the last established session for that key and IP is removed.
+the `total_transport_sessions` limit only counts established transport sessions. the filter drops new handshakes at this threshold, and promotion checks it again so already-pending handshakes cannot exceed it. accepted and initiated pending handshakes have separate admission budgets, so an incoming flood cannot consume the slots reserved for outgoing connections. Responses may complete existing pending sessions even when either budget is full, subject to the other filters. the per-IP cap counts distinct authenticated public keys when a handshake becomes established. Reconnects and opposite-direction sessions for the same key share one allowance; it is released only after the last established session for that key and IP is removed.
 
 Allowing an existing identity through at capacity does not admit another peer. The
 session table is keyed by public key across all sockets and retains only the current
@@ -47,7 +47,7 @@ per IP, the bound is 8 × 2 roles × 2 sessions = 32 established sessions. A nin
 identity is rejected after authentication. Pending sessions remain subject to their
 separate accepted and initiated admission budgets.
 
-The accepted budget applies to new incoming initiations; the initiated budget applies to explicit connect calls. Timer-driven retries and rekeys still bypass the initiated budget (see the TODO in `API::tick`).
+The accepted budget applies to new incoming initiations; the initiated budget applies to explicit connect calls. Timer-driven retries bypass the initiated budget.
 
 Admission failure at the responder occurs after the first authenticated packet. The initiator may already consider the session established and learns about rejection only through timeout. Peer-limit rejection has a dedicated metric and is not counted as a decryption or session-index exhaustion failure.
 
@@ -80,7 +80,7 @@ session_decrypt         time:   [166.11 ns 168.75 ns 171.20 ns]
 | `monad.wireauth.state.allocated_indices` | unique 32-bit identifiers assigned to active sessions |
 | `monad.wireauth.state.sessions_by_public_key` | lookup table mapping peer public keys to sessions |
 | `monad.wireauth.state.sessions_by_socket` | lookup table mapping socket addresses to sessions |
-| `monad.wireauth.state.timers_size` | pending timer events (keepalive, rekey, timeout) |
+| `monad.wireauth.state.timers_size` | pending timer events (keepalive and timeout) |
 | `monad.wireauth.state.packet_queue_size` | outbound packets waiting to be sent |
 | `monad.wireauth.state.initiated_session_by_peer_size` | tracks one initiating session per peer to prevent duplicates |
 | `monad.wireauth.state.accepted_sessions_by_peer_size` | tracks accepted sessions per peer for limiting |
@@ -177,9 +177,6 @@ session_decrypt         time:   [166.11 ns 168.75 ns 171.20 ns]
 | `session_timeout_jitter` | Duration | 1s | randomization to prevent thundering herd on timeout |
 | `keepalive_interval` | Duration | 3s | send empty packet after this idle time to maintain session |
 | `keepalive_jitter` | Duration | 300ms | randomization to spread keepalive traffic |
-| `rekey_interval` | Duration | 6h | time before initiating new handshake to rotate keys |
-| `rekey_jitter` | Duration | 60s | randomization to avoid synchronized rekey storms |
-| `max_session_duration` | Duration | 14d | absolute session lifetime regardless of activity |
 | `handshake_cookie_unverified_rate_limit` | u64 | 500 | max handshake initiations per second without a valid cookie |
 | `handshake_cookie_verified_rate_limit` | u64 | 1000 | max handshake initiations per second with a valid cookie |
 | `handshake_rate_reset_interval` | Duration | 1s | window for handshake rate limiting |
@@ -190,7 +187,7 @@ session_decrypt         time:   [166.11 ns 168.75 ns 171.20 ns]
 | `ip_history_capacity` | usize | 1000000 | lru cache size for tracking recent verified handshake requests per ip |
 | `total_transport_sessions` | usize | 40000 | maximum established transport sessions; also drop handshakes at this threshold |
 | `max_pending_accepted_sessions` | usize | 20000 | max accepted handshakes waiting for the first authenticated packet |
-| `max_pending_initiated_sessions` | usize | 1000 | admission limit for initiated handshakes; retries and rekeys currently bypass it |
+| `max_pending_initiated_sessions` | usize | 1000 | admission limit for initiated handshakes; timer-driven retries bypass it |
 | `max_established_peers_per_ip` | usize | 8 | limit distinct established peer public keys from a single ip |
 | `psk` | [u8; 32] | zeros | optional pre-shared key mixed into handshake for additional auth |
 | `max_buffered_bytes_per_session` | usize | 2097152 | max bytes of buffered messages per initiated session (2 MiB) |

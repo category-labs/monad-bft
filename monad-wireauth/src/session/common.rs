@@ -31,11 +31,11 @@ pub struct TerminatedEvent {
 #[derive(Debug, Clone)]
 pub struct SessionTimeoutResult {
     pub terminated: TerminatedEvent,
-    pub rekey: Option<RekeyEvent>,
+    pub retry: Option<RetryEvent>,
 }
 
 #[derive(Debug, Clone)]
-pub struct RekeyEvent {
+pub struct RetryEvent {
     pub remote_public_key: monad_secp::PubKey,
     pub remote_addr: SocketAddr,
     pub retry_attempts: u64,
@@ -73,9 +73,7 @@ pub enum SessionError {
 
 pub struct SessionState {
     pub keepalive_deadline: Option<Duration>,
-    pub rekey_deadline: Option<Duration>,
     pub session_timeout_deadline: Option<Duration>,
-    pub max_session_duration_deadline: Option<Duration>,
     pub gc_deadline: Option<Duration>,
     pub last_handshake_mac1: Option<[u8; 16]>,
     cookie_received: bool,
@@ -100,9 +98,7 @@ impl SessionState {
     ) -> Self {
         Self {
             keepalive_deadline: None,
-            rekey_deadline: None,
             session_timeout_deadline: None,
-            max_session_duration_deadline: None,
             gc_deadline: None,
             last_handshake_mac1: None,
             cookie_received: false,
@@ -127,10 +123,6 @@ impl SessionState {
         RenewedTimer { previous, current }
     }
 
-    pub fn reset_rekey(&mut self, duration_since_start: Duration, timer_duration: Duration) {
-        self.rekey_deadline = Some(duration_since_start + timer_duration);
-    }
-
     pub fn reset_session_timeout(
         &mut self,
         duration_since_start: Duration,
@@ -146,24 +138,8 @@ impl SessionState {
         self.keepalive_deadline = None;
     }
 
-    pub fn clear_rekey(&mut self) {
-        self.rekey_deadline = None;
-    }
-
     pub fn clear_session_timeout(&mut self) {
         self.session_timeout_deadline = None;
-    }
-
-    pub fn set_max_session_duration(
-        &mut self,
-        duration_since_start: Duration,
-        timer_duration: Duration,
-    ) {
-        self.max_session_duration_deadline = Some(duration_since_start + timer_duration);
-    }
-
-    pub fn clear_max_session_duration(&mut self) {
-        self.max_session_duration_deadline = None;
     }
 
     pub fn reset_gc_deadline(&mut self, duration_since_start: Duration, timer_duration: Duration) {
@@ -177,9 +153,7 @@ impl SessionState {
     pub fn get_next_deadline(&self) -> Option<Duration> {
         [
             self.keepalive_deadline,
-            self.rekey_deadline,
             self.session_timeout_deadline,
-            self.max_session_duration_deadline,
             self.gc_deadline,
         ]
         .iter()
@@ -221,7 +195,7 @@ impl SessionState {
         Ok(Some(cookie))
     }
 
-    pub fn handle_session_timeout(&mut self) -> (TerminatedEvent, Option<RekeyEvent>) {
+    pub fn handle_session_timeout(&mut self) -> (TerminatedEvent, Option<RetryEvent>) {
         debug!(
             retry_attempts = self.retry_attempts,
             remote_addr = ?self.remote_addr,
@@ -243,13 +217,13 @@ impl SessionState {
             self.retry_attempts -= 1;
         }
 
-        let rekey = should_retry.then_some(RekeyEvent {
+        let retry = should_retry.then_some(RetryEvent {
             remote_public_key: self.remote_public_key,
             remote_addr: self.remote_addr,
             retry_attempts: self.retry_attempts,
         });
 
-        (terminated, rekey)
+        (terminated, retry)
     }
 }
 

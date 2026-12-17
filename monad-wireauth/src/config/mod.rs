@@ -32,12 +32,6 @@ pub struct Config {
     pub keepalive_interval: Duration,
     /// randomization to spread keepalive traffic
     pub keepalive_jitter: Duration,
-    /// interval between scheduled handshake attempts to rotate keys
-    pub rekey_interval: Duration,
-    /// randomization to avoid synchronized rekey storms
-    pub rekey_jitter: Duration,
-    /// absolute session lifetime regardless of activity
-    pub max_session_duration: Duration,
     /// global rate limit (per reset interval) for handshake initiations without a valid cookie.
     /// this budget is intended for "unproven" sources and prevents them from starving cookie-valid
     /// handshakes.
@@ -65,7 +59,7 @@ pub struct Config {
     /// max concurrent accepted handshakes waiting for the first authenticated packet
     pub max_pending_accepted_sessions: usize,
     /// max concurrent initiated handshakes admitted by connect()
-    /// timer-driven retries and rekeys currently bypass this threshold
+    /// timer-driven retries currently bypass this threshold
     pub max_pending_initiated_sessions: usize,
     /// limit distinct established peer public keys from a single ip
     pub max_established_peers_per_ip: usize,
@@ -87,9 +81,6 @@ impl Default for Config {
             session_timeout_jitter: Duration::from_secs(1),
             keepalive_interval: Duration::from_secs(3),
             keepalive_jitter: Duration::from_millis(300),
-            rekey_interval: Duration::from_secs(6 * 60 * 60),
-            rekey_jitter: Duration::from_secs(60),
-            max_session_duration: Duration::from_secs(14 * 24 * 60 * 60),
             handshake_cookie_unverified_rate_limit: 500,
             handshake_cookie_verified_rate_limit: 1000,
             handshake_rate_reset_interval: Duration::from_secs(1),
@@ -101,7 +92,7 @@ impl Default for Config {
             // Over 11s (timeout + jitter), new admissions have up to 12 rate-limit
             // batches of 500 unverified + 1,000 verified handshakes + 300 connects:
             // 21,600 opportunities. Existing sessions can also touch cached keys.
-            // Retries/rekeys reuse peer keys but bypass the initiated-session cap,
+            // Retries reuse peer keys but bypass the initiated-session cap,
             // so these limits do not guarantee a retention time for every state.
             // Duplicate cookie replies cannot refresh recency. Revisit sizing when
             // changing admission limits; see the API cookie-flood tests.
