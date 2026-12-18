@@ -15,7 +15,6 @@ monad-pq-api = { path = "../monad-pq-api" }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
 
-monad-mcp-epoch = { workspace = true, features = ["enable_stub"] }
 monad-pq-test-util = { path = "../monad-pq-test-util" }
 
 [lints.clippy]

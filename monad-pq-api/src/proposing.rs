@@ -16,13 +16,12 @@
 use bytes::Bytes;
 
 use crate::{
-    CommitPath, Lanes, NodeId, Outbound, ProposalScope, Slot, SlotLifecycle, Timestamp, Tx,
-    ledger::ExecState, transport::LinkLatency,
+    CommitPath, Lanes, ProposalScope, Slot, SlotLifecycle, ledger::ExecState,
+    transport::LinkLatency,
 };
 
 pub enum ProposingInput {
     Lifecycle(SlotLifecycle),
-    Tx { at: Timestamp, from: NodeId, tx: Tx },
     // deviation(F-finalized-edge): CadenceOutput has no Finalized; the
     // router derives this from Commit (included lanes) and its CommitPath
     Finalized(Slot, Lanes<bool>, CommitPath),
@@ -36,7 +35,4 @@ pub enum ProposingInput {
 // first-hop dissemination (DAInput::Propose).
 pub enum ProposingOutput {
     Propose(ProposalScope, Bytes),
-    // deviation(F-prop-forward): a tx this node cannot propose soon goes to an
-    // upcoming lane holder (page RPC note); the page's ProposingOutput has no send
-    Forward(Outbound<Tx>),
 }

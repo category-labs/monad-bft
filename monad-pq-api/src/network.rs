@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use crate::{
-    EpochHandle, Inbound, NodeId, Outbound, SlotLifecycle, Tx, WirePriority,
+    EpochHandle, Inbound, NodeId, Outbound, SlotLifecycle, WirePriority,
     chain_sync::ChainSyncMessage,
     da::{Dissemination, Pull, SignedHeaderMsg},
     state_sync::StateSyncMessage,
@@ -47,7 +47,6 @@ pub enum AppMessage<C> {
     SignedHeader(SignedHeaderMsg),
     Chunk(Dissemination),
     Pull(Pull),
-    Tx(Tx),
     ChainSync(ChainSyncMessage),
     StateSync(StateSyncMessage),
 }

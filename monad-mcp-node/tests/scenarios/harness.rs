@@ -562,6 +562,7 @@ pub fn node_config(seed: u64, id: u64, validators: u64) -> NodeConfig {
             stake: 1,
             chorus_pubkey: NodeId::dummy(id).keypair().pubkey(),
             address,
+            tx_address: None,
         })
         .collect();
     NodeConfig {

@@ -181,7 +181,6 @@ pub fn wire_kind(message: &WireMessage) -> &'static str {
         WireMessage::SignedHeader(_) => "da-signed-header",
         WireMessage::Chunk(_) => "da-chunk",
         WireMessage::Pull(_) => "da-pull",
-        WireMessage::Tx(_) => "tx",
         WireMessage::ChainSync(bytes) => match ChainSyncMessage::decode(&mut &bytes[..]) {
             Ok(ChainSyncMessage::ChainVote(_)) => "chain-vote",
             Ok(ChainSyncMessage::ProposalReq { .. }) => "proposal-req",
@@ -904,6 +903,7 @@ pub fn node_config(seed: u64, id: u64, validators: u64) -> Config {
             stake: 1,
             chorus_pubkey: NodeId::dummy(id).keypair().pubkey(),
             address,
+            tx_address: None,
         })
         .collect();
     let node = NodeConfig {

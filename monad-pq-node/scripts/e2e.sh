@@ -15,7 +15,8 @@
 #   --udp-bound-ms  latency bound of the direct udp paths (default 1000, as the
 #                 others). With N > num_lanes (5) a validator without a lane
 #                 holds a direct tx until its next tenure, up to ~3 s at N=8
-#                 (findings.md F-udp-laneless).
+#                 (findings.md F-udp-laneless): a node does not forward a tx,
+#                 so set the bound for that at N=8.
 # Result: <dir>/summary.json (after the restart: summary-restart.json too).
 # timing env: see common.sh
 set -euo pipefail
@@ -104,7 +105,7 @@ total=$((2 * http_count + udp_count * nodes))
 interval_ms=$((nodes * (5 + ${rotation_slack:-3}) * slot_ms * 6 / 5 / total))
 ((interval_ms >= 37)) || interval_ms=37
 node_args=(--interval-ms "$interval_ms")
-for ((i = 0; i < nodes; i++)); do node_args+=(--node "127.0.0.1:${udp_ports[i]}"); done
+for ((i = 0; i < nodes; i++)); do node_args+=(--node "127.0.0.1:${tx_ports[i]}"); done
 status=0
 python3 -I "$scripts_dir/submit.py" --rpc "$rpc_url" --explorer "$explorer_url" \
     --mcp-tx "$bin/mcp-tx" "${node_args[@]}" --http-count "$http_count" --udp-count "$udp_count" \

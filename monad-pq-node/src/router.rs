@@ -142,11 +142,11 @@ impl NodeRouter {
 }
 
 impl<W> Router<W> for NodeRouter {
-    fn route(&mut self, now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Routed<W>>) {
+    fn route(&mut self, _now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Routed<W>>) {
         match effect {
             Effect::Transport(output) => route_transport(output, sink),
             Effect::Discovery(output) => route_discovery(output, sink),
-            Effect::Network(output) => route_network(now, output, sink),
+            Effect::Network(output) => route_network(output, sink),
             Effect::Cadence(output) => {
                 if let CadenceOutput::Commit(slot, ..) = &output {
                     self.committed.insert(*slot);
@@ -201,11 +201,7 @@ fn route_discovery<W>(output: DiscoveryOutput, sink: &mut impl Sink<Routed<W>>) 
     }
 }
 
-fn route_network<W>(
-    now: Timestamp,
-    output: NetworkOutput<NodeMessage, W>,
-    sink: &mut impl Sink<Routed<W>>,
-) {
+fn route_network<W>(output: NetworkOutput<NodeMessage, W>, sink: &mut impl Sink<Routed<W>>) {
     let inbound = match output {
         // E3
         NetworkOutput::ToWire(outbound) => {
@@ -232,16 +228,6 @@ fn route_network<W>(
         // E5
         AppMessage::Pull(message) => {
             send_to_da(sender, DAMessage::Pull(message), sink);
-        }
-        // E6, and E18 (RPC Tx) arrives this way; Proposing forwards a tx it
-        // has no lane for soon (ProposingOutput::Forward). deviation(F-e17)
-        AppMessage::Tx(tx) => {
-            let input = ProposingInput::Tx {
-                at: now,
-                from: sender,
-                tx,
-            };
-            sink.send(Routed::Proposing(input));
         }
         // not drawn: diagram note, Chain Sync receives through the Network
         AppMessage::ChainSync(message) => {
@@ -355,12 +341,6 @@ fn route_proposing<W>(scheme: Scheme, output: ProposingOutput, sink: &mut impl S
             };
             sink.send(Routed::Da(DAInput::Propose { scheme, proposal }));
         }
-
-        // added: F-prop-forward (diagram note lists Proposing among Network users)
-        ProposingOutput::Forward(outbound) => {
-            let outbound = outbound.map(AppMessage::Tx);
-            sink.send(Routed::Network(NetworkInput::Send(outbound)));
-        }
     }
 }
 
@@ -467,8 +447,8 @@ mod tests {
     use bytes::Bytes;
     use monad_mcp_node::config::NodeConfig;
     use monad_pq_api::{
-        Entry, Lane, Lanes, NodeId, Tx,
-        chain_sync::ChainHash,
+        Entry, Lane, Lanes, NodeId,
+        chain_sync::{ChainHash, ChainSyncMessage},
         ledger::{ExecStateData, StateRoot},
         transport::PeerTable,
     };
@@ -675,20 +655,15 @@ mod tests {
 
     #[test]
     fn a_received_message_goes_to_its_component() {
-        let tx = Tx {
-            sender: [5; 20],
-            nonce: 1,
-            payload: Bytes::from_static(b"tx"),
-            sent_at_ns: 0,
-            rpc_received_at_ns: 0,
-            mempool_admitted_at_ns: 0,
+        let request = ChainSyncMessage::MetablockReq {
+            slots: Slot(1)..Slot(9),
         };
         let inbound = Inbound {
             sender: NodeId::dummy(1),
-            message: AppMessage::Tx(tx),
+            message: AppMessage::ChainSync(request),
         };
         let received = Effect::Network(NetworkOutput::Received(inbound));
-        assert_eq!(destinations(received), ["proposing"]);
+        assert_eq!(destinations(received), ["chain-sync"]);
 
         let proposal = ProposingOutput::Propose(
             ProposalScope::new(Slot(1), Lane::new_unchecked(0)),

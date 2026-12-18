@@ -43,6 +43,7 @@ fn validators(nodes: u64) -> Vec<ValidatorConfig> {
             stake: 1,
             chorus_pubkey: KeyPair::dummy(i).pubkey(),
             address: ([127, 0, 0, 1], BASE_PORT + i as u16).into(),
+            tx_address: None,
         });
     }
     validators

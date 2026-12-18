@@ -6197,8 +6197,6 @@ dependencies = [
  "monad-mcp-common",
  "monad-mcp-da",
  "monad-mcp-epoch",
- "monad-mcp-ledger",
- "monad-mcp-node",
  "monad-pq-api",
  "monad-pq-test-util",
  "tokio",
@@ -6244,7 +6242,6 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "monad-mcp-common",
- "monad-mcp-epoch",
  "monad-mcp-proposing",
  "monad-pq-api",
  "monad-pq-test-util",

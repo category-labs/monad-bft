@@ -19,7 +19,7 @@ use monad_mcp_common::{SlotScoped, stub::ValidatorData};
 use monad_mcp_da::stub::FirstHopDissemination;
 use monad_mcp_epoch::stub::election::FixedProposerSchedule;
 use monad_pq_api::{
-    EpochHandle, Lane, NodeId, ProposalScope, Slot, Tx,
+    EpochHandle, Lane, NodeId, ProposalScope, Slot,
     da::{Dissemination, Scheme, SignedHeaderMsg},
 };
 use monad_pq_test_util::credential;
@@ -45,17 +45,6 @@ pub fn node(id: u64) -> NodeId {
 pub fn epoch(n: u64) -> EpochHandle {
     let election = FixedProposerSchedule::new(vec![node(0)]);
     EpochHandle::new(ValidatorData::dummy(n), election)
-}
-
-pub fn tx(nonce: u64) -> Tx {
-    Tx {
-        sender: [5; 20],
-        nonce,
-        payload: Bytes::from_static(b"network"),
-        sent_at_ns: 0,
-        rpc_received_at_ns: 0,
-        mempool_admitted_at_ns: 0,
-    }
 }
 
 // the first hop of validator 0's proposal of `len` bytes in slot 1, lane 0

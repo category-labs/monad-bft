@@ -190,10 +190,10 @@ mod tests {
         // the peer table is empty: the validator set is the whitelist
         let client = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds");
         let frame = |sender: u64, body: &'static [u8]| {
-            let message = WireMessage::Tx(Bytes::from_static(body));
+            let message = WireMessage::Cadence(Bytes::from_static(body));
             encode_frame(node(sender), &message)
         };
-        let oversized = WireMessage::Tx(Bytes::from(vec![0; MAX_FRAME_LEN]));
+        let oversized = WireMessage::Cadence(Bytes::from(vec![0; MAX_FRAME_LEN]));
         for datagram in [
             frame(9, b"stranger"),
             Bytes::from_static(b"junk"),
@@ -204,7 +204,7 @@ mod tests {
         }
         let (sender, message) = next(&mut node_0).await.expect("the member's frame");
         assert_eq!(sender, node(1));
-        assert_eq!(message, WireMessage::Tx(Bytes::from_static(b"member")));
+        assert_eq!(message, WireMessage::Cadence(Bytes::from_static(b"member")));
         assert_eq!(next(&mut node_0).await, None, "a frame got through");
     }
 

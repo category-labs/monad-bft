@@ -62,7 +62,11 @@ free_port() {
 write_configs() {
     local nodes=$1 i v
     udp_ports=()
-    for ((i = 0; i < nodes; i++)); do udp_ports+=("$(free_port)"); done
+    tx_ports=()
+    for ((i = 0; i < nodes; i++)); do
+        udp_ports+=("$(free_port)")
+        tx_ports+=("$(free_port)")
+    done
     local genesis_delay_ms=${PQ_GENESIS_DELAY_MS:-$((3000 + 500 * (nodes - 1)))}
     genesis=$(($(date +%s%N) / 1000000 + genesis_delay_ms))
     for ((i = 0; i < nodes; i++)); do
@@ -82,6 +86,7 @@ node_id = $v
 stake = 1
 chorus_pubkey = $v
 address = "127.0.0.1:${udp_ports[v]}"
+tx_address = "127.0.0.1:${tx_ports[v]}"
 EOF
             done
             cat << EOF

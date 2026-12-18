@@ -390,6 +390,7 @@ async fn a_tx_sent_to_a_peer_lands_in_its_lane_on_every_ledger() {
                 stake: 1,
                 chorus_pubkey: KeyPair::dummy(id).pubkey(),
                 address: ([127, 0, 0, 1], ports[id as usize]).into(),
+                tx_address: None,
             })
             .collect();
         config.node_id = NodeId::dummy(node);

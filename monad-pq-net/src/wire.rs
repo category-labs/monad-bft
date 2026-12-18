@@ -13,31 +13,26 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! The wire form of an app message and the frame that carries it. The frame
-//! is the one of monad-mcp-node's udp transport, so the rpc's `mcp-tx` and
-//! the rpc send Tx frames unchanged: sender node id (8 bytes, little
-//! endian), kind (1 byte), payload; one frame per datagram, a fragment of a
-//! larger message included.
+//! The wire form of an app message and the frame that carries it: sender
+//! node id (8 bytes, little endian), kind (1 byte), payload; one frame per
+//! datagram, a fragment of a larger message included.
 //!
-//! Kinds: 1 Cadence, 2 Chunk (one 1440-byte v2 chunk packet), 3 Pull, 4 Tx,
-//! 5 ChainSync, 6 StateSync, 7 Fragment, 8 SignedHeader. Kinds 1 to 4 are
-//! mcp's, byte-identical for a message that fits one frame. deviation
-//! (F-pq-kinds): mcp's kind 5 is its SignedHeader; pq keeps 5 and 6 for
-//! Chain Sync and State Sync, so its SignedHeader is 8, and mcp has no 6 to 8.
+//! Kinds: 1 Cadence, 2 Chunk (one 1440-byte v2 chunk packet), 3 Pull,
+//! 5 ChainSync, 6 StateSync, 7 Fragment, 8 SignedHeader. Kind 4 was mcp's
+//! Tx: a transaction is not a message between nodes here.
 //!
 //! deviation(F-pq-datagram): a message over [`MAX_FRAME_LEN`] (a ML-DSA vote
 //! of 2420 B, a leanSig signed header, a `ProposalResp`) is split into
 //! frames of kind 7, a [`Fragment`], and reassembled by the receiving
-//! transport. The rpc never sends kind 7.
+//! transport.
 
 use std::{convert::Infallible, fmt::Debug};
 
 use alloy_rlp::{Decodable, Encodable};
 use bytes::{BufMut, Bytes, BytesMut};
 use monad_mcp_da::stub::MalformedPacket;
-use monad_mcp_ledger::TxError;
 use monad_pq_api::{
-    NodeId, Tx,
+    NodeId,
     da::{Dissemination, SignedHeaderMsg},
     network::AppMessage,
 };
@@ -46,7 +41,6 @@ use monad_pq_api::{
 pub const CADENCE: u8 = 1;
 pub const CHUNK: u8 = 2;
 pub const PULL: u8 = 3;
-pub const TX: u8 = 4;
 pub const CHAIN_SYNC: u8 = 5;
 pub const STATE_SYNC: u8 = 6;
 pub const FRAGMENT: u8 = 7;
@@ -103,7 +97,6 @@ pub enum WireMessage {
     // one chunk packet in the v2 layout of DA
     Chunk(Bytes),
     Pull(Bytes),
-    Tx(Bytes),
     ChainSync(Bytes),
     StateSync(Bytes),
 }
@@ -115,7 +108,6 @@ impl WireMessage {
             Self::SignedHeader(_) => SIGNED_HEADER,
             Self::Chunk(_) => CHUNK,
             Self::Pull(_) => PULL,
-            Self::Tx(_) => TX,
             Self::ChainSync(_) => CHAIN_SYNC,
             Self::StateSync(_) => STATE_SYNC,
         }
@@ -127,7 +119,6 @@ impl WireMessage {
             | Self::SignedHeader(payload)
             | Self::Chunk(payload)
             | Self::Pull(payload)
-            | Self::Tx(payload)
             | Self::ChainSync(payload)
             | Self::StateSync(payload) => payload,
         }
@@ -140,7 +131,6 @@ impl WireMessage {
             SIGNED_HEADER => Self::SignedHeader(payload),
             CHUNK => Self::Chunk(payload),
             PULL => Self::Pull(payload),
-            TX => Self::Tx(payload),
             CHAIN_SYNC => Self::ChainSync(payload),
             STATE_SYNC => Self::StateSync(payload),
             _ => return None,
@@ -242,7 +232,6 @@ pub enum Malformed {
     SignedHeader(MalformedPacket),
     Chunk(MalformedPacket),
     Pull(alloy_rlp::Error),
-    Tx(TxError),
     ChainSync(alloy_rlp::Error),
     StateSync(alloy_rlp::Error),
 }
@@ -269,7 +258,6 @@ where
                 let bytes = alloy_rlp::encode(pull).into();
                 (Some(Self::Pull(bytes)), Vec::new())
             }
-            AppMessage::Tx(tx) => (Some(Self::Tx(tx.to_rlp())), Vec::new()),
             AppMessage::ChainSync(message) => {
                 let bytes = alloy_rlp::encode(message).into();
                 (Some(Self::ChainSync(bytes)), Vec::new())
@@ -299,10 +287,6 @@ where
             Self::Pull(bytes) => {
                 let pull = alloy_rlp::decode_exact(&bytes).map_err(Malformed::Pull)?;
                 AppMessage::Pull(pull)
-            }
-            Self::Tx(bytes) => {
-                let tx = Tx::decode_exact(&bytes).map_err(Malformed::Tx)?;
-                AppMessage::Tx(tx)
             }
             Self::ChainSync(bytes) => {
                 let message = alloy_rlp::decode_exact(&bytes).map_err(Malformed::ChainSync)?;
@@ -346,7 +330,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::test_util::{Dummy, dissemination, node, signed_header, tx};
+    use crate::test_util::{Dummy, dissemination, node, signed_header};
 
     type Msg = AppMessage<Dummy>;
 
@@ -394,7 +378,6 @@ mod tests {
                 SIGNED_HEADER,
                 AppMessage::SignedHeader(signed_header(Scheme::D33LeanSig)),
             ),
-            (TX, AppMessage::Tx(tx(3))),
             (
                 CHAIN_SYNC,
                 AppMessage::ChainSync(ChainSyncMessage::ChainVote(vote)),
@@ -473,7 +456,7 @@ mod tests {
 
     #[test]
     fn the_in_memory_form_is_the_message() {
-        let message: Msg = AppMessage::Tx(tx(1));
+        let message: Msg = AppMessage::Cadence(Dummy { value: 1 });
         let wires: Vec<Msg> = Msg::to_wire(&message).collect();
         assert_eq!(wires, vec![message.clone()]);
         assert_eq!(Msg::from_wire(message.clone()), Ok(message));
@@ -487,7 +470,6 @@ mod tests {
             WireMessage::SignedHeader(junk.clone()),
             WireMessage::Chunk(junk.clone()),
             WireMessage::Pull(junk.clone()),
-            WireMessage::Tx(junk.clone()),
             WireMessage::ChainSync(junk.clone()),
             WireMessage::StateSync(junk),
         ] {
@@ -497,7 +479,6 @@ mod tests {
                 Err(Malformed::SignedHeader(_)) => SIGNED_HEADER,
                 Err(Malformed::Chunk(_)) => CHUNK,
                 Err(Malformed::Pull(_)) => PULL,
-                Err(Malformed::Tx(_)) => TX,
                 Err(Malformed::ChainSync(_)) => CHAIN_SYNC,
                 Err(Malformed::StateSync(_)) => STATE_SYNC,
                 Ok(_) => panic!("{wire:?} decoded"),
@@ -519,9 +500,9 @@ mod tests {
             <WireMessage as Wire<Msg>>::from_wire(WireMessage::SignedHeader(header.into()));
         assert!(matches!(decoded, Err(Malformed::SignedHeader(_))));
         // a trailing byte is an error too
-        let mut tx = tx(1).to_rlp().to_vec();
-        tx.push(0);
-        let decoded = <WireMessage as Wire<Msg>>::from_wire(WireMessage::Tx(tx.into()));
+        let mut vote = alloy_rlp::encode(Dummy { value: 1 });
+        vote.push(0);
+        let decoded = <WireMessage as Wire<Msg>>::from_wire(WireMessage::Cadence(vote.into()));
         assert!(decoded.is_err());
     }
 
@@ -533,7 +514,7 @@ mod tests {
         assert_eq!(&frame[..8], &7u64.to_le_bytes());
         assert_eq!(frame[8], CADENCE);
 
-        for kind in [0u8, 7, 9, 255] {
+        for kind in [0u8, 4, 7, 9, 255] {
             let mut bad = frame.to_vec();
             bad[8] = kind;
             assert!(decode_frame(&bad).is_none(), "kind {kind}");
@@ -541,26 +522,6 @@ mod tests {
         assert!(decode_frame(&frame[..HEADER_LEN - 1]).is_none());
         // an empty payload is a frame
         assert!(decode_frame(&frame[..HEADER_LEN]).is_some());
-    }
-
-    // the frames of the rpc and of mcp-tx, made by the mcp transport
-    #[test]
-    fn an_mcp_tx_frame_decodes_as_a_tx() {
-        use monad_mcp_node::{
-            common::NodeId as McpNodeId, network::WireAppMessage,
-            transport::udp::encode_frame as mcp_frame,
-        };
-
-        let tx = tx(9);
-        let frame = mcp_frame(McpNodeId::dummy(4), &WireAppMessage::Tx(tx.to_rlp()));
-
-        let (sender, wire) = decode_frame(&frame).expect("a frame");
-        assert_eq!(sender, node(4));
-        let message = <WireMessage as Wire<Msg>>::from_wire(wire).expect("a tx");
-        assert_eq!(message, AppMessage::Tx(tx.clone()));
-        // and the other way: our frame has the bytes of theirs
-        let ours = encode_frame(node(4), &WireMessage::Tx(tx.to_rlp()));
-        assert_eq!(ours, frame);
     }
 
     #[test]

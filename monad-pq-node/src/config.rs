@@ -24,18 +24,18 @@
 
 use std::{
     fs,
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 
 use monad_mcp_node::config::NodeConfig;
-use monad_pq_api::{EpochHandle, NodeId, TimestampDelta, da::Scheme, transport::PeerTable};
+use monad_pq_api::{TimestampDelta, da::Scheme, transport::PeerTable};
 use monad_pq_cadence::{
     CadenceConfig,
     conductor::{ConductorConfig, InvalidConductorConfig},
 };
 use monad_pq_ledger::LedgerConfig;
 use monad_pq_net::network::RepeaterConfig;
-use monad_pq_proposing::ForwardConfig;
 use monad_pq_sync::{chain_sync::ChainSyncConfig, state_sync::StateSyncConfig};
 use serde::Deserialize;
 
@@ -216,25 +216,6 @@ impl Config {
         }
     }
 
-    // deviation(F-udp-laneless): a mempool validator forwards a tx it holds
-    // no lane for soon (2 slots after the first unsealed one) to the
-    // upcoming holder with the longest tenure over 16 slots
-    pub fn forward(&self, me: NodeId, epoch: EpochHandle) -> ForwardConfig {
-        ForwardConfig {
-            me,
-            epoch,
-            lead: self.node.proposal.propose_before_deadline,
-            margin_slots: 2,
-            horizon: 16,
-            recent: 4_096,
-        }
-    }
-
-    // a forwarded tx's time to reach the holder: 2 delta
-    pub fn link_margin(&self) -> TimestampDelta {
-        self.node.cadence.delta.checked_mul(2).expect("in range")
-    }
-
     pub fn chain_sync(&self) -> ChainSyncConfig {
         let section = &self.pq.chain_sync;
         let mut config = ChainSyncConfig::default();
@@ -261,6 +242,16 @@ impl Config {
 
     pub fn ledger(&self) -> LedgerConfig {
         LedgerConfig::default()
+    }
+
+    // Where the mempool of this node takes transactions. None: it has no
+    // input, and a mempool proposer seals empty batches.
+    pub fn tx_address(&self) -> Option<SocketAddr> {
+        let me = self.node.node_id;
+        let mut validators = self.node.validators.iter();
+        validators
+            .find(|validator| validator.node_id == me)?
+            .tx_address
     }
 
     // from the validator list, not NodeConfig::peers (a HashMap)

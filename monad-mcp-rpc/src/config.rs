@@ -262,7 +262,7 @@ impl RpcSection {
                 .http_addr
                 .unwrap_or_else(|| DEFAULT_HTTP_ADDR.to_owned()),
             node_id: node.node_id,
-            peers: node.peers(),
+            peers: node.tx_peers(),
             planner: Arc::new(planner),
             ledger_dir,
             resend_after: Duration::from_millis(self.resend_after_ms.unwrap_or(3000)),
@@ -326,7 +326,7 @@ dir = "/var/mcp/ledger"
         assert_eq!(config.max_pending, 10_000);
         assert_eq!(config.poll_interval, Duration::from_millis(200));
         assert_eq!(config.node_id, NodeId::dummy(0));
-        assert_eq!(config.peers, node.peers());
+        assert_eq!(config.peers, node.tx_peers());
         // demo: 200 ms proposing lead, 50 ms delta, one 100 ms slot of margin
         assert_eq!(config.planner.lead(), TimestampDelta::from_millis(350));
         assert!(config.planner.latency().is_none());
@@ -352,7 +352,7 @@ dir = "/var/mcp/ledger"
         let config = file.merge(flags).build().unwrap();
         assert_eq!(config.http_addr, "0.0.0.0:9100");
         assert_eq!(config.node_id, NodeId::dummy(0));
-        assert_eq!(config.peers, node.peers());
+        assert_eq!(config.peers, node.tx_peers());
         // the node's own ledger.dir unless the rpc overrides it
         assert_eq!(config.ledger_dir, PathBuf::from("/var/mcp/ledger"));
         // default cadence (delta 150) and proposal lead (500), 40 ms margin

@@ -25,19 +25,21 @@ pub mod ledger_sink;
 mod node;
 pub mod persist;
 pub mod router;
+mod tx_socket;
 
 use std::{error::Error, fs, net::SocketAddr};
 
 use monad_mcp_ledger::LedgerReader;
 use monad_mcp_node::ledger::LedgerSink;
 use monad_pq_net::transport::{Link, udp::UdpTransport};
+use monad_pq_proposing::TxIngress;
 use tracing::Instrument as _;
 
 pub use self::{
     async_node::AsyncNode,
     node::{Node, NodeOutput, NodeStores},
 };
-use self::{clock::Clock, config::Config, persist::FileStore};
+use self::{clock::Clock, config::Config, persist::FileStore, tx_socket::TxSocket};
 
 pub type RunError = Box<dyn Error + Send + Sync>;
 
@@ -59,9 +61,24 @@ fn stores(config: &Config) -> Result<NodeStores, RunError> {
     })
 }
 
+// The input of the mempool, fed from the tx address of this node in the
+// validator list. Without that address nothing feeds the mempool.
+async fn tx_ingress(config: &Config) -> Result<TxIngress, RunError> {
+    let Some(address) = config.tx_address() else {
+        tracing::warn!("no tx_address for this validator: the mempool gets no transactions");
+        return Ok(TxIngress::closed());
+    };
+    let (feed, ingress) = TxIngress::bounded(config.node.mempool.max_txs);
+    let address = SocketAddr::from(([0, 0, 0, 0], address.port()));
+    let socket = TxSocket::bind(address, feed).await?;
+    tokio::spawn(socket.run().in_current_span());
+    Ok(ingress)
+}
+
 async fn run(config: Config) -> Result<(), RunError> {
     config.validate()?;
-    let node = Node::new(&config, stores(&config)?)?;
+    let tx_ingress = tx_ingress(&config).await?;
+    let node = Node::with_tx_ingress(&config, stores(&config)?, tx_ingress)?;
     let epoch_handle = node.epoch_handle().clone();
     let ledger = LedgerSink::spawn(&config.node.ledger.dir)?;
     let ledger_tip = LedgerReader::new(&config.node.ledger.dir)

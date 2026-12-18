@@ -177,11 +177,8 @@ impl Transport {
             tracing::debug!(%from, "malformed frame");
             return None;
         };
-        // The network loops back by itself, so a frame as from this node is
-        // forged, except a Tx: the rpc stamps its frames with the id of its
-        // colocated validator, and may send to that validator (F-rpc-self-sender).
-        let from_self_tx = matches!(frame, Frame::Message(WireMessage::Tx(_)));
-        if sender == self.self_id && !from_self_tx {
+        // the network loops back by itself, so a frame as from this node is forged
+        if sender == self.self_id {
             tracing::debug!(?sender, %from, "frame as from this node");
             return None;
         }
@@ -263,8 +260,12 @@ mod tests {
         let peers = PeerTable::from([(node(50), address(1))]);
         let mut transport = Transport::new(node(0), peers, epoch(3));
         let from = address(5);
-        let datagram =
-            |sender: u64| encode_frame(node(sender), &WireMessage::Tx(Bytes::from_static(b"t")));
+        let datagram = |sender: u64| {
+            encode_frame(
+                node(sender),
+                &WireMessage::Cadence(Bytes::from_static(b"t")),
+            )
+        };
         let receive = |transport: &mut Transport, datagram: &[u8]| {
             transport.receive(Timestamp::from_millis(0), datagram, from)
         };
@@ -288,21 +289,13 @@ mod tests {
         assert!(receive(&mut transport, &datagram(9)).is_some());
     }
 
-    // the rpc stamps its Tx frames with its colocated validator's id
     #[test]
-    fn this_nodes_id_is_accepted_for_a_tx_only() {
+    fn a_frame_as_from_this_node_is_dropped() {
         let mut transport = Transport::new(node(0), PeerTable::new(), epoch(3));
         let from = address(5);
         let now = Timestamp::from_millis(0);
         let payload = Bytes::from_static(b"p");
-        let tx = encode_frame(node(0), &WireMessage::Tx(payload.clone()));
-        let inbound = transport
-            .receive(now, &tx, from)
-            .expect("a tx as from self");
-        assert_eq!(inbound.sender, node(0));
-        assert_eq!(inbound.message, WireMessage::Tx(payload.clone()));
-
-        let others = [
+        let messages = [
             WireMessage::Cadence(payload.clone()),
             WireMessage::SignedHeader(payload.clone()),
             WireMessage::Chunk(payload.clone()),
@@ -310,16 +303,15 @@ mod tests {
             WireMessage::ChainSync(payload.clone()),
             WireMessage::StateSync(payload),
         ];
-        for message in others {
+        for message in messages {
             let frame = encode_frame(node(0), &message);
             assert!(
                 transport.receive(now, &frame, from).is_none(),
                 "{message:?}"
             );
         }
-        // a fragment as from self, even of a Tx
-        let big = WireMessage::Tx(Bytes::from(vec![1; 3000]));
-        for frame in frames_of(node(0), 1, &big).expect("fragments") {
+        // a fragment as from self
+        for frame in frames_of(node(0), 1, &big(3000)).expect("fragments") {
             assert!(transport.receive(now, &frame, from).is_none());
         }
     }

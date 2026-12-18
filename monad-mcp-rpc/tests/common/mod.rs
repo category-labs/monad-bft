@@ -90,6 +90,7 @@ pub fn node_config(self_id: u64, addresses: &[SocketAddr], genesis: Timestamp) -
             stake: 1,
             chorus_pubkey: KeyPair::dummy(id as u64).pubkey(),
             address: *address,
+            tx_address: None,
         })
         .collect();
     config.node_id = NodeId::dummy(self_id);

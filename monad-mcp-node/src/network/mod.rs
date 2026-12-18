@@ -399,6 +399,7 @@ mod tests {
                 stake: 1,
                 chorus_pubkey: KeyPair::dummy(id).pubkey(),
                 address: SocketAddr::from(([127, 0, 0, 1], id as u16)),
+                tx_address: None,
             });
         }
         config.epoch_manager().expect("config builds").genesis()

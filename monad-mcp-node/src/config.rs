@@ -100,6 +100,7 @@ impl NodeConfig {
                 stake: 1,
                 chorus_pubkey: KeyPair::dummy(id).pubkey(),
                 address: SocketAddr::from(([127, 0, 0, 1], port)),
+                tx_address: None,
             }],
             genesis_deadline,
             network: NetworkConfig { port },
@@ -196,6 +197,16 @@ impl NodeConfig {
         peers
     }
 
+    // where each validator takes transactions
+    pub fn tx_peers(&self) -> HashMap<NodeId, SocketAddr> {
+        let mut peers = HashMap::new();
+        for validator in &self.validators {
+            let address = validator.tx_address.unwrap_or(validator.address);
+            peers.insert(validator.node_id, address);
+        }
+        peers
+    }
+
     fn validator_data(&self) -> ValidatorData {
         let mut valset = HashMap::new();
         let mut mapping = HashMap::new();
@@ -234,6 +245,9 @@ pub struct ValidatorConfig {
     #[serde(deserialize_with = "de::pubkey")]
     pub chorus_pubkey: PubKey,
     pub address: SocketAddr,
+    // where the validator takes transactions; absent: its address
+    #[serde(default)]
+    pub tx_address: Option<SocketAddr>,
 }
 
 #[derive(Clone, Copy, Deserialize)]

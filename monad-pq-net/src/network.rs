@@ -227,7 +227,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        test_util::{Dummy, epoch, node, tx},
+        test_util::{Dummy, epoch, node},
         wire::WireMessage,
     };
 
@@ -425,21 +425,6 @@ mod tests {
         assert!(
             matches!(outputs.as_slice(), [NetworkOutput::Received(received)]
             if received.sender == node(1) && received.message == message(1))
-        );
-    }
-
-    #[test]
-    fn a_tx_frame_from_the_rpc_is_received_as_a_tx() {
-        let mut network: Bytes_ = network();
-        let inbound = WireInbound {
-            sender: node(1),
-            message: WireMessage::Tx(tx(4).to_rlp()),
-        };
-        network.handle(at(0), NetworkInput::FromWire(inbound));
-        let outputs = outputs(&mut network);
-        assert!(
-            matches!(outputs.as_slice(), [NetworkOutput::Received(received)]
-            if received.message == AppMessage::Tx(tx(4)))
         );
     }
 

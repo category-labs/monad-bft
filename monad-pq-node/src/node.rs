@@ -51,7 +51,7 @@ use monad_pq_net::{
     network::Network,
     wire::{Wire, WireMessage},
 };
-use monad_pq_proposing::Proposing;
+use monad_pq_proposing::{Proposing, TxIngress};
 use monad_pq_sync::{
     chain_sync::{ChainSync, LogRecord},
     state_sync::StateSync,
@@ -172,7 +172,17 @@ pub struct Node<R = NodeRouter, W = WireMessage> {
 }
 
 impl<W> Node<NodeRouter, W> {
+    // a node whose mempool has no input
     pub fn new(config: &Config, stores: NodeStores) -> Result<Self, RunError> {
+        Self::with_tx_ingress(config, stores, TxIngress::closed())
+    }
+
+    // a proposer without a mempool does not read the ingress
+    pub fn with_tx_ingress(
+        config: &Config,
+        stores: NodeStores,
+        tx_ingress: TxIngress,
+    ) -> Result<Self, RunError> {
         let node_config = &config.node;
         node_config.validate()?;
         let credential = node_config.credential();
@@ -206,10 +216,7 @@ impl<W> Node<NodeRouter, W> {
             }
             SourceKind::Mempool => {
                 let mempool = Mempool::new(node_config.mempool.into());
-                let forward = config.forward(me, epoch_handle.clone());
-                Proposing::mempool(planner, mempool, limit)
-                    .with_forwarding(forward)
-                    .with_link_margin(config.link_margin())
+                Proposing::mempool(planner, mempool, limit, me, tx_ingress)
             }
         };
         let network = Network::new(me, epoch_handle.clone()).with_repeater(config.repeater());
