@@ -321,7 +321,7 @@ pub struct PqSection {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NetworkSection {
-    // "tokio-udp" when absent
+    // "tokio-udp" when absent, or "monad-udp", which needs linux
     pub dataplane: Option<DataplaneVariant>,
     // the uplink of the host, for a dataplane that paces; absent: 1000
     pub uplink_mbps: Option<u64>,
@@ -543,6 +543,10 @@ statesync_to_live = 1500
         let rpc_target = config.node.tx_peers()[&config.node.node_id];
         assert_eq!(Some(rpc_target), config.tx_address());
 
+        let monad = format!("{CONFIG}\n[pq.network]\ndataplane = \"monad-udp\"\n");
+        let config = Config::from_toml(&monad).expect("parses");
+        let variant = config.network().dataplane_variant;
+        assert_eq!(variant, DataplaneVariant::MonadUdp);
         let unknown = format!("{CONFIG}\n[pq.network]\ndataplane = \"quic\"\n");
         assert!(Config::from_toml(&unknown).is_err());
     }

@@ -12,12 +12,14 @@ tokio = { workspace = true, features = ["net", "rt", "macros", "time", "sync"] }
 tracing = { workspace = true }
 zerocopy = { workspace = true }
 
+monad-dataplane = { workspace = true }
 monad-leanudp = { workspace = true }
 
 monad-mcp-common = { workspace = true }
 monad-mcp-da = { workspace = true, features = ["enable_stub"] }
 monad-pq-api = { path = "../monad-pq-api" }
 monad-secp = { workspace = true }
+monad-types = { workspace = true }
 monad-wireauth = { workspace = true }
 
 [dev-dependencies]

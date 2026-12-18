@@ -275,7 +275,14 @@ fn a_node_that_leaves_the_table_gets_nothing_and_gives_nothing() {
 
 // the transport of node `id` on a loopback socket, and its address
 async fn start(id: u64) -> (SocketAddr, TransportHandle) {
-    let config = NetworkConfig::new(0);
+    start_on(id, DataplaneVariant::TokioUdp).await
+}
+
+async fn start_on(id: u64, dataplane_variant: DataplaneVariant) -> (SocketAddr, TransportHandle) {
+    let config = NetworkConfig {
+        dataplane_variant,
+        ..NetworkConfig::new(0)
+    };
     let dataplane = Dataplane::bind(&config).await.expect("binds");
     let port = dataplane.local_addr().expect("bound").port();
     let key = TransportKeyPair::dummy(node(id));
@@ -295,8 +302,31 @@ async fn next(handle: &mut TransportHandle) -> Option<(NodeId, WireMessage)> {
 
 #[tokio::test]
 async fn two_transports_exchange_messages_over_loopback() {
-    let (address_0, mut node_0) = start(0).await;
-    let (address_1, mut node_1) = start(1).await;
+    exchange_over_loopback(DataplaneVariant::TokioUdp, DataplaneVariant::TokioUdp).await;
+}
+
+// the monad dataplane, and one node on each variant: the wire is the same
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_transports_exchange_messages_over_the_monad_dataplane() {
+    exchange_over_loopback(DataplaneVariant::MonadUdp, DataplaneVariant::MonadUdp).await;
+    exchange_over_loopback(DataplaneVariant::MonadUdp, DataplaneVariant::TokioUdp).await;
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn the_monad_dataplane_is_refused_off_linux() {
+    let config = NetworkConfig {
+        dataplane_variant: DataplaneVariant::MonadUdp,
+        ..NetworkConfig::new(0)
+    };
+    let refused = Dataplane::bind(&config).await.err().expect("refused");
+    assert_eq!(refused.kind(), std::io::ErrorKind::Unsupported);
+}
+
+async fn exchange_over_loopback(variant_0: DataplaneVariant, variant_1: DataplaneVariant) {
+    let (address_0, mut node_0) = start_on(0, variant_0).await;
+    let (address_1, mut node_1) = start_on(1, variant_1).await;
     let record = |address| NameRecord { address };
     let peers: PeerTable = [(node(0), record(address_0)), (node(1), record(address_1))]
         .into_iter()

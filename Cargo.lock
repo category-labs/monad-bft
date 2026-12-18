@@ -6194,6 +6194,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-rlp",
  "bytes",
+ "monad-dataplane",
  "monad-leanudp",
  "monad-mcp-common",
  "monad-mcp-da",
@@ -6201,6 +6202,7 @@ dependencies = [
  "monad-pq-api",
  "monad-pq-test-util",
  "monad-secp",
+ "monad-types",
  "monad-wireauth",
  "secp256k1 0.31.1",
  "serde",
