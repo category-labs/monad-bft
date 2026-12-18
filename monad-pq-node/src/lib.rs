@@ -76,7 +76,10 @@ async fn run(config: Config) -> Result<(), RunError> {
         &config,
         identity,
         identity,
-        |epoch_handle| bind_udp(&config, address, epoch_handle),
+        |epoch_handle| async {
+            let (transport, _) = bind_udp(&config, address, epoch_handle).await?;
+            Ok(transport)
+        },
         Clock::start,
     )
     .await?
@@ -136,10 +139,11 @@ async fn bind_udp(
     config: &Config,
     address: SocketAddr,
     epoch_handle: EpochHandle,
-) -> Result<TransportHandle, RunError> {
+) -> Result<(TransportHandle, SocketAddr), RunError> {
     let udp =
         UdpTransport::bind(config.node.node_id, address, config.peers(), epoch_handle).await?;
+    let bound = udp.local_addr()?;
     let (handle, link) = Link::pair();
     udp.spawn(link);
-    Ok(handle)
+    Ok((handle, bound))
 }

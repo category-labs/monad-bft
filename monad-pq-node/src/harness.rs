@@ -32,6 +32,12 @@ pub enum HarnessTransport {
     Link(Box<dyn FnOnce(EpochHandle) -> TransportHandle + Send>),
 }
 
+pub struct Harnessed<F> {
+    pub writer_crash: WriterCrash,
+    pub bound: Option<SocketAddr>,
+    pub node: F,
+}
+
 pub struct HarnessOptions<R, S> {
     pub wrap_router: R,
     pub transport: HarnessTransport,
@@ -43,7 +49,7 @@ pub struct HarnessOptions<R, S> {
 pub async fn run_node_with<Q, R, S>(
     config: Config,
     options: HarnessOptions<R, S>,
-) -> Result<(WriterCrash, impl Future<Output = ()>), RunError>
+) -> Result<Harnessed<impl Future<Output = ()>>, RunError>
 where
     Q: Router<WireMessage>,
     R: FnOnce(NodeRouter) -> Q,
@@ -56,11 +62,12 @@ where
         wrap_stores,
         clock,
     } = options;
+    let mut bound = None;
     let mut booted = boot_node(
         &config,
         wrap_router,
         wrap_stores,
-        |epoch_handle| connect(&config, transport, epoch_handle),
+        |epoch_handle| connect(&config, transport, epoch_handle, &mut bound),
         move || clock,
     )
     .instrument(span.clone())
@@ -69,16 +76,25 @@ where
         .ledger
         .take_writer_crash()
         .expect("a new sink holds its writer");
-    Ok((writer_crash, booted.run().instrument(span)))
+    Ok(Harnessed {
+        writer_crash,
+        bound,
+        node: booted.run().instrument(span),
+    })
 }
 
 async fn connect(
     config: &Config,
     transport: HarnessTransport,
     epoch_handle: EpochHandle,
+    bound: &mut Option<SocketAddr>,
 ) -> Result<TransportHandle, RunError> {
     match transport {
-        HarnessTransport::Udp(address) => bind_udp(config, address, epoch_handle).await,
+        HarnessTransport::Udp(address) => {
+            let (transport, address) = bind_udp(config, address, epoch_handle).await?;
+            *bound = Some(address);
+            Ok(transport)
+        }
         HarnessTransport::Link(link) => Ok(link(epoch_handle)),
     }
 }

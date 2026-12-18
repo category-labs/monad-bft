@@ -14,6 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
+    net::SocketAddr,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -31,7 +32,7 @@ use monad_pq_net::{
 use monad_pq_node::{
     NodeStores,
     config::Config,
-    harness::{Clock, HarnessOptions, HarnessTransport, run_node_with},
+    harness::{Clock, HarnessOptions, HarnessTransport, Harnessed, run_node_with},
     router::{Effect, NodeRouter, Observation, Routed, Router, Sink},
 };
 
@@ -120,8 +121,12 @@ async fn run_until_ledger_holds(
         impl FnOnce(NodeRouter) -> CountCommits,
         impl FnOnce(NodeStores) -> NodeStores,
     >,
-) {
-    let (writer_crash, node) = run_node_with(config, options).await.unwrap();
+) -> Option<SocketAddr> {
+    let Harnessed {
+        writer_crash,
+        bound,
+        node,
+    } = run_node_with(config, options).await.unwrap();
     let mut node = Box::pin(node);
     tokio::select! {
         () = &mut node => panic!("the transport is gone"),
@@ -131,6 +136,7 @@ async fn run_until_ledger_holds(
     writer_crash.crash();
     drop(node);
     writer_crash.join().unwrap();
+    bound
 }
 
 #[tokio::test]
@@ -163,7 +169,9 @@ async fn a_harnessed_node_finalizes_crashes_and_restarts_over_its_dirs() {
         },
         clock: Clock::start(),
     };
-    run_until_ledger_holds(dir.path(), Config::from_toml(&config).unwrap(), 3, options).await;
+    let bound =
+        run_until_ledger_holds(dir.path(), Config::from_toml(&config).unwrap(), 3, options).await;
+    assert_eq!(bound, None);
     assert!(transport.lock().unwrap().is_some());
     assert!(wrapped_stores.load(Ordering::Relaxed));
     assert!(commits.load(Ordering::Relaxed) > 0);
@@ -178,13 +186,15 @@ async fn a_harnessed_node_finalizes_crashes_and_restarts_over_its_dirs() {
         wrap_stores: |stores| stores,
         clock: Clock::start(),
     };
-    run_until_ledger_holds(
+    let bound = run_until_ledger_holds(
         dir.path(),
         Config::from_toml(&config).unwrap(),
         before.len() + 3,
         options,
     )
-    .await;
+    .await
+    .expect("a udp transport binds an address");
+    assert!(bound.ip().is_loopback() && bound.port() != 0, "{bound}");
     let after = ledger_slots(dir.path());
     assert_eq!(after[before.len()], before.last().unwrap() + 1);
 }
