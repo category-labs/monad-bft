@@ -139,7 +139,7 @@ impl fmt::Display for Outcome {
                  lost-persist re-vote counts only when expected by name)",
             ),
             Self::ExpectViolation(Some(oracle)) => write!(f, "expect-violation of {oracle}"),
-            Self::Characterize => f.write_str("characterize"),
+            Self::Characterize => f.write_str("characterize (safety still asserted)"),
         }
     }
 }
@@ -333,7 +333,7 @@ pub(crate) struct SimHatches {
     pub checks: Vec<SimCheck>,
 }
 
-const OPAQUE: &str = "a sim-only closure, not minimizable";
+const OPAQUE: &str = "a sim-only closure, not minimizable; activation not checked by the harness";
 
 impl SimHatches {
     fn names(&self) -> Vec<Hatch> {
@@ -1179,12 +1179,12 @@ impl Scenario {
                 errors.push(short);
             }
             let honest = self.signed_as_honest(inject);
-            if !honest.is_empty() && self.outcome != Outcome::Characterize {
+            if !honest.is_empty() && self.outcome == Outcome::Assert {
                 errors.push(format!(
                     "{inject} carries the signature of {}, not declared .byzantine: signing as a \
                      correct validator assumes forgeable signatures, outside the threat model, so \
-                     it runs only under Outcome::Characterize; declare the signer .byzantine, or \
-                     sign with another key",
+                     it runs only under Outcome::Characterize or Outcome::ExpectViolation; declare \
+                     the signer .byzantine, or sign with another key",
                     nodes(&honest)
                 ));
             }

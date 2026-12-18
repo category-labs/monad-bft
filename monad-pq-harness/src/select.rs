@@ -510,6 +510,10 @@ fn counted_correct(needs: &Needs) -> Vec<String> {
         .iter()
         .flat_map(|inject| inject.spoofed.iter().copied())
         .filter(|node| *node < needs.nodes);
+    let lost = outages(&needs.schedule)
+        .into_iter()
+        .filter(|outage| matches!(outage.restart, Some((_, Persist::Lost))))
+        .map(|outage| outage.node);
     let suspect: BTreeSet<u64> = needs
         .sim_nodes
         .iter()
@@ -517,19 +521,49 @@ fn counted_correct(needs: &Needs) -> Vec<String> {
         .copied()
         .chain(withholding)
         .chain(spoofed)
+        .chain(lost)
         .collect();
     let f = (needs.nodes - 1) / 3;
     if suspect.len() as u64 > f {
-        let (carry, have, are) = match suspect.len() {
-            1 => ("carries", "has", "is"),
-            _ => ("carry", "have", "are"),
+        let (carry, have, are, restart) = match suspect.len() {
+            1 => ("carries", "has", "is", "restarts"),
+            _ => ("carry", "have", "are", "restart"),
         };
         labels.push(format!(
             "{} {carry} a .sim_node, {have} sends a .sim_drop may withhold, {are} a claimed sender \
-             of an .inject, or {are} declared .byzantine: {} exceeds f = {f}, beyond the fault \
-             threshold the protocol tolerates if they misbehave",
+             of an .inject, {restart} over lost persist, or {are} declared .byzantine: {} exceeds \
+             f = {f}, beyond the fault threshold the protocol tolerates if they misbehave",
             nodes(&suspect),
             suspect.len()
+        ));
+    }
+    let behaved: BTreeSet<u64> = needs
+        .sim_nodes
+        .iter()
+        .copied()
+        .chain(
+            needs
+                .wire_rules
+                .iter()
+                .flat_map(|scope| scope.nodes.iter().copied()),
+        )
+        .chain(
+            needs
+                .injects
+                .iter()
+                .flat_map(|inject| inject.signed_as.iter().copied()),
+        )
+        .collect();
+    let idle: BTreeSet<u64> = needs.byzantine.difference(&behaved).copied().collect();
+    if !idle.is_empty() {
+        let (has, it, runs) = match idle.len() {
+            1 => ("has", "it", "it runs as a correct validator"),
+            _ => ("have", "them", "they run as correct validators"),
+        };
+        labels.push(format!(
+            "declared .byzantine with no behavior: {} {has} no .sim_node, no wire rule and no \
+             injection signed as {it}, so {runs} the safety oracles leave out",
+            nodes(&idle)
         ));
     }
     labels
@@ -1431,7 +1465,8 @@ mod tests {
         assert!(
             header.contains(
                 "nodes 1, 2, 3 carry a .sim_node, have sends a .sim_drop may withhold, are a \
-                 claimed sender of an .inject, or are declared .byzantine: 3 exceeds f = 1"
+                 claimed sender of an .inject, restart over lost persist, or are declared .byzantine: 3 \
+                 exceeds f = 1"
             ),
             "{header}"
         );
@@ -1619,11 +1654,45 @@ mod tests {
         assert!(
             header.contains(
                 "nodes 1, 2 carry a .sim_node, have sends a .sim_drop may withhold, are a claimed \
-                 sender of an .inject, or are declared .byzantine: 2 exceeds f = 1"
+                 sender of an .inject, restart over lost persist, or are declared .byzantine: 2 \
+                 exceeds f = 1"
             ),
             "{header}"
         );
         assert!(!header.contains("counted correct"), "{header}");
+        assert!(
+            header.contains(
+                "precondition: declared .byzantine with no behavior: node 1 has no .sim_node, no \
+                 wire rule and no injection signed as it, so it runs as a correct validator the \
+                 safety oracles leave out\n"
+            ),
+            "{header}"
+        );
+        for behaved in [
+            plain(4).byzantine(1).sim_node(1, |node| node.validator()),
+            plain(4)
+                .byzantine(1)
+                .sim_delay([1], |_| Box::new(|_, _, _| None)),
+        ] {
+            let behaved = plan(&behaved, Env::default()).expect("selected");
+            assert!(!behaved.to_string().contains("no behavior"), "{behaved}");
+        }
+        let lost = plan(
+            &plain(4)
+                .sim_drop([2], |_| Box::new(|_, _| true))
+                .crash(Slot(10), 3, Loses::Memory)
+                .restart(Slot(20), 3, Persist::Lost),
+            Env::default(),
+        )
+        .expect("selected");
+        assert!(
+            lost.to_string().contains(
+                "nodes 2, 3 carry a .sim_node, have sends a .sim_drop may withhold, are a claimed \
+                 sender of an .inject, restart over lost persist, or are declared .byzantine: 2 \
+                 exceeds f = 1"
+            ),
+            "{lost}"
+        );
     }
 
     #[test]
@@ -1826,7 +1895,8 @@ mod tests {
         assert!(
             header.contains(
                 "nodes 0, 1, 2, 3 carry a .sim_node, have sends a .sim_drop may withhold, are a \
-                 claimed sender of an .inject, or are declared .byzantine: 4 exceeds f = 1"
+                 claimed sender of an .inject, restart over lost persist, or are declared .byzantine: 4 \
+                 exceeds f = 1"
             ),
             "{header}"
         );
@@ -1888,7 +1958,7 @@ mod tests {
     }
 
     #[test]
-    fn an_injection_signed_as_a_correct_validator_runs_only_under_characterize() {
+    fn an_injection_signed_as_a_correct_validator_is_refused_only_when_asserted() {
         let signed = |claimed: u64, signer: u64| Injection {
             message: vote(signer),
             ..injection(at_deadline(12), 2, claimed)
@@ -1899,9 +1969,20 @@ mod tests {
             [
                 ".inject(..) at 1.4s carries the signature of node 1, not declared .byzantine: \
                  signing as a correct validator assumes forgeable signatures, outside the threat \
-                 model, so it runs only under Outcome::Characterize; declare the signer \
-                 .byzantine, or sign with another key"
+                 model, so it runs only under Outcome::Characterize or \
+                 Outcome::ExpectViolation; declare the signer .byzantine, or sign with another key"
             ]
+        );
+        let expected = plan(
+            &plain(4)
+                .outcome(Outcome::ExpectViolation(None))
+                .inject([signed(1, 1)]),
+            Env::default(),
+        )
+        .expect("expect-violation");
+        assert!(
+            expected.to_string().contains("outside the threat model"),
+            "{expected}"
         );
         let selection = plan(
             &plain(4)

@@ -397,6 +397,7 @@ pub(crate) struct ScopeMix {
 #[serde(tag = "verdict", rename_all = "kebab-case")]
 pub(crate) enum Final {
     Pass,
+    SafetyPassLivenessNotJudged { scoped_out_by: Vec<String> },
     Fail { causes: Vec<String> },
     ExpectedViolationObserved { oracles: Vec<Safety> },
     Characterized,
@@ -407,7 +408,10 @@ impl Final {
     pub(crate) fn passed(&self) -> bool {
         matches!(
             self,
-            Self::Pass | Self::ExpectedViolationObserved { .. } | Self::Characterized
+            Self::Pass
+                | Self::SafetyPassLivenessNotJudged { .. }
+                | Self::ExpectedViolationObserved { .. }
+                | Self::Characterized
         )
     }
 }
@@ -416,6 +420,11 @@ impl fmt::Display for Final {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Pass => f.write_str("pass"),
+            Self::SafetyPassLivenessNotJudged { scoped_out_by } => write!(
+                f,
+                "safety pass; liveness NOT judged (every (node, slot) scoped out by {})",
+                list(scoped_out_by)
+            ),
             Self::Fail { causes } => write!(f, "fail: {}", causes.join("; ")),
             Self::ExpectedViolationObserved { oracles } => {
                 write!(f, "expected-violation-observed: {}", list(oracles))
@@ -606,7 +615,8 @@ impl fmt::Display for Judged<'_> {
         };
         writeln!(
             f,
-            "  liveness floor: {status}; {} (node, slot) checked of slots {from}..{to}",
+            "  liveness floor (every judged (node, slot) has a block by the run's end, on any \
+             path): {status}; {} (node, slot) checked of slots {from}..{to}",
             floor.checked()
         )?;
         for (judged, ids) in floor.judged() {
@@ -669,23 +679,7 @@ impl fmt::Display for Judged<'_> {
                 writeln!(f, "    node {node}: {mix}")?;
             }
         }
-        match (&verdict.result, &floor.status) {
-            (Final::Pass, FloorStatus::Skipped) => {
-                let mut hatches: Vec<&str> = Vec::new();
-                for scope in &needs.scopes {
-                    if !hatches.contains(&scope.by.as_str()) {
-                        hatches.push(&scope.by);
-                    }
-                }
-                write!(
-                    f,
-                    "  oracle verdict: safety pass; liveness NOT judged (every (node, slot) scoped \
-                     out by {})",
-                    list(hatches)
-                )
-            }
-            (result, _) => write!(f, "  oracle verdict: {result}"),
-        }
+        write!(f, "  oracle verdict: {}", verdict.result)
     }
 }
 
@@ -1101,6 +1095,15 @@ fn result(needs: &Needs, safety: &[SafetyReport], floor: &Floor, vacuous: Vec<St
         return Final::Vacuous { reasons: vacuous };
     }
     match needs.outcome {
+        Outcome::Assert if floor.status == FloorStatus::Skipped => {
+            let mut scoped_out_by: Vec<String> = Vec::new();
+            for scope in &needs.scopes {
+                if !scoped_out_by.contains(&scope.by) {
+                    scoped_out_by.push(scope.by.clone());
+                }
+            }
+            Final::SafetyPassLivenessNotJudged { scoped_out_by }
+        }
         Outcome::Assert => Final::Pass,
         Outcome::ExpectViolation(_) => Final::ExpectedViolationObserved { oracles: observed },
         Outcome::Characterize => Final::Characterized,
@@ -1347,7 +1350,11 @@ mod tests {
         assert!(judged.starts_with("  outcome: assert\n"), "{judged}");
         assert!(text.ends_with(&judged), "{text}");
         assert!(
-            text.contains("    nodes 0, 1, 2, 3: judged at slots 0..40\n"),
+            text.contains(
+                "  liveness floor (every judged (node, slot) has a block by the run's end, on \
+                 any path): held; 160 (node, slot) checked of slots 0..40\n    nodes 0, 1, 2, 3: \
+                 judged at slots 0..40\n"
+            ),
             "{text}"
         );
         assert!(
@@ -1376,6 +1383,11 @@ mod tests {
         assert!(causes(&verdict)[0].starts_with("no-equivocation violated: slot 10"));
         let verdict = verdict_of(&mut double_voter(plain(), 1).outcome(Outcome::Characterize));
         assert_eq!(causes(&verdict).len(), 1, "always on, in every mode");
+        let text = verdict.to_string();
+        assert!(
+            text.contains("  outcome: characterize (safety still asserted)\n"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1600,7 +1612,22 @@ mod tests {
         let mut scenario = plain().sim_network(|_| reliable());
         let verdict = verdict_of(&mut scenario);
         assert_eq!(verdict.floor.status, FloorStatus::Skipped);
-        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert_eq!(
+            verdict.result,
+            Final::SafetyPassLivenessNotJudged {
+                scoped_out_by: vec![".sim_network(..)".to_owned()]
+            },
+            "{verdict}"
+        );
+        assert!(verdict.result.passed());
+        let value = serde_json::to_value(&verdict.result).expect("serializes");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "verdict": "safety-pass-liveness-not-judged",
+                "scoped_out_by": [".sim_network(..)"]
+            })
+        );
         assert!(
             verdict.to_string().ends_with(
                 "oracle verdict: safety pass; liveness NOT judged (every (node, slot) scoped out \
