@@ -17,4 +17,8 @@
 
 mod fast;
 mod hatches;
+mod loss;
+mod partition;
 mod persist;
+mod skew;
+mod wan;
