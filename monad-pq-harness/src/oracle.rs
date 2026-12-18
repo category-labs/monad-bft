@@ -1216,8 +1216,8 @@ mod tests {
         runner::{sequential_run, verdict_of},
         scenario::{Injection, Loses, Persist, Question, Scenario, TimingPreset},
         sim::{
-            DropRule, SimMessage, cadence_message, cadence_of, drop_any, end_of, relayed_chunks,
-            reliable, run_digest, silent_proposers, wire_kind,
+            DropRule, SimMessage, cadence_message, cadence_of, crash_at, drop_any, end_of,
+            relayed_chunks, reliable, restart_at, run_digest, silent_proposers, wire_kind,
         },
     };
 
@@ -1440,6 +1440,7 @@ mod tests {
 
     fn lost() -> Scenario {
         plain()
+            .slots(45)
             .crash(Slot(20), 2, Loses::Memory)
             .restart(Slot(24), 2, Persist::Lost)
     }
@@ -2243,6 +2244,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_crash_never_restarted_lets_one_lagging_clock_hold_back_every_quorum() {
+        let lag = Duration::from_secs(3);
+        let mut scenario = Scenario::new(Question::Protocol, 4)
+            .seed(7)
+            .slots(60)
+            .scheme(Scheme::D33LeanSig)
+            .clock_offset(3, ClockDiff(-3_000_000_000))
+            .crash(Slot(5), 0, Loses::Memory);
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        let needs = &verdict.selection.needs;
+        assert_eq!(needs.run_end(), end_of(60) + lag + needs.delta() * 3);
+        assert_eq!(verdict.floor.nodes[&3].checked(), 60, "{verdict}");
+        let text = verdict.to_string();
+        assert!(
+            text.contains(
+                "  precondition: run end: 1 clock runs behind and node 0 is down at the run's end \
+                 (a .crash never restarted), so every quorum of n - f = 3 counts a clock behind, \
+                 so finality runs at the pace of the quorum's clocks, 3s behind;"
+            ),
+            "{text}"
+        );
+        let restarted = Scenario::new(Question::Protocol, 4)
+            .seed(7)
+            .slots(60)
+            .scheme(Scheme::D33LeanSig)
+            .clock_offset(3, ClockDiff(-3_000_000_000))
+            .crash(Slot(5), 0, Loses::Memory)
+            .restart(Slot(20), 0, Persist::Kept);
+        assert_eq!(restarted.needs().expect("needs").clock_tail, None);
+    }
+
     const FORGED: Slot = Slot(20);
 
     fn finalized_bottom() -> WireMessage {
@@ -2308,8 +2342,10 @@ mod tests {
             message: finalized_bottom(),
         };
         let mut scenario = plain()
-            .crash(Slot(14), 3, Loses::Memory)
-            .restart(Slot(18), 3, Persist::Kept)
+            .sim_at(Slot(12), |swarm, _| {
+                crash_at(swarm, NodeId::dummy(3), at_deadline(13));
+                restart_at(swarm, NodeId::dummy(3), at_deadline(18));
+            })
             .inject([at_crash]);
         let verdict = verdict_of(&mut scenario);
         assert_eq!(

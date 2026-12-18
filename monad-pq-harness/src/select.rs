@@ -434,13 +434,24 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
             list(offsets)
         ));
     }
-    if let Some(tail) = needs.clock_tail {
+    if let Some(tail) = &needs.clock_tail {
         let f = (needs.nodes - 1) / 3;
+        let behind = match tail.down.len() {
+            0 => format!("{} behind, more than f = {f}", clocks(tail.behind)),
+            down => format!(
+                "{} behind and {} {} down at the run's end (a .crash never restarted), \
+                 so every quorum of n - f = {} counts a clock behind",
+                clocks(tail.behind),
+                nodes(&tail.down),
+                if down == 1 { "is" } else { "are" },
+                needs.nodes - f,
+            ),
+        };
         preconditions.push(format!(
-            "run end: {} clocks run behind, more than f = {f}, so finality runs at the pace of the \
-             quorum's clocks, {:?} behind; the run goes on {:?} past its usual end (that lag and \
-             {CLOCK_TAIL_DELTAS} delta), so the last slots finalize within it and stay judged",
-            tail.behind, tail.lag, tail.extension
+            "run end: {behind}, so finality runs at the pace of the quorum's clocks, {:?} behind; \
+             the run goes on {:?} past its usual end (that lag and {CLOCK_TAIL_DELTAS} delta), so \
+             the last slots finalize within it and stay judged",
+            tail.lag, tail.extension
         ));
     }
     for inject in &needs.injects {
@@ -462,6 +473,13 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
         preconditions.push("persist logs in memory: the file format is not exercised".to_owned());
     }
     preconditions
+}
+
+fn clocks(behind: u64) -> String {
+    match behind {
+        1 => "1 clock runs".to_owned(),
+        behind => format!("{behind} clocks run"),
+    }
 }
 
 fn counted_correct(needs: &Needs) -> Vec<String> {
@@ -637,6 +655,7 @@ mod tests {
     use crate::{
         configgen::SyncProfile,
         oracle::{Safety, Until},
+        runner::sequential_run,
         scenario::{
             ClockTail, Injection, OpKind, Outcome, PersistLog, Scenario, Source, Stores,
             TimingPreset,
@@ -953,7 +972,7 @@ mod tests {
     #[test]
     fn more_than_f_down_at_once_is_labelled_never_refused() {
         let scenario = plain(4)
-            .slots(60)
+            .slots(61)
             .crash(Slot(10), 1, Loses::Memory)
             .restart(Slot(20), 1, Persist::Kept)
             .crash(Slot(20), 2, Loses::Memory)
@@ -1467,6 +1486,25 @@ mod tests {
             reasons[0].contains("would replace .sim_network"),
             "{reasons:?}"
         );
+        for at in [5, 15] {
+            let reasons = refused(plain(4).sim_at(Slot(at), |_, _| {}).link_latency(
+                Slot(10),
+                Slot(20),
+                slow,
+            ));
+            assert_eq!(
+                reasons,
+                [format!(
+                    ".link_latency(Slot(10), Slot(20), 500ms) sets the network at Slot(10) and \
+                     Slot(20), and would replace any network .sim_at(Slot({at}), ..) sets: give \
+                     the .sim_at at Slot(20) or later"
+                )]
+            );
+        }
+        let after = plain(4)
+            .sim_at(Slot(20), |_, _| {})
+            .link_latency(Slot(10), Slot(20), slow);
+        assert!(after.needs().is_ok());
     }
 
     #[test]
@@ -1493,6 +1531,7 @@ mod tests {
         );
         let needs = plain(4)
             .slots(40)
+            .outcome(Outcome::Characterize)
             .crash(Slot(30), 1, Loses::Memory)
             .restart(Slot(35), 1, Persist::Kept)
             .needs()
@@ -1504,6 +1543,33 @@ mod tests {
             "{:?}",
             needs.scopes
         );
+    }
+
+    #[test]
+    fn a_restart_without_room_for_its_catch_up_is_refused_when_asserted() {
+        let late = plain(4)
+            .slots(40)
+            .crash(Slot(15), 1, Loses::Memory)
+            .restart(Slot(20), 1, Persist::Kept);
+        assert_eq!(
+            refused(late),
+            [
+                ".restart(Slot(20), 1, Persist::Kept): the recovery allowance (10 slots) and K \
+                 (10 slots) after slot 20 runs to the end of the run at slot 40, so the floor \
+                 judges nothing after it: set .slots(41) or more"
+            ]
+        );
+        let roomy = plain(4)
+            .slots(41)
+            .crash(Slot(15), 1, Loses::Memory)
+            .restart(Slot(20), 1, Persist::Kept);
+        assert!(roomy.needs().is_ok());
+        let characterized = plain(4)
+            .slots(40)
+            .outcome(Outcome::Characterize)
+            .crash(Slot(15), 1, Loses::Memory)
+            .restart(Slot(20), 1, Persist::Kept);
+        assert!(characterized.needs().is_ok());
     }
 
     #[test]
@@ -1673,6 +1739,7 @@ mod tests {
             needs.clock_tail,
             Some(ClockTail {
                 behind: 2,
+                down: BTreeSet::new(),
                 lag: Duration::from_secs(1),
                 extension: Duration::from_millis(2_200),
             })
@@ -1867,6 +1934,41 @@ mod tests {
         assert!(!header.contains("exceeds f"), "{header}");
     }
 
+    fn signed_header(signer: u64) -> WireMessage {
+        let (run, _) = sequential_run(&mut plain(4).slots(12));
+        run.swarm.with_node(&NodeId::dummy(signer), |node| {
+            node.sends()
+                .iter()
+                .find(|sent| matches!(sent.message, WireMessage::SignedHeader(_)))
+                .expect("a signed header")
+                .message
+                .clone()
+        })
+    }
+
+    #[test]
+    fn an_injected_signed_header_counts_as_signed_only_by_its_signer() {
+        let header = signed_header(1);
+        let at = at_deadline(12);
+        let reasons = refused(plain(4).inject([Injection {
+            message: header.clone(),
+            ..injection(at, 2, 1)
+        }]));
+        assert!(
+            reasons[0].starts_with(".inject(..) at 1.4s carries the signature of node 1"),
+            "{reasons:?}"
+        );
+        let needs = plain(4)
+            .inject([Injection {
+                message: header,
+                ..injection(at, 2, 3)
+            }])
+            .needs()
+            .expect("node 3 did not sign it");
+        assert!(needs.injects[0].signed_as.is_empty());
+        assert!(needs.injects[0].spoofed.is_empty());
+    }
+
     #[test]
     fn a_malformed_injection_is_refused() {
         let reasons = refused(
@@ -1887,6 +1989,55 @@ mod tests {
                  .slots(106) or more",
             ]
         );
+    }
+
+    #[test]
+    fn an_injection_to_a_node_the_schedule_has_down_is_refused() {
+        let reasons = refused(
+            plain(4)
+                .crash(Slot(14), 3, Loses::Memory)
+                .restart(Slot(18), 3, Persist::Kept)
+                .join(
+                    Slot(40),
+                    2,
+                    Stores::Stale {
+                        frozen_at: Slot(30),
+                    },
+                )
+                .join(Slot(50), 1, Stores::Empty)
+                .inject([injection(at_deadline(14), 3, 0)])
+                .inject([injection(Time(0), 1, 0), injection(at_deadline(35), 2, 0)]),
+        );
+        assert_eq!(
+            reasons,
+            [
+                ".inject(..) at 1.6s: recipient 3 is down at 1.6s (it crashed at Slot(14)), and a \
+                 down node takes no message: inject while it is up",
+                ".inject(..) from 0ns to 3.7s: recipient 1 is down at 0ns (it joins at Slot(50)), \
+                 and a down node takes no message: inject while it is up",
+                ".inject(..) from 0ns to 3.7s: recipient 2 is down at 3.7s (it joins at \
+                 Slot(40)), and a down node takes no message: inject while it is up",
+            ]
+        );
+        let up = plain(4)
+            .crash(Slot(14), 3, Loses::Memory)
+            .restart(Slot(18), 3, Persist::Kept)
+            .join(
+                Slot(40),
+                2,
+                Stores::Stale {
+                    frozen_at: Slot(30),
+                },
+            )
+            .inject([
+                injection(at_deadline(13), 3, 0),
+                injection(at_deadline(18), 3, 0),
+            ])
+            .inject([
+                injection(at_deadline(29), 2, 0),
+                injection(at_deadline(40), 2, 0),
+            ]);
+        assert!(up.needs().is_ok());
     }
 
     #[test]

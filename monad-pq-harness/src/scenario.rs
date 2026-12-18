@@ -20,7 +20,7 @@ use std::{
 };
 
 use monad_mcp_common::{MAX_VALIDATORS, spec::KeyPair as _};
-use monad_mcp_node::config::SourceKind;
+use monad_mcp_node::{common::ValidatorData, config::SourceKind, da};
 use monad_pq_api::{NodeId, Slot, Timestamp, TimestampDelta, da::Scheme};
 use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_net::wire::WireMessage;
@@ -36,8 +36,8 @@ use crate::{
     },
     select::{Backend, Refusal},
     sim::{
-        DelayRule, DropRule, LATENCY, NodeSpec, SimMessage, SimNode, cadence_of, end_of, slot_at,
-        wire_kind,
+        DelayRule, DropRule, LATENCY, NodeSpec, SimMessage, SimNode, at_deadline, cadence_of,
+        end_of, slot_at, wire_kind,
     },
 };
 
@@ -484,9 +484,10 @@ impl fmt::Display for ClockOffset {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ClockTail {
     pub behind: u64,
+    pub down: BTreeSet<u64>,
     #[serde(serialize_with = "millis", rename = "lag_ms")]
     pub lag: Duration,
     #[serde(serialize_with = "millis", rename = "extension_ms")]
@@ -502,9 +503,18 @@ pub struct Injection {
 }
 
 impl Injection {
-    fn signed_by_claimed(&self) -> Option<bool> {
+    fn signed_by_claimed(&self, nodes: u64) -> Option<bool> {
         match &self.message {
-            WireMessage::SignedHeader(_) => Some(true),
+            WireMessage::SignedHeader(frame) => {
+                let message = da::SignedHeaderMsg::read(frame.clone()).ok()?;
+                let validators = ValidatorData::dummy(nodes.max(self.claimed + 1));
+                let claimed = NodeId::dummy(self.claimed);
+                Some(da::validate_header(
+                    &message.signed_header,
+                    &validators,
+                    &claimed,
+                ))
+            }
             message => match cadence_of(message) {
                 Some(vote @ (CadenceWireMsg::Vote { .. } | CadenceWireMsg::PathVote { .. })) => {
                     let key = NodeId::dummy(self.claimed).keypair().pubkey();
@@ -515,8 +525,8 @@ impl Injection {
         }
     }
 
-    fn taken_as_claimed(&self) -> bool {
-        !matches!(self.message, WireMessage::Tx(_)) && self.signed_by_claimed() != Some(false)
+    fn taken_as_claimed(&self, nodes: u64) -> bool {
+        !matches!(self.message, WireMessage::Tx(_)) && self.signed_by_claimed(nodes) != Some(false)
     }
 }
 
@@ -535,7 +545,7 @@ pub struct Inject {
 }
 
 impl Inject {
-    fn of(injections: &[Injection]) -> Option<Self> {
+    fn of(injections: &[Injection], nodes: u64) -> Option<Self> {
         let first = injections.iter().map(|injection| injection.at).min()? - Time(0);
         let last = injections.iter().map(|injection| injection.at).max()? - Time(0);
         let mut kinds: BTreeMap<&'static str, u64> = BTreeMap::new();
@@ -561,12 +571,12 @@ impl Inject {
             own_id_claims,
             spoofed: injections
                 .iter()
-                .filter(|injection| injection.taken_as_claimed())
+                .filter(|injection| injection.taken_as_claimed(nodes))
                 .map(|injection| injection.claimed)
                 .collect(),
             signed_as: injections
                 .iter()
-                .filter(|injection| injection.signed_by_claimed() == Some(true))
+                .filter(|injection| injection.signed_by_claimed(nodes) == Some(true))
                 .map(|injection| injection.claimed)
                 .collect(),
         })
@@ -1002,10 +1012,10 @@ impl Scenario {
         }
         reasons.extend(self.link_errors());
         reasons.extend(self.clock_errors());
-        let injects = self.injects();
-        reasons.extend(self.inject_errors(&injects));
         let mut schedule = self.schedule.clone();
         schedule.sort_by_key(|step| step.at);
+        let injects = self.injects();
+        reasons.extend(self.inject_errors(&injects, &schedule));
         reasons.extend(self.schedule_errors(&schedule));
         let sync = match self.derive_sync(&schedule) {
             Ok(sync) => Some(sync),
@@ -1018,6 +1028,7 @@ impl Scenario {
             .as_ref()
             .map_or(SyncProfile::Default, |sync| sync.profile);
         let scopes = self.scopes(&schedule, profile, &injects);
+        let clock_tail = self.clock_tail(&schedule);
         match (self.scheme, sync) {
             (Some(scheme), Some(sync)) if reasons.is_empty() => Ok(Needs {
                 question: self.question,
@@ -1033,7 +1044,7 @@ impl Scenario {
                 wire_rules: self.wire_scopes().cloned().collect(),
                 jitter: self.jitter,
                 clock_offsets: self.sorted_clock_offsets(),
-                clock_tail: self.clock_tail(),
+                clock_tail,
                 injects: injects.into_iter().flatten().collect(),
                 byzantine: self.byzantine.clone(),
                 sim_nodes: self.sim.nodes.iter().map(|(node, _)| *node).collect(),
@@ -1093,19 +1104,32 @@ impl Scenario {
         errors
     }
 
-    fn clock_tail(&self) -> Option<ClockTail> {
-        let mut behind: Vec<i128> = self
-            .clock_offsets
-            .iter()
-            .map(|offset| offset.offset.0)
-            .filter(|offset| *offset < 0)
+    fn clock_tail(&self, schedule: &[Step]) -> Option<ClockTail> {
+        let down: BTreeSet<u64> = outages(schedule)
+            .into_iter()
+            .filter(|outage| outage.restart.is_none())
+            .map(|outage| outage.node)
             .collect();
-        behind.sort_unstable();
-        let f = ((self.nodes - 1) / 3) as usize;
-        let lag = Duration::from_nanos_u128(behind.get(f)?.unsigned_abs());
+        let mut lags: Vec<u128> = (0..self.nodes)
+            .filter(|node| !down.contains(node))
+            .map(|node| {
+                self.clock_offsets
+                    .iter()
+                    .find(|offset| offset.node == node && offset.offset.0 < 0)
+                    .map_or(0, |offset| offset.offset.0.unsigned_abs())
+            })
+            .collect();
+        lags.sort_unstable();
+        let quorum = (self.nodes - (self.nodes - 1) / 3) as usize;
+        let lag = *lags.get(quorum.checked_sub(1)?)?;
+        if lag == 0 {
+            return None;
+        }
+        let lag = Duration::from_nanos_u128(lag);
         let delta = self.timing.timing().delta.as_duration();
         Some(ClockTail {
-            behind: behind.len() as u64,
+            behind: lags.iter().filter(|lag| **lag > 0).count() as u64,
+            down,
             lag,
             extension: lag + delta * CLOCK_TAIL_DELTAS,
         })
@@ -1114,18 +1138,31 @@ impl Scenario {
     fn injects(&self) -> Vec<Option<Inject>> {
         self.injections
             .iter()
-            .map(|injections| Inject::of(injections))
+            .map(|injections| Inject::of(injections, self.nodes))
             .collect()
     }
 
-    fn inject_errors(&self, injects: &[Option<Inject>]) -> Vec<String> {
+    fn inject_errors(&self, injects: &[Option<Inject>], schedule: &[Step]) -> Vec<String> {
         let mut errors = Vec::new();
-        for inject in injects {
+        for (injections, inject) in self.injections.iter().zip(injects) {
             let Some(inject) = inject else {
                 errors
                     .push(".inject(..) injects nothing: give it at least one Injection".to_owned());
                 continue;
             };
+            let mut down: BTreeMap<u64, (Time, String)> = BTreeMap::new();
+            for injection in injections {
+                if let Some(why) = down_at(schedule, injection.to, injection.at) {
+                    down.entry(injection.to).or_insert((injection.at, why));
+                }
+            }
+            for (to, (at, why)) in down {
+                errors.push(format!(
+                    "{inject}: recipient {to} is down at {:?} ({why}), and a down node takes \
+                     no message: inject while it is up",
+                    at - Time(0)
+                ));
+            }
             if let Some(to) = inject.to.iter().find(|to| **to >= self.nodes) {
                 errors.push(format!(
                     "{inject}: recipient {to} is out of range, node ids are 0..{}",
@@ -1195,6 +1232,19 @@ impl Scenario {
                      state its drop rules with .sim_drop instead"
                 ));
             }
+            if let Some(at) = self
+                .sim
+                .at
+                .iter()
+                .map(|(at, _)| *at)
+                .find(|at| *at < link.to)
+            {
+                errors.push(format!(
+                    "{link} sets the network at {:?} and {:?}, and would replace any network \
+                     .sim_at({at:?}, ..) sets: give the .sim_at at {:?} or later",
+                    link.from, link.to, link.to
+                ));
+            }
         }
         for pair in links.windows(2) {
             if pair[1].from < pair[0].to {
@@ -1240,6 +1290,12 @@ impl Scenario {
                 } else if distinct.len() < logs.len() {
                     errors.push(format!("{step}: a log is named twice"));
                 }
+            }
+            if let Op::Restart { .. } = step.op
+                && self.outcome == Outcome::Assert
+                && step.at.0 < self.slots
+            {
+                errors.extend(self.recovery_past_end(step, step.at.0, CATCH_UP_K));
             }
             let state = &mut states[node as usize];
             match (&step.op, *state) {
@@ -1573,6 +1629,31 @@ fn incarnations(schedule: &[Step], start: &Step) -> Incarnations {
     Incarnations { from, to }
 }
 
+fn down_at(schedule: &[Step], node: u64, at: Time) -> Option<String> {
+    let mut changes: Vec<(Time, Option<String>)> = Vec::new();
+    for step in schedule.iter().filter(|step| step.op.node() == node) {
+        let when = at_deadline(step.at.0);
+        match step.op {
+            Op::Crash { .. } => changes.push((when, Some(format!("it crashed at {:?}", step.at)))),
+            Op::Restart { .. } => changes.push((when, None)),
+            Op::Join { stores, .. } => {
+                let frozen = match stores {
+                    Stores::Empty => Time(0),
+                    Stores::Stale { frozen_at } => at_deadline(frozen_at.0),
+                };
+                changes.push((frozen, Some(format!("it joins at {:?}", step.at))));
+                changes.push((when, None));
+            }
+        }
+    }
+    changes.sort_by_key(|(when, _)| *when);
+    changes
+        .into_iter()
+        .take_while(|(when, _)| *when <= at)
+        .last()
+        .and_then(|(_, down)| down)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SyncNeed {
     pub profile: SyncProfile,
@@ -1689,6 +1770,8 @@ impl Needs {
 
     pub fn run_end(&self) -> Time {
         let end = end_of(self.slots);
-        self.clock_tail.map_or(end, |tail| end + tail.extension)
+        self.clock_tail
+            .as_ref()
+            .map_or(end, |tail| end + tail.extension)
     }
 }

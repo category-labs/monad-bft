@@ -490,7 +490,7 @@ mod tests {
         let (seen, verdict) = lower(
             Scenario::new(Question::Protocol, 4)
                 .seed(3)
-                .slots(40)
+                .slots(55)
                 .scheme(Scheme::D33Secp)
                 .crash(Slot(8), 1, Loses::Memory)
                 .restart(Slot(28), 1, Persist::Kept)
@@ -607,7 +607,7 @@ mod tests {
         let record = Arc::clone(&seeds);
         let mut scenario = Scenario::new(Question::Protocol, 4)
             .seed(3)
-            .slots(30)
+            .slots(33)
             .scheme(Scheme::D33Secp)
             .sim_sequential()
             .crash(Slot(8), 1, Loses::Memory)
@@ -705,7 +705,7 @@ mod tests {
         };
         let (calls, called) = counter();
         let mut scenario = short()
-            .slots(30)
+            .slots(35)
             .crash(Slot(10), 1, Loses::Memory)
             .restart(Slot(14), 1, Persist::Kept)
             .sim_at(Slot(10), move |swarm, needs| {
