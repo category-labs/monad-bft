@@ -794,6 +794,40 @@ mod tests {
     }
 
     #[test]
+    fn a_described_scenario() {
+        run(short().crash(Slot(4), 3, Loses::Memory));
+    }
+
+    #[test]
+    fn the_describe_pre_pass_writes_one_line_per_scenario_and_runs_nothing() {
+        let path = env::temp_dir().join(format!("pq-harness-describe-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let output = std::process::Command::new(env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                "runner::tests::a_described_scenario",
+                "--nocapture",
+            ])
+            .env(DESCRIBE_ENV, &path)
+            .env_remove(CHILD_ENV)
+            .output()
+            .expect("the test binary runs");
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains("oracle verdict"), "{stdout}");
+        let written = std::fs::read_to_string(&path).expect("described");
+        std::fs::remove_file(&path).expect("removed");
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 1, "{written}");
+        let line: serde_json::Value = serde_json::from_str(lines[0]).expect("one JSON line");
+        assert_eq!(line["test"], "runner::tests::a_described_scenario");
+        assert_eq!(line["needs"]["nodes"], 4);
+        assert_eq!(line["needs"]["schedule"][0]["op"]["kind"], "crash");
+        assert_eq!(line["selection"]["backend"], "sim");
+        assert!(line["refusal"].is_null(), "{line}");
+    }
+
+    #[test]
     #[should_panic(expected = ".sim_node(1, ..) built another node")]
     fn a_sim_node_build_must_keep_its_id() {
         let mut scenario =
