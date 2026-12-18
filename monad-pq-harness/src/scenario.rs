@@ -28,6 +28,7 @@ use serde::{Serialize, Serializer};
 
 use crate::{
     configgen::{ConfigGen, SyncProfile, Timing, scheme_name, schemes},
+    oracle::{CATCH_UP_K, IN_FLIGHT, RECOVERY_ALLOWANCE, Safety, Scope, Until},
     select::{Backend, Refusal},
     sim::{NodeSpec, SimMessage, SimNode},
 };
@@ -55,6 +56,16 @@ fn slot_number<S: Serializer>(slot: &Slot, serializer: S) -> Result<S::Ok, S::Er
 
 fn serialize_scheme<S: Serializer>(scheme: &Scheme, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(scheme_name(*scheme))
+}
+
+fn serialize_expected<S: Serializer>(
+    expected: &Option<Safety>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match expected {
+        Some(oracle) => oracle.serialize(serializer),
+        None => serializer.serialize_str("any"),
+    }
 }
 
 fn serialize_some_scheme<S: Serializer>(
@@ -90,17 +101,21 @@ impl fmt::Display for Question {
 pub enum Outcome {
     #[default]
     Assert,
-    ExpectViolation,
+    ExpectViolation(#[serde(serialize_with = "serialize_expected")] Option<Safety>),
     Characterize,
 }
 
 impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Assert => "assert",
-            Self::ExpectViolation => "expect-violation",
-            Self::Characterize => "characterize",
-        })
+        match self {
+            Self::Assert => f.write_str("assert"),
+            Self::ExpectViolation(None) => f.write_str(
+                "expect-violation of any safety oracle (agreement or no-equivocation; a \
+                 lost-persist re-vote counts only when expected by name)",
+            ),
+            Self::ExpectViolation(Some(oracle)) => write!(f, "expect-violation of {oracle}"),
+            Self::Characterize => f.write_str("characterize"),
+        }
     }
 }
 
@@ -202,7 +217,7 @@ pub enum Stores {
 }
 
 impl Stores {
-    fn frozen_at(self) -> Slot {
+    pub(crate) fn frozen_at(self) -> Slot {
         match self {
             Self::Empty => Slot(0),
             Self::Stale { frozen_at } => frozen_at,
@@ -316,6 +331,7 @@ pub struct Scenario {
     node_sources: BTreeMap<u64, Source>,
     sync: Option<SyncProfile>,
     schedule: Vec<Step>,
+    byzantine: BTreeSet<u64>,
     allow_emulated: BTreeSet<OpKind>,
     pin: Option<Backend>,
     sim_sequential: bool,
@@ -337,6 +353,7 @@ impl Scenario {
             node_sources: BTreeMap::new(),
             sync: None,
             schedule: Vec::new(),
+            byzantine: BTreeSet::new(),
             allow_emulated: BTreeSet::new(),
             pin: None,
             sim_sequential: false,
@@ -394,6 +411,11 @@ impl Scenario {
 
     pub fn join(self, at: Slot, node: u64, stores: Stores) -> Self {
         self.op(at, Op::Join { node, stores })
+    }
+
+    pub fn byzantine(mut self, node: u64) -> Self {
+        self.byzantine.insert(node);
+        self
     }
 
     pub fn allow_emulated(mut self, kind: OpKind) -> Self {
@@ -483,13 +505,18 @@ impl Scenario {
                 schemes.join(", ")
             ));
         }
-        if self.outcome != Outcome::Assert {
+        let ids = format!("node ids are 0..{}", self.nodes);
+        for node in self.byzantine.iter().filter(|node| **node >= self.nodes) {
+            reasons.push(format!(".byzantine({node}): {ids}"));
+        }
+        let f = (self.nodes - 1) / 3;
+        if self.byzantine.len() as u64 > f {
             reasons.push(format!(
-                "outcome mode {} needs the oracles (not built yet)",
-                self.outcome
+                "{} nodes are declared byzantine, and n = {} tolerates at most f = {f}",
+                self.byzantine.len(),
+                self.nodes
             ));
         }
-        let ids = format!("node ids are 0..{}", self.nodes);
         for node in self.node_sources.keys().filter(|node| **node >= self.nodes) {
             reasons.push(format!(".node_source({node}, ..): {ids}"));
         }
@@ -526,6 +553,7 @@ impl Scenario {
                 None
             }
         };
+        let scopes = self.scopes(&schedule);
         match (self.scheme, sync) {
             (Some(scheme), Some(sync)) if reasons.is_empty() => Ok(Needs {
                 question: self.question,
@@ -537,6 +565,8 @@ impl Scenario {
                 timing: self.timing,
                 sync,
                 schedule,
+                byzantine: self.byzantine.clone(),
+                scopes,
                 allow_emulated: self.allow_emulated.clone(),
                 pin: self.pin,
                 sim_hatches: self.sim.names(),
@@ -628,6 +658,64 @@ impl Scenario {
         errors
     }
 
+    fn scopes(&self, schedule: &[Step]) -> Vec<Scope> {
+        let mut scopes: Vec<Scope> = self
+            .byzantine
+            .iter()
+            .map(|node| Scope::node(*node, 0, Until::End, "declared byzantine".to_owned()))
+            .collect();
+        let hatched: BTreeSet<u64> = self.sim.nodes.iter().map(|(node, _)| *node).collect();
+        scopes.extend(hatched.into_iter().map(|node| {
+            let why = format!(".sim_node({node}, ..) may carry a behavior");
+            Scope::node(node, 0, Until::End, why)
+        }));
+        if !self.sim.networks.is_empty() {
+            let why = ".sim_network(..) is a closure over every link".to_owned();
+            scopes.push(Scope::every_node(0, why));
+        }
+        if let Some(at) = self.sim.at.iter().map(|(at, _)| *at).min() {
+            let why = format!(".sim_at({at:?}, ..) is a closure over the whole swarm");
+            scopes.push(Scope::every_node(at.0, why));
+        }
+        for outage in outages(schedule) {
+            let (node, down) = (outage.node, outage.down);
+            let from = down.0.saturating_sub(IN_FLIGHT);
+            let scope = match outage.restart {
+                Some((step, _)) => {
+                    let at = step.at;
+                    let end = at.0 + RECOVERY_ALLOWANCE + CATCH_UP_K;
+                    let why = format!(
+                        "crashed at {down:?} ({IN_FLIGHT} slots in flight before it), restarted \
+                         at {at:?}, then the recovery allowance ({RECOVERY_ALLOWANCE} slots) and \
+                         K ({CATCH_UP_K} slots)"
+                    );
+                    Scope::node(node, from, Until::Slot(end), why)
+                }
+                None => {
+                    let why = format!(
+                        "crashed at {down:?} ({IN_FLIGHT} slots in flight before it) and never \
+                         restarted"
+                    );
+                    Scope::node(node, from, Until::End, why)
+                }
+            };
+            scopes.push(scope);
+        }
+        for step in schedule {
+            if let Op::Join { node, stores } = step.op {
+                let at = step.at;
+                let bound = at.0 + SYNC_ROOM;
+                let why = format!(
+                    "joins at {at:?} with {stores}: exempt until its anchored milestone, at most \
+                     {SYNC_ROOM} slots after the join"
+                );
+                let from = stores.frozen_at().0.saturating_sub(IN_FLIGHT);
+                scopes.push(Scope::node(node, from, Until::Anchored { bound }, why));
+            }
+        }
+        scopes
+    }
+
     fn derive_sync(&self, schedule: &[Step]) -> Result<SyncNeed, Vec<String>> {
         let joins: Vec<(&Step, u64, Stores)> = schedule
             .iter()
@@ -711,6 +799,7 @@ impl Scenario {
                 None => Ok(SyncNeed {
                     profile,
                     derived_reason: None,
+                    restarts: Vec::new(),
                 }),
                 Some(join) => Err(vacuous(profile, true, join)),
             },
@@ -718,6 +807,7 @@ impl Scenario {
                 (None, _) => Ok(SyncNeed {
                     profile: SyncProfile::Default,
                     derived_reason: None,
+                    restarts: Vec::new(),
                 }),
                 (Some((step, _, stores)), None) => Ok(SyncNeed {
                     profile: SyncProfile::Small,
@@ -726,12 +816,16 @@ impl Scenario {
                         step.at.0.saturating_sub(stores.frozen_at().0),
                         SyncProfile::Default.live_to_statesync()
                     )),
+                    restarts: Vec::new(),
                 }),
                 (_, Some(join)) => Err(vacuous(SyncProfile::Small, false, join)),
             },
         };
         match derived {
-            Ok(sync) if errors.is_empty() => Ok(sync),
+            Ok(sync) if errors.is_empty() => Ok(SyncNeed {
+                restarts: restart_labels(schedule, sync.profile),
+                ..sync
+            }),
             Ok(_) => Err(errors),
             Err(why) => {
                 errors.push(why);
@@ -745,6 +839,64 @@ impl Scenario {
 pub struct SyncNeed {
     pub profile: SyncProfile,
     pub derived_reason: Option<String>,
+    pub restarts: Vec<String>,
+}
+
+pub(crate) struct Outage<'a> {
+    pub node: u64,
+    pub down: Slot,
+    pub restart: Option<(&'a Step, &'a Persist)>,
+}
+
+pub(crate) fn outages(schedule: &[Step]) -> Vec<Outage<'_>> {
+    let mut outages: Vec<Outage<'_>> = Vec::new();
+    for step in schedule {
+        match &step.op {
+            Op::Crash { node, .. } => outages.push(Outage {
+                node: *node,
+                down: step.at,
+                restart: None,
+            }),
+            Op::Restart { node, persist } => {
+                if let Some(outage) = outages
+                    .iter_mut()
+                    .rev()
+                    .find(|outage| outage.node == *node && outage.restart.is_none())
+                {
+                    outage.restart = Some((step, persist));
+                }
+            }
+            Op::Join { .. } => {}
+        }
+    }
+    outages
+}
+
+fn restart_labels(schedule: &[Step], profile: SyncProfile) -> Vec<String> {
+    let threshold = profile.live_to_statesync();
+    let mut labels = Vec::new();
+    for outage in outages(schedule) {
+        let Some((step, persist)) = outage.restart else {
+            continue;
+        };
+        let behind = match persist {
+            Persist::Lost => step.at.0,
+            Persist::Kept | Persist::Torn { .. } => step.at.0 - outage.down.0,
+        };
+        if behind + SYNC_MARGIN < threshold {
+            continue;
+        }
+        let how = if behind > threshold + SYNC_MARGIN {
+            "it is expected to State Sync, and the floor judges it from its latest anchor"
+        } else {
+            "within the margin of it: it may catch up by Chain Sync or by State Sync"
+        };
+        labels.push(format!(
+            "{step} is {behind} slots behind against the {profile} profile's threshold of \
+             {threshold}: {how}"
+        ));
+    }
+    labels
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -759,6 +911,8 @@ pub struct Needs {
     pub timing: TimingPreset,
     pub sync: SyncNeed,
     pub schedule: Vec<Step>,
+    pub byzantine: BTreeSet<u64>,
+    pub scopes: Vec<Scope>,
     pub allow_emulated: BTreeSet<OpKind>,
     pub pin: Option<Backend>,
     pub sim_hatches: Vec<String>,

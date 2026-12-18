@@ -1,0 +1,1291 @@
+// Copyright (C) 2025 Category Labs, Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
+
+use monad_pq_api::{CommitPath, Metablock, NodeId, Slot, chain_sync::BlockEntry};
+use monad_sim_swarm::Swarm;
+use serde::Serialize;
+
+use crate::{
+    scenario::{Needs, Op, Outcome, Persist, Stores, outages},
+    select::Selection,
+    sim::SimNode,
+};
+
+pub(crate) const RECOVERY_ALLOWANCE: u64 = 10;
+pub(crate) const CATCH_UP_K: u64 = 10;
+pub(crate) const IN_FLIGHT: u64 = 2;
+const JOIN_INCARNATION: u32 = 1;
+const LISTED: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Safety {
+    Agreement,
+    NoEquivocation,
+    LostPersistRevote,
+}
+
+impl fmt::Display for Safety {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Agreement => "agreement",
+            Self::NoEquivocation => "no-equivocation",
+            Self::LostPersistRevote => "lost-persist-revote",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Until {
+    Slot(u64),
+    End,
+    Anchored { bound: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Scope {
+    pub nodes: Option<u64>,
+    pub from: u64,
+    pub until: Until,
+    pub why: String,
+}
+
+impl Scope {
+    pub(crate) fn node(node: u64, from: u64, until: Until, why: String) -> Self {
+        Self {
+            nodes: Some(node),
+            from,
+            until,
+            why,
+        }
+    }
+
+    pub(crate) fn every_node(from: u64, why: String) -> Self {
+        Self {
+            nodes: None,
+            from,
+            until: Until::End,
+            why,
+        }
+    }
+
+    fn covers(&self, node: u64) -> bool {
+        self.nodes.is_none_or(|covered| covered == node)
+    }
+
+    fn end(&self, joined_anchor: Option<Slot>, slots: u64) -> u64 {
+        let end = match self.until {
+            Until::Slot(end) => end,
+            Until::End => slots,
+            Until::Anchored { bound } => joined_anchor.map_or(bound, |anchor| anchor.0 + 1),
+        };
+        end.min(slots)
+    }
+}
+
+impl fmt::Display for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.nodes {
+            None => f.write_str("every node")?,
+            Some(node) => write!(f, "node {node}")?,
+        }
+        match self.until {
+            Until::Slot(end) => write!(f, ", slots {}..{end}", self.from)?,
+            Until::End => write!(f, ", slots {}..", self.from)?,
+            Until::Anchored { bound } => write!(
+                f,
+                ", slots {}.. until it anchors (at most to {bound})",
+                self.from
+            )?,
+        }
+        write!(f, ": {}", self.why)
+    }
+}
+
+fn list<T: fmt::Display>(items: impl IntoIterator<Item = T>) -> String {
+    let items: Vec<String> = items.into_iter().map(|item| item.to_string()).collect();
+    items.join(", ")
+}
+
+fn runs(slots: impl IntoIterator<Item = u64>) -> String {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut count = 0;
+    for slot in slots {
+        count += 1;
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == slot => *last = slot,
+            _ => runs.push((slot, slot)),
+        }
+    }
+    let shown = list(runs.iter().take(LISTED).map(|(first, last)| {
+        if first == last {
+            first.to_string()
+        } else {
+            format!("{first}..={last}")
+        }
+    }));
+    if runs.len() > LISTED {
+        format!("{shown}, .. ({count} slots in all)")
+    } else {
+        shown
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Violation {
+    pub slot: u64,
+    pub origins: Vec<Vec<u64>>,
+    pub what: String,
+}
+
+impl fmt::Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let groups: Vec<String> = self
+            .origins
+            .iter()
+            .map(|group| format!("{{{}}}", list(group)))
+            .collect();
+        write!(
+            f,
+            "slot {}: {} ({})",
+            self.slot,
+            self.what,
+            groups.join(" vs ")
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct SafetyReport {
+    pub oracle: Safety,
+    pub compared: u64,
+    pub violations: Vec<Violation>,
+    pub exempt: Vec<Violation>,
+}
+
+impl SafetyReport {
+    fn fired(&self) -> bool {
+        !self.violations.is_empty()
+    }
+
+    fn unit(&self) -> &'static str {
+        match self.oracle {
+            Safety::Agreement => "slots finalized by two or more correct nodes",
+            Safety::NoEquivocation | Safety::LostPersistRevote => {
+                "vote keys of correct nodes (vote, path-vote, finalized, Coda prepare, vote1 and \
+                 vote2; proposals are not covered)"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Activation {
+    pub step: String,
+    pub activated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Anchored {
+    pub node: u64,
+    pub joined_at: u64,
+    pub bound: u64,
+    pub anchor: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct FloorNode {
+    pub from: u64,
+    pub checked: u64,
+    pub missing: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FloorStatus {
+    Held,
+    Failed,
+    Skipped,
+    Reported,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Floor {
+    pub status: FloorStatus,
+    pub window: (u64, u64),
+    pub nodes: BTreeMap<u64, FloorNode>,
+}
+
+impl Floor {
+    fn checked(&self) -> u64 {
+        self.nodes.values().map(|node| node.checked).sum()
+    }
+
+    fn missing(&self) -> impl Iterator<Item = (&u64, &FloorNode)> {
+        self.nodes
+            .iter()
+            .filter(|(_, node)| !node.missing.is_empty())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct PathMix {
+    pub fast: u64,
+    pub coda: u64,
+    pub gadget: u64,
+    pub chain_sync: u64,
+    pub coda_rate: f64,
+    pub gadget_rate: f64,
+    pub chain_sync_rate: f64,
+}
+
+impl PathMix {
+    fn of(node: &SimNode) -> Self {
+        let commits = |path| node.committed_on(path).len() as u64;
+        let fast = commits(CommitPath::Fast);
+        let coda = commits(CommitPath::Coda);
+        let gadget = commits(CommitPath::HaltingGadget);
+        let chain_sync = node
+            .blocks_on(CommitPath::ChainSync)
+            .iter()
+            .filter(|slot| !node.commits().contains_key(slot))
+            .count() as u64;
+        let total = (fast + coda + gadget + chain_sync).max(1) as f64;
+        Self {
+            fast,
+            coda,
+            gadget,
+            chain_sync,
+            coda_rate: coda as f64 / total,
+            gadget_rate: gadget as f64 / total,
+            chain_sync_rate: chain_sync as f64 / total,
+        }
+    }
+}
+
+impl fmt::Display for PathMix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "fast {} coda {} gadget {} chain-sync {} (coda_rate {:.3}, gadget_rate {:.3}, \
+             chain_sync_rate {:.3})",
+            self.fast,
+            self.coda,
+            self.gadget,
+            self.chain_sync,
+            self.coda_rate,
+            self.gadget_rate,
+            self.chain_sync_rate
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "verdict", rename_all = "kebab-case")]
+pub(crate) enum Final {
+    Pass,
+    Fail { causes: Vec<String> },
+    ExpectedViolationObserved { oracles: Vec<Safety> },
+    Characterized,
+    Vacuous { reasons: Vec<String> },
+}
+
+impl Final {
+    pub(crate) fn passed(&self) -> bool {
+        matches!(
+            self,
+            Self::Pass | Self::ExpectedViolationObserved { .. } | Self::Characterized
+        )
+    }
+}
+
+impl fmt::Display for Final {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pass => f.write_str("pass"),
+            Self::Fail { causes } => write!(f, "fail: {}", causes.join("; ")),
+            Self::ExpectedViolationObserved { oracles } => {
+                write!(f, "expected-violation-observed: {}", list(oracles))
+            }
+            Self::Characterized => f.write_str("characterized"),
+            Self::Vacuous { reasons } => write!(f, "vacuous: {}", reasons.join("; ")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct Verdict {
+    pub selection: Selection,
+    pub safety: Vec<SafetyReport>,
+    pub ops: Vec<Activation>,
+    pub anchored: Vec<Anchored>,
+    pub floor: Floor,
+    pub path_mix: BTreeMap<u64, PathMix>,
+    pub result: Final,
+}
+
+impl Verdict {
+    fn report(&self, oracle: Safety) -> Option<&SafetyReport> {
+        report(&self.safety, oracle)
+    }
+
+    fn lost_persist_revotes(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let exempt = self
+            .report(Safety::NoEquivocation)
+            .map_or(&[][..], |report| &report.exempt[..]);
+        let expected = expected(self.selection.needs.outcome).contains(&Safety::LostPersistRevote);
+        let state = match (expected, exempt.is_empty()) {
+            (false, true) => return Ok(()),
+            (false, false) => "characterized, exempt from no-equivocation",
+            (true, false) => "observed, as expected",
+            (true, true) => "NOT observed, and expected",
+        };
+        writeln!(
+            f,
+            "  {}: {state}, {} vote keys",
+            Safety::LostPersistRevote,
+            exempt.len()
+        )?;
+        let mut nodes: BTreeMap<&[u64], BTreeSet<u64>> = BTreeMap::new();
+        for violation in exempt {
+            for origin in &violation.origins {
+                nodes.entry(origin).or_default().insert(violation.slot);
+            }
+        }
+        for (origins, slots) in nodes {
+            writeln!(
+                f,
+                "    node {} re-voted across a restart over lost persist, at slot {}",
+                list(origins),
+                runs(slots)
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Verdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let needs = &self.selection.needs;
+        write!(f, "{}", self.selection)?;
+        writeln!(f, "  outcome: {}", needs.outcome)?;
+        if !needs.byzantine.is_empty() {
+            writeln!(
+                f,
+                "  byzantine (left out of the safety oracles): {}",
+                list(&needs.byzantine)
+            )?;
+        }
+        let expected = expected(needs.outcome);
+        for report in &self.safety {
+            let state = match (report.fired(), report.exempt.len()) {
+                (true, _) if expected.contains(&report.oracle) => {
+                    "VIOLATED, as expected".to_owned()
+                }
+                (true, _) => "VIOLATED".to_owned(),
+                (false, 0) => "held".to_owned(),
+                (false, exempt) => format!("held, {exempt} exempt re-votes"),
+            };
+            writeln!(
+                f,
+                "  safety {}: {state}; over {} {}, by origin (the sending sim node)",
+                report.oracle,
+                report.compared,
+                report.unit()
+            )?;
+            for violation in &report.violations {
+                writeln!(f, "    {violation}")?;
+            }
+        }
+        self.lost_persist_revotes(f)?;
+        writeln!(
+            f,
+            "  safety finalization: at most one per slot per node, held in step (a second, \
+             different one panics the run naming the node)"
+        )?;
+        for op in &self.ops {
+            let state = if op.activated {
+                "activated"
+            } else {
+                "NOT activated"
+            };
+            writeln!(f, "  op {}: {state}", op.step)?;
+        }
+        for milestone in &self.anchored {
+            match milestone.anchor {
+                Some(anchor) => writeln!(
+                    f,
+                    "  milestone anchored(node {}): reached, latest anchor at slot {anchor}",
+                    milestone.node
+                )?,
+                None => writeln!(
+                    f,
+                    "  milestone anchored(node {}): NOT reached (joined at slot {}, bound {})",
+                    milestone.node, milestone.joined_at, milestone.bound
+                )?,
+            }
+        }
+        let floor = &self.floor;
+        let (from, to) = floor.window;
+        let status = match floor.status {
+            FloorStatus::Held => "held",
+            FloorStatus::Failed => "FAILED",
+            FloorStatus::Skipped => "skipped: every (node, slot) of the window is disrupted",
+            FloorStatus::Reported => "reported, not judged in this outcome mode",
+        };
+        writeln!(
+            f,
+            "  liveness floor: {status}; {} (node, slot) checked in slots {from}..{to}",
+            floor.checked()
+        )?;
+        for scope in &needs.scopes {
+            writeln!(f, "    scope: {scope}")?;
+        }
+        for (node, missing) in floor.missing() {
+            writeln!(
+                f,
+                "    node {node} (judged from slot {}) finalized no block at slot {}",
+                missing.from,
+                runs(missing.missing.iter().copied())
+            )?;
+        }
+        for (node, mix) in &self.path_mix {
+            writeln!(f, "  path mix node {node}: {mix}")?;
+        }
+        match (&self.result, &floor.status) {
+            (Final::Pass, FloorStatus::Skipped) => write!(
+                f,
+                "  oracle verdict: pass (liveness floor skipped: every (node, slot) disrupted)"
+            ),
+            (result, _) => write!(f, "  oracle verdict: {result}"),
+        }
+    }
+}
+
+fn report(safety: &[SafetyReport], oracle: Safety) -> Option<&SafetyReport> {
+    safety.iter().find(|report| report.oracle == oracle)
+}
+
+fn correct(needs: &Needs) -> impl Iterator<Item = u64> + '_ {
+    (0..needs.nodes).filter(|node| !needs.byzantine.contains(node))
+}
+
+fn disagreement<T: PartialEq>(slot: Slot, values: Vec<(u64, T)>, what: &str) -> Option<Violation> {
+    let mut groups: Vec<(T, Vec<u64>)> = Vec::new();
+    for (node, value) in values {
+        match groups.iter_mut().find(|(agreed, _)| *agreed == value) {
+            Some((_, nodes)) => nodes.push(node),
+            None => groups.push((value, vec![node])),
+        }
+    }
+    if groups.len() < 2 {
+        return None;
+    }
+    let mut origins: Vec<Vec<u64>> = groups.into_iter().map(|(_, nodes)| nodes).collect();
+    origins.sort_by_key(|group| std::cmp::Reverse(group.len()));
+    Some(Violation {
+        slot: slot.0,
+        origins,
+        what: what.to_owned(),
+    })
+}
+
+fn agreement(swarm: &Swarm<SimNode>, needs: &Needs) -> SafetyReport {
+    let mut blocks: BTreeMap<Slot, Vec<(u64, BlockEntry)>> = BTreeMap::new();
+    let mut commits: BTreeMap<Slot, Vec<(u64, Metablock)>> = BTreeMap::new();
+    for node in correct(needs) {
+        swarm.with_node(&NodeId::dummy(node), |sim| {
+            for (slot, record) in sim.blocks() {
+                let entry = record.entry.clone();
+                blocks.entry(*slot).or_default().push((node, entry));
+            }
+            for (slot, (metablock, _)) in sim.commits() {
+                commits
+                    .entry(*slot)
+                    .or_default()
+                    .push((node, metablock.clone()));
+            }
+        });
+    }
+    let mut shared: BTreeSet<Slot> = BTreeSet::new();
+    shared.extend(
+        blocks
+            .iter()
+            .filter(|(_, v)| v.len() > 1)
+            .map(|(slot, _)| *slot),
+    );
+    shared.extend(
+        commits
+            .iter()
+            .filter(|(_, v)| v.len() > 1)
+            .map(|(slot, _)| *slot),
+    );
+    let compared = shared.len() as u64;
+    let mut violations: Vec<Violation> = blocks
+        .into_iter()
+        .filter_map(|(slot, values)| disagreement(slot, values, "different block entries"))
+        .collect();
+    violations.extend(
+        commits
+            .into_iter()
+            .filter_map(|(slot, values)| disagreement(slot, values, "different Cadence commits")),
+    );
+    violations.sort_by_key(|violation| violation.slot);
+    SafetyReport {
+        oracle: Safety::Agreement,
+        compared,
+        violations,
+        exempt: Vec::new(),
+    }
+}
+
+fn equivocation(swarm: &Swarm<SimNode>, needs: &Needs) -> SafetyReport {
+    let mut compared = 0;
+    let mut violations = Vec::new();
+    let mut exempt = Vec::new();
+    for node in correct(needs) {
+        swarm.with_node(&NodeId::dummy(node), |sim| {
+            compared += sim.own_votes().len() as u64;
+            let within: BTreeSet<_> = sim.equivocations_within_persist().into_iter().collect();
+            for key in sim.equivocations() {
+                let (slot, kind, view) = key;
+                let sent = sim.own_votes().get(&key).map_or(0, BTreeMap::len);
+                let what = match view {
+                    0 => format!("{sent} different {kind} messages"),
+                    view => format!("{sent} different {kind} messages in view {view}"),
+                };
+                let violation = Violation {
+                    slot: slot.0,
+                    origins: vec![vec![node]],
+                    what,
+                };
+                if within.contains(&key) {
+                    violations.push(violation);
+                } else {
+                    exempt.push(violation);
+                }
+            }
+        });
+    }
+    SafetyReport {
+        oracle: Safety::NoEquivocation,
+        compared,
+        violations,
+        exempt,
+    }
+}
+
+fn activations(swarm: &Swarm<SimNode>, needs: &Needs) -> Vec<Activation> {
+    let mut ups: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut downs: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut activations = Vec::new();
+    for step in &needs.schedule {
+        let node = step.op.node();
+        let (crashes, restarts) = swarm.with_node(&NodeId::dummy(node), |sim| {
+            (sim.scheduled_crashes(), sim.scheduled_restarts())
+        });
+        let bump = |counts: &mut BTreeMap<u64, u32>| {
+            let count = counts.entry(node).or_default();
+            *count += 1;
+            *count
+        };
+        let activated = match &step.op {
+            Op::Crash { .. } => crashes >= bump(&mut downs),
+            Op::Restart { .. } | Op::Join { .. } => {
+                let stale = matches!(
+                    step.op,
+                    Op::Join {
+                        stores: Stores::Stale { .. },
+                        ..
+                    }
+                );
+                let crashed = !stale || crashes >= bump(&mut downs);
+                crashed && restarts >= bump(&mut ups)
+            }
+        };
+        activations.push(Activation {
+            step: step.to_string(),
+            activated,
+        });
+    }
+    activations
+}
+
+fn latest_anchor(swarm: &Swarm<SimNode>, node: u64, since: u32) -> Option<Slot> {
+    swarm.with_node(&NodeId::dummy(node), |sim| {
+        sim.anchors()
+            .iter()
+            .filter(|(incarnation, _)| *incarnation >= since)
+            .map(|(_, slot)| *slot)
+            .next_back()
+    })
+}
+
+fn anchored(swarm: &Swarm<SimNode>, needs: &Needs) -> Vec<Anchored> {
+    needs
+        .schedule
+        .iter()
+        .filter_map(|step| {
+            let Op::Join { node, .. } = step.op else {
+                return None;
+            };
+            let bound = needs.scopes.iter().find_map(|scope| match scope.until {
+                Until::Anchored { bound } if scope.nodes == Some(node) => Some(bound),
+                _ => None,
+            })?;
+            Some(Anchored {
+                node,
+                joined_at: step.at.0,
+                bound,
+                anchor: latest_anchor(swarm, node, JOIN_INCARNATION).map(|slot| slot.0),
+            })
+        })
+        .collect()
+}
+
+fn floor(swarm: &Swarm<SimNode>, needs: &Needs) -> Floor {
+    let window = (0, needs.slots);
+    let mut nodes = BTreeMap::new();
+    for node in 0..needs.nodes {
+        let anchor = latest_anchor(swarm, node, 0);
+        let joined_anchor = latest_anchor(swarm, node, JOIN_INCARNATION);
+        let from = anchor.map_or(window.0, |anchor| window.0.max(anchor.0 + 1));
+        let exempt: Vec<(u64, u64)> = needs
+            .scopes
+            .iter()
+            .filter(|scope| scope.covers(node))
+            .map(|scope| (scope.from, scope.end(joined_anchor, needs.slots)))
+            .collect();
+        let judged = (from..window.1).filter(|slot| {
+            !exempt
+                .iter()
+                .any(|(start, end)| (*start..*end).contains(slot))
+        });
+        let mut checked = 0;
+        let missing = swarm.with_node(&NodeId::dummy(node), |sim| {
+            judged
+                .inspect(|_| checked += 1)
+                .filter(|slot| !sim.blocks().contains_key(&Slot(*slot)))
+                .collect()
+        });
+        nodes.insert(
+            node,
+            FloorNode {
+                from,
+                checked,
+                missing,
+            },
+        );
+    }
+    let mut floor = Floor {
+        status: FloorStatus::Reported,
+        window,
+        nodes,
+    };
+    if needs.outcome == Outcome::Assert {
+        floor.status = if floor.checked() == 0 {
+            FloorStatus::Skipped
+        } else if floor.missing().next().is_some() {
+            FloorStatus::Failed
+        } else {
+            FloorStatus::Held
+        };
+    }
+    floor
+}
+
+fn vacuity(safety: &[SafetyReport], ops: &[Activation], anchored: &[Anchored]) -> Vec<String> {
+    let mut reasons = Vec::new();
+    for report in safety.iter().filter(|report| report.compared == 0) {
+        reasons.push(format!(
+            "{} compared nothing: no {}",
+            report.oracle,
+            report.unit()
+        ));
+    }
+    for op in ops.iter().filter(|op| !op.activated) {
+        reasons.push(format!("{} never took effect", op.step));
+    }
+    for milestone in anchored
+        .iter()
+        .filter(|milestone| milestone.anchor.is_none())
+    {
+        reasons.push(format!(
+            "node {} joined at slot {} and never anchored: the anchored milestone was not reached",
+            milestone.node, milestone.joined_at
+        ));
+    }
+    reasons
+}
+
+fn expected(outcome: Outcome) -> BTreeSet<Safety> {
+    match outcome {
+        Outcome::ExpectViolation(Some(expectation)) => BTreeSet::from([expectation]),
+        Outcome::ExpectViolation(None) => {
+            BTreeSet::from([Safety::Agreement, Safety::NoEquivocation])
+        }
+        Outcome::Assert | Outcome::Characterize => BTreeSet::new(),
+    }
+}
+
+fn observed(safety: &[SafetyReport], expectation: Safety) -> bool {
+    match expectation {
+        Safety::LostPersistRevote => {
+            report(safety, Safety::NoEquivocation).is_some_and(|report| !report.exempt.is_empty())
+        }
+        oracle => report(safety, oracle).is_some_and(SafetyReport::fired),
+    }
+}
+
+fn hints(needs: &Needs, safety: &[SafetyReport], expected: &BTreeSet<Safety>) -> Vec<String> {
+    let mut hints = Vec::new();
+    let lost: BTreeSet<u64> = outages(&needs.schedule)
+        .into_iter()
+        .filter(|outage| matches!(outage.restart, Some((_, Persist::Lost))))
+        .map(|outage| outage.node)
+        .collect();
+    if !needs.byzantine.is_empty() {
+        hints.push(format!(
+            "node {} is declared byzantine, and its votes and blocks are left out of the safety \
+             oracles",
+            list(&needs.byzantine)
+        ));
+    }
+    if expected.contains(&Safety::LostPersistRevote) && lost.is_empty() {
+        hints.push(
+            "no .restart(.., Persist::Lost) follows a crash, so no node can re-vote over lost \
+             persist"
+                .to_owned(),
+        );
+    }
+    let revotes = report(safety, Safety::NoEquivocation).map_or(0, |report| report.exempt.len());
+    if !expected.contains(&Safety::LostPersistRevote) && revotes > 0 {
+        hints.push(format!(
+            "{revotes} re-votes across a restart over lost persist were seen; they are not \
+             no-equivocation violations: expect Safety::LostPersistRevote by name"
+        ));
+    }
+    hints
+}
+
+fn result(needs: &Needs, safety: &[SafetyReport], floor: &Floor, vacuous: Vec<String>) -> Final {
+    let expected = expected(needs.outcome);
+    let mut causes: Vec<String> = safety
+        .iter()
+        .filter(|report| report.fired() && !expected.contains(&report.oracle))
+        .map(|report| {
+            let cited: Vec<String> = report.violations.iter().map(|v| v.to_string()).collect();
+            format!("{} violated: {}", report.oracle, cited.join(", "))
+        })
+        .collect();
+    if floor.status == FloorStatus::Failed {
+        let nodes: Vec<String> = floor
+            .missing()
+            .map(|(node, missing)| {
+                format!(
+                    "node {node} at slot {}",
+                    runs(missing.missing.iter().copied())
+                )
+            })
+            .collect();
+        causes.push(format!("liveness floor: no block {}", nodes.join(", and ")));
+    }
+    let observed: Vec<Safety> = expected
+        .iter()
+        .copied()
+        .filter(|expectation| observed(safety, *expectation))
+        .collect();
+    if let Outcome::ExpectViolation(expectation) = needs.outcome
+        && observed.is_empty()
+        && vacuous.is_empty()
+    {
+        let what = match expectation {
+            Some(expectation) => expectation.to_string(),
+            None => "any safety oracle (agreement, no-equivocation)".to_owned(),
+        };
+        let hints = hints(needs, safety, &expected);
+        let hints = if hints.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", hints.join("; "))
+        };
+        causes.push(format!(
+            "the expected violation of {what} was not observed{hints}"
+        ));
+    }
+    if !causes.is_empty() {
+        return Final::Fail { causes };
+    }
+    if !vacuous.is_empty() {
+        return Final::Vacuous { reasons: vacuous };
+    }
+    match needs.outcome {
+        Outcome::Assert => Final::Pass,
+        Outcome::ExpectViolation(_) => Final::ExpectedViolationObserved { oracles: observed },
+        Outcome::Characterize => Final::Characterized,
+    }
+}
+
+pub(crate) fn judge(swarm: &Swarm<SimNode>, selection: &Selection) -> Verdict {
+    let needs = &selection.needs;
+    let safety = vec![agreement(swarm, needs), equivocation(swarm, needs)];
+    let ops = activations(swarm, needs);
+    let anchored = anchored(swarm, needs);
+    let floor = floor(swarm, needs);
+    let vacuous = vacuity(&safety, &ops, &anchored);
+    let result = result(needs, &safety, &floor, vacuous);
+    let path_mix = (0..needs.nodes)
+        .map(|node| {
+            let mix = swarm.with_node(&NodeId::dummy(node), PathMix::of);
+            (node, mix)
+        })
+        .collect();
+    Verdict {
+        selection: selection.clone(),
+        safety,
+        ops,
+        anchored,
+        floor,
+        path_mix,
+        result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use alloy_rlp::Decodable as _;
+    use monad_mcp_common::stub::KeyPair;
+    use monad_pq_api::{
+        Entry, Outbound, ProposalId, Timestamp, cadence::CadenceOutput, da::Scheme,
+    };
+    use monad_pq_cadence::CadenceWireMsg;
+    use monad_pq_net::wire::WireMessage;
+    use monad_pq_node::router::{Effect, NodeRouter, Observation, Routed, Router, Sink};
+
+    use super::*;
+    use crate::{
+        runner::{sequential_swarm, verdict_of},
+        scenario::{Loses, Persist, Question, Scenario},
+        sim::{DropRule, cadence_of, drop_any, reliable},
+    };
+
+    const AT: Slot = Slot(10);
+
+    fn plain() -> Scenario {
+        Scenario::new(Question::Protocol, 4)
+            .seed(7)
+            .slots(40)
+            .scheme(Scheme::D33Secp)
+            .sim_sequential()
+    }
+
+    fn other(entry: Entry) -> Entry {
+        match entry {
+            Entry::Included(_) => Entry::Excluded,
+            Entry::Excluded => {
+                let mut rlp = vec![0xa0];
+                rlp.extend([7; 32]);
+                Entry::Included(ProposalId::decode(&mut &rlp[..]).expect("a pid"))
+            }
+        }
+    }
+
+    struct DoubleVote {
+        inner: NodeRouter,
+        key: KeyPair,
+    }
+
+    impl<W> Router<W> for DoubleVote {
+        fn route(&mut self, now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Routed<W>>) {
+            if let Effect::Cadence(CadenceOutput::Message(outbound)) = &effect
+                && let CadenceWireMsg::Vote { slot, entries, .. } = &outbound.message
+                && *slot == AT
+            {
+                let message =
+                    CadenceWireMsg::signed_vote(AT, entries.clone().map(other), &self.key);
+                let second = Outbound {
+                    to: outbound.to.clone(),
+                    message,
+                    qos: outbound.qos,
+                };
+                let effect = Effect::Cadence(CadenceOutput::Message(second));
+                self.inner.route(now, effect, sink);
+            }
+            self.inner.route(now, effect, sink);
+        }
+    }
+
+    struct Rewrite {
+        inner: NodeRouter,
+    }
+
+    struct Rewriting<'a, S>(&'a mut S);
+
+    impl<W, S: Sink<Routed<W>>> Sink<Routed<W>> for Rewriting<'_, S> {
+        fn send(&mut self, routed: Routed<W>) {
+            let routed = match routed {
+                Routed::Observer(Observation::BlockEntry(mut entry)) if entry.slot == AT => {
+                    entry.chain_hash.0[0] ^= 1;
+                    Routed::Observer(Observation::BlockEntry(entry))
+                }
+                Routed::Observer(Observation::Commit(slot, metablock, path)) if slot == AT => {
+                    Routed::Observer(Observation::Commit(slot, metablock.map(other), path))
+                }
+                routed => routed,
+            };
+            self.0.send(routed);
+        }
+    }
+
+    impl<W> Router<W> for Rewrite {
+        fn route(&mut self, now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Routed<W>>) {
+            self.inner.route(now, effect, &mut Rewriting(sink));
+        }
+    }
+
+    fn double_voter(scenario: Scenario, node: u64) -> Scenario {
+        scenario.sim_node(node, move |spec| {
+            spec.wrap_router(move |inner, _, _| DoubleVote {
+                inner,
+                key: NodeId::dummy(node).keypair(),
+            })
+        })
+    }
+
+    fn safety(verdict: &Verdict, oracle: Safety) -> &SafetyReport {
+        verdict
+            .safety
+            .iter()
+            .find(|report| report.oracle == oracle)
+            .expect("every safety oracle reports")
+    }
+
+    fn causes(verdict: &Verdict) -> Vec<String> {
+        match &verdict.result {
+            Final::Fail { causes } => causes.clone(),
+            result => panic!("not a failure: {result}\n{verdict}"),
+        }
+    }
+
+    fn vacuous(verdict: &Verdict) -> Vec<String> {
+        match &verdict.result {
+            Final::Vacuous { reasons } => reasons.clone(),
+            result => panic!("not vacuous: {result}\n{verdict}"),
+        }
+    }
+
+    #[test]
+    fn a_clean_run_holds_every_oracle_and_says_so() {
+        let verdict = verdict_of(&mut plain());
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        for report in &verdict.safety {
+            assert!(report.compared > 0, "{verdict}");
+            assert!(report.violations.is_empty() && report.exempt.is_empty());
+        }
+        assert_eq!(verdict.floor.status, FloorStatus::Held);
+        assert_eq!(verdict.floor.checked(), 4 * 40);
+        for mix in verdict.path_mix.values() {
+            assert!(mix.fast >= 40, "{verdict}");
+            assert_eq!(mix.chain_sync, 0, "{verdict}");
+        }
+        let text = verdict.to_string();
+        assert!(text.starts_with("sim: the cheapest backend"), "{text}");
+        assert!(text.ends_with("\n  oracle verdict: pass"), "{text}");
+        let value = serde_json::to_value(&verdict).expect("serializes");
+        assert_eq!(value["result"]["verdict"], "pass");
+        assert_eq!(value["selection"]["backend"], "sim");
+        assert_eq!(value["safety"][1]["oracle"], "no-equivocation");
+    }
+
+    #[test]
+    fn a_correct_node_that_double_votes_fires_no_equivocation_naming_it() {
+        let verdict = verdict_of(&mut double_voter(plain(), 1));
+        let report = safety(&verdict, Safety::NoEquivocation);
+        assert_eq!(report.violations.len(), 1, "{verdict}");
+        assert_eq!(report.violations[0].slot, AT.0);
+        assert_eq!(report.violations[0].origins, [[1]]);
+        assert_eq!(report.violations[0].what, "2 different vote messages");
+        assert!(causes(&verdict)[0].starts_with("no-equivocation violated: slot 10"));
+        let verdict = verdict_of(&mut double_voter(plain(), 1).outcome(Outcome::Characterize));
+        assert_eq!(causes(&verdict).len(), 1, "always on, in every mode");
+    }
+
+    #[test]
+    fn a_declared_byzantine_node_is_left_out_of_safety() {
+        let verdict = verdict_of(&mut double_voter(plain().byzantine(1), 1));
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert!(verdict.to_string().contains("byzantine (left out"));
+    }
+
+    #[test]
+    fn expect_violation_passes_only_on_the_named_oracle() {
+        let named = Outcome::ExpectViolation(Some(Safety::NoEquivocation));
+        let verdict = verdict_of(&mut double_voter(plain(), 1).outcome(named));
+        assert_eq!(
+            verdict.result,
+            Final::ExpectedViolationObserved {
+                oracles: vec![Safety::NoEquivocation]
+            }
+        );
+        let any = Outcome::ExpectViolation(None);
+        let verdict = verdict_of(&mut double_voter(plain(), 1).outcome(any));
+        assert!(verdict.result.passed(), "{verdict}");
+        let other = Outcome::ExpectViolation(Some(Safety::Agreement));
+        let verdict = verdict_of(&mut double_voter(plain(), 1).outcome(other));
+        assert_eq!(
+            causes(&verdict),
+            [
+                "no-equivocation violated: slot 10: 2 different vote messages ({1})",
+                "the expected violation of agreement was not observed"
+            ]
+        );
+        let verdict = verdict_of(&mut plain().outcome(any));
+        assert_eq!(
+            causes(&verdict),
+            [
+                "the expected violation of any safety oracle (agreement, no-equivocation) was \
+                 not observed"
+            ]
+        );
+        let value = serde_json::to_value(any).expect("serializes");
+        assert_eq!(value, serde_json::json!({ "expect-violation": "any" }));
+    }
+
+    #[test]
+    fn a_node_that_records_another_block_fires_agreement_naming_it() {
+        let mut scenario =
+            plain().sim_node(2, |spec| spec.wrap_router(|inner, _, _| Rewrite { inner }));
+        let verdict = verdict_of(&mut scenario);
+        let report = safety(&verdict, Safety::Agreement);
+        let whats: Vec<&str> = report.violations.iter().map(|v| v.what.as_str()).collect();
+        assert_eq!(
+            whats,
+            ["different block entries", "different Cadence commits"],
+            "{verdict}"
+        );
+        for violation in &report.violations {
+            assert_eq!(violation.slot, AT.0);
+            assert_eq!(violation.origins, [vec![0, 1, 3], vec![2]]);
+        }
+        assert_eq!(causes(&verdict).len(), 1, "{verdict}");
+    }
+
+    fn lost() -> Scenario {
+        plain()
+            .crash(Slot(20), 2, Loses::Memory)
+            .restart(Slot(24), 2, Persist::Lost)
+    }
+
+    #[test]
+    fn a_restart_over_lost_persist_re_votes_characterized_and_is_the_positive_control() {
+        let verdict = verdict_of(&mut lost());
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        let report = safety(&verdict, Safety::NoEquivocation);
+        assert!(report.violations.is_empty());
+        assert!(!report.exempt.is_empty(), "{verdict}");
+        assert!(report.exempt.iter().all(|v| v.origins == [[2]]));
+        let text = verdict.to_string();
+        let held = format!(
+            "no-equivocation: held, {} exempt re-votes;",
+            report.exempt.len()
+        );
+        assert!(text.contains(&held), "{text}");
+        assert!(
+            text.contains("lost-persist-revote: characterized, exempt from no-equivocation"),
+            "{text}"
+        );
+        assert!(
+            text.contains("node 2 re-voted across a restart over lost persist, at slot "),
+            "{text}"
+        );
+        let revote = Outcome::ExpectViolation(Some(Safety::LostPersistRevote));
+        let verdict = verdict_of(&mut lost().outcome(revote));
+        assert_eq!(
+            verdict.result,
+            Final::ExpectedViolationObserved {
+                oracles: vec![Safety::LostPersistRevote]
+            },
+            "{verdict}"
+        );
+        assert!(
+            verdict
+                .to_string()
+                .contains("lost-persist-revote: observed, as expected")
+        );
+        let named = Outcome::ExpectViolation(Some(Safety::NoEquivocation));
+        let verdict = verdict_of(&mut lost().outcome(named));
+        let cause = &causes(&verdict)[0];
+        assert!(
+            cause.starts_with("the expected violation of no-equivocation was not observed (")
+                && cause.ends_with("expect Safety::LostPersistRevote by name)"),
+            "{cause}"
+        );
+        let kept = plain()
+            .crash(Slot(20), 2, Loses::Memory)
+            .restart(Slot(24), 2, Persist::Kept);
+        let verdict = verdict_of(&mut kept.outcome(revote));
+        assert_eq!(
+            causes(&verdict),
+            [
+                "the expected violation of lost-persist-revote was not observed (no \
+                 .restart(.., Persist::Lost) follows a crash, so no node can re-vote over lost \
+                 persist)"
+            ]
+        );
+        let verdict = verdict_of(&mut lost().byzantine(2).outcome(revote));
+        let cause = &causes(&verdict)[0];
+        assert!(cause.contains("node 2 is declared byzantine"), "{cause}");
+    }
+
+    #[test]
+    fn a_within_era_equivocation_fails_beside_an_expected_lost_persist_re_vote() {
+        let revote = Outcome::ExpectViolation(Some(Safety::LostPersistRevote));
+        let verdict = verdict_of(&mut double_voter(lost(), 1).outcome(revote));
+        assert_eq!(
+            causes(&verdict),
+            ["no-equivocation violated: slot 10: 2 different vote messages ({1})"],
+            "{verdict}"
+        );
+        assert!(!safety(&verdict, Safety::NoEquivocation).exempt.is_empty());
+    }
+
+    #[test]
+    fn slot_lists_compress_runs_before_truncating() {
+        assert_eq!(runs([0, 1, 2, 3, 5, 7, 8]), "0..=3, 5, 7..=8");
+        let gappy = (0..20).map(|slot| slot * 2);
+        assert_eq!(
+            runs(gappy),
+            "0, 2, 4, 6, 8, 10, 12, 14, .. (20 slots in all)"
+        );
+    }
+
+    #[test]
+    fn the_floor_fires_outside_the_derived_scopes() {
+        let mut scenario = plain().crash(Slot(10), 3, Loses::Memory);
+        let (swarm, mut selection) = sequential_swarm(&mut scenario);
+        let verdict = judge(&swarm, &selection);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert_eq!(verdict.floor.nodes[&3].checked, 10 - IN_FLIGHT);
+        selection.needs.scopes.clear();
+        let verdict = judge(&swarm, &selection);
+        assert_eq!(verdict.floor.status, FloorStatus::Failed);
+        let missing = &verdict.floor.nodes[&3].missing;
+        let first = missing[0];
+        assert!(first > 10, "slots commit ahead of their deadlines");
+        assert_eq!(*missing, (first..40).collect::<Vec<u64>>());
+        let cause = &causes(&verdict)[0];
+        assert!(
+            *cause == format!("liveness floor: no block node 3 at slot {first}..=39"),
+            "{cause}"
+        );
+        selection.needs.outcome = Outcome::Characterize;
+        let verdict = judge(&swarm, &selection);
+        assert_eq!(verdict.floor.status, FloorStatus::Reported);
+        assert_eq!(verdict.result, Final::Characterized);
+    }
+
+    #[test]
+    fn opaque_hatches_scope_conservatively_and_a_full_scope_skips_the_floor() {
+        let mut scenario = plain().sim_network(|_| reliable());
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(verdict.floor.status, FloorStatus::Skipped);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert!(
+            verdict.to_string().ends_with(
+                "oracle verdict: pass (liveness floor skipped: every (node, slot) disrupted)"
+            ),
+            "{verdict}"
+        );
+        let mut scenario = plain().sim_at(Slot(30), |_, _| {});
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(verdict.floor.checked(), 4 * 30);
+    }
+
+    #[test]
+    fn a_run_that_finalizes_nothing_is_vacuous() {
+        let mut scenario = plain().sim_network(|_| {
+            let silence: DropRule = Box::new(|_, _| true);
+            drop_any(reliable(), vec![silence])
+        });
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(
+            vacuous(&verdict),
+            ["agreement compared nothing: no slots finalized by two or more correct nodes"]
+        );
+    }
+
+    #[test]
+    fn an_op_that_never_took_effect_is_vacuous() {
+        let mut scenario = plain();
+        let (swarm, mut selection) = sequential_swarm(&mut scenario);
+        let unrun = plain()
+            .crash(Slot(5), 1, Loses::Memory)
+            .needs()
+            .expect("needs");
+        selection.needs.schedule = unrun.schedule;
+        let verdict = judge(&swarm, &selection);
+        assert_eq!(
+            vacuous(&verdict),
+            [".crash(Slot(5), 1, Loses::Memory) never took effect"]
+        );
+    }
+
+    #[test]
+    fn a_scheduled_crash_of_a_node_already_down_never_takes_effect() {
+        let vote = |message: &WireMessage| matches!(cadence_of(message), Some(CadenceWireMsg::Vote { slot, .. }) if slot == Slot(15));
+        let mut scenario = plain()
+            .outcome(Outcome::Characterize)
+            .sim_node(2, move |spec| {
+                spec.validator()
+                    .crash_on_send(vote, Duration::from_secs(30))
+            })
+            .crash(Slot(18), 2, Loses::Memory)
+            .restart(Slot(22), 2, Persist::Kept);
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(
+            vacuous(&verdict),
+            [".crash(Slot(18), 2, Loses::Memory) never took effect"]
+        );
+    }
+
+    #[test]
+    fn a_join_that_never_anchors_is_vacuous() {
+        let mut scenario = plain()
+            .slots(370)
+            .join(Slot(320), 3, Stores::Empty)
+            .sim_network(|_| {
+                let unsynced: DropRule = Box::new(|link, message| {
+                    link.to == NodeId::dummy(3) && message.kind == "state-resp"
+                });
+                drop_any(reliable(), vec![unsynced])
+            });
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(verdict.anchored[0].anchor, None);
+        assert_eq!(
+            vacuous(&verdict),
+            [
+                "node 3 joined at slot 320 and never anchored: the anchored milestone was not reached"
+            ]
+        );
+    }
+}

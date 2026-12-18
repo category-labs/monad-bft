@@ -16,6 +16,7 @@
 //! Whole-validator scenario harnesses for the monad-pq node.
 
 pub mod configgen;
+pub mod oracle;
 pub mod runner;
 pub mod scenario;
 pub mod select;
@@ -36,6 +37,7 @@ pub mod prelude {
 
     pub use crate::{
         configgen::SyncProfile,
+        oracle::Safety,
         scenario,
         scenario::{
             Loses, Needs, OpKind, Outcome, Persist, PersistLog, Question, Scenario, Source, Stores,

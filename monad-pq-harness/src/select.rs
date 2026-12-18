@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use crate::{
     configgen::{SIM_SCHEME_ENV, parse_scheme, scheme_name, scheme_spellings},
-    scenario::{Loses, Needs, Op, Persist, Question, Step},
+    scenario::{Loses, Needs, Op, Outcome, Persist, Question, Step, outages},
     sim::parallel_check_threads,
 };
 
@@ -298,10 +298,60 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
         format!("timing {}", needs.timing),
         sync,
     ];
+    preconditions.extend(needs.sync.restarts.iter().cloned());
+    preconditions.extend(quorum_lost(needs));
     if backend == Backend::Sim {
         preconditions.push("persist logs in memory: the file format is not exercised".to_owned());
     }
     preconditions
+}
+
+fn quorum_lost(needs: &Needs) -> Vec<String> {
+    let mut changes: Vec<(u64, i64)> = Vec::new();
+    for outage in outages(&needs.schedule) {
+        changes.push((outage.down.0, 1));
+        if let Some((step, _)) = outage.restart {
+            changes.push((step.at.0, -1));
+        }
+    }
+    for step in &needs.schedule {
+        if let Op::Join { stores, .. } = step.op {
+            changes.push((stores.frozen_at().0, 1));
+            changes.push((step.at.0, -1));
+        }
+    }
+    changes.sort();
+    let f = (needs.nodes - 1) / 3;
+    let mut down = 0;
+    let mut lost: Option<(i64, u64)> = None;
+    let mut labels = Vec::new();
+    for (slot, change) in changes {
+        down += change;
+        match &mut lost {
+            None if down as u64 > f => lost = Some((down, slot)),
+            Some((most, from)) if down as u64 <= f => {
+                labels.push(format!(
+                    "{most} of {} down from slot {from} exceeds f = {f}: finalization stalls \
+                     from slot {from} until slot {slot}, when a quorum is back",
+                    needs.nodes
+                ));
+                lost = None;
+            }
+            Some((most, _)) => *most = (*most).max(down),
+            None => {}
+        }
+    }
+    if let Some((most, from)) = lost {
+        let consequence = match needs.outcome {
+            Outcome::Assert => "the floor will fail",
+            Outcome::ExpectViolation(_) | Outcome::Characterize => "no slot finalizes after it",
+        };
+        labels.push(format!(
+            "{most} of {} down from slot {from} exceeds f = {f}: {consequence}",
+            needs.nodes
+        ));
+    }
+    labels
 }
 
 pub(crate) fn select(needs: Needs, env: Env) -> Result<Selection, Refusal> {
@@ -343,13 +393,14 @@ pub(crate) fn select(needs: Needs, env: Env) -> Result<Selection, Refusal> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::ffi::OsStringExt as _;
+    use std::{collections::BTreeSet, os::unix::ffi::OsStringExt as _};
 
     use monad_pq_api::Slot;
 
     use super::*;
     use crate::{
         configgen::SyncProfile,
+        oracle::Safety,
         scenario::{OpKind, Outcome, PersistLog, Scenario, Source, Stores},
     };
 
@@ -610,12 +661,117 @@ mod tests {
     }
 
     #[test]
-    fn an_outcome_mode_other_than_assert_is_refused() {
-        let reasons = refused(plain(4).outcome(Outcome::ExpectViolation));
+    fn every_outcome_mode_is_selected() {
+        for outcome in [
+            Outcome::ExpectViolation(None),
+            Outcome::ExpectViolation(Some(Safety::NoEquivocation)),
+            Outcome::Characterize,
+        ] {
+            let selection = plan(&plain(4).outcome(outcome), Env::default()).expect("selected");
+            assert_eq!(selection.needs.outcome, outcome);
+        }
+    }
+
+    #[test]
+    fn byzantine_nodes_are_at_most_f() {
+        let needs = plain(4).byzantine(3).needs().expect("one of four");
+        assert_eq!(needs.byzantine, BTreeSet::from([3]));
+        assert_eq!(needs.scopes[0].why, "declared byzantine");
+        let reasons = refused(plain(4).byzantine(2).byzantine(3).byzantine(9));
         assert_eq!(
             reasons,
-            ["outcome mode expect-violation needs the oracles (not built yet)"]
+            [
+                ".byzantine(9): node ids are 0..4",
+                "3 nodes are declared byzantine, and n = 4 tolerates at most f = 1"
+            ]
         );
+    }
+
+    #[test]
+    fn scopes_are_derived_from_the_ops_and_the_hatches() {
+        let needs = plain(4)
+            .crash(Slot(10), 1, Loses::Memory)
+            .restart(Slot(20), 1, Persist::Kept)
+            .crash(Slot(30), 2, Loses::Memory)
+            .sim_at(Slot(40), |_, _| {})
+            .needs()
+            .expect("needs");
+        let scopes: Vec<String> = needs.scopes.iter().map(|scope| scope.to_string()).collect();
+        assert_eq!(
+            scopes,
+            [
+                "every node, slots 40..: .sim_at(Slot(40), ..) is a closure over the whole swarm",
+                "node 1, slots 8..40: crashed at Slot(10) (2 slots in flight before it), \
+                 restarted at Slot(20), then the recovery allowance (10 slots) and K (10 slots)",
+                "node 2, slots 28..: crashed at Slot(30) (2 slots in flight before it) and never \
+                 restarted",
+            ]
+        );
+    }
+
+    #[test]
+    fn more_than_f_down_at_once_is_labelled_never_refused() {
+        let scenario = plain(4)
+            .slots(60)
+            .crash(Slot(10), 1, Loses::Memory)
+            .restart(Slot(20), 1, Persist::Kept)
+            .crash(Slot(20), 2, Loses::Memory)
+            .crash(Slot(30), 3, Loses::Memory);
+        let selection = plan(&scenario, Env::default()).expect("selected");
+        let label = "2 of 4 down from slot 30 exceeds f = 1: the floor will fail".to_owned();
+        assert!(selection.preconditions.contains(&label), "{selection}");
+        let scenario = scenario.restart(Slot(40), 3, Persist::Kept);
+        let selection = plan(&scenario, Env::default()).expect("selected");
+        let label = "2 of 4 down from slot 30 exceeds f = 1: finalization stalls from slot 30 \
+                     until slot 40, when a quorum is back"
+            .to_owned();
+        assert!(selection.preconditions.contains(&label), "{selection}");
+        let scenario = scenario
+            .crash(Slot(50), 1, Loses::Memory)
+            .crash(Slot(50), 3, Loses::Memory);
+        let selection = plan(&scenario, Env::default()).expect("selected");
+        let quorum: Vec<&String> = selection
+            .preconditions
+            .iter()
+            .filter(|precondition| precondition.contains("exceeds f"))
+            .collect();
+        assert_eq!(
+            quorum,
+            [
+                &label,
+                &"3 of 4 down from slot 50 exceeds f = 1: the floor will fail".to_owned()
+            ],
+            "{selection}"
+        );
+        let scenario = plain(4)
+            .crash(Slot(10), 1, Loses::Memory)
+            .restart(Slot(20), 1, Persist::Kept)
+            .crash(Slot(20), 2, Loses::Memory);
+        let selection = plan(&scenario, Env::default()).expect("selected");
+        assert!(
+            !selection
+                .preconditions
+                .iter()
+                .any(|precondition| precondition.contains("exceeds f")),
+            "{selection}"
+        );
+    }
+
+    #[test]
+    fn a_restart_far_behind_is_labelled_never_refused() {
+        let scenario = plain(4)
+            .slots(3_200)
+            .crash(Slot(10), 1, Loses::Memory)
+            .restart(Slot(3_100), 1, Persist::Kept)
+            .crash(Slot(20), 2, Loses::Memory)
+            .restart(Slot(30), 2, Persist::Lost);
+        let selection = plan(&scenario, Env::default()).expect("selected");
+        assert_eq!(selection.needs.sync.profile, SyncProfile::Default);
+        assert_eq!(selection.needs.sync.restarts.len(), 1);
+        let label = &selection.needs.sync.restarts[0];
+        assert!(label.contains("3090 slots behind"), "{label}");
+        assert!(label.contains("expected to State Sync"), "{label}");
+        assert!(selection.preconditions.contains(label));
     }
 
     #[test]

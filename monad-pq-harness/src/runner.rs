@@ -21,6 +21,7 @@ use serde::Serialize;
 
 use crate::{
     configgen::ConfigGen,
+    oracle::{Verdict, judge},
     scenario::{Needs, Op, Persist, Scenario, SimHatches, SimNodeBuild, Stores},
     select::{Backend, Env, Refusal, Selection, select},
     sim::{
@@ -62,18 +63,59 @@ pub fn run(mut scenario: Scenario) {
         return;
     }
     let selection = planned.unwrap_or_else(|refusal| panic!("{test}: {refusal}"));
-    println!("{test} on {selection}");
-    match selection.backend {
-        Backend::Sim => run_sim(&mut scenario, &selection.needs),
+    println!(
+        "{test}: on {}, seed {}",
+        selection.backend, selection.needs.seed
+    );
+    let verdict = match selection.backend {
+        Backend::Sim => run_sim(&mut scenario, &selection),
         other => panic!("{test}: the {other} backend is not built"),
-    }
+    };
+    assert!(verdict.result.passed(), "{test}: {}", verdict.result);
 }
 
-fn run_sim(scenario: &mut Scenario, needs: &Needs) {
+#[cfg(test)]
+fn selected(scenario: &Scenario) -> Selection {
+    let needs = scenario.needs().expect("needs");
+    select(needs, Env::default()).expect("selected")
+}
+
+#[cfg(test)]
+pub(crate) fn verdict_of(scenario: &mut Scenario) -> Verdict {
+    let selection = selected(scenario);
+    run_sim(scenario, &selection)
+}
+
+#[cfg(test)]
+pub(crate) fn sequential_swarm(scenario: &mut Scenario) -> (Swarm<SimNode>, Selection) {
+    let selection = selected(scenario);
+    let (generator, hatches) = sim_setup(scenario, &selection.needs);
+    let swarm = run_swarm(&generator, &hatches, &selection.needs, None);
+    (swarm, selection)
+}
+
+fn sim_setup(scenario: &mut Scenario, needs: &Needs) -> (ConfigGen, SimHatches) {
     let generator = scenario.config_gen(needs);
     let mut hatches = scenario.take_sim_hatches();
     hatches.at.sort_by_key(|(at, _)| *at);
+    (generator, hatches)
+}
+
+fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
+    let needs = &selection.needs;
+    let (generator, mut hatches) = sim_setup(scenario, needs);
     let sequential = run_swarm(&generator, &hatches, needs, None);
+    let verdict = judge(&sequential, selection);
+    println!("{verdict}");
+    let follow = match (hatches.checks.is_empty(), needs.sim_parallel_check) {
+        (true, false) => None,
+        (false, false) => Some("the author checks follow"),
+        (true, true) => Some("the determinism check follows"),
+        (false, true) => Some("the author checks and the determinism check follow"),
+    };
+    if let Some(follow) = follow {
+        println!("  {follow}");
+    }
     for check in hatches.checks.drain(..) {
         check(&sequential, needs);
     }
@@ -90,6 +132,7 @@ fn run_sim(scenario: &mut Scenario, needs: &Needs) {
              inside the closure"
         );
     }
+    verdict
 }
 
 fn run_swarm(
@@ -212,7 +255,7 @@ mod tests {
         recovered: bool,
     }
 
-    fn lower(scenario: Scenario) -> Vec<Seen> {
+    fn lower(scenario: Scenario) -> (Vec<Seen>, Verdict) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
         let mut scenario = scenario.sim_check(move |swarm, needs| {
@@ -227,14 +270,15 @@ mod tests {
                 });
             }
         });
-        sim(&mut scenario);
-        seen.lock().expect("not poisoned").clone()
+        let verdict = sim(&mut scenario);
+        let seen = seen.lock().expect("not poisoned").clone();
+        (seen, verdict)
     }
 
-    fn sim(scenario: &mut Scenario) {
-        let needs = scenario.needs().expect("needs");
-        let selection = select(needs, Env::default()).expect("selected");
-        run_sim(scenario, &selection.needs);
+    fn sim(scenario: &mut Scenario) -> Verdict {
+        let verdict = verdict_of(scenario);
+        assert!(verdict.result.passed(), "{verdict}");
+        verdict
     }
 
     fn short() -> Scenario {
@@ -259,25 +303,26 @@ mod tests {
 
     #[test]
     fn the_sim_lowers_crash_and_both_restarts() {
-        let seen = lower(
+        let (seen, verdict) = lower(
             Scenario::new(Question::Protocol, 4)
                 .seed(3)
                 .slots(40)
                 .scheme(Scheme::D33Secp)
                 .crash(Slot(8), 1, Loses::Memory)
-                .restart(Slot(12), 1, Persist::Kept)
-                .crash(Slot(20), 2, Loses::Memory)
-                .restart(Slot(24), 2, Persist::Lost),
+                .restart(Slot(28), 1, Persist::Kept)
+                .crash(Slot(30), 2, Loses::Memory)
+                .restart(Slot(34), 2, Persist::Lost),
         );
         assert_eq!(
             seen,
             [up(0, false), up(1, true), up(1, false), up(0, false)]
         );
+        assert!(verdict.path_mix[&1].chain_sync > 0, "{verdict}");
     }
 
     #[test]
     fn the_sim_lowers_a_join_with_empty_stores() {
-        let seen = lower(
+        let (seen, _) = lower(
             Scenario::new(Question::Protocol, 4)
                 .seed(3)
                 .slots(370)

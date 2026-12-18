@@ -40,7 +40,7 @@ use monad_pq_api::{
     ledger::ExecState,
     network::{WireInbound, WireOutbound},
     persist::PersistStore,
-    state_sync::StateSyncMessage,
+    state_sync::{StateSyncMessage, StateSyncOutput},
     transport::TransportInput,
 };
 use monad_pq_cadence::CadenceWireMsg;
@@ -238,22 +238,65 @@ pub fn sim_wire_size(message: &SimMessage) -> usize {
 pub type SimInbound = WireInbound<WireMessage>;
 pub type SimOutput = NodeOutput<WireMessage>;
 
+mod sealed {
+    pub trait Sealed {}
+}
+
 // A running validator, whatever its router; a crash gives its stores back.
 pub trait Validator:
-    Component<Input = SimInbound, Output = SimOutput, PersistK = (), PersistV = ()> + Send
+    sealed::Sealed
+    + Component<Input = SimInbound, Output = SimOutput, PersistK = (), PersistV = ()>
+    + Send
 {
     fn epoch_handle(&self) -> &EpochHandle;
 
     fn into_stores(self: Box<Self>) -> NodeStores;
+
+    fn anchors(&self) -> &[Slot];
 }
 
-impl<R: Router<WireMessage> + Send + 'static> Validator for Node<R, WireMessage> {
+impl<R> sealed::Sealed for Node<Tap<R>, WireMessage> {}
+
+impl<R: Router<WireMessage> + Send + 'static> Validator for Node<Tap<R>, WireMessage> {
     fn epoch_handle(&self) -> &EpochHandle {
         Node::epoch_handle(self)
     }
 
     fn into_stores(self: Box<Self>) -> NodeStores {
         Node::into_stores(*self)
+    }
+
+    fn anchors(&self) -> &[Slot] {
+        &self.router().anchors
+    }
+}
+
+// outermost on every sim node: it records the quorum-voted anchors
+pub(crate) struct Tap<R> {
+    inner: R,
+    anchors: Vec<Slot>,
+}
+
+impl<R> Tap<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            anchors: Vec::new(),
+        }
+    }
+}
+
+impl<R: Router<W>, W> Router<W> for Tap<R> {
+    fn route(&mut self, now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Routed<W>>) {
+        if let Effect::StateSync(StateSyncOutput::Anchor {
+            slot,
+            certified: true,
+            ..
+        }) = &effect
+        {
+            self.anchors.push(*slot);
+        }
+        self.inner.route(now, effect, sink);
     }
 }
 
@@ -335,7 +378,7 @@ impl ConfigSource for NodeSpec {
 pub fn factory(config: impl ConfigSource) -> Factory {
     Box::new(move |stores, incarnation| {
         let node: Node = Node::new(&config.config_for(incarnation), stores).expect("config builds");
-        Box::new(node)
+        Box::new(node.map_router(Tap::new))
     })
 }
 
@@ -348,7 +391,7 @@ pub fn wrapped_factory<R: Router<WireMessage> + Send + 'static>(
         let config = config.config_for(incarnation);
         let node: Node = Node::new(&config, stores).expect("config builds");
         let epoch_handle = node.epoch_handle().clone();
-        Box::new(node.map_router(|router| wrap(router, &config, &epoch_handle)))
+        Box::new(node.map_router(|router| Tap::new(wrap(router, &config, &epoch_handle))))
     })
 }
 
@@ -420,8 +463,13 @@ pub struct SimNode {
     // hashes every message delivered to this node, with its time
     delivery_hasher: RapidStreamHasherV3<'static>,
     traffic: BTreeMap<&'static str, KindTraffic>,
-    // every distinct own vote sent, over all incarnations
-    own_votes: BTreeMap<VoteKey, BTreeSet<Vec<u8>>>,
+    // every distinct own vote sent, with the persist eras it was sent in
+    own_votes: BTreeMap<VoteKey, BTreeMap<Vec<u8>, BTreeSet<u32>>>,
+    persist_era: u32,
+    scheduled_crashes: u32,
+    scheduled_restarts: u32,
+    anchored: Vec<(u32, Slot)>,
+    anchors_taken: usize,
     // Cadence messages sent again to the same recipient (the repeater)
     sent_cadence: BTreeSet<u64>,
     resent: u64,
@@ -469,6 +517,11 @@ impl SimNode {
             delivery_hasher: RapidStreamHasherV3::new(&DEFAULT_RAPID_SECRETS),
             traffic: BTreeMap::new(),
             own_votes: BTreeMap::new(),
+            persist_era: 0,
+            scheduled_crashes: 0,
+            scheduled_restarts: 0,
+            anchored: Vec::new(),
+            anchors_taken: 0,
             sent_cadence: BTreeSet::new(),
             resent: 0,
             crash_on: None,
@@ -523,6 +576,7 @@ impl SimNode {
 
     // the node loses its state, its messages and timers; its stores stay
     pub fn crash(&mut self) {
+        self.take_anchors();
         self.down = true;
         self.executed_at_crash = self.executed;
         self.last_block_at_crash = self.blocks.keys().next_back().copied();
@@ -537,12 +591,14 @@ impl SimNode {
     // a fresh node over the kept stores boots now (after a crash, or a
     // late start). What the harness recorded of earlier incarnations stays.
     pub fn restart(&mut self, ctx: &mut Ctx) {
+        self.take_anchors();
         if let Some(node) = self.node.take() {
             self.stores = Some(node.into_stores());
         }
         let stores = self.stores.take().unwrap_or_else(NodeStores::in_memory);
         self.incarnation += 1;
         let node = (self.factory)(stores, self.incarnation);
+        self.anchors_taken = 0;
         self.epoch_handle = node.epoch_handle().clone();
         self.node = Some(node);
         self.down = false;
@@ -551,6 +607,13 @@ impl SimNode {
             token.cancel();
         }
         self.init(ctx);
+    }
+
+    fn scheduled_restart(&mut self, ctx: &mut Ctx) {
+        if self.down {
+            self.scheduled_restarts += 1;
+        }
+        self.restart(ctx)
     }
 
     pub fn is_down(&self) -> bool {
@@ -614,6 +677,29 @@ impl SimNode {
     pub(crate) fn wipe_stores(&mut self) {
         assert!(self.down, "wipe stores only while down");
         self.stores = Some(NodeStores::in_memory());
+        self.persist_era += 1;
+    }
+
+    fn take_anchors(&mut self) {
+        let Some(node) = &self.node else {
+            return;
+        };
+        let anchors = &node.anchors()[self.anchors_taken..];
+        self.anchored
+            .extend(anchors.iter().map(|slot| (self.incarnation, *slot)));
+        self.anchors_taken += anchors.len();
+    }
+
+    pub fn anchors(&self) -> &[(u32, Slot)] {
+        &self.anchored
+    }
+
+    pub(crate) fn scheduled_crashes(&self) -> u32 {
+        self.scheduled_crashes
+    }
+
+    pub(crate) fn scheduled_restarts(&self) -> u32 {
+        self.scheduled_restarts
     }
 
     // sends dropped because their recipients did not resolve
@@ -681,6 +767,7 @@ impl SimNode {
                 return;
             }
         }
+        self.take_anchors();
         self.arm_due_alarm(ctx);
     }
 
@@ -718,7 +805,18 @@ impl SimNode {
             .collect()
     }
 
-    pub fn own_votes(&self) -> &BTreeMap<VoteKey, BTreeSet<Vec<u8>>> {
+    pub fn equivocations_within_persist(&self) -> Vec<VoteKey> {
+        self.own_votes
+            .iter()
+            .filter(|(_, sent)| {
+                let mut eras = BTreeSet::new();
+                sent.values().flatten().any(|era| !eras.insert(*era))
+            })
+            .map(|(key, _)| *key)
+            .collect()
+    }
+
+    pub fn own_votes(&self) -> &BTreeMap<VoteKey, BTreeMap<Vec<u8>, BTreeSet<u32>>> {
         &self.own_votes
     }
 
@@ -832,7 +930,8 @@ impl SimNode {
         }
         if let Some(key) = vote_key(&message.message) {
             let bytes = message.message.payload().to_vec();
-            self.own_votes.entry(key).or_default().insert(bytes);
+            let eras = self.own_votes.entry(key).or_default().entry(bytes);
+            eras.or_default().insert(self.persist_era);
         }
         let mut deliveries = Vec::with_capacity(to.len());
         for node in to {
@@ -1154,7 +1253,12 @@ pub fn crash_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Time) {
     let handle = swarm.handle(&id).expect("a node");
     swarm
         .sim()
-        .schedule(handle, at, "crash", |node: &mut SimNode, _| node.crash());
+        .schedule(handle, at, "crash", |node: &mut SimNode, _| {
+            if !node.down {
+                node.scheduled_crashes += 1;
+            }
+            node.crash()
+        });
 }
 
 // a restart whose Ledger store was lost; Cadence and Chain Sync keep theirs
@@ -1164,7 +1268,7 @@ pub fn restart_without_ledger_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Tim
         .sim()
         .schedule(handle, at, "restart", |node: &mut SimNode, ctx| {
             node.wipe_ledger_store();
-            node.restart(ctx)
+            node.scheduled_restart(ctx)
         });
 }
 
@@ -1174,7 +1278,7 @@ pub(crate) fn restart_lost_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Time) 
         .sim()
         .schedule(handle, at, "restart", |node: &mut SimNode, ctx| {
             node.wipe_stores();
-            node.restart(ctx)
+            node.scheduled_restart(ctx)
         });
 }
 
@@ -1182,9 +1286,7 @@ pub fn restart_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Time) {
     let handle = swarm.handle(&id).expect("a node");
     swarm
         .sim()
-        .schedule(handle, at, "restart", |node: &mut SimNode, ctx| {
-            node.restart(ctx)
-        });
+        .schedule(handle, at, "restart", SimNode::scheduled_restart);
 }
 
 // a digest of the run: per node, the emitted BlockEntries and every
