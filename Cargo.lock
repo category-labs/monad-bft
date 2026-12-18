@@ -6240,7 +6240,6 @@ dependencies = [
  "monad-mcp-proposing",
  "monad-pq-api",
  "monad-pq-cadence",
- "monad-pq-coda",
  "monad-pq-da",
  "monad-pq-discovery",
  "monad-pq-epoch",

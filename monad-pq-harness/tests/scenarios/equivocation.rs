@@ -19,19 +19,9 @@
 //! the other. Every correct validator must commit the same entry for that
 //! lane, one of A, B or none.
 
-use std::{collections::BTreeMap, ops::Range, time::Duration};
+use std::{collections::BTreeMap, ops::Range};
 
-use monad_pq_api::{CommitPath, NodeId, Slot};
-use monad_pq_harness::{
-    configgen::ConfigGen,
-    sim::{
-        SimNode, assert_blocks_agree, assert_commits_agree, assert_no_equivocation,
-        assert_parallel_matches, end_of,
-        equivocator::{Equivocations, equivocator},
-        jittered, run_digest, start_swarm, summarize, validator,
-    },
-};
-use monad_sim_swarm::{Parallel, Swarm};
+use monad_pq_harness::prelude::*;
 
 const SEED: u64 = 0xE901;
 const SLOTS: u64 = 60;
@@ -39,32 +29,35 @@ const WINDOW: Range<Slot> = Slot(10)..Slot(30);
 
 // validator 0 equivocates in the window: half A (gets envelope A) is the
 // first half of the others, half B the rest
-fn byzantine(validators: u64, seen: Equivocations) -> SimNode {
-    let ids: Vec<NodeId> = (1..validators).map(NodeId::dummy).collect();
-    let half_b = ids[ids.len() / 2..].to_vec();
-    let config = ConfigGen::sim(validators, SEED);
-    equivocator(
-        NodeId::dummy(0),
-        move || config.node(0),
-        half_b,
-        |slot| WINDOW.contains(&slot),
-        seen,
-    )
+fn halves(validators: u64) -> (Vec<NodeId>, Vec<NodeId>) {
+    let others: Vec<NodeId> = (1..validators).map(NodeId::dummy).collect();
+    let (half_a, half_b) = others.split_at(others.len() / 2);
+    (half_a.to_vec(), half_b.to_vec())
 }
 
-fn run(validators: u64, parallel: Option<Parallel<NodeId>>) -> u64 {
+fn equivocating(validators: u64) -> Scenario {
     let seen = Equivocations::default();
-    let mut nodes = vec![byzantine(validators, seen.clone())];
-    nodes.extend((1..validators).map(|id| validator(SEED, id, validators)));
-    let mut swarm: Swarm<SimNode> =
-        start_swarm(SEED, jittered(Duration::from_millis(1)), nodes, parallel);
-    swarm.run_until_time(end_of(SLOTS));
-    let summary = summarize(&format!("equivocation {validators}"), &swarm);
+    let read = seen.clone();
+    Scenario::new(Question::Protocol, validators)
+        .seed(SEED)
+        .slots(SLOTS)
+        .scheme(Scheme::D33LeanSig)
+        .jitter(Duration::from_millis(1))
+        .byzantine(0)
+        .sim_node(0, move |spec| {
+            let (_, half_b) = halves(validators);
+            let targets = |slot| WINDOW.contains(&slot);
+            equivocator(spec.id(), spec, half_b, targets, seen.clone())
+        })
+        .sim_check(move |swarm, _| check(swarm, validators, &read))
+}
 
-    let blocks = assert_blocks_agree(&swarm, Slot(SLOTS));
-    assert_commits_agree(&swarm);
-    // the correct validators never equivocate (validator 0 is the Byzantine one)
-    assert_no_equivocation(&swarm);
+fn check(swarm: &Swarm<SimNode>, validators: u64, seen: &Equivocations) {
+    let summary = summarize(&format!("equivocation {validators}"), swarm);
+
+    let blocks = assert_blocks_agree(swarm, Slot(SLOTS));
+    assert_commits_agree(swarm);
+    assert_no_equivocation(swarm);
 
     // the mechanism fired: two different signed pids per equivocated lane
     let seen = seen.lock().expect("not poisoned").clone();
@@ -94,10 +87,9 @@ fn run(validators: u64, parallel: Option<Parallel<NodeId>>) -> u64 {
     // both envelopes reached their halves and both won some lanes (the run is
     // deterministic; the jitter decides which side fills each first clean set)
     assert!(a_won > 0 && b_won > 0, "A {a_won} B {b_won}\n{summary}");
-    let others: Vec<NodeId> = (1..validators).map(NodeId::dummy).collect();
-    let (half_a, half_b) = others.split_at(others.len() / 2);
+    let (half_a, half_b) = halves(validators);
     for (half, label) in [(half_a, "A"), (half_b, "B")] {
-        for id in half {
+        for id in &half {
             swarm.with_node(id, |node| {
                 for (scope, a, b) in &both {
                     let own = if label == "A" { a } else { b };
@@ -138,15 +130,14 @@ fn run(validators: u64, parallel: Option<Parallel<NodeId>>) -> u64 {
             }
         });
     }
-    run_digest(&swarm)
 }
 
-#[test]
-fn an_equivocating_proposer_gets_one_entry_everywhere() {
-    assert_parallel_matches(|parallel| run(4, parallel));
-}
+scenario! {
+    fn an_equivocating_proposer_gets_one_entry_everywhere() {
+        equivocating(4)
+    }
 
-#[test]
-fn eight_validators_with_an_equivocating_proposer() {
-    assert_parallel_matches(|parallel| run(8, parallel));
+    fn eight_validators_with_an_equivocating_proposer() {
+        equivocating(8)
+    }
 }

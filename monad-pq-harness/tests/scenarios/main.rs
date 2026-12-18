@@ -17,6 +17,7 @@
 
 mod catchup;
 mod coda;
+mod equivocation;
 mod fast;
 mod hatches;
 mod loss;
@@ -24,5 +25,6 @@ mod partition;
 mod persist;
 mod restart;
 mod skew;
+mod spoofing;
 mod statesync;
 mod wan;

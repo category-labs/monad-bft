@@ -15,7 +15,5 @@
 
 //! Whole-validator scenarios on the deterministic simulator.
 
-mod equivocation;
-mod spoofing;
 mod sweep;
 mod wan;

@@ -42,7 +42,6 @@ monad-pq-translation = { path = "../monad-pq-translation" }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 
-monad-pq-coda = { path = "../monad-pq-coda" }
 monad-pq-harness = { path = "../monad-pq-harness" }
 monad-sim = { workspace = true }
 monad-sim-swarm = { workspace = true }
