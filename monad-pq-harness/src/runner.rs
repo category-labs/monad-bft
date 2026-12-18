@@ -13,20 +13,34 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{collections::BTreeMap, env, ffi::OsStr, fs::OpenOptions, io::Write, thread};
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::OsStr,
+    fs::OpenOptions,
+    io::Write,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+};
 
 use monad_pq_api::NodeId;
-use monad_sim_swarm::{Parallel, Swarm};
+use monad_sim_swarm::{Network, Parallel, Swarm};
 use serde::Serialize;
 
 use crate::{
     configgen::ConfigGen,
     oracle::{Verdict, judge},
-    scenario::{Needs, Op, Persist, Scenario, SimHatches, SimNodeBuild, Stores},
+    scenario::{
+        Needs, Op, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild, SimObserver,
+        Stores,
+    },
     select::{Backend, Env, Refusal, Selection, select},
     sim::{
-        NodeSpec, SimNode, at_deadline, crash_at, end_of, parallel_check_threads, reliable,
-        restart_at, restart_lost_at, run_digest, start_swarm,
+        NodeSpec, Observer, ScopedDrop, SimMessage, SimNode, at_deadline, crash_at, end_of,
+        parallel_check_threads, reliable, restart_at, restart_lost_at, run_digest, start_swarm,
     },
 };
 
@@ -87,11 +101,22 @@ pub(crate) fn verdict_of(scenario: &mut Scenario) -> Verdict {
 }
 
 #[cfg(test)]
-pub(crate) fn sequential_swarm(scenario: &mut Scenario) -> (Swarm<SimNode>, Selection) {
+pub(crate) fn sequential_run(scenario: &mut Scenario) -> (SimRun, Selection) {
     let selection = selected(scenario);
-    let (generator, hatches) = sim_setup(scenario, &selection.needs);
-    let swarm = run_swarm(&generator, &hatches, &selection.needs, None);
-    (swarm, selection)
+    let (generator, mut hatches) = sim_setup(scenario, &selection.needs);
+    let run = run_swarm(&generator, &mut hatches, &selection.needs, None);
+    (run, selection)
+}
+
+pub(crate) struct SimRun {
+    pub swarm: Swarm<SimNode>,
+    pub dropped: Vec<u64>,
+}
+
+enum Event<'a> {
+    Network(Network<NodeId, SimMessage>),
+    Act(&'a SimAct),
+    Probe(SimCheck),
 }
 
 fn sim_setup(scenario: &mut Scenario, needs: &Needs) -> (ConfigGen, SimHatches) {
@@ -104,7 +129,7 @@ fn sim_setup(scenario: &mut Scenario, needs: &Needs) -> (ConfigGen, SimHatches) 
 fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
     let needs = &selection.needs;
     let (generator, mut hatches) = sim_setup(scenario, needs);
-    let sequential = run_swarm(&generator, &hatches, needs, None);
+    let sequential = run_swarm(&generator, &mut hatches, needs, None);
     let verdict = judge(&sequential, selection);
     println!("{verdict}");
     let follow = match (hatches.checks.is_empty(), needs.sim_parallel_check) {
@@ -117,15 +142,15 @@ fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
         println!("  {follow}");
     }
     for check in hatches.checks.drain(..) {
-        check(&sequential, needs);
+        check(&sequential.swarm, needs);
     }
     if needs.sim_parallel_check {
-        let digest = run_digest(&sequential);
+        let digest = run_digest(&sequential.swarm);
         drop(sequential);
         let parallel = Parallel::default().threads(parallel_check_threads());
-        let parallel = run_swarm(&generator, &hatches, needs, Some(parallel));
+        let parallel = run_swarm(&generator, &mut hatches, needs, Some(parallel));
         assert_eq!(
-            run_digest(&parallel),
+            run_digest(&parallel.swarm),
             digest,
             "the parallel run differs from the sequential run: a hatch or the node is not \
              deterministic, or a hatch keeps state across the two runs: build per-run state \
@@ -135,12 +160,86 @@ fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
     verdict
 }
 
+fn observers(hatches: &mut SimHatches) -> BTreeMap<u64, Observer> {
+    let mut by_node: BTreeMap<u64, Vec<SimObserver>> = BTreeMap::new();
+    for (node, observer) in hatches.observers.drain(..) {
+        by_node.entry(node).or_default().push(observer);
+    }
+    by_node
+        .into_iter()
+        .map(|(node, mut observers)| {
+            let observer: Observer = Arc::new(Mutex::new(move |now, effect: &_| {
+                for observer in &mut observers {
+                    observer(now, effect);
+                }
+            }));
+            (node, observer)
+        })
+        .collect()
+}
+
+fn scoped_drops(generator: &ConfigGen, hatches: &SimHatches) -> Vec<ScopedDrop> {
+    let config = generator.node(0);
+    hatches
+        .drops
+        .iter()
+        .map(|(scope, rule)| ScopedDrop {
+            nodes: scope.nodes.iter().copied().map(NodeId::dummy).collect(),
+            window: scope
+                .window
+                .map(|(from, to)| at_deadline(from)..at_deadline(to)),
+            rule: rule(&config),
+            dropped: Arc::new(AtomicU64::new(0)),
+        })
+        .collect()
+}
+
+fn timeline<'a>(
+    hatches: &'a mut SimHatches,
+    needs: &Needs,
+    sequential: bool,
+) -> Vec<(u64, Event<'a>)> {
+    let mut events: Vec<(u64, Event<'a>)> = Vec::new();
+    for link in &needs.links {
+        let slowed = Network::reliable(link.delay);
+        events.push((link.from.0, Event::Network(slowed)));
+        events.push((link.to.0, Event::Network(reliable())));
+    }
+    let probes = if sequential {
+        std::mem::take(&mut hatches.probes)
+    } else {
+        Vec::new()
+    };
+    events.extend(hatches.at.iter().map(|(at, act)| (at.0, Event::Act(act))));
+    events.extend(
+        probes
+            .into_iter()
+            .map(|(at, probe)| (at.0, Event::Probe(probe))),
+    );
+    events.sort_by_key(|(at, event)| {
+        let order = match event {
+            Event::Network(_) => 0,
+            Event::Act(_) => 1,
+            Event::Probe(_) => 2,
+        };
+        (*at, order)
+    });
+    events
+}
+
 fn run_swarm(
     generator: &ConfigGen,
-    hatches: &SimHatches,
+    hatches: &mut SimHatches,
     needs: &Needs,
     parallel: Option<Parallel<NodeId>>,
-) -> Swarm<SimNode> {
+) -> SimRun {
+    let sequential = parallel.is_none();
+    let mut observers = if sequential {
+        observers(hatches)
+    } else {
+        BTreeMap::new()
+    };
+    let drops: Arc<[ScopedDrop]> = scoped_drops(generator, hatches).into();
     let builds: BTreeMap<u64, &SimNodeBuild> = hatches
         .nodes
         .iter()
@@ -167,6 +266,11 @@ fn run_swarm(
                     node
                 }
                 None => spec.validator(),
+            };
+            let node = node.with_drops(Arc::clone(&drops));
+            let node = match observers.remove(&id) {
+                Some(observer) => node.observed_by(observer),
+                None => node,
             };
             if unborn(id) { node.start_down() } else { node }
         })
@@ -206,12 +310,20 @@ fn run_swarm(
             }
         }
     }
-    for (at, act) in &hatches.at {
-        swarm.run_until_time(at_deadline(at.0));
-        act(&mut swarm, needs);
+    for (at, event) in timeline(hatches, needs, sequential) {
+        swarm.run_until_time(at_deadline(at));
+        match event {
+            Event::Network(network) => swarm.set_network(network),
+            Event::Act(act) => act(&mut swarm, needs),
+            Event::Probe(probe) => probe(&swarm, needs),
+        }
     }
     swarm.run_until_time(end_of(needs.slots));
-    swarm
+    let dropped = drops
+        .iter()
+        .map(|drop| drop.dropped.load(Ordering::Relaxed))
+        .collect();
+    SimRun { swarm, dropped }
 }
 
 fn current_test() -> String {
@@ -239,13 +351,14 @@ mod tests {
         atomic::{AtomicU64, Ordering},
     };
 
-    use monad_pq_api::{Slot, da::Scheme, ledger::ExecState};
+    use monad_pq_api::{Slot, Timestamp, da::Scheme, ledger::ExecState};
+    use monad_pq_node::router::Effect;
 
     use super::*;
     use crate::{
         configgen::node_seed,
         scenario::{Loses, Question},
-        sim::{ConfigSource as _, DropRule, Mute, drop_any, factory},
+        sim::{ConfigSource as _, DropRule, Mute, deadline_of_slot, drop_any, factory},
     };
 
     #[derive(Clone, Debug, PartialEq)]
@@ -427,6 +540,69 @@ mod tests {
         let reborn = spec.config_for(1);
         assert_eq!(reborn.node.seed, Some(node_seed(3, 1, 1)));
         assert_eq!(reborn.node.proposal.max_payload_bytes, Some(1 << 10));
+    }
+
+    #[test]
+    fn a_probe_runs_once_on_the_sequential_run_and_scopes_nothing() {
+        let (probes, probed) = counter();
+        let mut scenario = short().slots(30).sim_probe(Slot(10), move |swarm, needs| {
+            probes.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(needs.slots, 30);
+            let last = swarm.with_node(&NodeId::dummy(0), |node| {
+                node.blocks().keys().next_back().copied()
+            });
+            assert!(last >= Some(Slot(5)) && last < Some(Slot(20)), "{last:?}");
+        });
+        let verdict = sim(&mut scenario);
+        assert_eq!(probed.load(Ordering::Relaxed), 1);
+        assert!(verdict.selection.needs.scopes.is_empty());
+        assert_eq!(verdict.floor.checked(), 4 * 30);
+        let text = verdict.to_string();
+        assert!(
+            text.contains(
+                ".sim_probe(Slot(10), ..): a read-only probe, on the sequential run only; it \
+                 scopes nothing"
+            ),
+            "{text}"
+        );
+    }
+
+    fn observed(scenario: Scenario) -> (Vec<Timestamp>, Verdict) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let mut scenario = scenario
+            .crash(Slot(10), 2, Loses::Memory)
+            .restart(Slot(14), 2, Persist::Kept)
+            .sim_observe(2, move |now, effect| {
+                if matches!(effect, Effect::Cadence(_)) {
+                    record.lock().expect("not poisoned").push(now);
+                }
+            });
+        let verdict = sim(&mut scenario);
+        let seen = seen.lock().expect("not poisoned").clone();
+        (seen, verdict)
+    }
+
+    #[test]
+    fn an_observer_sees_every_incarnation_on_the_sequential_run_and_keeps_the_node_judged() {
+        let (seen, verdict) = observed(short().slots(40));
+        assert!(seen.iter().any(|now| *now < deadline_of_slot(10)));
+        assert!(seen.iter().any(|now| *now > deadline_of_slot(14)));
+        let (once, _) = observed(short().slots(40).sim_sequential());
+        assert_eq!(seen, once, "the parallel run is not observed");
+        let scopes = &verdict.selection.needs.scopes;
+        assert_eq!(scopes.len(), 1, "{verdict}");
+        assert!(scopes[0].by.starts_with(".crash("), "{verdict}");
+        assert!(verdict.floor.nodes[&2].checked > 0, "{verdict}");
+        let text = verdict.to_string();
+        assert!(
+            text.contains(
+                ".sim_observe(2, ..): a read-only observer of node 2's effects, on the sequential \
+                 run only; node 2 stays judged and counted correct"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("counted correct: node"), "{text}");
     }
 
     #[test]

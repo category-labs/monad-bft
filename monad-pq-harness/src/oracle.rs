@@ -18,11 +18,12 @@ use std::{
     fmt,
 };
 
-use monad_pq_api::{CommitPath, Metablock, NodeId, Slot, chain_sync::BlockEntry};
+use monad_pq_api::{CommitPath, Entry, Metablock, NodeId, Slot, chain_sync::BlockEntry};
 use monad_sim_swarm::Swarm;
 use serde::Serialize;
 
 use crate::{
+    runner::SimRun,
     scenario::{Needs, Op, Outcome, Persist, Stores, outages},
     select::Selection,
     sim::SimNode,
@@ -65,24 +66,27 @@ pub struct Scope {
     pub nodes: Option<u64>,
     pub from: u64,
     pub until: Until,
+    pub by: String,
     pub why: String,
 }
 
 impl Scope {
-    pub(crate) fn node(node: u64, from: u64, until: Until, why: String) -> Self {
+    pub(crate) fn node(node: &u64, from: u64, until: Until, by: String, why: String) -> Self {
         Self {
-            nodes: Some(node),
+            nodes: Some(*node),
             from,
             until,
+            by,
             why,
         }
     }
 
-    pub(crate) fn every_node(from: u64, why: String) -> Self {
+    pub(crate) fn every_node(from: u64, until: Until, by: String, why: String) -> Self {
         Self {
             nodes: None,
             from,
-            until: Until::End,
+            until,
+            by,
             why,
         }
     }
@@ -116,13 +120,24 @@ impl fmt::Display for Scope {
                 self.from
             )?,
         }
-        write!(f, ": {}", self.why)
+        write!(f, ", by {}: {}", self.by, self.why)
     }
 }
 
 fn list<T: fmt::Display>(items: impl IntoIterator<Item = T>) -> String {
     let items: Vec<String> = items.into_iter().map(|item| item.to_string()).collect();
     items.join(", ")
+}
+
+fn spans(slots: impl IntoIterator<Item = u64>) -> Vec<(u64, u64)> {
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    for slot in slots {
+        match spans.last_mut() {
+            Some((_, end)) if *end == slot => *end = slot + 1,
+            _ => spans.push((slot, slot + 1)),
+        }
+    }
+    spans
 }
 
 fn runs(slots: impl IntoIterator<Item = u64>) -> String {
@@ -177,6 +192,7 @@ impl fmt::Display for Violation {
 pub(crate) struct SafetyReport {
     pub oracle: Safety,
     pub compared: u64,
+    pub empty: u64,
     pub violations: Vec<Violation>,
     pub exempt: Vec<Violation>,
 }
@@ -204,6 +220,12 @@ pub(crate) struct Activation {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct WireRule {
+    pub rule: String,
+    pub dropped: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Anchored {
     pub node: u64,
     pub joined_at: u64,
@@ -215,6 +237,7 @@ pub(crate) struct Anchored {
 pub(crate) struct FloorNode {
     pub from: u64,
     pub checked: u64,
+    pub judged: Vec<(u64, u64)>,
     pub missing: Vec<u64>,
 }
 
@@ -235,7 +258,7 @@ pub(crate) struct Floor {
 }
 
 impl Floor {
-    fn checked(&self) -> u64 {
+    pub(crate) fn checked(&self) -> u64 {
         self.nodes.values().map(|node| node.checked).sum()
     }
 
@@ -243,6 +266,17 @@ impl Floor {
         self.nodes
             .iter()
             .filter(|(_, node)| !node.missing.is_empty())
+    }
+
+    fn judged(&self) -> Vec<(&[(u64, u64)], Vec<u64>)> {
+        let mut judged: Vec<(&[(u64, u64)], Vec<u64>)> = Vec::new();
+        for (node, floor) in &self.nodes {
+            match judged.iter_mut().find(|(spans, _)| *spans == floor.judged) {
+                Some((_, nodes)) => nodes.push(*node),
+                None => judged.push((&floor.judged, vec![*node])),
+            }
+        }
+        judged
     }
 }
 
@@ -285,7 +319,7 @@ impl fmt::Display for PathMix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "fast {} coda {} gadget {} chain-sync {} (coda_rate {:.3}, gadget_rate {:.3}, \
+            "Fast {} Coda {} HaltingGadget {} ChainSync {} (coda_rate {:.3}, gadget_rate {:.3}, \
              chain_sync_rate {:.3})",
             self.fast,
             self.coda,
@@ -336,6 +370,7 @@ pub(crate) struct Verdict {
     pub selection: Selection,
     pub safety: Vec<SafetyReport>,
     pub ops: Vec<Activation>,
+    pub wire_rules: Vec<WireRule>,
     pub anchored: Vec<Anchored>,
     pub floor: Floor,
     pub path_mix: BTreeMap<u64, PathMix>,
@@ -404,9 +439,16 @@ impl fmt::Display for Verdict {
                 (false, 0) => "held".to_owned(),
                 (false, exempt) => format!("held, {exempt} exempt re-votes"),
             };
+            let empty = match report.empty {
+                0 => String::new(),
+                empty if empty == report.compared => {
+                    ", all empty (every lane excluded): agreement over empty blocks".to_owned()
+                }
+                empty => format!(", {empty} of them empty (every lane excluded)"),
+            };
             writeln!(
                 f,
-                "  safety {}: {state}; over {} {}, by origin (the sending sim node)",
+                "  safety {}: {state}; over {} {}{empty}, by origin (the sending sim node)",
                 report.oracle,
                 report.compared,
                 report.unit()
@@ -429,6 +471,13 @@ impl fmt::Display for Verdict {
             };
             writeln!(f, "  op {}: {state}", op.step)?;
         }
+        for rule in &self.wire_rules {
+            let state = match rule.dropped {
+                0 => "dropped NOTHING".to_owned(),
+                dropped => format!("dropped {dropped} messages"),
+            };
+            writeln!(f, "  wire rule {}: {state}", rule.rule)?;
+        }
         for milestone in &self.anchored {
             match milestone.anchor {
                 Some(anchor) => writeln!(
@@ -448,16 +497,29 @@ impl fmt::Display for Verdict {
         let status = match floor.status {
             FloorStatus::Held => "held",
             FloorStatus::Failed => "FAILED",
-            FloorStatus::Skipped => "skipped: every (node, slot) of the window is disrupted",
+            FloorStatus::Skipped => "NOT judged: every (node, slot) of the window is scoped out",
             FloorStatus::Reported => "reported, not judged in this outcome mode",
         };
         writeln!(
             f,
-            "  liveness floor: {status}; {} (node, slot) checked in slots {from}..{to}",
+            "  liveness floor: {status}; {} (node, slot) checked of slots {from}..{to}",
             floor.checked()
         )?;
+        for (judged, nodes) in floor.judged() {
+            if judged.is_empty() {
+                writeln!(f, "    node {}: no slot judged", list(nodes))?;
+            } else {
+                let judged = judged.iter().map(|(from, to)| format!("{from}..{to}"));
+                writeln!(
+                    f,
+                    "    node {}: judged at slots {}",
+                    list(nodes),
+                    list(judged)
+                )?;
+            }
+        }
         for scope in &needs.scopes {
-            writeln!(f, "    scope: {scope}")?;
+            writeln!(f, "    scoped out: {scope}")?;
         }
         for (node, missing) in floor.missing() {
             writeln!(
@@ -471,10 +533,20 @@ impl fmt::Display for Verdict {
             writeln!(f, "  path mix node {node}: {mix}")?;
         }
         match (&self.result, &floor.status) {
-            (Final::Pass, FloorStatus::Skipped) => write!(
-                f,
-                "  oracle verdict: pass (liveness floor skipped: every (node, slot) disrupted)"
-            ),
+            (Final::Pass, FloorStatus::Skipped) => {
+                let mut hatches: Vec<&str> = Vec::new();
+                for scope in &needs.scopes {
+                    if !hatches.contains(&scope.by.as_str()) {
+                        hatches.push(&scope.by);
+                    }
+                }
+                write!(
+                    f,
+                    "  oracle verdict: safety pass; liveness NOT judged (every (node, slot) scoped \
+                     out by {})",
+                    list(hatches)
+                )
+            }
             (result, _) => write!(f, "  oracle verdict: {result}"),
         }
     }
@@ -539,6 +611,19 @@ fn agreement(swarm: &Swarm<SimNode>, needs: &Needs) -> SafetyReport {
             .map(|(slot, _)| *slot),
     );
     let compared = shared.len() as u64;
+    let excluded = |metablock: &Metablock| metablock.iter().all(|entry| *entry == Entry::Excluded);
+    let empty = shared
+        .iter()
+        .filter(|slot| {
+            let blocks = blocks
+                .get(slot)
+                .is_none_or(|values| values.iter().all(|(_, entry)| excluded(&entry.entries)));
+            let commits = commits
+                .get(slot)
+                .is_none_or(|values| values.iter().all(|(_, metablock)| excluded(metablock)));
+            blocks && commits
+        })
+        .count() as u64;
     let mut violations: Vec<Violation> = blocks
         .into_iter()
         .filter_map(|(slot, values)| disagreement(slot, values, "different block entries"))
@@ -552,6 +637,7 @@ fn agreement(swarm: &Swarm<SimNode>, needs: &Needs) -> SafetyReport {
     SafetyReport {
         oracle: Safety::Agreement,
         compared,
+        empty,
         violations,
         exempt: Vec::new(),
     }
@@ -588,6 +674,7 @@ fn equivocation(swarm: &Swarm<SimNode>, needs: &Needs) -> SafetyReport {
     SafetyReport {
         oracle: Safety::NoEquivocation,
         compared,
+        empty: 0,
         violations,
         exempt,
     }
@@ -679,10 +766,11 @@ fn floor(swarm: &Swarm<SimNode>, needs: &Needs) -> Floor {
                 .iter()
                 .any(|(start, end)| (*start..*end).contains(slot))
         });
-        let mut checked = 0;
+        let judged: Vec<u64> = judged.collect();
         let missing = swarm.with_node(&NodeId::dummy(node), |sim| {
             judged
-                .inspect(|_| checked += 1)
+                .iter()
+                .copied()
                 .filter(|slot| !sim.blocks().contains_key(&Slot(*slot)))
                 .collect()
         });
@@ -690,7 +778,8 @@ fn floor(swarm: &Swarm<SimNode>, needs: &Needs) -> Floor {
             node,
             FloorNode {
                 from,
-                checked,
+                checked: judged.len() as u64,
+                judged: spans(judged),
                 missing,
             },
         );
@@ -712,7 +801,12 @@ fn floor(swarm: &Swarm<SimNode>, needs: &Needs) -> Floor {
     floor
 }
 
-fn vacuity(safety: &[SafetyReport], ops: &[Activation], anchored: &[Anchored]) -> Vec<String> {
+fn vacuity(
+    safety: &[SafetyReport],
+    ops: &[Activation],
+    wire_rules: &[WireRule],
+    anchored: &[Anchored],
+) -> Vec<String> {
     let mut reasons = Vec::new();
     for report in safety.iter().filter(|report| report.compared == 0) {
         reasons.push(format!(
@@ -723,6 +817,9 @@ fn vacuity(safety: &[SafetyReport], ops: &[Activation], anchored: &[Anchored]) -
     }
     for op in ops.iter().filter(|op| !op.activated) {
         reasons.push(format!("{} never took effect", op.step));
+    }
+    for rule in wire_rules.iter().filter(|rule| rule.dropped == 0) {
+        reasons.push(format!("{} dropped nothing", rule.rule));
     }
     for milestone in anchored
         .iter()
@@ -844,13 +941,23 @@ fn result(needs: &Needs, safety: &[SafetyReport], floor: &Floor, vacuous: Vec<St
     }
 }
 
-pub(crate) fn judge(swarm: &Swarm<SimNode>, selection: &Selection) -> Verdict {
+pub(crate) fn judge(run: &SimRun, selection: &Selection) -> Verdict {
+    let swarm = &run.swarm;
     let needs = &selection.needs;
     let safety = vec![agreement(swarm, needs), equivocation(swarm, needs)];
     let ops = activations(swarm, needs);
+    let wire_rules: Vec<WireRule> = needs
+        .drops
+        .iter()
+        .zip(&run.dropped)
+        .map(|(scope, dropped)| WireRule {
+            rule: scope.to_string(),
+            dropped: *dropped,
+        })
+        .collect();
     let anchored = anchored(swarm, needs);
     let floor = floor(swarm, needs);
-    let vacuous = vacuity(&safety, &ops, &anchored);
+    let vacuous = vacuity(&safety, &ops, &wire_rules, &anchored);
     let result = result(needs, &safety, &floor, vacuous);
     let path_mix = (0..needs.nodes)
         .map(|node| {
@@ -862,6 +969,7 @@ pub(crate) fn judge(swarm: &Swarm<SimNode>, selection: &Selection) -> Verdict {
         selection: selection.clone(),
         safety,
         ops,
+        wire_rules,
         anchored,
         floor,
         path_mix,
@@ -871,7 +979,10 @@ pub(crate) fn judge(swarm: &Swarm<SimNode>, selection: &Selection) -> Verdict {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use alloy_rlp::Decodable as _;
     use monad_mcp_common::stub::KeyPair;
@@ -880,13 +991,16 @@ mod tests {
     };
     use monad_pq_cadence::CadenceWireMsg;
     use monad_pq_net::wire::WireMessage;
-    use monad_pq_node::router::{Effect, NodeRouter, Observation, Routed, Router, Sink};
+    use monad_pq_node::{
+        config::Config,
+        router::{Effect, NodeRouter, Observation, Routed, Router, Sink},
+    };
 
     use super::*;
     use crate::{
-        runner::{sequential_swarm, verdict_of},
+        runner::{sequential_run, verdict_of},
         scenario::{Loses, Persist, Question, Scenario},
-        sim::{DropRule, cadence_of, drop_any, reliable},
+        sim::{DropRule, cadence_of, drop_any, reliable, silent_proposers},
     };
 
     const AT: Slot = Slot(10);
@@ -1011,6 +1125,17 @@ mod tests {
         let text = verdict.to_string();
         assert!(text.starts_with("sim: the cheapest backend"), "{text}");
         assert!(text.ends_with("\n  oracle verdict: pass"), "{text}");
+        assert!(
+            text.contains("    node 0, 1, 2, 3: judged at slots 0..40\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("path mix node 0: Fast ")
+                && text.contains(" Coda 0 HaltingGadget 0 ChainSync 0 (coda_rate"),
+            "{text}"
+        );
+        assert!(!text.contains("empty"), "{text}");
+        assert_eq!(safety(&verdict, Safety::Agreement).empty, 0);
         let value = serde_json::to_value(&verdict).expect("serializes");
         assert_eq!(value["result"]["verdict"], "pass");
         assert_eq!(value["selection"]["backend"], "sim");
@@ -1182,12 +1307,21 @@ mod tests {
     #[test]
     fn the_floor_fires_outside_the_derived_scopes() {
         let mut scenario = plain().crash(Slot(10), 3, Loses::Memory);
-        let (swarm, mut selection) = sequential_swarm(&mut scenario);
-        let verdict = judge(&swarm, &selection);
+        let (run, mut selection) = sequential_run(&mut scenario);
+        let verdict = judge(&run, &selection);
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
         assert_eq!(verdict.floor.nodes[&3].checked, 10 - IN_FLIGHT);
+        let text = verdict.to_string();
+        assert!(
+            text.contains("    node 0, 1, 2: judged at slots 0..40\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("    node 3: judged at slots 0..8\n"),
+            "{text}"
+        );
         selection.needs.scopes.clear();
-        let verdict = judge(&swarm, &selection);
+        let verdict = judge(&run, &selection);
         assert_eq!(verdict.floor.status, FloorStatus::Failed);
         let missing = &verdict.floor.nodes[&3].missing;
         let first = missing[0];
@@ -1199,7 +1333,7 @@ mod tests {
             "{cause}"
         );
         selection.needs.outcome = Outcome::Characterize;
-        let verdict = judge(&swarm, &selection);
+        let verdict = judge(&run, &selection);
         assert_eq!(verdict.floor.status, FloorStatus::Reported);
         assert_eq!(verdict.result, Final::Characterized);
     }
@@ -1212,7 +1346,8 @@ mod tests {
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
         assert!(
             verdict.to_string().ends_with(
-                "oracle verdict: pass (liveness floor skipped: every (node, slot) disrupted)"
+                "oracle verdict: safety pass; liveness NOT judged (every (node, slot) scoped out \
+                 by .sim_network(..))"
             ),
             "{verdict}"
         );
@@ -1237,13 +1372,13 @@ mod tests {
     #[test]
     fn an_op_that_never_took_effect_is_vacuous() {
         let mut scenario = plain();
-        let (swarm, mut selection) = sequential_swarm(&mut scenario);
+        let (run, mut selection) = sequential_run(&mut scenario);
         let unrun = plain()
             .crash(Slot(5), 1, Loses::Memory)
             .needs()
             .expect("needs");
         selection.needs.schedule = unrun.schedule;
-        let verdict = judge(&swarm, &selection);
+        let verdict = judge(&run, &selection);
         assert_eq!(
             vacuous(&verdict),
             [".crash(Slot(5), 1, Loses::Memory) never took effect"]
@@ -1286,6 +1421,138 @@ mod tests {
             [
                 "node 3 joined at slot 320 and never anchored: the anchored milestone was not reached"
             ]
+        );
+    }
+
+    fn everything(_: &Config) -> DropRule {
+        Box::new(|_, _| true)
+    }
+
+    fn delivered(run: &SimRun, node: u64) -> u64 {
+        run.swarm.with_node(&NodeId::dummy(node), |sim| {
+            sim.traffic().values().map(|t| t.delivered.messages).sum()
+        })
+    }
+
+    #[test]
+    fn a_scoped_drop_rule_touches_only_its_nodes_counts_and_scopes_only_them() {
+        let mut scenario = plain().sim_drop([3], everything);
+        let (run, selection) = sequential_run(&mut scenario);
+        let verdict = judge(&run, &selection);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert_eq!(delivered(&run, 3), 0);
+        assert!(delivered(&run, 0) > 0);
+        let dropped = verdict.wire_rules[0].dropped;
+        assert!(dropped > 0);
+        assert_eq!(verdict.floor.nodes[&3].checked, 0);
+        for node in 0..3 {
+            assert_eq!(verdict.floor.nodes[&node].checked, 40, "{verdict}");
+        }
+        let text = verdict.to_string();
+        assert!(
+            text.contains(&format!(
+                "  wire rule .sim_drop([3], ..): dropped {dropped} messages\n"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("    node 3: no slot judged\n"), "{text}");
+        assert!(
+            text.contains("scoped out: node 3, slots 0.., by .sim_drop([3], ..)"),
+            "{text}"
+        );
+        let mut scenario = plain()
+            .sim_network(|_| reliable())
+            .sim_drop([3], everything);
+        let (run, _) = sequential_run(&mut scenario);
+        assert_eq!(delivered(&run, 3), 0, "the rule composes with .sim_network");
+    }
+
+    #[test]
+    fn a_drop_rule_that_dropped_nothing_is_vacuous() {
+        let mut scenario =
+            plain().sim_drop([1, 2], |_| Box::new(|_, message| message.kind == "tx"));
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(vacuous(&verdict), [".sim_drop([1, 2], ..) dropped nothing"]);
+        assert!(
+            verdict
+                .to_string()
+                .contains("wire rule .sim_drop([1, 2], ..): dropped NOTHING"),
+            "{verdict}"
+        );
+    }
+
+    #[test]
+    fn a_windowed_drop_rule_scopes_its_window_and_the_recovery_after_it() {
+        let mut scenario = Scenario::new(Question::Protocol, 4)
+            .seed(7)
+            .slots(50)
+            .scheme(Scheme::D33Secp)
+            .sim_drop_during(Slot(10), Slot(20), [3], everything);
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert_eq!(verdict.floor.nodes[&3].judged, [(0, 8), (30, 50)]);
+        assert!(verdict.wire_rules[0].dropped > 0);
+        assert!(
+            verdict.to_string().contains(
+                "scoped out: node 3, slots 8..30, by .sim_drop_during(Slot(10), Slot(20), [3], ..)"
+            ),
+            "{verdict}"
+        );
+    }
+
+    #[test]
+    fn link_latency_scopes_its_window_and_judges_before_and_after() {
+        let slowed = Arc::new(Mutex::new(None));
+        let probe = Arc::clone(&slowed);
+        let mut scenario = Scenario::new(Question::Protocol, 4)
+            .seed(7)
+            .slots(80)
+            .scheme(Scheme::D33Secp)
+            .link_latency(Slot(20), Slot(40), Duration::from_millis(1_500))
+            .sim_probe(Slot(39), move |swarm, _| {
+                let last = swarm.with_node(&NodeId::dummy(0), |sim| {
+                    sim.blocks().keys().next_back().copied()
+                });
+                *probe.lock().expect("not poisoned") = last;
+            });
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        let last = slowed.lock().expect("not poisoned").expect("a block");
+        assert!(last < Slot(35), "the links were not slowed: {last:?}");
+        for node in 0..4 {
+            assert_eq!(verdict.floor.nodes[&node].judged, [(0, 20), (50, 80)]);
+        }
+        let text = verdict.to_string();
+        for line in [
+            "  .link_latency(Slot(20), Slot(40), 1.5s): native\n",
+            "    node 0, 1, 2, 3: judged at slots 0..20, 50..80\n",
+            "    scoped out: every node, slots 20..50, by .link_latency(Slot(20), Slot(40), 1.5s)",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn agreement_over_empty_blocks_says_so() {
+        let all: BTreeSet<NodeId> = (0..4).map(NodeId::dummy).collect();
+        let mut scenario = plain().sim_drop([0, 1, 2, 3], move |config| {
+            silent_proposers(config, all.clone())
+        });
+        let verdict = verdict_of(&mut scenario);
+        let report = safety(&verdict, Safety::Agreement);
+        assert!(report.compared > 0);
+        assert_eq!(report.empty, report.compared, "{verdict}");
+        let text = verdict.to_string();
+        assert!(
+            text.contains("all empty (every lane excluded): agreement over empty blocks"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "oracle verdict: safety pass; liveness NOT judged (every (node, slot) scoped out \
+                 by .sim_drop([0, 1, 2, 3], ..))"
+            ),
+            "{text}"
         );
     }
 }

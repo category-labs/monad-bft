@@ -21,8 +21,9 @@ use std::{
 
 use monad_mcp_common::MAX_VALIDATORS;
 use monad_mcp_node::config::SourceKind;
-use monad_pq_api::{NodeId, Slot, TimestampDelta, da::Scheme};
-use monad_pq_node::config::Config;
+use monad_pq_api::{NodeId, Slot, Timestamp, TimestampDelta, da::Scheme};
+use monad_pq_net::wire::WireMessage;
+use monad_pq_node::{config::Config, router::Effect};
 use monad_sim_swarm::{Network, Swarm};
 use serde::{Serialize, Serializer};
 
@@ -30,7 +31,7 @@ use crate::{
     configgen::{ConfigGen, SyncProfile, Timing, scheme_name, schemes},
     oracle::{CATCH_UP_K, IN_FLIGHT, RECOVERY_ALLOWANCE, Safety, Scope, Until},
     select::{Backend, Refusal},
-    sim::{NodeSpec, SimMessage, SimNode},
+    sim::{DropRule, LATENCY, NodeSpec, SimMessage, SimNode},
 };
 
 const SYNC_MARGIN: u64 = 10;
@@ -66,6 +67,10 @@ fn serialize_expected<S: Serializer>(
         Some(oracle) => oracle.serialize(serializer),
         None => serializer.serialize_str("any"),
     }
+}
+
+fn millis<S: Serializer>(delay: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u128(delay.as_millis())
 }
 
 fn serialize_some_scheme<S: Serializer>(
@@ -290,30 +295,125 @@ pub(crate) type SimNetwork = Box<dyn Fn(&Config) -> Network<NodeId, SimMessage>>
 pub(crate) type SimNodeBuild = Box<dyn Fn(NodeSpec) -> SimNode>;
 pub(crate) type SimAct = Box<dyn Fn(&mut Swarm<SimNode>, &Needs)>;
 pub(crate) type SimCheck = Box<dyn FnOnce(&Swarm<SimNode>, &Needs)>;
+pub(crate) type SimObserver = Box<dyn FnMut(Timestamp, &Effect<WireMessage>) + Send>;
+pub(crate) type SimDropBuild = Box<dyn Fn(&Config) -> DropRule>;
 
 #[derive(Default)]
 pub(crate) struct SimHatches {
     pub networks: Vec<SimNetwork>,
     pub nodes: Vec<(u64, SimNodeBuild)>,
     pub at: Vec<(Slot, SimAct)>,
+    pub probes: Vec<(Slot, SimCheck)>,
+    pub observers: Vec<(u64, SimObserver)>,
+    pub drops: Vec<(DropScope, SimDropBuild)>,
     pub checks: Vec<SimCheck>,
 }
 
+const OPAQUE: &str = "a sim-only closure, not minimizable";
+
 impl SimHatches {
-    fn names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
+    fn names(&self) -> Vec<Hatch> {
+        let opaque = |name: String| Hatch {
+            name,
+            role: OPAQUE.to_owned(),
+        };
+        let mut names: Vec<Hatch> = self
             .networks
             .iter()
-            .map(|_| ".sim_network(..)".to_owned())
+            .map(|_| opaque(".sim_network(..)".to_owned()))
             .collect();
         names.extend(
             self.nodes
                 .iter()
-                .map(|(node, _)| format!(".sim_node({node}, ..)")),
+                .map(|(node, _)| opaque(format!(".sim_node({node}, ..)"))),
         );
-        names.extend(self.at.iter().map(|(at, _)| format!(".sim_at({at:?}, ..)")));
-        names.extend(self.checks.iter().map(|_| ".sim_check(..)".to_owned()));
+        names.extend(
+            self.at
+                .iter()
+                .map(|(at, _)| opaque(format!(".sim_at({at:?}, ..)"))),
+        );
+        names.extend(self.observers.iter().map(|(node, _)| Hatch {
+            name: format!(".sim_observe({node}, ..)"),
+            role: format!(
+                "a read-only observer of node {node}'s effects, on the sequential run only; node \
+                 {node} stays judged and counted correct"
+            ),
+        }));
+        names.extend(self.drops.iter().map(|(scope, _)| Hatch {
+            name: scope.to_string(),
+            role: format!(
+                "a drop rule the harness applies only to messages from or to node {}, and counts",
+                list(&scope.nodes)
+            ),
+        }));
+        names.extend(self.probes.iter().map(|(at, _)| Hatch {
+            name: format!(".sim_probe({at:?}, ..)"),
+            role: "a read-only probe, on the sequential run only; it scopes nothing".to_owned(),
+        }));
+        names.extend(
+            self.checks
+                .iter()
+                .map(|_| opaque(".sim_check(..)".to_owned())),
+        );
         names
+    }
+}
+
+fn list(nodes: &BTreeSet<u64>) -> String {
+    let nodes: Vec<String> = nodes.iter().map(u64::to_string).collect();
+    nodes.join(", ")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Hatch {
+    pub name: String,
+    pub role: String,
+}
+
+impl fmt::Display for Hatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.name, self.role)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DropScope {
+    pub nodes: BTreeSet<u64>,
+    pub window: Option<(u64, u64)>,
+}
+
+impl fmt::Display for DropScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let nodes = list(&self.nodes);
+        match self.window {
+            None => write!(f, ".sim_drop([{nodes}], ..)"),
+            Some((from, to)) => write!(
+                f,
+                ".sim_drop_during({:?}, {:?}, [{nodes}], ..)",
+                Slot(from),
+                Slot(to)
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct LinkLatency {
+    #[serde(serialize_with = "slot_number")]
+    pub from: Slot,
+    #[serde(serialize_with = "slot_number")]
+    pub to: Slot,
+    #[serde(serialize_with = "millis", rename = "delay_ms")]
+    pub delay: Duration,
+}
+
+impl fmt::Display for LinkLatency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            ".link_latency({:?}, {:?}, {:?})",
+            self.from, self.to, self.delay
+        )
     }
 }
 
@@ -331,6 +431,7 @@ pub struct Scenario {
     node_sources: BTreeMap<u64, Source>,
     sync: Option<SyncProfile>,
     schedule: Vec<Step>,
+    links: Vec<LinkLatency>,
     byzantine: BTreeSet<u64>,
     allow_emulated: BTreeSet<OpKind>,
     pin: Option<Backend>,
@@ -353,6 +454,7 @@ impl Scenario {
             node_sources: BTreeMap::new(),
             sync: None,
             schedule: Vec::new(),
+            links: Vec::new(),
             byzantine: BTreeSet::new(),
             allow_emulated: BTreeSet::new(),
             pin: None,
@@ -413,6 +515,11 @@ impl Scenario {
         self.op(at, Op::Join { node, stores })
     }
 
+    pub fn link_latency(mut self, from: Slot, to: Slot, delay: Duration) -> Self {
+        self.links.push(LinkLatency { from, to, delay });
+        self
+    }
+
     pub fn byzantine(mut self, node: u64) -> Self {
         self.byzantine.insert(node);
         self
@@ -443,6 +550,56 @@ impl Scenario {
 
     pub fn sim_at(mut self, at: Slot, act: impl Fn(&mut Swarm<SimNode>, &Needs) + 'static) -> Self {
         self.sim.at.push((at, Box::new(act)));
+        self
+    }
+
+    pub fn sim_probe(
+        mut self,
+        at: Slot,
+        probe: impl FnOnce(&Swarm<SimNode>, &Needs) + 'static,
+    ) -> Self {
+        self.sim.probes.push((at, Box::new(probe)));
+        self
+    }
+
+    pub fn sim_observe(
+        mut self,
+        node: u64,
+        observer: impl FnMut(Timestamp, &Effect<WireMessage>) + Send + 'static,
+    ) -> Self {
+        self.sim.observers.push((node, Box::new(observer)));
+        self
+    }
+
+    pub fn sim_drop(
+        self,
+        nodes: impl IntoIterator<Item = u64>,
+        rule: impl Fn(&Config) -> DropRule + 'static,
+    ) -> Self {
+        self.drop_rule(nodes, None, rule)
+    }
+
+    pub fn sim_drop_during(
+        self,
+        from: Slot,
+        to: Slot,
+        nodes: impl IntoIterator<Item = u64>,
+        rule: impl Fn(&Config) -> DropRule + 'static,
+    ) -> Self {
+        self.drop_rule(nodes, Some((from.0, to.0)), rule)
+    }
+
+    fn drop_rule(
+        mut self,
+        nodes: impl IntoIterator<Item = u64>,
+        window: Option<(u64, u64)>,
+        rule: impl Fn(&Config) -> DropRule + 'static,
+    ) -> Self {
+        let scope = DropScope {
+            nodes: nodes.into_iter().collect(),
+            window,
+        };
+        self.sim.drops.push((scope, Box::new(rule)));
         self
     }
 
@@ -543,6 +700,38 @@ impl Scenario {
                 ));
             }
         }
+        for (at, _) in &self.sim.probes {
+            if at.0 >= self.slots {
+                reasons.push(format!(
+                    ".sim_probe({at:?}, ..): the run ends at slot {}",
+                    self.slots
+                ));
+            }
+        }
+        for (node, _) in &self.sim.observers {
+            if *node >= self.nodes {
+                reasons.push(format!(".sim_observe({node}, ..): {ids}"));
+            }
+        }
+        for (scope, _) in &self.sim.drops {
+            if scope.nodes.is_empty() {
+                reasons.push(format!(
+                    "{scope}: name the nodes whose messages it may drop"
+                ));
+            }
+            if let Some(node) = scope.nodes.iter().find(|node| **node >= self.nodes) {
+                reasons.push(format!("{scope}: node {node} is out of range, {ids}"));
+            }
+            if let Some((from, to)) = scope.window
+                && (from >= to || to > self.slots)
+            {
+                reasons.push(format!(
+                    "{scope}: the window must be non-empty and end by slot {}",
+                    self.slots
+                ));
+            }
+        }
+        reasons.extend(self.link_errors());
         let mut schedule = self.schedule.clone();
         schedule.sort_by_key(|step| step.at);
         reasons.extend(self.schedule_errors(&schedule));
@@ -565,7 +754,15 @@ impl Scenario {
                 timing: self.timing,
                 sync,
                 schedule,
+                links: self.sorted_links(),
+                drops: self
+                    .sim
+                    .drops
+                    .iter()
+                    .map(|(scope, _)| scope.clone())
+                    .collect(),
                 byzantine: self.byzantine.clone(),
+                sim_nodes: self.sim.nodes.iter().map(|(node, _)| *node).collect(),
                 scopes,
                 allow_emulated: self.allow_emulated.clone(),
                 pin: self.pin,
@@ -574,6 +771,44 @@ impl Scenario {
             }),
             _ => Err(Refusal::Scenario(reasons)),
         }
+    }
+
+    fn sorted_links(&self) -> Vec<LinkLatency> {
+        let mut links = self.links.clone();
+        links.sort_by_key(|link| link.from);
+        links
+    }
+
+    fn link_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let links = self.sorted_links();
+        for link in &links {
+            if link.from >= link.to || link.to.0 >= self.slots {
+                errors.push(format!(
+                    "{link}: restore after it starts, and before the run ends at slot {}",
+                    self.slots
+                ));
+            }
+            if link.delay <= LATENCY {
+                errors.push(format!(
+                    "{link}: the delay is at or below the sim's base link latency of {LATENCY:?}; \
+                     the parallel run's lookahead needs every link at least that slow, and an \
+                     equal delay changes nothing"
+                ));
+            }
+            if !self.sim.networks.is_empty() {
+                errors.push(format!(
+                    "{link} sets the network at its slots and would replace .sim_network(..)'s: \
+                     state its drop rules with .sim_drop instead"
+                ));
+            }
+        }
+        for pair in links.windows(2) {
+            if pair[1].from < pair[0].to {
+                errors.push(format!("{} overlaps {}", pair[1], pair[0]));
+            }
+        }
+        errors
     }
 
     fn schedule_errors(&self, schedule: &[Step]) -> Vec<String> {
@@ -662,55 +897,94 @@ impl Scenario {
         let mut scopes: Vec<Scope> = self
             .byzantine
             .iter()
-            .map(|node| Scope::node(*node, 0, Until::End, "declared byzantine".to_owned()))
+            .map(|node| {
+                let by = format!(".byzantine({node})");
+                Scope::node(node, 0, Until::End, by, "declared byzantine".to_owned())
+            })
             .collect();
         let hatched: BTreeSet<u64> = self.sim.nodes.iter().map(|(node, _)| *node).collect();
         scopes.extend(hatched.into_iter().map(|node| {
-            let why = format!(".sim_node({node}, ..) may carry a behavior");
-            Scope::node(node, 0, Until::End, why)
+            let by = format!(".sim_node({node}, ..)");
+            Scope::node(
+                &node,
+                0,
+                Until::End,
+                by,
+                "it may carry a behavior".to_owned(),
+            )
         }));
         if !self.sim.networks.is_empty() {
-            let why = ".sim_network(..) is a closure over every link".to_owned();
-            scopes.push(Scope::every_node(0, why));
+            let why = "a closure over every link".to_owned();
+            let by = ".sim_network(..)".to_owned();
+            scopes.push(Scope::every_node(0, Until::End, by, why));
         }
         if let Some(at) = self.sim.at.iter().map(|(at, _)| *at).min() {
-            let why = format!(".sim_at({at:?}, ..) is a closure over the whole swarm");
-            scopes.push(Scope::every_node(at.0, why));
+            let why = "a closure over the whole swarm".to_owned();
+            let by = format!(".sim_at({at:?}, ..)");
+            scopes.push(Scope::every_node(at.0, Until::End, by, why));
+        }
+        for link in self.sorted_links() {
+            let why = format!(
+                "every link slowed, then the recovery allowance ({RECOVERY_ALLOWANCE} slots) after \
+                 the restore"
+            );
+            let end = Until::Slot(link.to.0 + RECOVERY_ALLOWANCE);
+            scopes.push(Scope::every_node(link.from.0, end, link.to_string(), why));
+        }
+        for (scope, _) in &self.sim.drops {
+            let (from, until, why) = match scope.window {
+                None => (0, Until::End, "its messages may be dropped".to_owned()),
+                Some((from, to)) => (
+                    from.saturating_sub(IN_FLIGHT),
+                    Until::Slot(to + RECOVERY_ALLOWANCE),
+                    format!(
+                        "its messages may be dropped ({IN_FLIGHT} slots in flight before it), then \
+                         the recovery allowance ({RECOVERY_ALLOWANCE} slots)"
+                    ),
+                ),
+            };
+            for node in &scope.nodes {
+                scopes.push(Scope::node(
+                    node,
+                    from,
+                    until,
+                    scope.to_string(),
+                    why.clone(),
+                ));
+            }
         }
         for outage in outages(schedule) {
             let (node, down) = (outage.node, outage.down);
             let from = down.0.saturating_sub(IN_FLIGHT);
             let scope = match outage.restart {
                 Some((step, _)) => {
-                    let at = step.at;
-                    let end = at.0 + RECOVERY_ALLOWANCE + CATCH_UP_K;
+                    let end = step.at.0 + RECOVERY_ALLOWANCE + CATCH_UP_K;
                     let why = format!(
-                        "crashed at {down:?} ({IN_FLIGHT} slots in flight before it), restarted \
-                         at {at:?}, then the recovery allowance ({RECOVERY_ALLOWANCE} slots) and \
-                         K ({CATCH_UP_K} slots)"
+                        "{IN_FLIGHT} slots in flight before the crash, then the recovery \
+                         allowance ({RECOVERY_ALLOWANCE} slots) and K ({CATCH_UP_K} slots) after \
+                         the restart"
                     );
-                    Scope::node(node, from, Until::Slot(end), why)
+                    let by = format!(".crash({down:?}, {node}, ..) and {step}");
+                    Scope::node(&node, from, Until::Slot(end), by, why)
                 }
                 None => {
-                    let why = format!(
-                        "crashed at {down:?} ({IN_FLIGHT} slots in flight before it) and never \
-                         restarted"
-                    );
-                    Scope::node(node, from, Until::End, why)
+                    let why =
+                        format!("{IN_FLIGHT} slots in flight before the crash, never restarted");
+                    let by = format!(".crash({down:?}, {node}, ..)");
+                    Scope::node(&node, from, Until::End, by, why)
                 }
             };
             scopes.push(scope);
         }
         for step in schedule {
             if let Op::Join { node, stores } = step.op {
-                let at = step.at;
-                let bound = at.0 + SYNC_ROOM;
+                let bound = step.at.0 + SYNC_ROOM;
                 let why = format!(
-                    "joins at {at:?} with {stores}: exempt until its anchored milestone, at most \
-                     {SYNC_ROOM} slots after the join"
+                    "exempt until its anchored milestone, at most {SYNC_ROOM} slots after the join"
                 );
                 let from = stores.frozen_at().0.saturating_sub(IN_FLIGHT);
-                scopes.push(Scope::node(node, from, Until::Anchored { bound }, why));
+                let by = step.to_string();
+                scopes.push(Scope::node(&node, from, Until::Anchored { bound }, by, why));
             }
         }
         scopes
@@ -911,11 +1185,14 @@ pub struct Needs {
     pub timing: TimingPreset,
     pub sync: SyncNeed,
     pub schedule: Vec<Step>,
+    pub links: Vec<LinkLatency>,
+    pub drops: Vec<DropScope>,
     pub byzantine: BTreeSet<u64>,
+    pub sim_nodes: BTreeSet<u64>,
     pub scopes: Vec<Scope>,
     pub allow_emulated: BTreeSet<OpKind>,
     pub pin: Option<Backend>,
-    pub sim_hatches: Vec<String>,
+    pub sim_hatches: Vec<Hatch>,
     pub sim_parallel_check: bool,
 }
 

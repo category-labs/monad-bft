@@ -90,6 +90,35 @@ scenario! {
             })
             .sim_check(move |_, _| assert!(seen.load(Ordering::Relaxed) > 0))
     }
+
+    fn a_slow_window_and_a_deaf_node_keep_the_floor_outside_their_scopes() {
+        let effects = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&effects);
+        let heard = Arc::new(AtomicU64::new(0));
+        let before = Arc::clone(&heard);
+        Scenario::new(Question::Protocol, 4)
+            .seed(SEED)
+            .slots(90)
+            .scheme(Scheme::D33LeanSig)
+            .link_latency(Slot(20), Slot(40), Duration::from_millis(1_500))
+            .sim_drop_during(Slot(60), Slot(70), [DEAF], |_| {
+                Box::new(|link, _| link.to == NodeId::dummy(DEAF))
+            })
+            .sim_observe(0, move |_, effect| {
+                if let Effect::Cadence(_) = effect {
+                    effects.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+            .sim_probe(Slot(61), move |swarm, _| {
+                let deaf = swarm.with_node(&NodeId::dummy(DEAF), delivered);
+                before.store(deaf, Ordering::Relaxed);
+            })
+            .sim_probe(Slot(68), move |swarm, _| {
+                let deaf = swarm.with_node(&NodeId::dummy(DEAF), delivered);
+                assert_eq!(deaf, heard.load(Ordering::Relaxed));
+            })
+            .sim_check(move |_, _| assert!(seen.load(Ordering::Relaxed) > 0))
+    }
 }
 
 struct Watch {

@@ -25,7 +25,10 @@ pub mod equivocator;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -253,6 +256,8 @@ pub trait Validator:
     fn into_stores(self: Box<Self>) -> NodeStores;
 
     fn anchors(&self) -> &[Slot];
+
+    fn observed(self: Box<Self>, observer: Observer) -> Box<dyn Validator>;
 }
 
 impl<R> sealed::Sealed for Node<Tap<R>, WireMessage> {}
@@ -269,12 +274,22 @@ impl<R: Router<WireMessage> + Send + 'static> Validator for Node<Tap<R>, WireMes
     fn anchors(&self) -> &[Slot] {
         &self.router().anchors
     }
+
+    fn observed(self: Box<Self>, observer: Observer) -> Box<dyn Validator> {
+        Box::new(self.map_router(|tap| Tap {
+            observer: Some(observer),
+            ..tap
+        }))
+    }
 }
+
+pub type Observer = Arc<Mutex<dyn FnMut(Timestamp, &Effect<WireMessage>) + Send>>;
 
 // outermost on every sim node: it records the quorum-voted anchors
 pub(crate) struct Tap<R> {
     inner: R,
     anchors: Vec<Slot>,
+    observer: Option<Observer>,
 }
 
 impl<R> Tap<R> {
@@ -282,12 +297,21 @@ impl<R> Tap<R> {
         Self {
             inner,
             anchors: Vec::new(),
+            observer: None,
         }
     }
 }
 
-impl<R: Router<W>, W> Router<W> for Tap<R> {
-    fn route(&mut self, now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Routed<W>>) {
+impl<R: Router<WireMessage>> Router<WireMessage> for Tap<R> {
+    fn route(
+        &mut self,
+        now: Timestamp,
+        effect: Effect<WireMessage>,
+        sink: &mut impl Sink<Routed<WireMessage>>,
+    ) {
+        if let Some(observer) = &self.observer {
+            (observer.lock().expect("an earlier observer call panicked"))(now, &effect);
+        }
         if let Effect::StateSync(StateSyncOutput::Anchor {
             slot,
             certified: true,
@@ -479,6 +503,8 @@ pub struct SimNode {
     // holds a sent message back this long before it goes on the wire
     send_delay: Option<SendDelay>,
     tap: Option<OutputTap>,
+    observer: Option<Observer>,
+    drops: Arc<[ScopedDrop]>,
     // the node's clock reads sim time + clock_offset
     clock_offset: ClockDiff,
     // down: crashed, or not booted yet; it neither steps nor receives
@@ -528,6 +554,8 @@ impl SimNode {
             crash_now: None,
             send_delay: None,
             tap: None,
+            observer: None,
+            drops: Arc::new([]),
             clock_offset: ClockDiff(0),
             down: false,
             incarnation: 0,
@@ -554,6 +582,20 @@ impl SimNode {
         tap: impl FnMut(Time, Timestamp, &SimOutput) + Send + 'static,
     ) -> Self {
         self.tap = Some(Box::new(tap));
+        self
+    }
+
+    pub(crate) fn observed_by(mut self, observer: Observer) -> Self {
+        self.node = self
+            .node
+            .take()
+            .map(|node| node.observed(Arc::clone(&observer)));
+        self.observer = Some(observer);
+        self
+    }
+
+    pub(crate) fn with_drops(mut self, drops: Arc<[ScopedDrop]>) -> Self {
+        self.drops = drops;
         self
     }
 
@@ -598,6 +640,10 @@ impl SimNode {
         let stores = self.stores.take().unwrap_or_else(NodeStores::in_memory);
         self.incarnation += 1;
         let node = (self.factory)(stores, self.incarnation);
+        let node = match &self.observer {
+            Some(observer) => node.observed(Arc::clone(observer)),
+            None => node,
+        };
         self.anchors_taken = 0;
         self.epoch_handle = node.epoch_handle().clone();
         self.node = Some(node);
@@ -957,13 +1003,21 @@ impl SimNode {
             .as_ref()
             .and_then(|delay| delay(ctx.now(), &message.message))
             .unwrap_or(Duration::ZERO);
+        let (from, drops) = (self.id, Arc::clone(&self.drops));
         ctx.schedule(
             net,
             ctx.now() + held,
             StepLabel::source("send"),
             move |net, ctx| {
-                for (node, message) in deliveries {
-                    net.send(ctx, node, message);
+                for (to, message) in deliveries {
+                    let link = Link {
+                        now: ctx.now(),
+                        from,
+                        to,
+                    };
+                    if !drops.iter().any(|rule| rule.drops(&link, &message)) {
+                        net.send(ctx, to, message);
+                    }
                 }
             },
         );
@@ -1168,6 +1222,28 @@ pub fn drop_any(
     rules: Vec<DropRule>,
 ) -> Network<NodeId, SimMessage> {
     network.drop_if(move |link, message| rules.iter().any(|rule| rule(link, message)))
+}
+
+pub(crate) struct ScopedDrop {
+    pub nodes: BTreeSet<NodeId>,
+    pub window: Option<Range<Time>>,
+    pub rule: DropRule,
+    pub dropped: Arc<AtomicU64>,
+}
+
+impl ScopedDrop {
+    fn drops(&self, link: &Link<NodeId>, message: &SimMessage) -> bool {
+        let scoped = self.nodes.contains(&link.from) || self.nodes.contains(&link.to);
+        let within = self
+            .window
+            .as_ref()
+            .is_none_or(|window| window.contains(&link.now));
+        let dropped = scoped && within && (self.rule)(link, message);
+        if dropped {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        dropped
+    }
 }
 
 // the scope of a signed header or a chunk

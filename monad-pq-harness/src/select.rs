@@ -13,14 +13,19 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{collections::BTreeMap, env, ffi::OsString, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    ffi::OsString,
+    fmt,
+};
 
 use monad_pq_api::da::Scheme;
 use serde::Serialize;
 
 use crate::{
     configgen::{SIM_SCHEME_ENV, parse_scheme, scheme_name, scheme_spellings},
-    scenario::{Loses, Needs, Op, Outcome, Persist, Question, Step, outages},
+    scenario::{LinkLatency, Loses, Needs, Op, Outcome, Persist, Question, Step, outages},
     sim::parallel_check_threads,
 };
 
@@ -104,6 +109,15 @@ impl Backend {
         }
     }
 
+    fn link_label(self) -> Label {
+        match self {
+            Self::Sim => Label::Native,
+            Self::InProcess | Self::Udp => {
+                Label::Unsupported("the link template's lowering here lands in build step 4")
+            }
+        }
+    }
+
     fn unmet(self, needs: &Needs) -> Vec<String> {
         let mut unmet = Vec::new();
         if let Some(pin) = needs.pin.filter(|pin| *pin != self) {
@@ -132,12 +146,20 @@ impl Backend {
                 Label::Unsupported(why) => unmet.push(format!("{step} is unsupported: {why}")),
             }
         }
+        if let Label::Unsupported(why) = self.link_label() {
+            unmet.extend(
+                needs
+                    .links
+                    .iter()
+                    .map(|link| format!("{link} is unsupported: {why}")),
+            );
+        }
         if self != Self::Sim {
             unmet.extend(
                 needs
                     .sim_hatches
                     .iter()
-                    .map(|hatch| format!("{hatch} acts on the sim's swarm")),
+                    .map(|hatch| format!("{} acts on the sim's swarm", hatch.name)),
             );
         }
         unmet
@@ -217,10 +239,17 @@ pub(crate) struct OpLabel {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct LinkLabel {
+    pub op: LinkLatency,
+    pub label: Label,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Selection {
     pub backend: Backend,
     pub reason: String,
     pub labels: Vec<OpLabel>,
+    pub links: Vec<LinkLabel>,
     pub preconditions: Vec<String>,
     #[serde(skip)]
     pub env: Env,
@@ -236,8 +265,11 @@ impl fmt::Display for Selection {
         for OpLabel { step, label } in &self.labels {
             writeln!(f, "  {step}: {label}")?;
         }
+        for LinkLabel { op, label } in &self.links {
+            writeln!(f, "  {op}: {label}")?;
+        }
         for hatch in &self.needs.sim_hatches {
-            writeln!(f, "  {hatch}: a sim-only closure, not minimizable")?;
+            writeln!(f, "  {hatch}")?;
         }
         if self.backend == Backend::Sim {
             if self.needs.sim_parallel_check {
@@ -265,7 +297,10 @@ impl fmt::Display for Selection {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Refusal {
     Scenario(Vec<String>),
-    NoBackend(Vec<(Backend, Vec<String>)>),
+    NoBackend {
+        backends: Vec<(Backend, Vec<String>)>,
+        hint: Option<String>,
+    },
 }
 
 impl fmt::Display for Refusal {
@@ -277,8 +312,11 @@ impl fmt::Display for Refusal {
                     writeln!(f, "  {reason}")?;
                 }
             }
-            Self::NoBackend(backends) => {
+            Self::NoBackend { backends, hint } => {
                 writeln!(f, "refused: no backend meets the scenario's needs")?;
+                if let Some(hint) = hint {
+                    writeln!(f, "  {hint}")?;
+                }
                 for (backend, unmet) in backends {
                     writeln!(f, "  {backend}: {}", unmet.join("; "))?;
                 }
@@ -300,10 +338,42 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
     ];
     preconditions.extend(needs.sync.restarts.iter().cloned());
     preconditions.extend(quorum_lost(needs));
+    preconditions.extend(counted_correct(needs));
     if backend == Backend::Sim {
         preconditions.push("persist logs in memory: the file format is not exercised".to_owned());
     }
     preconditions
+}
+
+fn counted_correct(needs: &Needs) -> Vec<String> {
+    let list = |nodes: &BTreeSet<u64>| {
+        let nodes: Vec<String> = nodes.iter().map(u64::to_string).collect();
+        nodes.join(", ")
+    };
+    let undeclared: BTreeSet<u64> = needs
+        .sim_nodes
+        .difference(&needs.byzantine)
+        .copied()
+        .collect();
+    let mut labels = Vec::new();
+    if !undeclared.is_empty() {
+        labels.push(format!(
+            "counted correct: node {} carry a .sim_node, which may carry a behavior, and are not \
+             declared .byzantine, so the safety oracles judge them",
+            list(&undeclared)
+        ));
+    }
+    let suspect: BTreeSet<u64> = needs.sim_nodes.union(&needs.byzantine).copied().collect();
+    let f = (needs.nodes - 1) / 3;
+    if suspect.len() as u64 > f {
+        labels.push(format!(
+            "node {} carry a .sim_node or are declared .byzantine: {} exceeds f = {f}, beyond \
+             the fault threshold the protocol tolerates if they misbehave",
+            list(&suspect),
+            suspect.len()
+        ));
+    }
+    labels
 }
 
 fn quorum_lost(needs: &Needs) -> Vec<String> {
@@ -377,10 +447,19 @@ pub(crate) fn select(needs: Needs, env: Env) -> Result<Selection, Refusal> {
                     label: backend.op_label(&step.op),
                 })
                 .collect();
+            let links = needs
+                .links
+                .iter()
+                .map(|op| LinkLabel {
+                    op: *op,
+                    label: backend.link_label(),
+                })
+                .collect();
             return Ok(Selection {
                 backend,
                 reason,
                 labels,
+                links,
                 preconditions: preconditions(backend, &needs),
                 env,
                 needs,
@@ -388,12 +467,24 @@ pub(crate) fn select(needs: Needs, env: Env) -> Result<Selection, Refusal> {
         }
         backends.push((backend, unmet));
     }
-    Err(Refusal::NoBackend(backends))
+    let protocol = Needs {
+        question: Question::Protocol,
+        ..needs.clone()
+    };
+    let hint = (!Backend::Sim.serves(needs.question) && Backend::Sim.unmet(&protocol).is_empty())
+        .then(|| {
+            format!(
+                "refused by the question alone: no op in this scenario needs a {} backend; state \
+                 the attack's op, or ask a protocol question for the sim",
+                needs.question
+            )
+        });
+    Err(Refusal::NoBackend { backends, hint })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, os::unix::ffi::OsStringExt as _};
+    use std::os::unix::ffi::OsStringExt as _;
 
     use monad_pq_api::Slot;
 
@@ -427,7 +518,7 @@ mod tests {
     }
 
     fn unmet(refusal: &Refusal, backend: Backend) -> Vec<String> {
-        let Refusal::NoBackend(backends) = refusal else {
+        let Refusal::NoBackend { backends, .. } = refusal else {
             panic!("not a backend refusal: {refusal}");
         };
         backends
@@ -700,11 +791,12 @@ mod tests {
         assert_eq!(
             scopes,
             [
-                "every node, slots 40..: .sim_at(Slot(40), ..) is a closure over the whole swarm",
-                "node 1, slots 8..40: crashed at Slot(10) (2 slots in flight before it), \
-                 restarted at Slot(20), then the recovery allowance (10 slots) and K (10 slots)",
-                "node 2, slots 28..: crashed at Slot(30) (2 slots in flight before it) and never \
-                 restarted",
+                "every node, slots 40.., by .sim_at(Slot(40), ..): a closure over the whole swarm",
+                "node 1, slots 8..40, by .crash(Slot(10), 1, ..) and .restart(Slot(20), 1, \
+                 Persist::Kept): 2 slots in flight before the crash, then the recovery allowance \
+                 (10 slots) and K (10 slots) after the restart",
+                "node 2, slots 28.., by .crash(Slot(30), 2, ..): 2 slots in flight before the \
+                 crash, never restarted",
             ]
         );
     }
@@ -993,11 +1085,156 @@ mod tests {
             needs["schedule"][2]["op"]["stores"]["stale"]["frozen_at"],
             20
         );
-        assert_eq!(needs["sim_hatches"][0], ".sim_check(..)");
+        assert_eq!(needs["sim_hatches"][0]["name"], ".sim_check(..)");
         let value = serde_json::to_value(&scenario).expect("serializes");
         assert_eq!(value["node_sources"]["1"], "mempool");
         let refusal = plan(&plain(4).pin(Backend::Udp), Env::default()).expect_err("refused");
         let refusal = serde_json::to_value(&refusal).expect("serializes");
-        assert_eq!(refusal["no_backend"][0][0], "sim");
+        assert_eq!(refusal["no_backend"]["backends"][0][0], "sim");
+    }
+
+    #[test]
+    fn a_question_alone_that_refuses_says_so() {
+        let runtime = Scenario::new(Question::Runtime, 4)
+            .slots(10)
+            .scheme(Scheme::D33LeanSig);
+        let hint = "refused by the question alone: no op in this scenario needs a runtime \
+                    backend; state the attack's op, or ask a protocol question for the sim";
+        let refusal = plan(&runtime, Env::default()).expect_err("refused");
+        assert!(refusal.to_string().contains(hint), "{refusal}");
+        let refusal = plan(
+            &runtime
+                .crash(Slot(5), 1, Loses::QueuedWrites)
+                .restart(Slot(8), 1, Persist::Kept),
+            Env::default(),
+        )
+        .expect_err("refused");
+        assert!(!refusal.to_string().contains("question alone"), "{refusal}");
+        let refusal = plan(&plain(4).pin(Backend::Udp), Env::default()).expect_err("refused");
+        assert!(!refusal.to_string().contains("question alone"), "{refusal}");
+    }
+
+    #[test]
+    fn nodes_with_a_sim_node_are_labelled_counted_correct_and_past_f() {
+        let selection = plan(
+            &plain(4).sim_node(2, |node| node.validator()),
+            Env::default(),
+        )
+        .expect("selected");
+        let labels: Vec<&String> = selection
+            .preconditions
+            .iter()
+            .filter(|line| line.contains(".sim_node"))
+            .collect();
+        assert_eq!(labels.len(), 1, "{selection}");
+        assert!(
+            labels[0].starts_with("counted correct: node 2 carry"),
+            "{selection}"
+        );
+        let selection = plan(
+            &plain(4).byzantine(2).sim_node(2, |node| node.validator()),
+            Env::default(),
+        )
+        .expect("selected");
+        assert!(
+            !selection
+                .preconditions
+                .iter()
+                .any(|line| line.contains(".sim_node")),
+            "{selection}"
+        );
+        let selection = plan(
+            &plain(4)
+                .byzantine(1)
+                .sim_node(2, |node| node.validator())
+                .sim_node(3, |node| node.validator()),
+            Env::default(),
+        )
+        .expect("selected");
+        let header = selection.to_string();
+        assert!(
+            header.contains("counted correct: node 2, 3 carry"),
+            "{header}"
+        );
+        assert!(
+            header.contains(
+                "node 1, 2, 3 carry a .sim_node or are declared .byzantine: 3 exceeds f = 1"
+            ),
+            "{header}"
+        );
+    }
+
+    #[test]
+    fn link_latency_is_native_on_the_sim_and_refused_when_malformed() {
+        let slow = std::time::Duration::from_millis(500);
+        let selection = plan(
+            &plain(4).link_latency(Slot(10), Slot(20), slow),
+            Env::default(),
+        )
+        .expect("selected");
+        assert_eq!(selection.links[0].label, Label::Native);
+        let refusal = plan(
+            &plain(4)
+                .link_latency(Slot(10), Slot(20), slow)
+                .pin(Backend::InProcess),
+            Env::default(),
+        )
+        .expect_err("refused");
+        assert!(
+            unmet(&refusal, Backend::InProcess)
+                .iter()
+                .any(|why| why.contains("lands in build step 4")),
+            "{refusal}"
+        );
+        let reasons = refused(
+            plain(4)
+                .link_latency(Slot(30), Slot(20), slow)
+                .link_latency(Slot(40), Slot(60), std::time::Duration::from_millis(10))
+                .link_latency(Slot(50), Slot(100), slow),
+        );
+        assert_eq!(reasons.len(), 4, "{reasons:?}");
+        assert!(
+            reasons[0].contains("restore after it starts"),
+            "{reasons:?}"
+        );
+        assert!(reasons[1].contains("at or below the sim's base link latency of 10ms"));
+        assert!(reasons[2].starts_with(".link_latency(Slot(50), Slot(100), 500ms): restore"));
+        assert_eq!(
+            reasons[3],
+            ".link_latency(Slot(50), Slot(100), 500ms) overlaps .link_latency(Slot(40), \
+             Slot(60), 10ms)"
+        );
+        let reasons = refused(
+            plain(4)
+                .link_latency(Slot(10), Slot(20), slow)
+                .sim_network(|_| crate::sim::reliable()),
+        );
+        assert!(
+            reasons[0].contains("would replace .sim_network"),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn probes_observers_and_drop_rules_out_of_range_are_refused() {
+        let reasons = refused(
+            plain(4)
+                .sim_probe(Slot(100), |_, _| {})
+                .sim_observe(4, |_, _| {})
+                .sim_drop([], |_| Box::new(|_, _| true))
+                .sim_drop_during(Slot(5), Slot(101), [7], |_| Box::new(|_, _| true)),
+        );
+        assert_eq!(
+            reasons,
+            [
+                ".sim_probe(Slot(100), ..): the run ends at slot 100",
+                ".sim_observe(4, ..): node ids are 0..4",
+                ".sim_drop([], ..): name the nodes whose messages it may drop",
+                ".sim_drop_during(Slot(5), Slot(101), [7], ..): node 7 is out of range, node ids \
+                 are 0..4",
+                ".sim_drop_during(Slot(5), Slot(101), [7], ..): the window must be non-empty and \
+                 end by slot 100",
+            ]
+        );
     }
 }
