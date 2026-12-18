@@ -16,11 +16,13 @@
 //! Whole-validator scenario harnesses for the monad-pq node.
 
 pub mod configgen;
+mod needs;
 pub mod oracle;
 pub mod runner;
 pub mod scenario;
 pub mod select;
 pub mod sim;
+mod text;
 
 pub mod prelude {
     pub use std::time::Duration;
@@ -41,7 +43,7 @@ pub mod prelude {
         scenario,
         scenario::{
             Injection, Loses, Needs, OpKind, Outcome, Persist, PersistLog, Question, Scenario,
-            Source, Stores, TimingPreset,
+            Source, Stores, TimingPreset, f,
         },
         select::Backend,
         sim::{
@@ -49,11 +51,11 @@ pub mod prelude {
             SimMessage, SimNode, Validator, VoteKey, assert_blocks_agree, assert_blocks_agree_from,
             assert_commits_agree, assert_committed_on, assert_emitted_blocks_agree,
             assert_no_equivocation, at_deadline, cadence_of, cadence_slot, coda_of, da_scope,
-            drop_any, drop_kind, end_of,
+            drop_any, end_of,
             equivocator::{Equivocation, Equivocations, Equivocator, equivocator},
-            factory, inbound_cadence, isolate, jittered, lane_slots, message_slot, mute,
-            outbound_cadence, relayed_chunks, reliable, send_cadence, silent_proposers,
-            sim_wire_size, summarize, wire_kind, wrapped_factory,
+            factory, inbound_cadence, lane_slots, message_slot, mute, outbound_cadence,
+            relayed_chunks, reliable, send_cadence, silent_proposers, sim_wire_size, summarize,
+            wire_kind, wrapped_factory,
         },
     };
 }

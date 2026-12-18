@@ -217,9 +217,7 @@ const DOWN: (u64, u64) = (20, 50);
 fn restart_beside_f_silent() -> Scenario {
     let mut scenario = base(SILENT_VALIDATORS, SILENT_SLOTS);
     for id in 6..SILENT_VALIDATORS {
-        scenario = scenario
-            .byzantine(id)
-            .sim_node(id, |spec| SimNode::new(spec.id(), mute(spec)));
+        scenario = scenario.byzantine(id).sim_node(id, NodeSpec::mute);
     }
     scenario
         .crash(Slot(DOWN.0), 0, Loses::Memory)

@@ -61,12 +61,11 @@ use self::wire::vote_key;
 pub use self::{
     check::{
         assert_blocks_agree, assert_blocks_agree_from, assert_commits_agree, assert_committed_on,
-        assert_emitted_blocks_agree, assert_no_equivocation, assert_parallel_matches, describe,
-        run_digest, summarize,
+        assert_emitted_blocks_agree, assert_no_equivocation, describe, run_digest, summarize,
     },
     network::{
-        DelayRule, DropRule, drop_any, drop_kind, geo, geo_network, isolate, jittered, lane_slots,
-        priority_class, relayed_chunks, reliable, silent_proposers, wan_links,
+        DelayRule, DropRule, drop_any, geo, geo_network, lane_slots, priority_class,
+        relayed_chunks, reliable, silent_proposers, wan_links,
     },
     record::{KindTraffic, PathMix, Sent, SentVote, Traffic},
     wire::{
@@ -113,7 +112,6 @@ pub fn end_of(slots: u64) -> Time {
     time_of(deadline_of_slot(slots) + margin)
 }
 
-pub type SimInbound = WireInbound<WireMessage>;
 pub type SimOutput = NodeOutput<WireMessage>;
 
 mod sealed {
@@ -123,7 +121,7 @@ mod sealed {
 // A running validator, whatever its router; a crash gives its stores back.
 pub trait Validator:
     sealed::Sealed
-    + Component<Input = SimInbound, Output = SimOutput, PersistK = (), PersistV = ()>
+    + Component<Input = WireInbound<WireMessage>, Output = SimOutput, PersistK = (), PersistV = ()>
     + Send
 {
     fn epoch_handle(&self) -> &EpochHandle;
@@ -204,8 +202,6 @@ pub(crate) struct CrashTrigger {
     down_for: Duration,
 }
 
-pub(crate) type SendDelay = Box<dyn Fn(Time, &WireMessage, NodeId) -> Option<Duration> + Send>;
-
 // sees every output of the node as the harness takes it: the sim time, the
 // node's clock, the output
 pub(crate) type OutputTap = Box<dyn FnMut(Time, Timestamp, &SimOutput) + Send>;
@@ -261,6 +257,10 @@ impl NodeSpec {
     ) -> SimNode {
         SimNode::new(self.id(), wrapped_factory(self, wrap))
     }
+
+    pub fn mute(self) -> SimNode {
+        SimNode::new(self.id(), mute(self))
+    }
 }
 
 impl ConfigSource for NodeSpec {
@@ -281,7 +281,6 @@ pub fn factory(config: impl ConfigSource) -> Factory {
     })
 }
 
-// the factory of a validator whose router `wrap` wraps, at every incarnation
 pub fn wrapped_factory<R: Router<WireMessage> + Send + 'static>(
     config: impl ConfigSource,
     mut wrap: impl FnMut(NodeRouter, &Config, &EpochHandle) -> R + Send + 'static,
@@ -377,8 +376,6 @@ pub struct SimNode {
     // crash right after sending a matching message, restart after a delay
     crash_on: Option<CrashTrigger>,
     crash_now: Option<Duration>,
-    // holds a sent message back this long before it goes on the wire
-    send_delay: Option<SendDelay>,
     tap: Option<OutputTap>,
     observer: Option<Observer>,
     drops: Arc<[ScopedDrop]>,
@@ -432,7 +429,6 @@ impl SimNode {
             resent: 0,
             crash_on: None,
             crash_now: None,
-            send_delay: None,
             tap: None,
             observer: None,
             drops: Arc::new([]),
@@ -624,16 +620,6 @@ impl SimNode {
         self.arm_due_alarm(ctx);
     }
 
-    // every sent message `delay` returns a duration for (from its send time,
-    // content and recipient) is held back that long on its way to that recipient
-    pub fn delay_sends(
-        mut self,
-        delay: impl Fn(Time, &WireMessage, NodeId) -> Option<Duration> + Send + 'static,
-    ) -> Self {
-        self.send_delay = Some(Box::new(delay));
-        self
-    }
-
     // crash right after the first sent message `trigger` matches, and boot
     // again from the kept stores `down_for` later
     pub fn crash_on_send(
@@ -785,16 +771,12 @@ impl SimNode {
     }
 
     fn held(&self, now: Time, message: &WireMessage, to: NodeId) -> (Duration, Vec<&ScopedDelay>) {
-        let own = self
-            .send_delay
-            .as_ref()
-            .and_then(|delay| delay(now, message, to));
-        let (delays, scoped): (Vec<&ScopedDelay>, Vec<Duration>) = self
+        let (delays, held): (Vec<&ScopedDelay>, Vec<Duration>) = self
             .delays
             .iter()
             .filter_map(|delay| Some((delay, delay.holds(self.id, now, message, to)?)))
             .unzip();
-        (own.into_iter().chain(scoped).sum(), delays)
+        (held.into_iter().sum(), delays)
     }
 
     // one step at next_due; a due already passed fires now
@@ -893,18 +875,6 @@ impl SimClient for SimNode {
         self.node_mut().handle(now, inbound);
         self.process(ctx);
     }
-}
-
-// a plain validator of the sim config
-pub fn validator(seed: u64, id: u64, validators: u64) -> SimNode {
-    let config = ConfigGen::sim(validators, seed);
-    SimNode::new(NodeId::dummy(id), factory(move || config.node(id)))
-}
-
-// PQ_SIM_THREADS=n runs a swarm in parallel on n threads, one domain per
-// node; unset, sequentially. The results are the same either way.
-pub fn parallel_from_env() -> Option<Parallel<NodeId>> {
-    sim_threads().map(|threads| Parallel::default().threads(threads))
 }
 
 pub fn parallel_check_threads() -> usize {

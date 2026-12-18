@@ -46,8 +46,11 @@ fn equivocating(validators: u64) -> Scenario {
         .byzantine(0)
         .sim_node(0, move |spec| {
             let (_, half_b) = halves(validators);
-            let targets = |slot| WINDOW.contains(&slot);
-            equivocator(spec.id(), spec, half_b, targets, seen.clone())
+            let equivocation =
+                Equivocation::new(half_b, |slot| WINDOW.contains(&slot), seen.clone());
+            spec.wrap_router(move |inner, config, epoch_handle| {
+                equivocation.wrap(inner, config, epoch_handle)
+            })
         })
         .sim_check(move |swarm, _| check(swarm, validators, &read))
 }

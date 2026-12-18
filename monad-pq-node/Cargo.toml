@@ -42,7 +42,8 @@ monad-pq-translation = { path = "../monad-pq-translation" }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 
-monad-pq-harness = { path = "../monad-pq-harness" }
+# hollow, for PQ_SIM_SCHEME=d33_hollow in the eval and sweep
+monad-pq-harness = { path = "../monad-pq-harness", features = ["hollow"] }
 monad-sim = { workspace = true }
 monad-sim-swarm = { workspace = true }
 

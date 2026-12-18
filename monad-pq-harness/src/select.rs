@@ -25,13 +25,11 @@ use monad_pq_api::da::Scheme;
 use serde::Serialize;
 
 use crate::{
-    configgen::{SIM_SCHEME_ENV, parse_scheme, scheme_name, scheme_spellings},
-    oracle::{list, nodes},
-    scenario::{
-        CLOCK_TAIL_DELTAS, Inject, LinkLatency, Loses, Needs, Op, Outcome, Persist, Question, Step,
-        WireAction, outages,
-    },
+    configgen::{SIM_SCHEME_ENV, needs_hollow, parse_scheme, scheme_name, scheme_spellings},
+    needs::{CLOCK_TAIL_DELTAS, outages},
+    scenario::{Inject, Loses, Needs, Op, Outcome, Persist, Question, WireAction},
     sim::{LATENCY, parallel_check_threads},
+    text::{list, nodes},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -43,7 +41,11 @@ pub enum Backend {
 }
 
 fn is_hollow(scheme: Scheme) -> bool {
-    matches!(scheme, Scheme::D33HollowSecp | Scheme::D33HollowLeanSig)
+    match scheme {
+        #[cfg(feature = "hollow")]
+        Scheme::D33HollowSecp | Scheme::D33HollowLeanSig => true,
+        _ => false,
+    }
 }
 
 impl Backend {
@@ -153,17 +155,40 @@ impl Backend {
     }
 
     fn typed(self, needs: &Needs) -> Vec<NamedLabel> {
-        let clocks = needs.clock_offsets.iter().map(|offset| NamedLabel {
-            op: offset.to_string(),
-            label: self.clock_label(),
+        let named = |op: &dyn fmt::Display, label| NamedLabel {
+            op: op.to_string(),
+            label,
             detail: None,
-        });
-        let injects = needs.injects.iter().map(|inject| NamedLabel {
+        };
+        let mut labels: Vec<NamedLabel> = needs
+            .links
+            .iter()
+            .map(|link| named(link, self.link_label()))
+            .collect();
+        if let Some(max) = needs.jitter {
+            labels.push(named(&format!(".jitter({max:?})"), self.link_label()));
+        }
+        labels.extend(
+            needs
+                .clock_offsets
+                .iter()
+                .map(|offset| named(offset, self.clock_label())),
+        );
+        labels.extend(needs.injects.iter().map(|inject| NamedLabel {
             op: inject.to_string(),
             label: self.inject_label(inject, needs.nodes),
             detail: Some(inject.summary()),
+        }));
+        labels
+    }
+
+    fn labels(self, needs: &Needs) -> Vec<NamedLabel> {
+        let ops = needs.schedule.iter().map(|step| NamedLabel {
+            op: step.to_string(),
+            label: self.op_label(&step.op),
+            detail: None,
         });
-        clocks.chain(injects).collect()
+        ops.chain(self.typed(needs)).collect()
     }
 
     fn unmet(self, needs: &Needs) -> Vec<String> {
@@ -192,17 +217,6 @@ impl Backend {
                     step.op.kind()
                 )),
                 Label::Unsupported(why) => unmet.push(format!("{step} is unsupported: {why}")),
-            }
-        }
-        if let Label::Unsupported(why) = self.link_label() {
-            unmet.extend(
-                needs
-                    .links
-                    .iter()
-                    .map(|link| format!("{link} is unsupported: {why}")),
-            );
-            if let Some(max) = needs.jitter {
-                unmet.push(format!(".jitter({max:?}) is unsupported: {why}"));
             }
         }
         for typed in self.typed(needs) {
@@ -280,24 +294,16 @@ impl Env {
                  the scenario value names the scheme",
                 scheme_name(needs.scheme)
             )),
+            None if needs_hollow(value) => Some(format!(
+                "{SIM_SCHEME_ENV}={value} needs monad-pq-harness's `hollow` feature: unset it, or \
+                 build the harness with that feature"
+            )),
             None => Some(format!(
                 "{SIM_SCHEME_ENV}={value} names no scheme: unset it, or spell one of {}",
                 scheme_spellings()
             )),
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct OpLabel {
-    pub step: Step,
-    pub label: Label,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct LinkLabel {
-    pub op: LinkLatency,
-    pub label: Label,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -311,9 +317,7 @@ pub(crate) struct NamedLabel {
 pub(crate) struct Selection {
     pub backend: Backend,
     pub reason: String,
-    pub labels: Vec<OpLabel>,
-    pub links: Vec<LinkLabel>,
-    pub typed: Vec<NamedLabel>,
+    pub labels: Vec<NamedLabel>,
     pub preconditions: Vec<String>,
     #[serde(skip)]
     pub env: Env,
@@ -326,13 +330,7 @@ impl fmt::Display for Selection {
         writeln!(f, "{}: {}", self.backend, self.reason)?;
         writeln!(f, "  seed {}, n = {}", self.needs.seed, self.needs.nodes)?;
         writeln!(f, "  model: {}", self.backend.model())?;
-        for OpLabel { step, label } in &self.labels {
-            writeln!(f, "  {step}: {label}")?;
-        }
-        for LinkLabel { op, label } in &self.links {
-            writeln!(f, "  {op}: {label}")?;
-        }
-        for NamedLabel { op, label, detail } in &self.typed {
+        for NamedLabel { op, label, detail } in &self.labels {
             match detail {
                 Some(detail) => writeln!(f, "  {op}: {label}; {detail}")?,
                 None => writeln!(f, "  {op}: {label}")?,
@@ -435,15 +433,16 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
         ));
     }
     if let Some(tail) = &needs.clock_tail {
-        let f = (needs.nodes - 1) / 3;
-        let behind = match tail.down.len() {
+        let f = needs.f();
+        let behind = match tail.silent.len() {
             0 => format!("{} behind, more than f = {f}", clocks(tail.behind)),
-            down => format!(
-                "{} behind and {} {} down at the run's end (a .crash never restarted), \
-                 so every quorum of n - f = {} counts a clock behind",
+            silent => format!(
+                "{} behind and {} {} down at the run's end or may stay silent (a .crash never \
+                 restarted, .byzantine, .sim_node or a whole-run .sim_drop), so every quorum of \
+                 n - f = {} counts a clock behind",
                 clocks(tail.behind),
-                nodes(&tail.down),
-                if down == 1 { "is" } else { "are" },
+                nodes(&tail.silent),
+                if silent == 1 { "is" } else { "are" },
                 needs.nodes - f,
             ),
         };
@@ -455,17 +454,11 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
         ));
     }
     for inject in &needs.injects {
-        let honest: BTreeSet<u64> = inject
-            .signed_as
-            .iter()
-            .filter(|node| **node < needs.nodes && !needs.byzantine.contains(node))
-            .copied()
-            .collect();
-        if !honest.is_empty() {
+        if !inject.signed_as_honest.is_empty() {
             preconditions.push(format!(
                 "{inject} carries the signature of {}, not declared .byzantine: outside the \
                  threat model: assumes forgeable signatures",
-                nodes(&honest)
+                nodes(&inject.signed_as_honest)
             ));
         }
     }
@@ -523,7 +516,7 @@ fn counted_correct(needs: &Needs) -> Vec<String> {
         .chain(spoofed)
         .chain(lost)
         .collect();
-    let f = (needs.nodes - 1) / 3;
+    let f = needs.f();
     if suspect.len() as u64 > f {
         let (carry, have, are, restart) = match suspect.len() {
             1 => ("carries", "has", "is", "restarts"),
@@ -584,7 +577,7 @@ fn quorum_lost(needs: &Needs) -> Vec<String> {
         }
     }
     changes.sort();
-    let f = (needs.nodes - 1) / 3;
+    let f = needs.f();
     let mut down = 0;
     let mut lost: Option<(i64, u64)> = None;
     let mut labels = Vec::new();
@@ -632,28 +625,10 @@ pub(crate) fn select(needs: Needs, env: Env) -> Result<Selection, Refusal> {
                     needs.question
                 ),
             };
-            let labels = needs
-                .schedule
-                .iter()
-                .map(|step| OpLabel {
-                    step: step.clone(),
-                    label: backend.op_label(&step.op),
-                })
-                .collect();
-            let links = needs
-                .links
-                .iter()
-                .map(|op| LinkLabel {
-                    op: *op,
-                    label: backend.link_label(),
-                })
-                .collect();
             return Ok(Selection {
                 backend,
                 reason,
-                labels,
-                links,
-                typed: backend.typed(&needs),
+                labels: backend.labels(&needs),
                 preconditions: preconditions(backend, &needs),
                 env,
                 needs,
@@ -688,11 +663,11 @@ mod tests {
     use super::*;
     use crate::{
         configgen::SyncProfile,
+        needs::ClockTail,
         oracle::{Safety, Until},
         runner::sequential_run,
         scenario::{
-            ClockTail, Injection, OpKind, Outcome, PersistLog, Scenario, Source, Stores,
-            TimingPreset,
+            Injection, OpKind, Outcome, PersistLog, Scenario, Source, Stores, TimingPreset,
         },
         sim::{at_deadline, cadence_message},
     };
@@ -925,8 +900,8 @@ mod tests {
         assert_eq!(
             reasons,
             [
-                ".sim_network(..) is given 2 times: a run has one network, so combine its drop \
-              rules with drop_any"
+                ".sim_network(..) is given more than once: a run has one network, so combine its \
+                 drop rules with drop_any"
             ]
         );
     }
@@ -1389,8 +1364,7 @@ mod tests {
             20
         );
         assert_eq!(needs["sim_hatches"][0]["name"], ".sim_check(..)");
-        let value = serde_json::to_value(&scenario).expect("serializes");
-        assert_eq!(value["node_sources"]["1"], "mempool");
+        assert_eq!(needs["node_sources"]["1"], "mempool");
         let refusal = plan(&plain(4).pin(Backend::Udp), Env::default()).expect_err("refused");
         let refusal = serde_json::to_value(&refusal).expect("serializes");
         assert_eq!(refusal["no_backend"]["backends"][0][0], "sim");
@@ -1480,7 +1454,7 @@ mod tests {
             Env::default(),
         )
         .expect("selected");
-        assert_eq!(selection.links[0].label, Label::Native);
+        assert_eq!(selection.labels[0].label, Label::Native);
         let refusal = plan(
             &plain(4)
                 .link_latency(Slot(10), Slot(20), slow)
@@ -1808,7 +1782,7 @@ mod tests {
             needs.clock_tail,
             Some(ClockTail {
                 behind: 2,
-                down: BTreeSet::new(),
+                silent: BTreeSet::new(),
                 lag: Duration::from_secs(1),
                 extension: Duration::from_millis(2_200),
             })
@@ -1862,7 +1836,7 @@ mod tests {
             at,
             to,
             claimed,
-            message: crate::sim::cadence_message(message).message,
+            message: cadence_message(message),
         }
     }
 
@@ -1954,7 +1928,7 @@ mod tests {
             Lanes::new(4, |_| Entry::Excluded),
             &NodeId::dummy(signer).keypair(),
         );
-        cadence_message(message).message
+        cadence_message(message)
     }
 
     #[test]

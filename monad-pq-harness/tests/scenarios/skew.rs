@@ -204,10 +204,6 @@ fn some_off(validators: u64, count: u64, ms: i64) -> Vec<i64> {
         .collect()
 }
 
-fn f(validators: u64) -> u64 {
-    (validators - 1) / 3
-}
-
 scenario! {
     fn clocks_within_delta_keep_every_slot_fast_and_full_4_alternating() {
         fast_and_full(alternating(4, DELTA_MS), Slot::FIRST)

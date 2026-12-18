@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+hollow = ["monad-mcp-node/enable_hollow"]
+
 [dependencies]
 alloy-rlp = { workspace = true }
 bytes = { workspace = true }
@@ -13,8 +16,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 
 monad-mcp-common = { workspace = true }
-# enable_hollow, for scenarios that opt into the hollow scheme
-monad-mcp-node = { path = "../monad-mcp-node", features = ["enable_stub", "enable_hollow"] }
+monad-mcp-node = { path = "../monad-mcp-node", features = ["enable_stub"] }
 monad-pq-api = { path = "../monad-pq-api" }
 monad-pq-cadence = { path = "../monad-pq-cadence" }
 # Coda's messages, to name and inspect them on the wire
@@ -24,6 +26,10 @@ monad-pq-net = { path = "../monad-pq-net" }
 monad-pq-node = { path = "../monad-pq-node" }
 monad-sim = { workspace = true }
 monad-sim-swarm = { workspace = true }
+
+[dev-dependencies]
+# turns on hollow for the tests
+monad-pq-harness = { path = ".", features = ["hollow"] }
 
 [lints.clippy]
 iter_over_hash_type = "deny"

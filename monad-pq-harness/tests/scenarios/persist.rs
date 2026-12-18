@@ -18,11 +18,11 @@ use monad_pq_harness::prelude::*;
 const VOTED: Slot = Slot(30);
 const CRASH: Slot = Slot(31);
 const RESTART: Slot = Slot(34);
+const HELD: (Slot, Slot) = (Slot(24), Slot(37));
 
-fn hold_votes(spec: NodeSpec) -> SimNode {
-    let delta = spec.config_for(0).node.cadence.delta.as_duration();
-    let until = at_deadline(RESTART.0) + delta * 2;
-    spec.validator().delay_sends(move |now, message, _| {
+fn hold_votes(config: &Config) -> DelayRule {
+    let until = at_deadline(RESTART.0) + config.node.cadence.delta.as_duration() * 2;
+    Box::new(move |now, message, _| {
         let held = matches!(
             cadence_of(message),
             Some(CadenceWireMsg::Vote { slot, .. }) if slot >= VOTED
@@ -37,14 +37,13 @@ fn iii9(persist: Persist, outcome: Outcome) -> Scenario {
         .slots(80)
         .scheme(Scheme::D33LeanSig)
         .outcome(outcome)
-        .sim_node(2, hold_votes)
-        .sim_node(3, hold_votes)
+        .sim_delay_during(HELD.0, HELD.1, [2, 3], hold_votes)
         .crash(CRASH, 2, Loses::Memory)
         .restart(RESTART, 2, persist)
 }
 
 fn open_at_restart(scenario: Scenario) -> Scenario {
-    scenario.sim_at(RESTART, |swarm, _| {
+    scenario.sim_probe(RESTART, |swarm, _| {
         for id in [0, 1] {
             let open = swarm.with_node(&NodeId::dummy(id), |node| {
                 !node.commits().contains_key(&VOTED)
@@ -71,7 +70,7 @@ scenario! {
                 let last = swarm.with_node(&NodeId::dummy(2), |node| {
                     node.blocks().keys().next_back().copied()
                 });
-                assert!(last >= Some(Slot(needs.slots - 1)), "node 2 at {last:?}");
+                assert!(last >= Some(Slot(needs.slots() - 1)), "node 2 at {last:?}");
             })
     }
 

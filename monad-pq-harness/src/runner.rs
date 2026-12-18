@@ -46,8 +46,8 @@ use crate::{
     },
 };
 
-pub const DESCRIBE_ENV: &str = "PQ_HARNESS_DESCRIBE";
-pub const CHILD_ENV: &str = "PQ_HARNESS_CHILD";
+pub(crate) const DESCRIBE_ENV: &str = "PQ_HARNESS_DESCRIBE";
+pub(crate) const CHILD_ENV: &str = "PQ_HARNESS_CHILD";
 
 #[derive(Serialize)]
 struct Description<'a> {
@@ -136,7 +136,7 @@ enum Event<'a> {
 }
 
 fn sim_setup(scenario: &mut Scenario, needs: &Needs) -> (ConfigGen, SimHatches) {
-    let generator = scenario.config_gen(needs);
+    let generator = needs.config_gen();
     let mut hatches = scenario.take_sim_hatches();
     hatches.at.sort_by_key(|(at, _)| *at);
     (generator, hatches)
@@ -312,7 +312,7 @@ fn run_swarm(
             if unborn(id) { node.start_down() } else { node }
         })
         .collect();
-    let network = match hatches.networks.first() {
+    let network = match &hatches.network {
         Some(network) => network(&config),
         None => base_network(needs, LATENCY),
     };
@@ -748,13 +748,13 @@ mod tests {
     }
 
     #[test]
-    fn the_send_log_times_each_recipient_and_delay_sends_targets_recipients() {
+    fn the_send_log_times_each_recipient_and_a_send_delay_targets_recipients() {
         const HOLD: Duration = Duration::from_millis(50);
         let held = NodeId::dummy(3);
         let mut scenario = short()
             .slots(20)
-            .sim_node(1, move |spec| {
-                spec.validator().delay_sends(move |_, message, to| {
+            .sim_delay([1], move |_| {
+                Box::new(move |_, message, to| {
                     (wire_kind(message) == "vote" && to == held).then_some(HOLD)
                 })
             })

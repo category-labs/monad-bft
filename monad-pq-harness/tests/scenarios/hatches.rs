@@ -40,7 +40,7 @@ scenario! {
             .seed(SEED)
             .slots(40)
             .scheme(Scheme::D33LeanSig)
-            .sim_node(3, |node| SimNode::new(node.id(), mute(node)))
+            .sim_node(3, NodeSpec::mute)
             .sim_check(|swarm, needs| {
                 swarm.with_node(&NodeId::dummy(3), |node| {
                     let sent: u64 = node.traffic().values().map(|t| t.sent.messages).sum();
@@ -51,7 +51,7 @@ scenario! {
                     let last = swarm.with_node(&NodeId::dummy(id), |node| {
                         node.blocks().keys().next_back().copied()
                     });
-                    assert!(last >= Some(Slot(needs.slots / 2)), "node {id} at {last:?}");
+                    assert!(last >= Some(Slot(needs.slots() / 2)), "node {id} at {last:?}");
                 }
             })
     }
@@ -66,7 +66,7 @@ scenario! {
                 drop_any(reliable(), vec![deaf])
             })
             .sim_at(Slot(20), |swarm, _| swarm.set_network(reliable()))
-            .sim_at(Slot(19), |swarm, _| {
+            .sim_probe(Slot(19), |swarm, _| {
                 assert_eq!(swarm.with_node(&NodeId::dummy(DEAF), delivered), 0);
             })
             .sim_check(|swarm, _| {

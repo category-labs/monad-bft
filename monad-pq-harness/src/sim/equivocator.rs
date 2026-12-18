@@ -41,10 +41,8 @@ use monad_pq_node::{
 
 use crate::sim::{ConfigSource, SimNode, wrapped_factory};
 
-pub type Pid = [u8; 32];
-
 // per equivocated scope, the pid of envelope A and of envelope B
-pub type Equivocations = Arc<Mutex<BTreeMap<(Slot, usize), (Option<Pid>, Option<Pid>)>>>;
+pub type Equivocations = Arc<Mutex<BTreeMap<(Slot, usize), (Option<[u8; 32]>, Option<[u8; 32]>)>>>;
 
 pub struct Equivocator<R = NodeRouter> {
     inner: R,

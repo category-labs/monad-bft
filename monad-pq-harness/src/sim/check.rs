@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use monad_pq_api::{CommitPath, Entry, Metablock, NodeId, Slot, Timestamp, chain_sync::BlockEntry};
-use monad_sim_swarm::{Parallel, Swarm};
+use monad_sim_swarm::Swarm;
 use rapidhash::v3::{DEFAULT_RAPID_SECRETS, RapidStreamHasherV3};
 
 use super::SimNode;
@@ -159,16 +159,6 @@ pub fn assert_no_equivocation(swarm: &Swarm<SimNode>) {
             "node {id:?} equivocated on {equivocations:?}"
         );
     }
-}
-
-// a scenario's run is the same sequential and on 1 and 4 threads
-pub fn assert_parallel_matches(run: impl Fn(Option<Parallel<NodeId>>) -> u64) -> u64 {
-    let sequential = run(None);
-    for threads in [1, 4] {
-        let parallel = Parallel::default().threads(threads);
-        assert_eq!(run(Some(parallel)), sequential, "{threads} threads");
-    }
-    sequential
 }
 
 // prints `describe` when PQ_SIM_VERBOSE is set, and returns it

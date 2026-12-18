@@ -69,16 +69,6 @@ pub fn wan_links(jitter_max: Duration) -> Links {
     }
 }
 
-// drops every message of `kind` (see `wire_kind`) from `from`. A network
-// holds one drop_if predicate: a second call replaces the first
-pub fn drop_kind(
-    network: Network<NodeId, SimMessage>,
-    from: NodeId,
-    kind: &'static str,
-) -> Network<NodeId, SimMessage> {
-    network.drop_if(move |link, message: &SimMessage| link.from == from && message.kind == kind)
-}
-
 pub type DropRule = Box<dyn Fn(&Link<NodeId>, &SimMessage) -> bool + Send + Sync>;
 
 // drops a message when any rule holds; the network's one drop_if slot
@@ -147,7 +137,6 @@ fn proposers(config: &Config) -> impl Fn(ProposalScope) -> Option<NodeId> + Send
     }
 }
 
-// inverse of silent_proposers: drops only chunks relayed for other proposers' lanes
 pub fn relayed_chunks(config: &Config, relays: BTreeSet<NodeId>) -> DropRule {
     let proposer = proposers(config);
     Box::new(move |link, message| {
@@ -191,12 +180,8 @@ pub fn lane_slots(config: &Config, who: NodeId, from: u64, to: u64, every: usize
         .collect()
 }
 
-// LATENCY plus up to `jitter_max` hashed from link and send time: under constant latency the sim's
+// `base` plus up to `jitter_max` hashed from link and send time: under constant latency the sim's
 // FIFO tie-break by sender decides every race alike (an equivocator's envelope A always won)
-pub fn jittered(jitter_max: Duration) -> Network<NodeId, SimMessage> {
-    jittered_over(LATENCY, jitter_max)
-}
-
 pub(crate) fn jittered_over(base: Duration, jitter_max: Duration) -> Network<NodeId, SimMessage> {
     let jitter_max = u64::try_from(jitter_max.as_micros()).expect("a jitter in range");
     Network::with_link_latency(move |link, _| {
@@ -205,15 +190,4 @@ pub(crate) fn jittered_over(base: Duration, jitter_max: Duration) -> Network<Nod
         base + Duration::from_micros(rapidhash_v3(key.as_bytes()) % jitter_max.max(1))
     })
     .min_latency(base)
-}
-
-// cuts `node` off from everyone during `window`
-pub fn isolate(
-    network: Network<NodeId, SimMessage>,
-    node: NodeId,
-    others: impl IntoIterator<Item = NodeId>,
-    window: Range<Time>,
-) -> Network<NodeId, SimMessage> {
-    let others: Vec<NodeId> = others.into_iter().filter(|other| *other != node).collect();
-    network.partition(window, [vec![node], others])
 }

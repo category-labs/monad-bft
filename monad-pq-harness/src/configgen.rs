@@ -13,8 +13,6 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! One config generator for the sim and the scripts' binaries.
-
 use std::{collections::BTreeMap, fmt, net::SocketAddr, path::PathBuf};
 
 use monad_mcp_common::spec::KeyPair as _;
@@ -277,17 +275,26 @@ pub(crate) fn node_seed(seed: u64, id: u64, incarnation: u32) -> u64 {
     rapidhash_v3(&bytes)
 }
 
-const SCHEME_NAMES: [(&str, Scheme); 4] = [
+const SCHEME_NAMES: &[(&str, Scheme)] = &[
     ("d33_leansig", Scheme::D33LeanSig),
     ("d33_secp", Scheme::D33Secp),
+    #[cfg(feature = "hollow")]
     ("d33_hollow_leansig", Scheme::D33HollowLeanSig),
+    #[cfg(feature = "hollow")]
     ("d33_hollow_secp", Scheme::D33HollowSecp),
 ];
 
-const SCHEME_ALIASES: [(&str, Scheme); 2] = [
+const SCHEME_ALIASES: &[(&str, Scheme)] = &[
     ("d33", Scheme::D33LeanSig),
+    #[cfg(feature = "hollow")]
     ("d33_hollow", Scheme::D33HollowLeanSig),
 ];
+
+const HOLLOW_SPELLINGS: &[&str] = if cfg!(feature = "hollow") {
+    &[]
+} else {
+    &["d33_hollow", "d33_hollow_leansig", "d33_hollow_secp"]
+};
 
 // the scheme from the environment variable `var`: `d33` (default, leanSig) or
 // `d33_secp`; `d33_hollow` and `d33_hollow_secp` send the same sizes without the
@@ -296,6 +303,9 @@ pub fn scheme_from_env(var: &str) -> Scheme {
     match std::env::var(var) {
         Err(_) => Scheme::D33LeanSig,
         Ok(name) => parse_scheme(&name).unwrap_or_else(|| {
+            if needs_hollow(&name) {
+                panic!("{var}={name} needs monad-pq-harness's `hollow` feature");
+            }
             panic!(
                 "{var} names no scheme: {name}; one of {}",
                 scheme_spellings()
@@ -307,9 +317,13 @@ pub fn scheme_from_env(var: &str) -> Scheme {
 pub(crate) fn parse_scheme(name: &str) -> Option<Scheme> {
     SCHEME_NAMES
         .iter()
-        .chain(&SCHEME_ALIASES)
+        .chain(SCHEME_ALIASES)
         .find(|(spelling, _)| *spelling == name)
         .map(|(_, scheme)| *scheme)
+}
+
+pub(crate) fn needs_hollow(name: &str) -> bool {
+    HOLLOW_SPELLINGS.contains(&name)
 }
 
 pub(crate) fn scheme_name(scheme: Scheme) -> &'static str {
@@ -323,7 +337,7 @@ pub(crate) fn scheme_name(scheme: Scheme) -> &'static str {
 pub(crate) fn scheme_spellings() -> String {
     let names: Vec<&str> = SCHEME_NAMES
         .iter()
-        .chain(&SCHEME_ALIASES)
+        .chain(SCHEME_ALIASES)
         .map(|(name, _)| *name)
         .collect();
     names.join(", ")

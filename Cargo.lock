@@ -6191,6 +6191,7 @@ dependencies = [
  "monad-pq-cadence",
  "monad-pq-coda",
  "monad-pq-da",
+ "monad-pq-harness",
  "monad-pq-net",
  "monad-pq-node",
  "monad-sim",

@@ -35,7 +35,7 @@
 use std::ops::Range;
 
 use monad_pq_api::{
-    Entry, Lane, Lanes, Metablock,
+    Entry, Lane, Lanes, Metablock, WirePriority,
     chain_sync::{ChainHash, ChainSyncMessage, ChainVote},
 };
 use monad_pq_cadence::PathEntry;
@@ -66,11 +66,11 @@ fn forge_time() -> Time {
     at_deadline(SLOT.0) - LEAD
 }
 
-fn cadence(message: CadenceWireMsg) -> SimMessage {
+fn cadence(message: CadenceWireMsg) -> WireMessage {
     cadence_message(message)
 }
 
-fn chain_vote(vote: ChainVote) -> SimMessage {
+fn chain_vote(vote: ChainVote) -> WireMessage {
     chain_sync_message(ChainSyncMessage::ChainVote(vote))
 }
 
@@ -86,16 +86,11 @@ fn bottom(validators: u64) -> Metablock {
     Lanes::new(lanes, |_| Entry::Excluded)
 }
 
-fn finalized_bottom(validators: u64) -> SimMessage {
+fn finalized_bottom(validators: u64) -> WireMessage {
     cadence(CadenceWireMsg::Finalized {
         slot: SLOT,
         metablock: bottom(validators),
     })
-}
-
-// the largest count below a third of the validators
-fn f(validators: u64) -> u64 {
-    (validators - 1) / 3
 }
 
 fn base(validators: u64) -> Scenario {
@@ -105,12 +100,12 @@ fn base(validators: u64) -> Scenario {
         .scheme(Scheme::D33LeanSig)
 }
 
-fn injection(at: Time, to: u64, claimed: u64, message: &SimMessage) -> Injection {
+fn injection(at: Time, to: u64, claimed: u64, message: &WireMessage) -> Injection {
     Injection {
         at,
         to,
         claimed,
-        message: message.message.clone(),
+        message: message.clone(),
     }
 }
 
@@ -140,7 +135,7 @@ fn forge_from_validators(
     validators: u64,
     senders: u64,
     at: Time,
-    message: &SimMessage,
+    message: &WireMessage,
 ) -> Vec<Injection> {
     let mut injections = Vec::new();
     for to in 0..validators {
@@ -211,7 +206,7 @@ fn chain_votes_from_f_senders(validators: u64) -> Scenario {
 // on the sim, whose transport has no member check to drop it
 fn finalized_from_non_validators() -> Scenario {
     let validators = 4;
-    let message = finalized_bottom(validators);
+    let message = SimMessage::new(finalized_bottom(validators), WirePriority::High);
     let scenario = base(validators).sim_at(FORGE_SLOT, move |swarm, _| {
         for to in 0..validators {
             for stranger in validators..3 * validators {

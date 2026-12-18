@@ -74,14 +74,14 @@ use std::{
 };
 
 use monad_pq_api::{
-    Entry, Lanes, Metablock, NodeId, Slot, TimestampDelta,
+    Entry, Lanes, Metablock, NodeId, Slot, TimestampDelta, WirePriority,
     chain_sync::{ChainHash, ChainSyncMessage, ChainVote},
 };
 use monad_pq_cadence::{CadenceWireMsg, PathEntry};
 use monad_pq_harness::{
     configgen::{ConfigGen, Timing},
     sim::{
-        DropRule, SimNode, assert_blocks_agree_from, assert_commits_agree,
+        DropRule, SimMessage, SimNode, assert_blocks_agree_from, assert_commits_agree,
         assert_emitted_blocks_agree, assert_no_equivocation, at_deadline, cadence_message,
         chain_sync_message, crash_at, describe, drop_any, end_of,
         equivocator::{Equivocations, equivocator},
@@ -329,7 +329,8 @@ impl Case {
                     metablock: bottom.clone(),
                 }),
                 chain_sync_message(ChainSyncMessage::ChainVote(vote)),
-            ];
+            ]
+            .map(|lie| SimMessage::new(lie, WirePriority::High));
             let at = at_deadline(slot.0) - LIE_LEAD;
             for to in (0..self.n).filter(|to| *to != liar) {
                 for lie in &lies {

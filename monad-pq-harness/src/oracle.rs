@@ -23,10 +23,12 @@ use monad_sim_swarm::Swarm;
 use serde::Serialize;
 
 use crate::{
+    needs::{CatchUp, outages},
     runner::SimRun,
-    scenario::{Needs, Op, Outcome, Persist, Stores, WireAction, outages},
+    scenario::{Needs, Op, Outcome, Persist, Stores, WireAction},
     select::Selection,
     sim::{PathMix, SimNode, all_excluded, at_deadline},
+    text::{list, nodes},
 };
 
 pub(crate) const RECOVERY_ALLOWANCE: u64 = 10;
@@ -54,14 +56,14 @@ impl fmt::Display for Safety {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Until {
+pub(crate) enum Until {
     Slot(u64),
     End,
     Anchored { bound: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct Incarnations {
+pub(crate) struct Incarnations {
     pub from: u32,
     pub to: Option<u32>,
 }
@@ -75,17 +77,24 @@ impl Incarnations {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct Anchoring {
+pub(crate) struct Anchoring {
     pub incarnations: Incarnations,
     pub bound: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Joined {
+    pub at: u64,
+    pub catch_up: CatchUp,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Scope {
+pub(crate) struct Scope {
     pub nodes: Option<u64>,
     pub from: u64,
     pub until: Until,
     pub anchored_in: Option<Anchoring>,
+    pub joined: Option<Joined>,
     pub by: String,
     pub why: String,
 }
@@ -97,6 +106,7 @@ impl Scope {
             from,
             until,
             anchored_in: None,
+            joined: None,
             by,
             why,
         }
@@ -108,6 +118,7 @@ impl Scope {
             from,
             until,
             anchored_in: None,
+            joined: None,
             by,
             why,
         }
@@ -118,6 +129,11 @@ impl Scope {
             incarnations,
             bound,
         });
+        self
+    }
+
+    pub(crate) fn joined(mut self, at: Slot, catch_up: CatchUp) -> Self {
+        self.joined = Some(Joined { at: at.0, catch_up });
         self
     }
 
@@ -193,19 +209,6 @@ impl fmt::Display for Scope {
             )?,
         }
         write!(f, ", by {}: {}", self.by, self.why)
-    }
-}
-
-pub(crate) fn list<T: fmt::Display>(items: impl IntoIterator<Item = T>) -> String {
-    let items: Vec<String> = items.into_iter().map(|item| item.to_string()).collect();
-    items.join(", ")
-}
-
-pub(crate) fn nodes<T: fmt::Display>(ids: impl IntoIterator<Item = T>) -> String {
-    let ids: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
-    match ids.len() {
-        1 => format!("node {}", ids[0]),
-        _ => format!("nodes {}", ids.join(", ")),
     }
 }
 
@@ -310,26 +313,22 @@ pub(crate) struct Injected {
     pub delivered: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum CatchUpBy {
-    ChainSync,
-    StateSync { bound: u64 },
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Anchored {
     pub node: u64,
     pub joined_at: u64,
-    pub by: CatchUpBy,
+    pub by: CatchUp,
+    pub bound: u64,
     pub anchor: Option<Anchor>,
 }
 
 impl Anchored {
     fn held(&self) -> bool {
         match self.by {
-            CatchUpBy::ChainSync => self.anchor.is_none(),
-            CatchUpBy::StateSync { .. } => self.anchor.is_some_and(|anchor| anchor.end.is_some()),
+            CatchUp::ChainSync => self.anchor.is_none(),
+            CatchUp::Either | CatchUp::StateSync => {
+                self.anchor.is_some_and(|anchor| anchor.end.is_some())
+            }
         }
     }
 }
@@ -358,7 +357,6 @@ pub(crate) enum FloorStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Floor {
     pub status: FloorStatus,
-    pub window: (u64, u64),
     pub nodes: BTreeMap<u64, FloorNode>,
     pub scopes: Vec<Resolved>,
 }
@@ -578,27 +576,32 @@ impl fmt::Display for Judged<'_> {
         }
         for milestone in &verdict.anchored {
             let (node, joined_at) = (milestone.node, milestone.joined_at);
+            let bound = milestone.bound;
             match (milestone.by, milestone.anchor) {
-                (CatchUpBy::StateSync { .. }, Some(Anchor { slot, end: Some(_) })) => writeln!(
-                    f,
-                    "  milestone anchored(node {node}): reached, latest anchor at slot {slot}"
-                )?,
-                (CatchUpBy::StateSync { bound }, Some(Anchor { slot, end: None })) => writeln!(
-                    f,
-                    "  milestone anchored(node {node}): NOT reached by its bound {bound} (joined \
+                (CatchUp::Either | CatchUp::StateSync, Some(Anchor { slot, end: Some(_) })) => {
+                    writeln!(
+                        f,
+                        "  milestone anchored(node {node}): reached, latest anchor at slot {slot}"
+                    )?
+                }
+                (CatchUp::Either | CatchUp::StateSync, Some(Anchor { slot, end: None })) => {
+                    writeln!(
+                        f,
+                        "  milestone anchored(node {node}): NOT reached by its bound {bound} (joined \
                      at slot {joined_at}, anchored at slot {slot})"
-                )?,
-                (CatchUpBy::StateSync { bound }, None) => writeln!(
+                    )?
+                }
+                (CatchUp::Either | CatchUp::StateSync, None) => writeln!(
                     f,
                     "  milestone anchored(node {node}): NOT reached (joined at slot {joined_at}, \
                      bound {bound})"
                 )?,
-                (CatchUpBy::ChainSync, None) => writeln!(
+                (CatchUp::ChainSync, None) => writeln!(
                     f,
                     "  milestone chain-synced(node {node}): held, no State Sync anchor since its \
                      join at slot {joined_at}"
                 )?,
-                (CatchUpBy::ChainSync, Some(Anchor { slot, .. })) => writeln!(
+                (CatchUp::ChainSync, Some(Anchor { slot, .. })) => writeln!(
                     f,
                     "  milestone chain-synced(node {node}): NOT held, it State Synced at slot \
                      {slot} (joined at slot {joined_at})"
@@ -606,18 +609,18 @@ impl fmt::Display for Judged<'_> {
             }
         }
         let floor = &verdict.floor;
-        let (from, to) = floor.window;
         let status = match floor.status {
             FloorStatus::Held => "held",
             FloorStatus::Failed => "FAILED",
-            FloorStatus::Skipped => "NOT judged: every (node, slot) of the window is scoped out",
+            FloorStatus::Skipped => "NOT judged: every (node, slot) of the run is scoped out",
             FloorStatus::Reported => "reported, not judged in this outcome mode",
         };
         writeln!(
             f,
             "  liveness floor (every judged (node, slot) has a block by the run's end, on any \
-             path): {status}; {} (node, slot) checked of slots {from}..{to}",
-            floor.checked()
+             path): {status}; {} (node, slot) checked of slots 0..{}",
+            floor.checked(),
+            needs.slots
         )?;
         for (judged, ids) in floor.judged() {
             if judged.is_empty() {
@@ -848,30 +851,19 @@ fn activations(swarm: &Swarm<SimNode>, needs: &Needs) -> Vec<Activation> {
 
 fn anchored(needs: &Needs, resolved: &[Resolved]) -> Vec<Anchored> {
     needs
-        .schedule
+        .scopes
         .iter()
-        .filter_map(|step| {
-            let Op::Join { node, .. } = step.op else {
-                return None;
-            };
-            let by = step.to_string();
-            needs
-                .scopes
-                .iter()
-                .zip(resolved)
-                .find_map(|(scope, resolved)| {
-                    let by = match scope.until {
-                        _ if scope.by != by => return None,
-                        Until::Anchored { bound } => CatchUpBy::StateSync { bound },
-                        Until::Slot(_) | Until::End => CatchUpBy::ChainSync,
-                    };
-                    Some(Anchored {
-                        node,
-                        joined_at: step.at.0,
-                        by,
-                        anchor: resolved.anchors.get(&node).copied(),
-                    })
-                })
+        .zip(resolved)
+        .filter_map(|(scope, resolved)| {
+            let joined = scope.joined?;
+            let node = scope.nodes?;
+            Some(Anchored {
+                node,
+                joined_at: joined.at,
+                by: joined.catch_up,
+                bound: scope.anchored_in?.bound,
+                anchor: resolved.anchors.get(&node).copied(),
+            })
         })
         .collect()
 }
@@ -891,7 +883,6 @@ fn resolve(swarm: &Swarm<SimNode>, needs: &Needs) -> Vec<Resolved> {
 }
 
 fn floor(swarm: &Swarm<SimNode>, needs: &Needs, scopes: Vec<Resolved>) -> Floor {
-    let window = (0, needs.slots);
     let mut nodes = BTreeMap::new();
     for node in 0..needs.nodes {
         let exempt: Vec<(u64, u64)> = needs
@@ -901,7 +892,7 @@ fn floor(swarm: &Swarm<SimNode>, needs: &Needs, scopes: Vec<Resolved>) -> Floor 
             .filter(|(scope, _)| scope.covers(node))
             .map(|(scope, resolved)| (scope.from, resolved.end_for(node)))
             .collect();
-        let judged = (window.0..window.1).filter(|slot| {
+        let judged = (0..needs.slots).filter(|slot| {
             !exempt
                 .iter()
                 .any(|(start, end)| (*start..*end).contains(slot))
@@ -924,7 +915,6 @@ fn floor(swarm: &Swarm<SimNode>, needs: &Needs, scopes: Vec<Resolved>) -> Floor 
     }
     let mut floor = Floor {
         status: FloorStatus::Reported,
-        window,
         nodes,
         scopes,
     };
@@ -968,14 +958,14 @@ fn vacuity(
         ));
     }
     for milestone in anchored.iter().filter(|milestone| !milestone.held()) {
-        let (node, joined_at) = (milestone.node, milestone.joined_at);
+        let (node, joined_at, bound) = (milestone.node, milestone.joined_at, milestone.bound);
         reasons.push(match (milestone.by, milestone.anchor) {
-            (CatchUpBy::ChainSync, Some(anchor)) => format!(
+            (CatchUp::ChainSync, Some(anchor)) => format!(
                 "node {node} joined at slot {joined_at}: expected a Chain Sync catch-up, but it \
                  State Synced at slot {}",
                 anchor.slot
             ),
-            (CatchUpBy::StateSync { bound }, Some(anchor)) => format!(
+            (CatchUp::Either | CatchUp::StateSync, Some(anchor)) => format!(
                 "node {node} joined at slot {joined_at} and anchored only at slot {}, past its \
                  bound {bound}: the anchored milestone was not reached",
                 anchor.slot
@@ -1219,8 +1209,8 @@ mod tests {
         runner::{sequential_run, verdict_of},
         scenario::{Injection, Loses, Persist, Question, Scenario, TimingPreset},
         sim::{
-            DropRule, SimMessage, cadence_message, cadence_of, crash_at, drop_any, end_of,
-            relayed_chunks, reliable, restart_at, run_digest, silent_proposers, wire_kind,
+            DropRule, NodeSpec, SimMessage, cadence_message, cadence_of, crash_at, drop_any,
+            end_of, relayed_chunks, reliable, restart_at, run_digest, silent_proposers, wire_kind,
         },
     };
 
@@ -2023,7 +2013,7 @@ mod tests {
         let (run, selection) = sequential_run(&mut scenario);
         let verdict = judge(&run, &selection);
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
-        assert_eq!(verdict.anchored[0].by, CatchUpBy::ChainSync, "{verdict}");
+        assert_eq!(verdict.anchored[0].by, CatchUp::ChainSync, "{verdict}");
         assert!(verdict.anchored[0].held(), "{verdict}");
         assert_eq!(verdict.floor.nodes[&3].judged, [(35, 60)]);
         run.swarm.with_node(&NodeId::dummy(3), |sim| {
@@ -2061,7 +2051,7 @@ mod tests {
         for seed in [7, 99] {
             let verdict = verdict_of(&mut small_join(seed, 249));
             assert_eq!(verdict.result, Final::Pass, "{verdict}");
-            assert_eq!(verdict.anchored[0].by, CatchUpBy::ChainSync, "{verdict}");
+            assert_eq!(verdict.anchored[0].by, CatchUp::ChainSync, "{verdict}");
             assert_eq!(verdict.anchored[0].anchor, None, "{verdict}");
         }
     }
@@ -2072,7 +2062,9 @@ mod tests {
         let (run, mut selection) = sequential_run(&mut scenario);
         let verdict = judge(&run, &selection);
         let anchor = verdict.anchored[0].anchor.expect("it state synced").slot;
-        selection.needs.scopes[0].until = Until::Slot(331);
+        let scope = &mut selection.needs.scopes[0];
+        scope.until = Until::Slot(331);
+        scope.joined.as_mut().expect("a join's scope").catch_up = CatchUp::ChainSync;
         let verdict = judge(&run, &selection);
         assert_eq!(
             vacuous(&verdict),
@@ -2289,8 +2281,9 @@ mod tests {
         assert!(
             text.contains(
                 "  precondition: run end: 1 clock runs behind and node 0 is down at the run's end \
-                 (a .crash never restarted), so every quorum of n - f = 3 counts a clock behind, \
-                 so finality runs at the pace of the quorum's clocks, 3s behind;"
+                 or may stay silent (a .crash never restarted, .byzantine, .sim_node or a \
+                 whole-run .sim_drop), so every quorum of n - f = 3 counts a clock behind, so \
+                 finality runs at the pace of the quorum's clocks, 3s behind;"
             ),
             "{text}"
         );
@@ -2304,6 +2297,42 @@ mod tests {
         assert_eq!(restarted.needs().expect("needs").clock_tail, None);
     }
 
+    #[test]
+    fn a_silent_validator_lets_one_lagging_clock_hold_back_every_quorum() {
+        let lagging = || {
+            Scenario::new(Question::Protocol, 4)
+                .seed(7)
+                .slots(60)
+                .scheme(Scheme::D33LeanSig)
+                .clock_offset(3, ClockDiff(-3_000_000_000))
+        };
+        let mut scenario = lagging().byzantine(0).sim_node(0, NodeSpec::mute);
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        let needs = &verdict.selection.needs;
+        assert_eq!(
+            needs.run_end(),
+            end_of(60) + Duration::from_secs(3) + needs.delta() * 3
+        );
+        let text = verdict.to_string();
+        assert!(
+            text.contains(
+                "  precondition: run end: 1 clock runs behind and node 0 is down at the run's end \
+                 or may stay silent (a .crash never restarted, .byzantine, .sim_node or a \
+                 whole-run .sim_drop), so every quorum"
+            ),
+            "{text}"
+        );
+        let deaf = |_: &Config| -> DropRule { Box::new(|_, _| true) };
+        let dropped = lagging().sim_drop([0], deaf).needs().expect("needs");
+        assert_eq!(dropped.clock_tail.map(|tail| tail.silent), Some([0].into()));
+        let windowed = lagging()
+            .sim_drop_during(Slot(5), Slot(10), [0], deaf)
+            .needs()
+            .expect("needs");
+        assert_eq!(windowed.clock_tail, None);
+    }
+
     const FORGED: Slot = Slot(20);
 
     fn finalized_bottom() -> WireMessage {
@@ -2311,7 +2340,7 @@ mod tests {
             slot: FORGED,
             metablock: Lanes::new(4, |_| Entry::Excluded),
         };
-        cadence_message(message).message
+        cadence_message(message)
     }
 
     fn one_sender_each() -> impl Iterator<Item = Injection> {

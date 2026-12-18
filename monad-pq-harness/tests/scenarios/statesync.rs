@@ -101,7 +101,6 @@ fn base(case: Case, slots: u64) -> Scenario {
     scenario
 }
 
-// 3010 slots behind is inside a join's margin, so a crash returns by a restart
 fn run(case: Case) -> Scenario {
     let scenario = base(case, case.slots());
     let boot = Slot(case.boot);

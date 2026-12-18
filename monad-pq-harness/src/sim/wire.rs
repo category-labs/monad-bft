@@ -168,15 +168,13 @@ impl SimMessage {
 }
 
 // a Cadence message as its sender puts it on the wire, to inject
-pub fn cadence_message(message: CadenceWireMsg) -> SimMessage {
-    let bytes = alloy_rlp::encode(message);
-    SimMessage::new(WireMessage::Cadence(bytes.into()), WirePriority::High)
+pub fn cadence_message(message: CadenceWireMsg) -> WireMessage {
+    WireMessage::Cadence(alloy_rlp::encode(message).into())
 }
 
 // a Chain Sync message on the wire, to inject
-pub fn chain_sync_message(message: ChainSyncMessage) -> SimMessage {
-    let bytes = alloy_rlp::encode(message);
-    SimMessage::new(WireMessage::ChainSync(bytes.into()), WirePriority::High)
+pub fn chain_sync_message(message: ChainSyncMessage) -> WireMessage {
+    WireMessage::ChainSync(alloy_rlp::encode(message).into())
 }
 
 // what wire size a message has on the network: frame header, IPv4 and UDP
@@ -184,7 +182,9 @@ pub fn chain_sync_message(message: ChainSyncMessage) -> SimMessage {
 // the largest d33 one
 pub fn sim_wire_size(message: &SimMessage) -> usize {
     let payload = match &message.message {
+        #[cfg(feature = "hollow")]
         WireMessage::Chunk(bytes) => da::nominal_chunk_len(bytes),
+        #[cfg(feature = "hollow")]
         WireMessage::SignedHeader(bytes) => da::nominal_signed_header_len(bytes),
         message => message.payload().len(),
     };
