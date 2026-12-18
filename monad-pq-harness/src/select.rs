@@ -25,8 +25,11 @@ use serde::Serialize;
 
 use crate::{
     configgen::{SIM_SCHEME_ENV, parse_scheme, scheme_name, scheme_spellings},
-    scenario::{LinkLatency, Loses, Needs, Op, Outcome, Persist, Question, Step, outages},
-    sim::parallel_check_threads,
+    oracle::nodes,
+    scenario::{
+        LinkLatency, Loses, Needs, Op, Outcome, Persist, Question, Step, WireAction, outages,
+    },
+    sim::{LATENCY, parallel_check_threads},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -153,6 +156,9 @@ impl Backend {
                     .iter()
                     .map(|link| format!("{link} is unsupported: {why}")),
             );
+            if let Some(max) = needs.jitter {
+                unmet.push(format!(".jitter({max:?}) is unsupported: {why}"));
+            }
         }
         if self != Self::Sim {
             unmet.extend(
@@ -339,6 +345,15 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
     preconditions.extend(needs.sync.restarts.iter().cloned());
     preconditions.extend(quorum_lost(needs));
     preconditions.extend(counted_correct(needs));
+    if let Some(max) = needs.jitter
+        && backend == Backend::Sim
+    {
+        preconditions.push(format!(
+            "network: every link {LATENCY:?} plus up to {max:?} of jitter hashed from the link \
+             and send time, under any .link_latency delay too (.jitter({max:?})); the network \
+             model, so it scopes nothing"
+        ));
+    }
     if backend == Backend::Sim {
         preconditions.push("persist logs in memory: the file format is not exercised".to_owned());
     }
@@ -346,10 +361,6 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
 }
 
 fn counted_correct(needs: &Needs) -> Vec<String> {
-    let list = |nodes: &BTreeSet<u64>| {
-        let nodes: Vec<String> = nodes.iter().map(u64::to_string).collect();
-        nodes.join(", ")
-    };
     let undeclared: BTreeSet<u64> = needs
         .sim_nodes
         .difference(&needs.byzantine)
@@ -357,19 +368,39 @@ fn counted_correct(needs: &Needs) -> Vec<String> {
         .collect();
     let mut labels = Vec::new();
     if !undeclared.is_empty() {
+        let (carry, are, them) = match undeclared.len() {
+            1 => ("carries", "is", "it"),
+            _ => ("carry", "are", "them"),
+        };
         labels.push(format!(
-            "counted correct: node {} carry a .sim_node, which may carry a behavior, and are not \
-             declared .byzantine, so the safety oracles judge them",
-            list(&undeclared)
+            "counted correct: {} {carry} a .sim_node, which may carry a behavior, and {are} not \
+             declared .byzantine, so the safety oracles judge {them}",
+            nodes(&undeclared)
         ));
     }
-    let suspect: BTreeSet<u64> = needs.sim_nodes.union(&needs.byzantine).copied().collect();
+    let withholding = needs
+        .wire_rules
+        .iter()
+        .filter(|scope| scope.action == WireAction::Drop)
+        .flat_map(|scope| scope.nodes.iter().copied());
+    let suspect: BTreeSet<u64> = needs
+        .sim_nodes
+        .iter()
+        .chain(&needs.byzantine)
+        .copied()
+        .chain(withholding)
+        .collect();
     let f = (needs.nodes - 1) / 3;
     if suspect.len() as u64 > f {
+        let (carry, have, are) = match suspect.len() {
+            1 => ("carries", "has", "is"),
+            _ => ("carry", "have", "are"),
+        };
         labels.push(format!(
-            "node {} carry a .sim_node or are declared .byzantine: {} exceeds f = {f}, beyond \
-             the fault threshold the protocol tolerates if they misbehave",
-            list(&suspect),
+            "{} {carry} a .sim_node, {have} sends a .sim_drop may withhold, or {are} declared \
+             .byzantine: {} exceeds f = {f}, beyond the fault threshold the protocol tolerates if \
+             they misbehave",
+            nodes(&suspect),
             suspect.len()
         ));
     }
@@ -1128,7 +1159,10 @@ mod tests {
             .collect();
         assert_eq!(labels.len(), 1, "{selection}");
         assert!(
-            labels[0].starts_with("counted correct: node 2 carry"),
+            labels[0].starts_with(
+                "counted correct: node 2 carries a .sim_node, which may carry a \
+                 behavior, and is not declared .byzantine, so the safety oracles judge it"
+            ),
             "{selection}"
         );
         let selection = plan(
@@ -1153,12 +1187,13 @@ mod tests {
         .expect("selected");
         let header = selection.to_string();
         assert!(
-            header.contains("counted correct: node 2, 3 carry"),
+            header.contains("counted correct: nodes 2, 3 carry a .sim_node"),
             "{header}"
         );
         assert!(
             header.contains(
-                "node 1, 2, 3 carry a .sim_node or are declared .byzantine: 3 exceeds f = 1"
+                "nodes 1, 2, 3 carry a .sim_node, have sends a .sim_drop may withhold, or are \
+                 declared .byzantine: 3 exceeds f = 1"
             ),
             "{header}"
         );
@@ -1212,6 +1247,142 @@ mod tests {
         assert!(
             reasons[0].contains("would replace .sim_network"),
             "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn windows_whose_recovery_runs_past_the_end_are_refused_naming_the_slots() {
+        let slow = std::time::Duration::from_millis(500);
+        let reasons = refused(
+            plain(4)
+                .slots(40)
+                .link_latency(Slot(20), Slot(35), slow)
+                .link_latency(Slot(5), Slot(10), slow)
+                .sim_drop_during(Slot(10), Slot(30), [1], |_| Box::new(|_, _| true))
+                .sim_delay_during(Slot(10), Slot(29), [2], |_| Box::new(|_, _, _| None)),
+        );
+        assert_eq!(
+            reasons,
+            [
+                ".sim_drop_during(Slot(10), Slot(30), [1], ..): the recovery allowance (10 slots) \
+                 after slot 30 runs to the end of the run at slot 40, so the floor judges nothing \
+                 after it: set .slots(41) or more",
+                ".link_latency(Slot(20), Slot(35), 500ms): the recovery allowance (10 slots) after \
+                 slot 35 runs to the end of the run at slot 40, so the floor judges nothing after \
+                 it: set .slots(46) or more",
+            ]
+        );
+        let needs = plain(4)
+            .slots(40)
+            .crash(Slot(30), 1, Loses::Memory)
+            .restart(Slot(35), 1, Persist::Kept)
+            .needs()
+            .expect("needs");
+        assert!(
+            needs.scopes[0]
+                .to_string()
+                .starts_with("node 1, slots 28..40, by"),
+            "{:?}",
+            needs.scopes
+        );
+    }
+
+    #[test]
+    fn a_scoped_delay_is_labelled_and_refused_when_malformed() {
+        let header = plan(
+            &plain(4).sim_delay([1, 2], |_| Box::new(|_, _, _| None)),
+            Env::default(),
+        )
+        .expect("selected")
+        .to_string();
+        assert!(
+            header.contains(
+                ".sim_delay([1, 2], ..): a send delay the harness applies only to what nodes 1, 2 \
+                 send, and counts; not a behavior, and not counted toward f"
+            ),
+            "{header}"
+        );
+        assert!(!header.contains("exceeds f"), "{header}");
+        let reasons = refused(
+            plain(4)
+                .sim_delay([], |_| Box::new(|_, _, _| None))
+                .sim_delay_during(Slot(20), Slot(10), [5], |_| Box::new(|_, _, _| None)),
+        );
+        assert_eq!(
+            reasons,
+            [
+                ".sim_delay([], ..): name the nodes whose sends it may delay",
+                ".sim_delay_during(Slot(20), Slot(10), [5], ..): node 5 is out of range, node ids \
+                 are 0..4",
+                ".sim_delay_during(Slot(20), Slot(10), [5], ..): the window must be non-empty and \
+                 end by slot 100",
+            ]
+        );
+    }
+
+    #[test]
+    fn drop_rule_nodes_count_toward_f_and_delay_nodes_do_not() {
+        let selection = plan(
+            &plain(4)
+                .byzantine(1)
+                .sim_drop([2], |_| Box::new(|_, _| true))
+                .sim_delay([3], |_| Box::new(|_, _, _| None)),
+            Env::default(),
+        )
+        .expect("selected");
+        let header = selection.to_string();
+        assert!(
+            header.contains(
+                "nodes 1, 2 carry a .sim_node, have sends a .sim_drop may withhold, or are \
+                 declared .byzantine: 2 exceeds f = 1"
+            ),
+            "{header}"
+        );
+        assert!(!header.contains("counted correct"), "{header}");
+    }
+
+    #[test]
+    fn jitter_is_the_network_model_labelled_and_refused_beside_a_sim_network() {
+        let jitter = std::time::Duration::from_millis(1);
+        let selection = plan(&plain(4).jitter(jitter), Env::default()).expect("selected");
+        assert!(selection.needs.scopes.is_empty());
+        assert!(
+            selection.preconditions.contains(
+                &"network: every link 10ms plus up to 1ms of jitter hashed from the link and send \
+                  time, under any .link_latency delay too (.jitter(1ms)); the network model, so \
+                  it scopes nothing"
+                    .to_owned()
+            ),
+            "{selection}"
+        );
+        let refusal =
+            plan(&plain(4).jitter(jitter).pin(Backend::Udp), Env::default()).expect_err("refused");
+        assert!(
+            unmet(&refusal, Backend::Udp).contains(
+                &".jitter(1ms) is unsupported: the link template's lowering here lands \
+                            in build step 4"
+                    .to_owned()
+            ),
+            "{refusal}"
+        );
+        let reasons = refused(
+            plain(4)
+                .jitter(std::time::Duration::ZERO)
+                .sim_network(|_| crate::sim::reliable()),
+        );
+        assert_eq!(
+            reasons,
+            [
+                ".jitter(0ns): a zero jitter changes nothing",
+                ".jitter(0ns) sets the base network and would replace .sim_network(..)'s: give \
+                 one of them",
+            ]
+        );
+        assert_eq!(
+            refused(plain(4).jitter(std::time::Duration::from_nanos(500))),
+            [
+                ".jitter(500ns): jitter is drawn in whole microseconds, so under 1µs it changes nothing"
+            ]
         );
     }
 

@@ -78,7 +78,7 @@ fn paths(swarm: &Swarm<SimNode>, from: Slot) -> (usize, usize) {
     let (mut fast, mut other) = (0, 0);
     for id in swarm.node_ids() {
         swarm.with_node(&id, |node| {
-            for (_, (_, path)) in node.commits().range(from..HORIZON) {
+            for (_, (_, path, _)) in node.commits().range(from..HORIZON) {
                 match path {
                     CommitPath::Fast => fast += 1,
                     _ => other += 1,

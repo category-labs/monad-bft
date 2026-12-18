@@ -25,14 +25,13 @@ use monad_pq_api::{CommitPath, NodeId, Slot};
 use monad_pq_harness::{
     configgen::ConfigGen,
     sim::{
-        LATENCY, SimMessage, SimNode, assert_blocks_agree, assert_commits_agree,
-        assert_no_equivocation, assert_parallel_matches, end_of,
+        SimNode, assert_blocks_agree, assert_commits_agree, assert_no_equivocation,
+        assert_parallel_matches, end_of,
         equivocator::{Equivocations, equivocator},
-        run_digest, start_swarm, summarize, validator,
+        jittered, run_digest, start_swarm, summarize, validator,
     },
 };
-use monad_sim_swarm::{Network, Parallel, Swarm};
-use rapidhash::v3::rapidhash_v3;
+use monad_sim_swarm::{Parallel, Swarm};
 
 const SEED: u64 = 0xE901;
 const SLOTS: u64 = 60;
@@ -53,22 +52,12 @@ fn byzantine(validators: u64, seen: Equivocations) -> SimNode {
     )
 }
 
-// LATENCY plus up to 1 ms hashed from link and send time: under constant latency the sim's
-// FIFO tie-break by sender fills every first clean set with node 0's side, so A always won
-fn jittered() -> Network<NodeId, SimMessage> {
-    Network::with_link_latency(|link, _| {
-        // a hash stable across Rust releases, unlike DefaultHasher
-        let key = format!("{:?} {:?} {:?}", link.from, link.to, link.now);
-        LATENCY + Duration::from_micros(rapidhash_v3(key.as_bytes()) % 1000)
-    })
-    .min_latency(LATENCY)
-}
-
 fn run(validators: u64, parallel: Option<Parallel<NodeId>>) -> u64 {
     let seen = Equivocations::default();
     let mut nodes = vec![byzantine(validators, seen.clone())];
     nodes.extend((1..validators).map(|id| validator(SEED, id, validators)));
-    let mut swarm: Swarm<SimNode> = start_swarm(SEED, jittered(), nodes, parallel);
+    let mut swarm: Swarm<SimNode> =
+        start_swarm(SEED, jittered(Duration::from_millis(1)), nodes, parallel);
     swarm.run_until_time(end_of(SLOTS));
     let summary = summarize(&format!("equivocation {validators}"), &swarm);
 
@@ -126,7 +115,7 @@ fn run(validators: u64, parallel: Option<Parallel<NodeId>>) -> u64 {
     for id in swarm.node_ids() {
         swarm.with_node(&id, |node| {
             for ((slot, _), _, _) in &both {
-                if let Some((_, path)) = node.commits().get(slot) {
+                if let Some((_, path, _)) = node.commits().get(slot) {
                     *paths.entry(format!("{path:?}")).or_default() += 1;
                 }
             }
@@ -142,7 +131,7 @@ fn run(validators: u64, parallel: Option<Parallel<NodeId>>) -> u64 {
     let margin = Slot(WINDOW.start.0 - 5)..Slot(WINDOW.end.0 + 5);
     for id in swarm.node_ids() {
         swarm.with_node(&id, |node| {
-            for (slot, (_, path)) in node.commits() {
+            for (slot, (_, path, _)) in node.commits() {
                 if !margin.contains(slot) {
                     assert_eq!(*path, CommitPath::Fast, "{id:?} {slot:?}\n{summary}");
                 }

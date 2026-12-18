@@ -77,7 +77,7 @@ fn fast_share(swarm: &Swarm<SimNode>, horizon: Slot) -> f64 {
     let (mut fast, mut total) = (0, 0);
     for id in swarm.node_ids() {
         swarm.with_node(&id, |node| {
-            for (_, (_, path)) in node.commits().range(..horizon) {
+            for (_, (_, path, _)) in node.commits().range(..horizon) {
                 total += 1;
                 fast += usize::from(*path == CommitPath::Fast);
             }

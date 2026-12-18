@@ -22,7 +22,7 @@ const RESTART: Slot = Slot(34);
 fn hold_votes(spec: NodeSpec) -> SimNode {
     let delta = spec.config_for(0).node.cadence.delta.as_duration();
     let until = at_deadline(RESTART.0) + delta * 2;
-    spec.validator().delay_sends(move |now, message| {
+    spec.validator().delay_sends(move |now, message, _| {
         let held = matches!(
             cadence_of(message),
             Some(CadenceWireMsg::Vote { slot, .. }) if slot >= VOTED
@@ -81,5 +81,15 @@ scenario! {
             Outcome::ExpectViolation(Some(Safety::LostPersistRevote)),
         ))
         .sim_check(|swarm, _| assert!(revoted_at(swarm, VOTED)))
+    }
+
+    #[should_panic(expected = "refused")]
+    fn iii9_torn_cadence_log_is_refused_on_the_sim() {
+        iii9(
+            Persist::Torn {
+                logs: vec![PersistLog::Cadence],
+            },
+            Outcome::Characterize,
+        )
     }
 }

@@ -24,6 +24,7 @@ pub mod equivocator;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     ops::Range,
     sync::{
         Arc, Mutex,
@@ -37,11 +38,12 @@ use bytes::Bytes;
 use monad_mcp_common::spec::ProposalHeader as _;
 use monad_mcp_node::da;
 use monad_pq_api::{
-    CommitPath, Component, Entry, EpochHandle, Metablock, NodeId, ProposalScope, Slot,
-    SlotLifecycle, Timestamp, WirePriority,
+    CommitPath, Component, Entry, EpochHandle, Inbound, Metablock, NodeId, Outbound, ProposalScope,
+    Qos, Recipients, Slot, SlotLifecycle, Timestamp, WirePriority,
+    cadence::CadenceOutput,
     chain_sync::{BlockEntry, ChainSyncMessage},
     ledger::ExecState,
-    network::{WireInbound, WireOutbound},
+    network::{AppMessage, NetworkInput, NetworkOutput, WireInbound, WireOutbound},
     persist::PersistStore,
     state_sync::{StateSyncMessage, StateSyncOutput},
     transport::TransportInput,
@@ -61,6 +63,7 @@ use monad_sim_swarm::{
     default_last_mile,
 };
 use rapidhash::v3::{DEFAULT_RAPID_SECRETS, RapidStreamHasherV3, rapidhash_v3};
+use serde::Serialize;
 
 use crate::configgen::{ConfigGen, GENESIS_DEADLINE, SLOT_INTERVAL};
 
@@ -112,6 +115,84 @@ pub struct KindTraffic {
     pub discarded: Traffic,
 }
 
+// `to`: handed to the network; `.sim_network` drop rules and link loss act after
+#[derive(Clone, Debug)]
+pub struct Sent {
+    pub at: Time,
+    pub kind: &'static str,
+    pub message: WireMessage,
+    pub to: Vec<(NodeId, Time)>,
+}
+
+impl Sent {
+    fn first_on_wire(&self) -> Option<Time> {
+        self.to.iter().map(|(_, at)| *at).min()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SentVote {
+    pub key: VoteKey,
+    pub message: CadenceWireMsg,
+    pub eras: BTreeSet<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PathMix {
+    pub fast: u64,
+    pub coda: u64,
+    pub gadget: u64,
+    pub chain_sync: u64,
+    pub coda_rate: f64,
+    pub gadget_rate: f64,
+    pub chain_sync_rate: f64,
+}
+
+impl PathMix {
+    pub fn of(paths: impl IntoIterator<Item = CommitPath>) -> Self {
+        let (mut fast, mut coda, mut gadget, mut chain_sync) = (0, 0, 0, 0);
+        for path in paths {
+            match path {
+                CommitPath::Fast => fast += 1,
+                CommitPath::Coda => coda += 1,
+                CommitPath::HaltingGadget => gadget += 1,
+                CommitPath::ChainSync => chain_sync += 1,
+            }
+        }
+        let total = (fast + coda + gadget + chain_sync).max(1) as f64;
+        Self {
+            fast,
+            coda,
+            gadget,
+            chain_sync,
+            coda_rate: coda as f64 / total,
+            gadget_rate: gadget as f64 / total,
+            chain_sync_rate: chain_sync as f64 / total,
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.fast + self.coda + self.gadget + self.chain_sync
+    }
+}
+
+impl fmt::Display for PathMix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Fast {} Coda {} HaltingGadget {} ChainSync {} (coda_rate {:.3}, gadget_rate {:.3}, \
+             chain_sync_rate {:.3})",
+            self.fast,
+            self.coda,
+            self.gadget,
+            self.chain_sync,
+            self.coda_rate,
+            self.gadget_rate,
+            self.chain_sync_rate
+        )
+    }
+}
+
 // the Cadence message of a wire message, if it is one
 pub fn cadence_of(message: &WireMessage) -> Option<CadenceWireMsg> {
     match message {
@@ -126,6 +207,43 @@ pub fn cadence_slot(message: &CadenceWireMsg) -> Slot {
         | CadenceWireMsg::PathVote { slot, .. }
         | CadenceWireMsg::Finalized { slot, .. }
         | CadenceWireMsg::Coda { slot, .. } => *slot,
+    }
+}
+
+pub fn message_slot(message: &WireMessage) -> Option<Slot> {
+    match cadence_of(message) {
+        Some(cadence) => Some(cadence_slot(&cadence)),
+        None => da_scope(message).map(|scope| scope.slot),
+    }
+}
+
+pub fn send_cadence<W>(sink: &mut impl Sink<Routed<W>>, to: Vec<NodeId>, message: CadenceWireMsg) {
+    let qos = Qos {
+        priority: WirePriority::High,
+        repeat_until: None,
+    };
+    let outbound = Outbound {
+        to: Recipients::Nodes(to),
+        message: AppMessage::Cadence(message),
+        qos,
+    };
+    sink.send(Routed::Network(NetworkInput::Send(outbound)));
+}
+
+pub fn inbound_cadence<W>(effect: &Effect<W>) -> Option<(NodeId, &CadenceWireMsg)> {
+    match effect {
+        Effect::Network(NetworkOutput::Received(Inbound {
+            sender,
+            message: AppMessage::Cadence(message),
+        })) => Some((*sender, message)),
+        _ => None,
+    }
+}
+
+pub fn outbound_cadence<W>(effect: &Effect<W>) -> Option<&CadenceWireMsg> {
+    match effect {
+        Effect::Cadence(CadenceOutput::Message(outbound)) => Some(&outbound.message),
+        _ => None,
     }
 }
 
@@ -329,7 +447,7 @@ pub(crate) struct CrashTrigger {
     down_for: Duration,
 }
 
-pub(crate) type SendDelay = Box<dyn Fn(Time, &WireMessage) -> Option<Duration> + Send>;
+pub(crate) type SendDelay = Box<dyn Fn(Time, &WireMessage, NodeId) -> Option<Duration> + Send>;
 
 // sees every output of the node as the harness takes it: the sim time, the
 // node's clock, the output
@@ -457,7 +575,9 @@ pub struct SimNode {
     epoch_handle: EpochHandle,
 
     // per slot, the first Commit of each incarnation must agree
-    commits: BTreeMap<Slot, (Metablock, CommitPath)>,
+    commits: BTreeMap<Slot, (Metablock, CommitPath, Time)>,
+    block_times: BTreeMap<Slot, Time>,
+    sends: Option<Vec<Sent>>,
     speculated: BTreeMap<Slot, Metablock>,
     // the BlockEntries, in emission order (a restart may emit a slot again)
     blocks: BTreeMap<Slot, LedgerRecord>,
@@ -505,6 +625,7 @@ pub struct SimNode {
     tap: Option<OutputTap>,
     observer: Option<Observer>,
     drops: Arc<[ScopedDrop]>,
+    delays: Arc<[ScopedDelay]>,
     // the node's clock reads sim time + clock_offset
     clock_offset: ClockDiff,
     // down: crashed, or not booted yet; it neither steps nor receives
@@ -526,6 +647,8 @@ impl SimNode {
             stores: None,
             epoch_handle,
             commits: BTreeMap::new(),
+            block_times: BTreeMap::new(),
+            sends: None,
             speculated: BTreeMap::new(),
             blocks: BTreeMap::new(),
             reemitted: 0,
@@ -556,6 +679,7 @@ impl SimNode {
             tap: None,
             observer: None,
             drops: Arc::new([]),
+            delays: Arc::new([]),
             clock_offset: ClockDiff(0),
             down: false,
             incarnation: 0,
@@ -585,6 +709,11 @@ impl SimNode {
         self
     }
 
+    pub fn log_sends(mut self) -> Self {
+        self.sends.get_or_insert_with(Vec::new);
+        self
+    }
+
     pub(crate) fn observed_by(mut self, observer: Observer) -> Self {
         self.node = self
             .node
@@ -594,8 +723,13 @@ impl SimNode {
         self
     }
 
-    pub(crate) fn with_drops(mut self, drops: Arc<[ScopedDrop]>) -> Self {
+    pub(crate) fn with_wire_rules(
+        mut self,
+        drops: Arc<[ScopedDrop]>,
+        delays: Arc<[ScopedDelay]>,
+    ) -> Self {
         self.drops = drops;
+        self.delays = delays;
         self
     }
 
@@ -670,7 +804,7 @@ impl SimNode {
         self.incarnation
     }
 
-    pub fn commits(&self) -> &BTreeMap<Slot, (Metablock, CommitPath)> {
+    pub fn commits(&self) -> &BTreeMap<Slot, (Metablock, CommitPath, Time)> {
         &self.commits
     }
 
@@ -799,8 +933,8 @@ impl SimNode {
                 // the sim network routes by node id; no whitelist
                 NodeOutput::Peers(_) => {}
                 NodeOutput::Epoch(epoch_handle) => self.epoch_handle = epoch_handle,
-                NodeOutput::Block(record) => self.record_block(record),
-                NodeOutput::Observed(observation) => self.observe(observation),
+                NodeOutput::Block(record) => self.record_block(record, ctx.now()),
+                NodeOutput::Observed(observation) => self.observe(observation, ctx.now()),
             }
             // the rest of this step's outputs are lost with the node
             if let Some(down_for) = self.crash_now.take() {
@@ -817,11 +951,11 @@ impl SimNode {
         self.arm_due_alarm(ctx);
     }
 
-    // every sent message `delay` returns a duration for (from its send time
-    // and content) is held back that long
+    // every sent message `delay` returns a duration for (from its send time,
+    // content and recipient) is held back that long on its way to that recipient
     pub fn delay_sends(
         mut self,
-        delay: impl Fn(Time, &WireMessage) -> Option<Duration> + Send + 'static,
+        delay: impl Fn(Time, &WireMessage, NodeId) -> Option<Duration> + Send + 'static,
     ) -> Self {
         self.send_delay = Some(Box::new(delay));
         self
@@ -884,7 +1018,7 @@ impl SimNode {
     pub fn committed_on(&self, path: CommitPath) -> Vec<Slot> {
         self.commits
             .iter()
-            .filter(|(_, (_, on))| *on == path)
+            .filter(|(_, (_, on, _))| *on == path)
             .map(|(slot, _)| *slot)
             .collect()
     }
@@ -898,6 +1032,105 @@ impl SimNode {
             .collect()
     }
 
+    pub fn commit_time(&self, slot: Slot) -> Option<Time> {
+        self.commits.get(&slot).map(|(.., at)| *at)
+    }
+
+    pub fn block_time(&self, slot: Slot) -> Option<Time> {
+        self.block_times.get(&slot).copied()
+    }
+
+    pub fn decided(&self) -> Vec<(Slot, Time, CommitPath)> {
+        let mut decided: Vec<(Slot, Time, CommitPath)> = self
+            .commits
+            .iter()
+            .map(|(slot, (_, path, at))| (*slot, *at, *path))
+            .collect();
+        decided.extend(
+            self.blocks
+                .iter()
+                .filter(|(slot, record)| {
+                    record.path == CommitPath::ChainSync && !self.commits.contains_key(slot)
+                })
+                .map(|(slot, _)| (*slot, self.block_times[slot], CommitPath::ChainSync)),
+        );
+        decided.sort_by_key(|(slot, ..)| *slot);
+        decided
+    }
+
+    pub fn last_committed_by(&self, time: Time) -> Option<Slot> {
+        self.decided()
+            .into_iter()
+            .filter(|(_, at, _)| *at <= time)
+            .map(|(slot, ..)| slot)
+            .max()
+    }
+
+    pub fn path_mix(&self) -> PathMix {
+        PathMix::of(self.decided().into_iter().map(|(.., path)| path))
+    }
+
+    pub fn path_mix_between(&self, window: Range<Time>) -> PathMix {
+        let decided = self.decided().into_iter();
+        PathMix::of(
+            decided
+                .filter(|(_, at, _)| window.contains(at))
+                .map(|(.., path)| path),
+        )
+    }
+
+    // empty unless `log_sends` (a scenario's nodes always log)
+    pub fn sends(&self) -> &[Sent] {
+        self.sends.as_deref().unwrap_or_default()
+    }
+
+    pub fn first_sent_at(&self, kind: &str, slot: Slot) -> Option<Time> {
+        self.sends()
+            .iter()
+            .filter(|sent| sent.kind == kind && message_slot(&sent.message) == Some(slot))
+            .filter_map(Sent::first_on_wire)
+            .min()
+    }
+
+    pub fn empty_blocks(&self) -> u64 {
+        let empty = |record: &&LedgerRecord| all_excluded(&record.entry.entries);
+        self.blocks.values().filter(empty).count() as u64
+    }
+
+    pub fn excluded_in_blocks(&self) -> u64 {
+        let blocks = self.blocks.values();
+        blocks.map(|record| excluded(&record.entry.entries)).sum()
+    }
+
+    pub fn excluded_in_votes(&self) -> u64 {
+        self.sent_votes()
+            .iter()
+            .map(|vote| match &vote.message {
+                CadenceWireMsg::Vote { entries, .. } => excluded(entries),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    pub fn sent_votes(&self) -> Vec<SentVote> {
+        let mut votes = Vec::new();
+        for (key, sent) in &self.own_votes {
+            for (bytes, eras) in sent {
+                let message = CadenceWireMsg::decode(&mut &bytes[..]).expect("a sent vote decodes");
+                votes.push(SentVote {
+                    key: *key,
+                    message,
+                    eras: eras.clone(),
+                });
+            }
+        }
+        votes
+    }
+
+    pub fn persist_era(&self) -> u32 {
+        self.persist_era
+    }
+
     pub fn sent(&self, kind: &str) -> u64 {
         self.traffic.get(kind).map_or(0, |t| t.sent.messages)
     }
@@ -906,7 +1139,7 @@ impl SimNode {
         self.traffic.get(kind).map_or(0, |t| t.delivered.messages)
     }
 
-    fn record_block(&mut self, record: LedgerRecord) {
+    fn record_block(&mut self, record: LedgerRecord, now: Time) {
         let slot = record.entry.slot;
         if let Some(previous) = self.blocks.get(&slot) {
             // Chain Sync re-emits its retained entries on recovery
@@ -926,12 +1159,13 @@ impl SimNode {
             );
         }
         self.blocks.insert(slot, record);
+        self.block_times.insert(slot, now);
     }
 
-    fn observe(&mut self, observation: Observation) {
+    fn observe(&mut self, observation: Observation, now: Time) {
         match observation {
             Observation::Commit(slot, metablock, path) => {
-                if let Some((previous, _)) = self.commits.get(&slot) {
+                if let Some((previous, ..)) = self.commits.get(&slot) {
                     assert_eq!(
                         previous, &metablock,
                         "node {:?} committed {slot:?} twice, differently",
@@ -939,7 +1173,7 @@ impl SimNode {
                     );
                     return;
                 }
-                self.commits.insert(slot, (metablock, path));
+                self.commits.insert(slot, (metablock, path, now));
             }
             Observation::SpeculativeCommit(slot, metablock) => {
                 self.speculated.entry(slot).or_insert(metablock);
@@ -998,29 +1232,60 @@ impl SimNode {
             self.crash_now = Some(crash.down_for);
             self.crash_on = None;
         }
-        let held = self
-            .send_delay
-            .as_ref()
-            .and_then(|delay| delay(ctx.now(), &message.message))
-            .unwrap_or(Duration::ZERO);
-        let (from, drops) = (self.id, Arc::clone(&self.drops));
-        ctx.schedule(
-            net,
-            ctx.now() + held,
-            StepLabel::source("send"),
-            move |net, ctx| {
-                for (to, message) in deliveries {
-                    let link = Link {
-                        now: ctx.now(),
-                        from,
-                        to,
-                    };
-                    if !drops.iter().any(|rule| rule.drops(&link, &message)) {
+        let now = ctx.now();
+        let mut batches: BTreeMap<Duration, Vec<(NodeId, SimMessage)>> = BTreeMap::new();
+        for (to, copy) in deliveries {
+            let (held, delays) = self.held(now, &message.message, to);
+            let link = Link {
+                now: now + held,
+                from: self.id,
+                to,
+            };
+            let dropped = self.drops.iter().filter(|rule| rule.drops(&link, &copy));
+            if dropped.count() == 0 {
+                delays.iter().for_each(|delay| delay.tally());
+                batches.entry(held).or_default().push((to, copy));
+            }
+        }
+        if let Some(sends) = &mut self.sends
+            && !batches.is_empty()
+        {
+            let to = batches
+                .iter()
+                .flat_map(|(held, batch)| batch.iter().map(move |(to, _)| (*to, now + *held)))
+                .collect();
+            sends.push(Sent {
+                at: now,
+                kind: message.kind,
+                message: message.message,
+                to,
+            });
+        }
+        for (held, deliveries) in batches {
+            ctx.schedule(
+                net,
+                now + held,
+                StepLabel::source("send"),
+                move |net, ctx| {
+                    for (to, message) in deliveries {
                         net.send(ctx, to, message);
                     }
-                }
-            },
-        );
+                },
+            );
+        }
+    }
+
+    fn held(&self, now: Time, message: &WireMessage, to: NodeId) -> (Duration, Vec<&ScopedDelay>) {
+        let own = self
+            .send_delay
+            .as_ref()
+            .and_then(|delay| delay(now, message, to));
+        let (delays, scoped): (Vec<&ScopedDelay>, Vec<Duration>) = self
+            .delays
+            .iter()
+            .filter_map(|delay| Some((delay, delay.holds(self.id, now, message, to)?)))
+            .unzip();
+        (own.into_iter().chain(scoped).sum(), delays)
     }
 
     // one step at next_due; a due already passed fires now
@@ -1224,25 +1489,51 @@ pub fn drop_any(
     network.drop_if(move |link, message| rules.iter().any(|rule| rule(link, message)))
 }
 
-pub(crate) struct ScopedDrop {
+pub type DelayRule = Box<dyn Fn(Time, &WireMessage, NodeId) -> Option<Duration> + Send + Sync>;
+
+pub(crate) struct Scoped<R> {
     pub nodes: BTreeSet<NodeId>,
     pub window: Option<Range<Time>>,
-    pub rule: DropRule,
-    pub dropped: Arc<AtomicU64>,
+    pub rule: R,
+    pub count: Arc<AtomicU64>,
+}
+
+pub(crate) type ScopedDrop = Scoped<DropRule>;
+pub(crate) type ScopedDelay = Scoped<DelayRule>;
+
+impl<R> Scoped<R> {
+    fn within(&self, now: Time) -> bool {
+        self.window
+            .as_ref()
+            .is_none_or(|window| window.contains(&now))
+    }
+
+    fn tally(&self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl ScopedDrop {
     fn drops(&self, link: &Link<NodeId>, message: &SimMessage) -> bool {
         let scoped = self.nodes.contains(&link.from) || self.nodes.contains(&link.to);
-        let within = self
-            .window
-            .as_ref()
-            .is_none_or(|window| window.contains(&link.now));
-        let dropped = scoped && within && (self.rule)(link, message);
-        if dropped {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        let fired = scoped && self.within(link.now) && (self.rule)(link, message);
+        if fired {
+            self.tally();
         }
-        dropped
+        fired
+    }
+}
+
+impl ScopedDelay {
+    fn holds(
+        &self,
+        from: NodeId,
+        now: Time,
+        message: &WireMessage,
+        to: NodeId,
+    ) -> Option<Duration> {
+        let scoped = self.nodes.contains(&from) && self.within(now);
+        scoped.then(|| (self.rule)(now, message, to)).flatten()
     }
 }
 
@@ -1259,11 +1550,44 @@ pub fn da_scope(message: &WireMessage) -> Option<ProposalScope> {
     Some(da::Chunk::read(frame.clone()).ok()?.header.scope)
 }
 
+fn excluded(metablock: &Metablock) -> u64 {
+    let excluded = metablock.iter().filter(|entry| **entry == Entry::Excluded);
+    excluded.count() as u64
+}
+
+pub(crate) fn all_excluded(metablock: &Metablock) -> bool {
+    metablock.iter().all(|entry| *entry == Entry::Excluded)
+}
+
+fn proposers(config: &Config) -> impl Fn(ProposalScope) -> Option<NodeId> + Send + Sync + 'static {
+    let epoch = config.node.epoch_manager().expect("epoch").genesis();
+    move |scope| {
+        epoch
+            .proposers_at(scope.slot)
+            .ok()
+            .and_then(|set| set.proposer(scope.lane))
+    }
+}
+
+// inverse of silent_proposers: drops only chunks relayed for other proposers' lanes
+pub fn relayed_chunks(config: &Config, relays: BTreeSet<NodeId>) -> DropRule {
+    let proposer = proposers(config);
+    Box::new(move |link, message| {
+        if !relays.contains(&link.from) || message.kind != "da-chunk" {
+            return false;
+        }
+        let scope = da_scope(&message.message);
+        scope
+            .and_then(&proposer)
+            .is_some_and(|author| author != link.from)
+    })
+}
+
 // the signed headers and chunks of the `silent` proposers' own lanes never
 // leave them: their lanes stay empty, everything else they send arrives
 pub fn silent_proposers(config: &Config, silent: BTreeSet<NodeId>) -> DropRule {
     // the signer of a header is the proposer of its lane
-    let epoch = config.node.epoch_manager().expect("epoch").genesis();
+    let proposer = proposers(config);
     Box::new(move |link, message| {
         if !silent.contains(&link.from) {
             return false;
@@ -1271,11 +1595,7 @@ pub fn silent_proposers(config: &Config, silent: BTreeSet<NodeId>) -> DropRule {
         let Some(scope) = da_scope(&message.message) else {
             return false;
         };
-        let proposer = epoch
-            .proposers_at(scope.slot)
-            .ok()
-            .and_then(|set| set.proposer(scope.lane));
-        proposer == Some(link.from)
+        proposer(scope) == Some(link.from)
     })
 }
 
@@ -1291,6 +1611,22 @@ pub fn lane_slots(config: &Config, who: NodeId, from: u64, to: u64, every: usize
         })
         .step_by(every.max(1))
         .collect()
+}
+
+// LATENCY plus up to `jitter_max` hashed from link and send time: under constant latency the sim's
+// FIFO tie-break by sender decides every race alike (an equivocator's envelope A always won)
+pub fn jittered(jitter_max: Duration) -> Network<NodeId, SimMessage> {
+    jittered_over(LATENCY, jitter_max)
+}
+
+pub(crate) fn jittered_over(base: Duration, jitter_max: Duration) -> Network<NodeId, SimMessage> {
+    let jitter_max = u64::try_from(jitter_max.as_micros()).expect("a jitter in range");
+    Network::with_link_latency(move |link, _| {
+        // a hash stable across Rust releases, unlike DefaultHasher
+        let key = format!("{:?} {:?} {:?}", link.from, link.to, link.now);
+        base + Duration::from_micros(rapidhash_v3(key.as_bytes()) % jitter_max.max(1))
+    })
+    .min_latency(base)
 }
 
 // cuts `node` off from everyone during `window`
@@ -1404,7 +1740,7 @@ pub fn run_digest(swarm: &Swarm<SimNode>) -> u64 {
                     hasher.write(&proposer.to_le_bytes());
                 }
             }
-            for (slot, (_, path)) in &node.commits {
+            for (slot, (_, path, _)) in &node.commits {
                 hasher.write(&slot.0.to_le_bytes());
                 hasher.write(&[path_code(*path)]);
             }
@@ -1473,7 +1809,7 @@ pub fn assert_committed_on(swarm: &Swarm<SimNode>, horizon: Slot, path: CommitPa
     for id in swarm.node_ids() {
         swarm.with_node(&id, |node| {
             for slot in (0..horizon.0).map(Slot) {
-                let committed = node.commits.get(&slot).map(|(_, path)| *path);
+                let committed = node.commits.get(&slot).map(|(_, path, _)| *path);
                 assert_eq!(committed, Some(path), "node {id:?} at {slot:?}");
             }
         });
@@ -1486,7 +1822,7 @@ pub fn assert_commits_agree(swarm: &Swarm<SimNode>) {
     let mut seen: BTreeMap<Slot, (NodeId, Metablock)> = BTreeMap::new();
     for id in swarm.node_ids() {
         swarm.with_node(&id, |node| {
-            for (slot, (metablock, _)) in &node.commits {
+            for (slot, (metablock, ..)) in &node.commits {
                 let (first, agreed) = seen.entry(*slot).or_insert((id, metablock.clone()));
                 assert_eq!(agreed, metablock, "{id:?} and {first:?} committed {slot:?}");
             }

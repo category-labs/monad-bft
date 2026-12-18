@@ -82,7 +82,7 @@ fn run(validators: u64, loss: f64, parallel: Option<Parallel<NodeId>>) -> u64 {
             .iter()
             .filter(|id| {
                 swarm.with_node(id, |node| {
-                    let path = node.commits().get(&slot).map(|(_, path)| *path);
+                    let path = node.commits().get(&slot).map(|(_, path, _)| *path);
                     node.carried().contains(&slot)
                         && path.is_some_and(|path| path != CommitPath::ChainSync)
                 })

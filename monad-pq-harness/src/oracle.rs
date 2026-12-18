@@ -18,15 +18,15 @@ use std::{
     fmt,
 };
 
-use monad_pq_api::{CommitPath, Entry, Metablock, NodeId, Slot, chain_sync::BlockEntry};
+use monad_pq_api::{Metablock, NodeId, Slot, chain_sync::BlockEntry};
 use monad_sim_swarm::Swarm;
 use serde::Serialize;
 
 use crate::{
     runner::SimRun,
-    scenario::{Needs, Op, Outcome, Persist, Stores, outages},
+    scenario::{Needs, Op, Outcome, Persist, Stores, WireAction, outages},
     select::Selection,
-    sim::SimNode,
+    sim::{PathMix, SimNode, all_excluded, at_deadline},
 };
 
 pub(crate) const RECOVERY_ALLOWANCE: u64 = 10;
@@ -71,9 +71,9 @@ pub struct Scope {
 }
 
 impl Scope {
-    pub(crate) fn node(node: &u64, from: u64, until: Until, by: String, why: String) -> Self {
+    pub(crate) fn node(node: u64, from: u64, until: Until, by: String, why: String) -> Self {
         Self {
-            nodes: Some(*node),
+            nodes: Some(node),
             from,
             until,
             by,
@@ -124,9 +124,17 @@ impl fmt::Display for Scope {
     }
 }
 
-fn list<T: fmt::Display>(items: impl IntoIterator<Item = T>) -> String {
+pub(crate) fn list<T: fmt::Display>(items: impl IntoIterator<Item = T>) -> String {
     let items: Vec<String> = items.into_iter().map(|item| item.to_string()).collect();
     items.join(", ")
+}
+
+pub(crate) fn nodes<T: fmt::Display>(ids: impl IntoIterator<Item = T>) -> String {
+    let ids: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
+    match ids.len() {
+        1 => format!("node {}", ids[0]),
+        _ => format!("nodes {}", ids.join(", ")),
+    }
 }
 
 fn spans(slots: impl IntoIterator<Item = u64>) -> Vec<(u64, u64)> {
@@ -140,21 +148,18 @@ fn spans(slots: impl IntoIterator<Item = u64>) -> Vec<(u64, u64)> {
     spans
 }
 
+fn span_len((from, to): &(u64, u64)) -> u64 {
+    to - from
+}
+
 fn runs(slots: impl IntoIterator<Item = u64>) -> String {
-    let mut runs: Vec<(u64, u64)> = Vec::new();
-    let mut count = 0;
-    for slot in slots {
-        count += 1;
-        match runs.last_mut() {
-            Some((_, last)) if *last + 1 == slot => *last = slot,
-            _ => runs.push((slot, slot)),
-        }
-    }
-    let shown = list(runs.iter().take(LISTED).map(|(first, last)| {
-        if first == last {
+    let runs = spans(slots);
+    let count: u64 = runs.iter().map(span_len).sum();
+    let shown = list(runs.iter().take(LISTED).map(|(first, end)| {
+        if end - first == 1 {
             first.to_string()
         } else {
-            format!("{first}..={last}")
+            format!("{first}..={}", end - 1)
         }
     }));
     if runs.len() > LISTED {
@@ -222,7 +227,8 @@ pub(crate) struct Activation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct WireRule {
     pub rule: String,
-    pub dropped: u64,
+    pub action: WireAction,
+    pub count: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -236,9 +242,14 @@ pub(crate) struct Anchored {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct FloorNode {
     pub from: u64,
-    pub checked: u64,
     pub judged: Vec<(u64, u64)>,
     pub missing: Vec<u64>,
+}
+
+impl FloorNode {
+    pub(crate) fn checked(&self) -> u64 {
+        self.judged.iter().map(span_len).sum()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -259,7 +270,7 @@ pub(crate) struct Floor {
 
 impl Floor {
     pub(crate) fn checked(&self) -> u64 {
-        self.nodes.values().map(|node| node.checked).sum()
+        self.nodes.values().map(FloorNode::checked).sum()
     }
 
     fn missing(&self) -> impl Iterator<Item = (&u64, &FloorNode)> {
@@ -281,55 +292,10 @@ impl Floor {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub(crate) struct PathMix {
-    pub fast: u64,
-    pub coda: u64,
-    pub gadget: u64,
-    pub chain_sync: u64,
-    pub coda_rate: f64,
-    pub gadget_rate: f64,
-    pub chain_sync_rate: f64,
-}
-
-impl PathMix {
-    fn of(node: &SimNode) -> Self {
-        let commits = |path| node.committed_on(path).len() as u64;
-        let fast = commits(CommitPath::Fast);
-        let coda = commits(CommitPath::Coda);
-        let gadget = commits(CommitPath::HaltingGadget);
-        let chain_sync = node
-            .blocks_on(CommitPath::ChainSync)
-            .iter()
-            .filter(|slot| !node.commits().contains_key(slot))
-            .count() as u64;
-        let total = (fast + coda + gadget + chain_sync).max(1) as f64;
-        Self {
-            fast,
-            coda,
-            gadget,
-            chain_sync,
-            coda_rate: coda as f64 / total,
-            gadget_rate: gadget as f64 / total,
-            chain_sync_rate: chain_sync as f64 / total,
-        }
-    }
-}
-
-impl fmt::Display for PathMix {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Fast {} Coda {} HaltingGadget {} ChainSync {} (coda_rate {:.3}, gadget_rate {:.3}, \
-             chain_sync_rate {:.3})",
-            self.fast,
-            self.coda,
-            self.gadget,
-            self.chain_sync,
-            self.coda_rate,
-            self.gadget_rate,
-            self.chain_sync_rate
-        )
-    }
+pub(crate) struct ScopeMix {
+    pub by: String,
+    pub slots: (u64, u64),
+    pub nodes: BTreeMap<u64, PathMix>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -374,6 +340,7 @@ pub(crate) struct Verdict {
     pub anchored: Vec<Anchored>,
     pub floor: Floor,
     pub path_mix: BTreeMap<u64, PathMix>,
+    pub scope_mix: Vec<ScopeMix>,
     pub result: Final,
 }
 
@@ -399,17 +366,17 @@ impl Verdict {
             Safety::LostPersistRevote,
             exempt.len()
         )?;
-        let mut nodes: BTreeMap<&[u64], BTreeSet<u64>> = BTreeMap::new();
+        let mut revoted: BTreeMap<&[u64], BTreeSet<u64>> = BTreeMap::new();
         for violation in exempt {
             for origin in &violation.origins {
-                nodes.entry(origin).or_default().insert(violation.slot);
+                revoted.entry(origin).or_default().insert(violation.slot);
             }
         }
-        for (origins, slots) in nodes {
+        for (origins, slots) in revoted {
             writeln!(
                 f,
-                "    node {} re-voted across a restart over lost persist, at slot {}",
-                list(origins),
+                "    {} re-voted across a restart over lost persist, at slot {}",
+                nodes(origins),
                 runs(slots)
             )?;
         }
@@ -417,10 +384,24 @@ impl Verdict {
     }
 }
 
+pub(crate) struct Judged<'a>(&'a Verdict);
+
+impl Verdict {
+    pub(crate) fn judged(&self) -> Judged<'_> {
+        Judged(self)
+    }
+}
+
 impl fmt::Display for Verdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let needs = &self.selection.needs;
-        write!(f, "{}", self.selection)?;
+        write!(f, "{}{}", self.selection, self.judged())
+    }
+}
+
+impl fmt::Display for Judged<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let verdict = self.0;
+        let needs = &verdict.selection.needs;
         writeln!(f, "  outcome: {}", needs.outcome)?;
         if !needs.byzantine.is_empty() {
             writeln!(
@@ -430,7 +411,7 @@ impl fmt::Display for Verdict {
             )?;
         }
         let expected = expected(needs.outcome);
-        for report in &self.safety {
+        for report in &verdict.safety {
             let state = match (report.fired(), report.exempt.len()) {
                 (true, _) if expected.contains(&report.oracle) => {
                     "VIOLATED, as expected".to_owned()
@@ -457,13 +438,13 @@ impl fmt::Display for Verdict {
                 writeln!(f, "    {violation}")?;
             }
         }
-        self.lost_persist_revotes(f)?;
+        verdict.lost_persist_revotes(f)?;
         writeln!(
             f,
             "  safety finalization: at most one per slot per node, held in step (a second, \
              different one panics the run naming the node)"
         )?;
-        for op in &self.ops {
+        for op in &verdict.ops {
             let state = if op.activated {
                 "activated"
             } else {
@@ -471,14 +452,15 @@ impl fmt::Display for Verdict {
             };
             writeln!(f, "  op {}: {state}", op.step)?;
         }
-        for rule in &self.wire_rules {
-            let state = match rule.dropped {
-                0 => "dropped NOTHING".to_owned(),
-                dropped => format!("dropped {dropped} messages"),
+        for rule in &verdict.wire_rules {
+            let past = rule.action.past();
+            let state = match rule.count {
+                0 => format!("{past} NOTHING"),
+                count => format!("{past} {count} messages"),
             };
             writeln!(f, "  wire rule {}: {state}", rule.rule)?;
         }
-        for milestone in &self.anchored {
+        for milestone in &verdict.anchored {
             match milestone.anchor {
                 Some(anchor) => writeln!(
                     f,
@@ -492,7 +474,7 @@ impl fmt::Display for Verdict {
                 )?,
             }
         }
-        let floor = &self.floor;
+        let floor = &verdict.floor;
         let (from, to) = floor.window;
         let status = match floor.status {
             FloorStatus::Held => "held",
@@ -505,17 +487,12 @@ impl fmt::Display for Verdict {
             "  liveness floor: {status}; {} (node, slot) checked of slots {from}..{to}",
             floor.checked()
         )?;
-        for (judged, nodes) in floor.judged() {
+        for (judged, ids) in floor.judged() {
             if judged.is_empty() {
-                writeln!(f, "    node {}: no slot judged", list(nodes))?;
+                writeln!(f, "    {}: no slot judged", nodes(ids))?;
             } else {
                 let judged = judged.iter().map(|(from, to)| format!("{from}..{to}"));
-                writeln!(
-                    f,
-                    "    node {}: judged at slots {}",
-                    list(nodes),
-                    list(judged)
-                )?;
+                writeln!(f, "    {}: judged at slots {}", nodes(ids), list(judged))?;
             }
         }
         for scope in &needs.scopes {
@@ -529,10 +506,22 @@ impl fmt::Display for Verdict {
                 runs(missing.missing.iter().copied())
             )?;
         }
-        for (node, mix) in &self.path_mix {
+        for (node, mix) in &verdict.path_mix {
             writeln!(f, "  path mix node {node}: {mix}")?;
         }
-        match (&self.result, &floor.status) {
+        for scoped in &verdict.scope_mix {
+            let (from, to) = scoped.slots;
+            writeln!(
+                f,
+                "  path mix decided between the deadlines of slots {from} and {to} (scoped out by \
+                 {}):",
+                scoped.by
+            )?;
+            for (node, mix) in &scoped.nodes {
+                writeln!(f, "    node {node}: {mix}")?;
+            }
+        }
+        match (&verdict.result, &floor.status) {
             (Final::Pass, FloorStatus::Skipped) => {
                 let mut hatches: Vec<&str> = Vec::new();
                 for scope in &needs.scopes {
@@ -589,7 +578,7 @@ fn agreement(swarm: &Swarm<SimNode>, needs: &Needs) -> SafetyReport {
                 let entry = record.entry.clone();
                 blocks.entry(*slot).or_default().push((node, entry));
             }
-            for (slot, (metablock, _)) in sim.commits() {
+            for (slot, (metablock, ..)) in sim.commits() {
                 commits
                     .entry(*slot)
                     .or_default()
@@ -611,16 +600,15 @@ fn agreement(swarm: &Swarm<SimNode>, needs: &Needs) -> SafetyReport {
             .map(|(slot, _)| *slot),
     );
     let compared = shared.len() as u64;
-    let excluded = |metablock: &Metablock| metablock.iter().all(|entry| *entry == Entry::Excluded);
     let empty = shared
         .iter()
         .filter(|slot| {
             let blocks = blocks
                 .get(slot)
-                .is_none_or(|values| values.iter().all(|(_, entry)| excluded(&entry.entries)));
+                .is_none_or(|values| values.iter().all(|(_, entry)| all_excluded(&entry.entries)));
             let commits = commits
                 .get(slot)
-                .is_none_or(|values| values.iter().all(|(_, metablock)| excluded(metablock)));
+                .is_none_or(|values| values.iter().all(|(_, metablock)| all_excluded(metablock)));
             blocks && commits
         })
         .count() as u64;
@@ -778,7 +766,6 @@ fn floor(swarm: &Swarm<SimNode>, needs: &Needs) -> Floor {
             node,
             FloorNode {
                 from,
-                checked: judged.len() as u64,
                 judged: spans(judged),
                 missing,
             },
@@ -818,8 +805,8 @@ fn vacuity(
     for op in ops.iter().filter(|op| !op.activated) {
         reasons.push(format!("{} never took effect", op.step));
     }
-    for rule in wire_rules.iter().filter(|rule| rule.dropped == 0) {
-        reasons.push(format!("{} dropped nothing", rule.rule));
+    for rule in wire_rules.iter().filter(|rule| rule.count == 0) {
+        reasons.push(format!("{} {} nothing", rule.rule, rule.action.past()));
     }
     for milestone in anchored
         .iter()
@@ -860,10 +847,14 @@ fn hints(needs: &Needs, safety: &[SafetyReport], expected: &BTreeSet<Safety>) ->
         .map(|outage| outage.node)
         .collect();
     if !needs.byzantine.is_empty() {
+        let (is, their) = match needs.byzantine.len() {
+            1 => ("is", "its"),
+            _ => ("are", "their"),
+        };
         hints.push(format!(
-            "node {} is declared byzantine, and its votes and blocks are left out of the safety \
+            "{} {is} declared byzantine, and {their} votes and blocks are left out of the safety \
              oracles",
-            list(&needs.byzantine)
+            nodes(&needs.byzantine)
         ));
     }
     if expected.contains(&Safety::LostPersistRevote) && lost.is_empty() {
@@ -947,12 +938,13 @@ pub(crate) fn judge(run: &SimRun, selection: &Selection) -> Verdict {
     let safety = vec![agreement(swarm, needs), equivocation(swarm, needs)];
     let ops = activations(swarm, needs);
     let wire_rules: Vec<WireRule> = needs
-        .drops
+        .wire_rules
         .iter()
-        .zip(&run.dropped)
-        .map(|(scope, dropped)| WireRule {
+        .zip(&run.counts)
+        .map(|(scope, count)| WireRule {
             rule: scope.to_string(),
-            dropped: *dropped,
+            action: scope.action,
+            count: *count,
         })
         .collect();
     let anchored = anchored(swarm, needs);
@@ -961,10 +953,11 @@ pub(crate) fn judge(run: &SimRun, selection: &Selection) -> Verdict {
     let result = result(needs, &safety, &floor, vacuous);
     let path_mix = (0..needs.nodes)
         .map(|node| {
-            let mix = swarm.with_node(&NodeId::dummy(node), PathMix::of);
+            let mix = swarm.with_node(&NodeId::dummy(node), SimNode::path_mix);
             (node, mix)
         })
         .collect();
+    let scope_mix = scope_mix(swarm, needs);
     Verdict {
         selection: selection.clone(),
         safety,
@@ -973,8 +966,41 @@ pub(crate) fn judge(run: &SimRun, selection: &Selection) -> Verdict {
         anchored,
         floor,
         path_mix,
+        scope_mix,
         result,
     }
+}
+
+fn scope_mix(swarm: &Swarm<SimNode>, needs: &Needs) -> Vec<ScopeMix> {
+    let mut mixes = Vec::new();
+    for scope in &needs.scopes {
+        let covered: Vec<u64> = (0..needs.nodes)
+            .filter(|node| scope.covers(*node))
+            .collect();
+        let Some(first) = covered.first() else {
+            continue;
+        };
+        let end = scope.end(latest_anchor(swarm, *first, JOIN_INCARNATION), needs.slots);
+        if scope.from >= end || (scope.from == 0 && end >= needs.slots) {
+            continue;
+        }
+        let window = at_deadline(scope.from)..at_deadline(end);
+        let nodes = covered
+            .into_iter()
+            .map(|node| {
+                let mix = swarm.with_node(&NodeId::dummy(node), |sim| {
+                    sim.path_mix_between(window.clone())
+                });
+                (node, mix)
+            })
+            .collect();
+        mixes.push(ScopeMix {
+            by: scope.by.clone(),
+            slots: (scope.from, end),
+            nodes,
+        });
+    }
+    mixes
 }
 
 #[cfg(test)]
@@ -1000,7 +1026,10 @@ mod tests {
     use crate::{
         runner::{sequential_run, verdict_of},
         scenario::{Loses, Persist, Question, Scenario},
-        sim::{DropRule, cadence_of, drop_any, reliable, silent_proposers},
+        sim::{
+            DropRule, cadence_of, drop_any, relayed_chunks, reliable, run_digest, silent_proposers,
+            wire_kind,
+        },
     };
 
     const AT: Slot = Slot(10);
@@ -1125,8 +1154,11 @@ mod tests {
         let text = verdict.to_string();
         assert!(text.starts_with("sim: the cheapest backend"), "{text}");
         assert!(text.ends_with("\n  oracle verdict: pass"), "{text}");
+        let judged = verdict.judged().to_string();
+        assert!(judged.starts_with("  outcome: assert\n"), "{judged}");
+        assert!(text.ends_with(&judged), "{text}");
         assert!(
-            text.contains("    node 0, 1, 2, 3: judged at slots 0..40\n"),
+            text.contains("    nodes 0, 1, 2, 3: judged at slots 0..40\n"),
             "{text}"
         );
         assert!(
@@ -1135,6 +1167,8 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("empty"), "{text}");
+        assert!(verdict.scope_mix.is_empty(), "{verdict}");
+        assert!(!text.contains("path mix decided between"), "{text}");
         assert_eq!(safety(&verdict, Safety::Agreement).empty, 0);
         let value = serde_json::to_value(&verdict).expect("serializes");
         assert_eq!(value["result"]["verdict"], "pass");
@@ -1219,6 +1253,39 @@ mod tests {
         plain()
             .crash(Slot(20), 2, Loses::Memory)
             .restart(Slot(24), 2, Persist::Lost)
+    }
+
+    #[test]
+    fn a_node_s_sent_votes_decode_with_their_persist_eras() {
+        let (run, _) = sequential_run(&mut lost());
+        run.swarm.with_node(&NodeId::dummy(2), |sim| {
+            assert_eq!(sim.persist_era(), 1);
+            let votes = sim.sent_votes();
+            for era in [0, 1] {
+                assert!(
+                    votes.iter().any(|vote| vote.eras.contains(&era)),
+                    "era {era}"
+                );
+            }
+            for vote in &votes {
+                let (slot, kind, _) = vote.key;
+                if kind == "vote" {
+                    assert!(
+                        matches!(vote.message, CadenceWireMsg::Vote { slot: at, .. } if at == slot)
+                    );
+                }
+            }
+            let revoted = votes.iter().filter(|vote| vote.eras.len() == 1);
+            assert!(revoted.count() > votes.len() / 2);
+        });
+        run.swarm.with_node(&NodeId::dummy(0), |sim| {
+            assert_eq!(sim.persist_era(), 0);
+            assert!(
+                sim.sent_votes()
+                    .iter()
+                    .all(|vote| vote.eras == BTreeSet::from([0]))
+            );
+        });
     }
 
     #[test]
@@ -1310,10 +1377,10 @@ mod tests {
         let (run, mut selection) = sequential_run(&mut scenario);
         let verdict = judge(&run, &selection);
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
-        assert_eq!(verdict.floor.nodes[&3].checked, 10 - IN_FLIGHT);
+        assert_eq!(verdict.floor.nodes[&3].checked(), 10 - IN_FLIGHT);
         let text = verdict.to_string();
         assert!(
-            text.contains("    node 0, 1, 2: judged at slots 0..40\n"),
+            text.contains("    nodes 0, 1, 2: judged at slots 0..40\n"),
             "{text}"
         );
         assert!(
@@ -1351,9 +1418,14 @@ mod tests {
             ),
             "{verdict}"
         );
+        assert!(
+            verdict.scope_mix.is_empty(),
+            "a whole-run scope repeats the run's mix"
+        );
         let mut scenario = plain().sim_at(Slot(30), |_, _| {});
         let verdict = verdict_of(&mut scenario);
         assert_eq!(verdict.floor.checked(), 4 * 30);
+        assert_eq!(verdict.scope_mix[0].slots, (30, 40));
     }
 
     #[test]
@@ -1442,11 +1514,11 @@ mod tests {
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
         assert_eq!(delivered(&run, 3), 0);
         assert!(delivered(&run, 0) > 0);
-        let dropped = verdict.wire_rules[0].dropped;
+        let dropped = verdict.wire_rules[0].count;
         assert!(dropped > 0);
-        assert_eq!(verdict.floor.nodes[&3].checked, 0);
+        assert_eq!(verdict.floor.nodes[&3].checked(), 0);
         for node in 0..3 {
-            assert_eq!(verdict.floor.nodes[&node].checked, 40, "{verdict}");
+            assert_eq!(verdict.floor.nodes[&node].checked(), 40, "{verdict}");
         }
         let text = verdict.to_string();
         assert!(
@@ -1465,6 +1537,38 @@ mod tests {
             .sim_drop([3], everything);
         let (run, _) = sequential_run(&mut scenario);
         assert_eq!(delivered(&run, 3), 0, "the rule composes with .sim_network");
+    }
+
+    #[test]
+    fn withheld_relays_drop_only_other_proposers_chunks() {
+        let relay = BTreeSet::from([NodeId::dummy(3)]);
+        let mut scenario =
+            plain().sim_drop([3], move |config| relayed_chunks(config, relay.clone()));
+        let (run, selection) = sequential_run(&mut scenario);
+        let verdict = judge(&run, &selection);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert!(verdict.wire_rules[0].count > 0, "{verdict}");
+        let excluded = |run: &SimRun| {
+            run.swarm
+                .with_node(&NodeId::dummy(0), SimNode::excluded_in_blocks)
+        };
+        let (plain_run, _) = sequential_run(&mut plain());
+        let silent = BTreeSet::from([NodeId::dummy(3)]);
+        let mut scenario =
+            plain().sim_drop([3], move |config| silent_proposers(config, silent.clone()));
+        let (silent_run, _) = sequential_run(&mut scenario);
+        assert_eq!(
+            excluded(&run),
+            excluded(&plain_run),
+            "node 3's own lanes arrive"
+        );
+        assert!(excluded(&silent_run) > excluded(&plain_run));
+        let none = BTreeSet::new();
+        let mut scenario =
+            plain().sim_drop([3], move |config| relayed_chunks(config, none.clone()));
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(verdict.wire_rules[0].count, 0);
+        assert!(matches!(verdict.result, Final::Vacuous { .. }), "{verdict}");
     }
 
     #[test]
@@ -1491,7 +1595,7 @@ mod tests {
         let verdict = verdict_of(&mut scenario);
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
         assert_eq!(verdict.floor.nodes[&3].judged, [(0, 8), (30, 50)]);
-        assert!(verdict.wire_rules[0].dropped > 0);
+        assert!(verdict.wire_rules[0].count > 0);
         assert!(
             verdict.to_string().contains(
                 "scoped out: node 3, slots 8..30, by .sim_drop_during(Slot(10), Slot(20), [3], ..)"
@@ -1525,10 +1629,144 @@ mod tests {
         let text = verdict.to_string();
         for line in [
             "  .link_latency(Slot(20), Slot(40), 1.5s): native\n",
-            "    node 0, 1, 2, 3: judged at slots 0..20, 50..80\n",
+            "    nodes 0, 1, 2, 3: judged at slots 0..20, 50..80\n",
             "    scoped out: every node, slots 20..50, by .link_latency(Slot(20), Slot(40), 1.5s)",
+            "  path mix decided between the deadlines of slots 20 and 50 (scoped out by \
+             .link_latency(Slot(20), Slot(40), 1.5s)):\n    node 0: Fast ",
         ] {
             assert!(text.contains(line), "{line}\n{text}");
+        }
+        assert_eq!(verdict.scope_mix.len(), 1);
+        let scoped = &verdict.scope_mix[0];
+        assert_eq!(scoped.slots, (20, 50));
+        assert_eq!(scoped.nodes.len(), 4);
+        for (node, mix) in &scoped.nodes {
+            let total = verdict.path_mix[node].total();
+            assert!(mix.total() > 0 && mix.total() < total, "{verdict}");
+        }
+    }
+
+    fn own_votes(_: &Config) -> DropRule {
+        Box::new(|link, message| link.from == NodeId::dummy(1) && message.kind == "vote")
+    }
+
+    #[test]
+    fn a_send_dropped_at_the_sender_is_counted_and_not_logged_as_sent() {
+        let mut scenario = plain().sim_drop([1], own_votes);
+        let (run, selection) = sequential_run(&mut scenario);
+        let verdict = judge(&run, &selection);
+        run.swarm.with_node(&NodeId::dummy(1), |sim| {
+            assert!(sim.sent("vote") > 0);
+            assert_eq!(verdict.wire_rules[0].count, sim.sent("vote"), "{verdict}");
+            assert_eq!(sim.first_sent_at("vote", Slot(5)), None);
+            assert!(sim.sends().iter().all(|sent| sent.kind != "vote"));
+            assert!(sim.first_sent_at("path-vote", Slot(5)).is_some());
+        });
+    }
+
+    #[test]
+    fn overlapping_drop_rules_each_count_their_own_matches() {
+        let everything_from_1: fn(&Config) -> DropRule =
+            |_| Box::new(|link, _| link.from == NodeId::dummy(1));
+        let mut scenario = plain()
+            .sim_drop([1], everything_from_1)
+            .sim_drop([1], own_votes);
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        let (all, votes) = (verdict.wire_rules[0].count, verdict.wire_rules[1].count);
+        assert!(votes > 0 && all > votes, "{verdict}");
+    }
+
+    #[test]
+    fn a_scoped_send_delay_holds_only_its_nodes_sends_counts_and_scopes_only_them() {
+        const HOLD: Duration = Duration::from_millis(30);
+        let mut scenario = plain().sim_delay([1], |_| {
+            Box::new(|_, message, _| (wire_kind(message) == "vote").then_some(HOLD))
+        });
+        let (run, selection) = sequential_run(&mut scenario);
+        let verdict = judge(&run, &selection);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        let delayed = verdict.wire_rules[0].count;
+        run.swarm.with_node(&NodeId::dummy(1), |sim| {
+            assert_eq!(delayed, sim.sent("vote"));
+            for sent in sim.sends() {
+                let hold = if sent.kind == "vote" {
+                    HOLD
+                } else {
+                    Duration::ZERO
+                };
+                assert!(sent.to.iter().all(|(_, at)| *at == sent.at + hold));
+            }
+        });
+        run.swarm.with_node(&NodeId::dummy(0), |sim| {
+            let on_time = |sent: &crate::sim::Sent| sent.to.iter().all(|(_, at)| *at == sent.at);
+            assert!(sim.sends().iter().all(on_time));
+        });
+        assert_eq!(verdict.floor.nodes[&1].checked(), 0);
+        assert_eq!(verdict.floor.checked(), 3 * 40);
+        let text = verdict.to_string();
+        for line in [
+            format!("  wire rule .sim_delay([1], ..): delayed {delayed} messages\n"),
+            "    scoped out: node 1, slots 0.., by .sim_delay([1], ..): its sends may be delayed\n"
+                .to_owned(),
+        ] {
+            assert!(text.contains(&line), "{line}\n{text}");
+        }
+        let mut scenario =
+            plain().sim_delay_during(Slot(10), Slot(20), [1], |_| Box::new(|_, _, _| None));
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(
+            vacuous(&verdict),
+            [".sim_delay_during(Slot(10), Slot(20), [1], ..) delayed nothing"]
+        );
+        assert_eq!(verdict.floor.nodes[&1].judged, [(0, 8), (30, 40)]);
+    }
+
+    #[test]
+    fn a_send_delay_counts_only_the_copies_a_drop_rule_lets_through() {
+        let mut scenario = plain()
+            .sim_drop([1], |_| {
+                Box::new(|link, message| message.kind == "vote" && link.to == NodeId::dummy(0))
+            })
+            .sim_delay([1], |_| {
+                Box::new(|_, message, _| {
+                    (wire_kind(message) == "vote").then_some(Duration::from_millis(5))
+                })
+            });
+        let (run, selection) = sequential_run(&mut scenario);
+        let verdict = judge(&run, &selection);
+        let (dropped, delayed) = (verdict.wire_rules[0].count, verdict.wire_rules[1].count);
+        assert!(dropped > 0 && delayed > 0, "{verdict}");
+        run.swarm.with_node(&NodeId::dummy(1), |sim| {
+            assert_eq!(dropped + delayed, sim.sent("vote"));
+            let logged: usize = sim
+                .sends()
+                .iter()
+                .filter(|sent| sent.kind == "vote")
+                .map(|sent| sent.to.len())
+                .sum();
+            assert_eq!(delayed, logged as u64);
+        });
+    }
+
+    #[test]
+    fn jitter_keeps_the_floor_and_composes_with_a_latency_window() {
+        let jitter = Duration::from_millis(1);
+        let digest = |scenario: Scenario| {
+            run_digest(&sequential_run(&mut scenario.sim_sequential()).0.swarm)
+        };
+        assert_ne!(digest(plain()), digest(plain().jitter(jitter)));
+        let mut scenario = Scenario::new(Question::Protocol, 4)
+            .seed(7)
+            .slots(50)
+            .scheme(Scheme::D33Secp)
+            .jitter(jitter)
+            .link_latency(Slot(10), Slot(20), Duration::from_millis(500));
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert_eq!(verdict.selection.needs.scopes.len(), 1, "{verdict}");
+        for node in 0..4 {
+            assert_eq!(verdict.floor.nodes[&node].judged, [(0, 10), (30, 50)]);
         }
     }
 
@@ -1538,7 +1776,13 @@ mod tests {
         let mut scenario = plain().sim_drop([0, 1, 2, 3], move |config| {
             silent_proposers(config, all.clone())
         });
-        let verdict = verdict_of(&mut scenario);
+        let (run, selection) = sequential_run(&mut scenario);
+        run.swarm.with_node(&NodeId::dummy(0), |sim| {
+            assert_eq!(sim.empty_blocks(), sim.blocks().len() as u64);
+            assert!(sim.excluded_in_blocks() >= sim.empty_blocks());
+            assert!(sim.excluded_in_votes() > 0);
+        });
+        let verdict = judge(&run, &selection);
         let report = safety(&verdict, Safety::Agreement);
         assert!(report.compared > 0);
         assert_eq!(report.empty, report.compared, "{verdict}");

@@ -336,7 +336,7 @@ fn finalized_forged_from_f_plus_one_senders_forks_the_target_today() {
     let swarm = forge_finalized_at_the_target();
     let summary = summarize("spoofing finalized f+1 today", &swarm);
     let target = NodeId::dummy(TARGET);
-    let (forged, path) = swarm.with_node(&target, |node| node.commits()[&SLOT].clone());
+    let (forged, path, _) = swarm.with_node(&target, |node| node.commits()[&SLOT].clone());
     assert_eq!(forged, bottom(7), "{summary}");
     assert_eq!(path, CommitPath::HaltingGadget, "{summary}");
     let others: Vec<NodeId> = swarm
@@ -345,7 +345,7 @@ fn finalized_forged_from_f_plus_one_senders_forks_the_target_today() {
         .filter(|id| *id != target)
         .collect();
     for id in &others {
-        let (metablock, path) = swarm.with_node(id, |node| node.commits()[&SLOT].clone());
+        let (metablock, path, _) = swarm.with_node(id, |node| node.commits()[&SLOT].clone());
         assert_ne!(metablock, forged, "{id:?}\n{summary}");
         assert_eq!(path, CommitPath::Fast, "{id:?}\n{summary}");
     }

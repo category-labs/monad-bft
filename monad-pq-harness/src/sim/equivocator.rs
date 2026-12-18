@@ -27,14 +27,17 @@ use std::{
 use bytes::{BufMut, Bytes, BytesMut};
 use monad_mcp_common::spec::ProposalHeader as _;
 use monad_pq_api::{
-    Component, NodeId, Outbound, ProposalScope, Recipients, Slot, Timestamp,
+    Component, EpochHandle, NodeId, Outbound, ProposalScope, Recipients, Slot, Timestamp,
     cadence::CadenceOutput,
     da::{DAInput, DAMessage, DAOutbound, DAOutput, Scheme},
     network::{AppMessage, NetworkInput},
     proposing::ProposingOutput,
 };
 use monad_pq_da::Da;
-use monad_pq_node::router::{Effect, NodeRouter, Routed, Router, Sink};
+use monad_pq_node::{
+    config::Config,
+    router::{Effect, NodeRouter, Routed, Router, Sink},
+};
 
 use crate::sim::{ConfigSource, SimNode, wrapped_factory};
 
@@ -43,8 +46,8 @@ pub type Pid = [u8; 32];
 // per equivocated scope, the pid of envelope A and of envelope B
 pub type Equivocations = Arc<Mutex<BTreeMap<(Slot, usize), (Option<Pid>, Option<Pid>)>>>;
 
-struct Equivocator {
-    inner: NodeRouter,
+pub struct Equivocator<R = NodeRouter> {
+    inner: R,
     scheme: Scheme,
     twin: Da,
     half_b: Vec<NodeId>,
@@ -59,7 +62,45 @@ fn key(scope: ProposalScope) -> (Slot, usize) {
     (scope.slot, usize::from(scope.lane))
 }
 
-impl Equivocator {
+#[derive(Clone)]
+pub struct Equivocation {
+    half_b: Vec<NodeId>,
+    targets: Targets,
+    seen: Equivocations,
+}
+
+impl Equivocation {
+    pub fn new(
+        half_b: Vec<NodeId>,
+        targets: impl Fn(Slot) -> bool + Send + Sync + 'static,
+        seen: Equivocations,
+    ) -> Self {
+        Self {
+            half_b,
+            targets: Arc::new(targets),
+            seen,
+        }
+    }
+
+    pub fn wrap<R>(&self, inner: R, config: &Config, epoch_handle: &EpochHandle) -> Equivocator<R> {
+        let delta = config.node.cadence.delta;
+        let twin = Da::new(
+            config.node.da.runtime(delta),
+            config.node.credential(),
+            epoch_handle.clone(),
+        );
+        Equivocator {
+            inner,
+            scheme: config.node.proposal.encoding_scheme,
+            twin,
+            half_b: self.half_b.clone(),
+            targets: Arc::clone(&self.targets),
+            seen: Arc::clone(&self.seen),
+        }
+    }
+}
+
+impl<R> Equivocator<R> {
     fn equivocates(&self, scope: ProposalScope) -> bool {
         (self.targets)(scope.slot)
     }
@@ -109,7 +150,7 @@ impl Equivocator {
     }
 }
 
-impl<W> Router<W> for Equivocator {
+impl<W, R: Router<W>> Router<W> for Equivocator<R> {
     fn route(&mut self, now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Routed<W>>) {
         match effect {
             Effect::Proposing(ProposingOutput::Propose(scope, payload))
@@ -177,22 +218,9 @@ pub fn equivocator(
     targets: impl Fn(Slot) -> bool + Send + Sync + 'static,
     seen: Equivocations,
 ) -> SimNode {
-    let targets: Targets = Arc::new(targets);
+    let equivocation = Equivocation::new(half_b, targets, seen);
     let factory = wrapped_factory(config, move |inner, config, epoch_handle| {
-        let delta = config.node.cadence.delta;
-        let twin = Da::new(
-            config.node.da.runtime(delta),
-            config.node.credential(),
-            epoch_handle.clone(),
-        );
-        Equivocator {
-            inner,
-            scheme: config.node.proposal.encoding_scheme,
-            twin,
-            half_b: half_b.clone(),
-            targets: targets.clone(),
-            seen: seen.clone(),
-        }
+        equivocation.wrap(inner, config, epoch_handle)
     });
     SimNode::new(id, factory)
 }

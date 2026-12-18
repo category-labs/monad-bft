@@ -45,13 +45,15 @@ pub mod prelude {
         },
         select::Backend,
         sim::{
-            ConfigSource, DropRule, Factory, NodeSpec, SimMessage, SimNode, Validator,
-            assert_blocks_agree, assert_blocks_agree_from, assert_commits_agree,
-            assert_committed_on, assert_emitted_blocks_agree, assert_no_equivocation, at_deadline,
-            cadence_of, coda_of, drop_any, drop_kind, end_of,
-            equivocator::{Equivocations, equivocator},
-            factory, isolate, lane_slots, mute, reliable, silent_proposers, summarize, wire_kind,
-            wrapped_factory,
+            ConfigSource, DelayRule, DropRule, Factory, NodeSpec, PathMix, Sent, SentVote,
+            SimMessage, SimNode, Validator, VoteKey, assert_blocks_agree, assert_blocks_agree_from,
+            assert_commits_agree, assert_committed_on, assert_emitted_blocks_agree,
+            assert_no_equivocation, at_deadline, cadence_of, cadence_slot, coda_of, da_scope,
+            drop_any, drop_kind, end_of,
+            equivocator::{Equivocation, Equivocations, Equivocator, equivocator},
+            factory, inbound_cadence, isolate, jittered, lane_slots, message_slot, mute,
+            outbound_cadence, relayed_chunks, reliable, send_cadence, silent_proposers,
+            sim_wire_size, summarize, wire_kind, wrapped_factory,
         },
     };
 }

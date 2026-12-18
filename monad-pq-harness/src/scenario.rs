@@ -29,9 +29,9 @@ use serde::{Serialize, Serializer};
 
 use crate::{
     configgen::{ConfigGen, SyncProfile, Timing, scheme_name, schemes},
-    oracle::{CATCH_UP_K, IN_FLIGHT, RECOVERY_ALLOWANCE, Safety, Scope, Until},
+    oracle::{CATCH_UP_K, IN_FLIGHT, RECOVERY_ALLOWANCE, Safety, Scope, Until, list, nodes},
     select::{Backend, Refusal},
-    sim::{DropRule, LATENCY, NodeSpec, SimMessage, SimNode},
+    sim::{DelayRule, DropRule, LATENCY, NodeSpec, SimMessage, SimNode},
 };
 
 const SYNC_MARGIN: u64 = 10;
@@ -71,6 +71,13 @@ fn serialize_expected<S: Serializer>(
 
 fn millis<S: Serializer>(delay: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_u128(delay.as_millis())
+}
+
+fn some_micros<S: Serializer>(delay: &Option<Duration>, serializer: S) -> Result<S::Ok, S::Error> {
+    match delay {
+        Some(delay) => serializer.serialize_u128(delay.as_micros()),
+        None => serializer.serialize_none(),
+    }
 }
 
 fn serialize_some_scheme<S: Serializer>(
@@ -297,6 +304,7 @@ pub(crate) type SimAct = Box<dyn Fn(&mut Swarm<SimNode>, &Needs)>;
 pub(crate) type SimCheck = Box<dyn FnOnce(&Swarm<SimNode>, &Needs)>;
 pub(crate) type SimObserver = Box<dyn FnMut(Timestamp, &Effect<WireMessage>) + Send>;
 pub(crate) type SimDropBuild = Box<dyn Fn(&Config) -> DropRule>;
+pub(crate) type SimDelayBuild = Box<dyn Fn(&Config) -> DelayRule>;
 
 #[derive(Default)]
 pub(crate) struct SimHatches {
@@ -305,7 +313,8 @@ pub(crate) struct SimHatches {
     pub at: Vec<(Slot, SimAct)>,
     pub probes: Vec<(Slot, SimCheck)>,
     pub observers: Vec<(u64, SimObserver)>,
-    pub drops: Vec<(DropScope, SimDropBuild)>,
+    pub drops: Vec<(WireScope, SimDropBuild)>,
+    pub delays: Vec<(WireScope, SimDelayBuild)>,
     pub checks: Vec<SimCheck>,
 }
 
@@ -335,16 +344,30 @@ impl SimHatches {
         names.extend(self.observers.iter().map(|(node, _)| Hatch {
             name: format!(".sim_observe({node}, ..)"),
             role: format!(
-                "a read-only observer of node {node}'s effects, on the sequential run only; node \
-                 {node} stays judged and counted correct"
+                "a read-only observer of node {node}'s effects, on the sequential run only; the \
+                 observer scopes nothing"
             ),
         }));
         names.extend(self.drops.iter().map(|(scope, _)| Hatch {
             name: scope.to_string(),
             role: format!(
-                "a drop rule the harness applies only to messages from or to node {}, and counts",
-                list(&scope.nodes)
+                "a drop rule the harness applies only to messages from or to {}, and counts",
+                nodes(&scope.nodes)
             ),
+        }));
+        names.extend(self.delays.iter().map(|(scope, _)| {
+            let sends = match scope.nodes.len() {
+                1 => "sends",
+                _ => "send",
+            };
+            Hatch {
+                name: scope.to_string(),
+                role: format!(
+                    "a send delay the harness applies only to what {} {sends}, and counts; not a \
+                     behavior, and not counted toward f",
+                    nodes(&scope.nodes)
+                ),
+            }
         }));
         names.extend(self.probes.iter().map(|(at, _)| Hatch {
             name: format!(".sim_probe({at:?}, ..)"),
@@ -359,11 +382,6 @@ impl SimHatches {
     }
 }
 
-fn list(nodes: &BTreeSet<u64>) -> String {
-    let nodes: Vec<String> = nodes.iter().map(u64::to_string).collect();
-    nodes.join(", ")
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Hatch {
     pub name: String,
@@ -376,20 +394,41 @@ impl fmt::Display for Hatch {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireAction {
+    Drop,
+    Delay,
+}
+
+impl WireAction {
+    pub(crate) fn past(self) -> &'static str {
+        match self {
+            Self::Drop => "dropped",
+            Self::Delay => "delayed",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct DropScope {
+pub struct WireScope {
+    pub action: WireAction,
     pub nodes: BTreeSet<u64>,
     pub window: Option<(u64, u64)>,
 }
 
-impl fmt::Display for DropScope {
+impl fmt::Display for WireScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let nodes = list(&self.nodes);
+        let action = match self.action {
+            WireAction::Drop => "drop",
+            WireAction::Delay => "delay",
+        };
         match self.window {
-            None => write!(f, ".sim_drop([{nodes}], ..)"),
+            None => write!(f, ".sim_{action}([{nodes}], ..)"),
             Some((from, to)) => write!(
                 f,
-                ".sim_drop_during({:?}, {:?}, [{nodes}], ..)",
+                ".sim_{action}_during({:?}, {:?}, [{nodes}], ..)",
                 Slot(from),
                 Slot(to)
             ),
@@ -432,6 +471,8 @@ pub struct Scenario {
     sync: Option<SyncProfile>,
     schedule: Vec<Step>,
     links: Vec<LinkLatency>,
+    #[serde(serialize_with = "some_micros", rename = "jitter_us")]
+    jitter: Option<Duration>,
     byzantine: BTreeSet<u64>,
     allow_emulated: BTreeSet<OpKind>,
     pin: Option<Backend>,
@@ -455,6 +496,7 @@ impl Scenario {
             sync: None,
             schedule: Vec::new(),
             links: Vec::new(),
+            jitter: None,
             byzantine: BTreeSet::new(),
             allow_emulated: BTreeSet::new(),
             pin: None,
@@ -517,6 +559,11 @@ impl Scenario {
 
     pub fn link_latency(mut self, from: Slot, to: Slot, delay: Duration) -> Self {
         self.links.push(LinkLatency { from, to, delay });
+        self
+    }
+
+    pub fn jitter(mut self, max: Duration) -> Self {
+        self.jitter = Some(max);
         self
     }
 
@@ -595,11 +642,45 @@ impl Scenario {
         window: Option<(u64, u64)>,
         rule: impl Fn(&Config) -> DropRule + 'static,
     ) -> Self {
-        let scope = DropScope {
+        let scope = WireScope {
+            action: WireAction::Drop,
             nodes: nodes.into_iter().collect(),
             window,
         };
         self.sim.drops.push((scope, Box::new(rule)));
+        self
+    }
+
+    pub fn sim_delay(
+        self,
+        nodes: impl IntoIterator<Item = u64>,
+        delay: impl Fn(&Config) -> DelayRule + 'static,
+    ) -> Self {
+        self.delay_rule(nodes, None, delay)
+    }
+
+    pub fn sim_delay_during(
+        self,
+        from: Slot,
+        to: Slot,
+        nodes: impl IntoIterator<Item = u64>,
+        delay: impl Fn(&Config) -> DelayRule + 'static,
+    ) -> Self {
+        self.delay_rule(nodes, Some((from.0, to.0)), delay)
+    }
+
+    fn delay_rule(
+        mut self,
+        nodes: impl IntoIterator<Item = u64>,
+        window: Option<(u64, u64)>,
+        delay: impl Fn(&Config) -> DelayRule + 'static,
+    ) -> Self {
+        let scope = WireScope {
+            action: WireAction::Delay,
+            nodes: nodes.into_iter().collect(),
+            window,
+        };
+        self.sim.delays.push((scope, Box::new(delay)));
         self
     }
 
@@ -713,21 +794,41 @@ impl Scenario {
                 reasons.push(format!(".sim_observe({node}, ..): {ids}"));
             }
         }
-        for (scope, _) in &self.sim.drops {
+        for scope in self.wire_scopes() {
             if scope.nodes.is_empty() {
-                reasons.push(format!(
-                    "{scope}: name the nodes whose messages it may drop"
-                ));
+                let whose = match scope.action {
+                    WireAction::Drop => "whose messages it may drop",
+                    WireAction::Delay => "whose sends it may delay",
+                };
+                reasons.push(format!("{scope}: name the nodes {whose}"));
             }
             if let Some(node) = scope.nodes.iter().find(|node| **node >= self.nodes) {
                 reasons.push(format!("{scope}: node {node} is out of range, {ids}"));
             }
-            if let Some((from, to)) = scope.window
-                && (from >= to || to > self.slots)
-            {
+            if let Some((from, to)) = scope.window {
+                if from >= to || to > self.slots {
+                    reasons.push(format!(
+                        "{scope}: the window must be non-empty and end by slot {}",
+                        self.slots
+                    ));
+                } else if let Some(short) = self.recovery_past_end(&scope, to) {
+                    reasons.push(short);
+                }
+            }
+        }
+        if let Some(max) = self.jitter {
+            if max.is_zero() {
+                reasons.push(format!(".jitter({max:?}): a zero jitter changes nothing"));
+            } else if max < Duration::from_micros(1) {
                 reasons.push(format!(
-                    "{scope}: the window must be non-empty and end by slot {}",
-                    self.slots
+                    ".jitter({max:?}): jitter is drawn in whole microseconds, so under 1µs it \
+                     changes nothing"
+                ));
+            }
+            if !self.sim.networks.is_empty() {
+                reasons.push(format!(
+                    ".jitter({max:?}) sets the base network and would replace .sim_network(..)'s: \
+                     give one of them"
                 ));
             }
         }
@@ -755,12 +856,8 @@ impl Scenario {
                 sync,
                 schedule,
                 links: self.sorted_links(),
-                drops: self
-                    .sim
-                    .drops
-                    .iter()
-                    .map(|(scope, _)| scope.clone())
-                    .collect(),
+                wire_rules: self.wire_scopes().cloned().collect(),
+                jitter: self.jitter,
                 byzantine: self.byzantine.clone(),
                 sim_nodes: self.sim.nodes.iter().map(|(node, _)| *node).collect(),
                 scopes,
@@ -771,6 +868,24 @@ impl Scenario {
             }),
             _ => Err(Refusal::Scenario(reasons)),
         }
+    }
+
+    fn wire_scopes(&self) -> impl Iterator<Item = &WireScope> {
+        let drops = self.sim.drops.iter().map(|(scope, _)| scope);
+        drops.chain(self.sim.delays.iter().map(|(scope, _)| scope))
+    }
+
+    fn recovery_past_end(&self, what: &dyn fmt::Display, to: u64) -> Option<String> {
+        let judged_from = to + RECOVERY_ALLOWANCE;
+        (judged_from >= self.slots).then(|| {
+            format!(
+                "{what}: the recovery allowance ({RECOVERY_ALLOWANCE} slots) after slot {to} runs to \
+                 the end of the run at slot {}, so the floor judges nothing after it: set \
+                 .slots({}) or more",
+                self.slots,
+                judged_from + 1
+            )
+        })
     }
 
     fn sorted_links(&self) -> Vec<LinkLatency> {
@@ -788,6 +903,8 @@ impl Scenario {
                     "{link}: restore after it starts, and before the run ends at slot {}",
                     self.slots
                 ));
+            } else if let Some(short) = self.recovery_past_end(link, link.to.0) {
+                errors.push(short);
             }
             if link.delay <= LATENCY {
                 errors.push(format!(
@@ -894,19 +1011,20 @@ impl Scenario {
     }
 
     fn scopes(&self, schedule: &[Step]) -> Vec<Scope> {
+        let until = |end: u64| Until::Slot(end.min(self.slots));
         let mut scopes: Vec<Scope> = self
             .byzantine
             .iter()
             .map(|node| {
                 let by = format!(".byzantine({node})");
-                Scope::node(node, 0, Until::End, by, "declared byzantine".to_owned())
+                Scope::node(*node, 0, Until::End, by, "declared byzantine".to_owned())
             })
             .collect();
         let hatched: BTreeSet<u64> = self.sim.nodes.iter().map(|(node, _)| *node).collect();
         scopes.extend(hatched.into_iter().map(|node| {
             let by = format!(".sim_node({node}, ..)");
             Scope::node(
-                &node,
+                node,
                 0,
                 Until::End,
                 by,
@@ -928,26 +1046,30 @@ impl Scenario {
                 "every link slowed, then the recovery allowance ({RECOVERY_ALLOWANCE} slots) after \
                  the restore"
             );
-            let end = Until::Slot(link.to.0 + RECOVERY_ALLOWANCE);
+            let end = until(link.to.0 + RECOVERY_ALLOWANCE);
             scopes.push(Scope::every_node(link.from.0, end, link.to_string(), why));
         }
-        for (scope, _) in &self.sim.drops {
-            let (from, until, why) = match scope.window {
-                None => (0, Until::End, "its messages may be dropped".to_owned()),
+        for scope in self.wire_scopes() {
+            let what = match scope.action {
+                WireAction::Drop => "its messages may be dropped",
+                WireAction::Delay => "its sends may be delayed",
+            };
+            let (from, end, why) = match scope.window {
+                None => (0, Until::End, what.to_owned()),
                 Some((from, to)) => (
                     from.saturating_sub(IN_FLIGHT),
-                    Until::Slot(to + RECOVERY_ALLOWANCE),
+                    until(to + RECOVERY_ALLOWANCE),
                     format!(
-                        "its messages may be dropped ({IN_FLIGHT} slots in flight before it), then \
-                         the recovery allowance ({RECOVERY_ALLOWANCE} slots)"
+                        "{what} ({IN_FLIGHT} slots in flight before it), then the recovery \
+                         allowance ({RECOVERY_ALLOWANCE} slots)"
                     ),
                 ),
             };
             for node in &scope.nodes {
                 scopes.push(Scope::node(
-                    node,
+                    *node,
                     from,
-                    until,
+                    end,
                     scope.to_string(),
                     why.clone(),
                 ));
@@ -965,13 +1087,13 @@ impl Scenario {
                          the restart"
                     );
                     let by = format!(".crash({down:?}, {node}, ..) and {step}");
-                    Scope::node(&node, from, Until::Slot(end), by, why)
+                    Scope::node(node, from, until(end), by, why)
                 }
                 None => {
                     let why =
                         format!("{IN_FLIGHT} slots in flight before the crash, never restarted");
                     let by = format!(".crash({down:?}, {node}, ..)");
-                    Scope::node(&node, from, Until::End, by, why)
+                    Scope::node(node, from, Until::End, by, why)
                 }
             };
             scopes.push(scope);
@@ -984,7 +1106,7 @@ impl Scenario {
                 );
                 let from = stores.frozen_at().0.saturating_sub(IN_FLIGHT);
                 let by = step.to_string();
-                scopes.push(Scope::node(&node, from, Until::Anchored { bound }, by, why));
+                scopes.push(Scope::node(node, from, Until::Anchored { bound }, by, why));
             }
         }
         scopes
@@ -1186,7 +1308,9 @@ pub struct Needs {
     pub sync: SyncNeed,
     pub schedule: Vec<Step>,
     pub links: Vec<LinkLatency>,
-    pub drops: Vec<DropScope>,
+    pub wire_rules: Vec<WireScope>,
+    #[serde(serialize_with = "some_micros", rename = "jitter_us")]
+    pub jitter: Option<Duration>,
     pub byzantine: BTreeSet<u64>,
     pub sim_nodes: BTreeSet<u64>,
     pub scopes: Vec<Scope>,

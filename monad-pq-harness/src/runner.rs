@@ -24,6 +24,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread,
+    time::Duration,
 };
 
 use monad_pq_api::NodeId;
@@ -35,12 +36,13 @@ use crate::{
     oracle::{Verdict, judge},
     scenario::{
         Needs, Op, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild, SimObserver,
-        Stores,
+        Stores, WireScope,
     },
     select::{Backend, Env, Refusal, Selection, select},
     sim::{
-        NodeSpec, Observer, ScopedDrop, SimMessage, SimNode, at_deadline, crash_at, end_of,
-        parallel_check_threads, reliable, restart_at, restart_lost_at, run_digest, start_swarm,
+        LATENCY, NodeSpec, Observer, Scoped, ScopedDelay, ScopedDrop, SimMessage, SimNode,
+        at_deadline, crash_at, end_of, jittered_over, parallel_check_threads, restart_at,
+        restart_lost_at, run_digest, start_swarm,
     },
 };
 
@@ -74,9 +76,12 @@ pub fn run(mut scenario: Scenario) {
             env: &env,
         };
         describe(&path, &description);
+        if let Err(refusal) = &planned {
+            refused(&test, refusal);
+        }
         return;
     }
-    let selection = planned.unwrap_or_else(|refusal| panic!("{test}: {refusal}"));
+    let selection = planned.unwrap_or_else(|refusal| refused(&test, &refusal));
     println!(
         "{test}: on {}, seed {}",
         selection.backend, selection.needs.seed
@@ -86,6 +91,10 @@ pub fn run(mut scenario: Scenario) {
         other => panic!("{test}: the {other} backend is not built"),
     };
     assert!(verdict.result.passed(), "{test}: {}", verdict.result);
+}
+
+fn refused(test: &str, refusal: &Refusal) -> ! {
+    panic!("{test}: {refusal}")
 }
 
 #[cfg(test)]
@@ -110,7 +119,7 @@ pub(crate) fn sequential_run(scenario: &mut Scenario) -> (SimRun, Selection) {
 
 pub(crate) struct SimRun {
     pub swarm: Swarm<SimNode>,
-    pub dropped: Vec<u64>,
+    pub counts: Vec<u64>,
 }
 
 enum Event<'a> {
@@ -129,9 +138,10 @@ fn sim_setup(scenario: &mut Scenario, needs: &Needs) -> (ConfigGen, SimHatches) 
 fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
     let needs = &selection.needs;
     let (generator, mut hatches) = sim_setup(scenario, needs);
+    print!("{selection}");
     let sequential = run_swarm(&generator, &mut hatches, needs, None);
     let verdict = judge(&sequential, selection);
-    println!("{verdict}");
+    println!("{}", verdict.judged());
     let follow = match (hatches.checks.is_empty(), needs.sim_parallel_check) {
         (true, false) => None,
         (false, false) => Some("the author checks follow"),
@@ -178,20 +188,22 @@ fn observers(hatches: &mut SimHatches) -> BTreeMap<u64, Observer> {
         .collect()
 }
 
-fn scoped_drops(generator: &ConfigGen, hatches: &SimHatches) -> Vec<ScopedDrop> {
-    let config = generator.node(0);
-    hatches
-        .drops
-        .iter()
-        .map(|(scope, rule)| ScopedDrop {
-            nodes: scope.nodes.iter().copied().map(NodeId::dummy).collect(),
-            window: scope
-                .window
-                .map(|(from, to)| at_deadline(from)..at_deadline(to)),
-            rule: rule(&config),
-            dropped: Arc::new(AtomicU64::new(0)),
-        })
-        .collect()
+fn scoped<R>(scope: &WireScope, rule: R) -> Scoped<R> {
+    Scoped {
+        nodes: scope.nodes.iter().copied().map(NodeId::dummy).collect(),
+        window: scope
+            .window
+            .map(|(from, to)| at_deadline(from)..at_deadline(to)),
+        rule,
+        count: Arc::new(AtomicU64::new(0)),
+    }
+}
+
+fn base_network(needs: &Needs, latency: Duration) -> Network<NodeId, SimMessage> {
+    match needs.jitter {
+        Some(max) => jittered_over(latency, max),
+        None => Network::reliable(latency),
+    }
 }
 
 fn timeline<'a>(
@@ -201,9 +213,9 @@ fn timeline<'a>(
 ) -> Vec<(u64, Event<'a>)> {
     let mut events: Vec<(u64, Event<'a>)> = Vec::new();
     for link in &needs.links {
-        let slowed = Network::reliable(link.delay);
+        let slowed = base_network(needs, link.delay);
         events.push((link.from.0, Event::Network(slowed)));
-        events.push((link.to.0, Event::Network(reliable())));
+        events.push((link.to.0, Event::Network(base_network(needs, LATENCY))));
     }
     let probes = if sequential {
         std::mem::take(&mut hatches.probes)
@@ -239,7 +251,17 @@ fn run_swarm(
     } else {
         BTreeMap::new()
     };
-    let drops: Arc<[ScopedDrop]> = scoped_drops(generator, hatches).into();
+    let config = generator.node(0);
+    let drops: Arc<[ScopedDrop]> = hatches
+        .drops
+        .iter()
+        .map(|(scope, rule)| scoped(scope, rule(&config)))
+        .collect();
+    let delays: Arc<[ScopedDelay]> = hatches
+        .delays
+        .iter()
+        .map(|(scope, rule)| scoped(scope, rule(&config)))
+        .collect();
     let builds: BTreeMap<u64, &SimNodeBuild> = hatches
         .nodes
         .iter()
@@ -267,7 +289,9 @@ fn run_swarm(
                 }
                 None => spec.validator(),
             };
-            let node = node.with_drops(Arc::clone(&drops));
+            let node = node
+                .with_wire_rules(Arc::clone(&drops), Arc::clone(&delays))
+                .log_sends();
             let node = match observers.remove(&id) {
                 Some(observer) => node.observed_by(observer),
                 None => node,
@@ -276,8 +300,8 @@ fn run_swarm(
         })
         .collect();
     let network = match hatches.networks.first() {
-        Some(network) => network(&generator.node(0)),
-        None => reliable(),
+        Some(network) => network(&config),
+        None => base_network(needs, LATENCY),
     };
     let mut swarm = start_swarm(needs.seed, network, nodes, parallel);
     for step in &needs.schedule {
@@ -319,11 +343,13 @@ fn run_swarm(
         }
     }
     swarm.run_until_time(end_of(needs.slots));
-    let dropped = drops
+    let counts = drops
         .iter()
-        .map(|drop| drop.dropped.load(Ordering::Relaxed))
+        .map(|drop| &drop.count)
+        .chain(delays.iter().map(|delay| &delay.count))
+        .map(|count| count.load(Ordering::Relaxed))
         .collect();
-    SimRun { swarm, dropped }
+    SimRun { swarm, counts }
 }
 
 fn current_test() -> String {
@@ -352,13 +378,18 @@ mod tests {
     };
 
     use monad_pq_api::{Slot, Timestamp, da::Scheme, ledger::ExecState};
+    use monad_pq_cadence::CadenceWireMsg;
     use monad_pq_node::router::Effect;
+    use monad_sim::Time;
 
     use super::*;
     use crate::{
         configgen::node_seed,
         scenario::{Loses, Question},
-        sim::{ConfigSource as _, DropRule, Mute, deadline_of_slot, drop_any, factory},
+        sim::{
+            ConfigSource as _, DropRule, Mute, Sent, cadence_of, deadline_of_slot, drop_any,
+            factory, message_slot, reliable, wire_kind,
+        },
     };
 
     #[derive(Clone, Debug, PartialEq)]
@@ -467,6 +498,25 @@ mod tests {
         });
         sim(&mut scenario);
         assert_eq!(built.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_stateful_delay_built_per_run_passes_the_determinism_check() {
+        let (builds, built) = counter();
+        let mut scenario = short().slots(30).sim_delay([1], move |_| {
+            builds.fetch_add(1, Ordering::Relaxed);
+            let left = AtomicU64::new(20);
+            Box::new(move |_, message, _| {
+                let first = wire_kind(message) == "vote"
+                    && left
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                        .is_ok();
+                first.then_some(Duration::from_millis(40))
+            })
+        });
+        let verdict = sim(&mut scenario);
+        assert_eq!(built.load(Ordering::Relaxed), 2);
+        assert_eq!(verdict.wire_rules[0].count, 20);
     }
 
     #[test]
@@ -593,16 +643,114 @@ mod tests {
         let scopes = &verdict.selection.needs.scopes;
         assert_eq!(scopes.len(), 1, "{verdict}");
         assert!(scopes[0].by.starts_with(".crash("), "{verdict}");
-        assert!(verdict.floor.nodes[&2].checked > 0, "{verdict}");
+        assert!(verdict.floor.nodes[&2].checked() > 0, "{verdict}");
         let text = verdict.to_string();
         assert!(
             text.contains(
                 ".sim_observe(2, ..): a read-only observer of node 2's effects, on the sequential \
-                 run only; node 2 stays judged and counted correct"
+                 run only; the observer scopes nothing"
             ),
             "{text}"
         );
         assert!(!text.contains("counted correct: node"), "{text}");
+    }
+
+    #[test]
+    fn scheduled_ops_fire_before_sim_at_and_probes_at_their_slot() {
+        let down_at = |up: bool| {
+            move |swarm: &Swarm<SimNode>, _: &Needs| {
+                let down = swarm.with_node(&NodeId::dummy(1), SimNode::is_down);
+                assert_eq!(down, !up);
+            }
+        };
+        let (calls, called) = counter();
+        let mut scenario = short()
+            .slots(30)
+            .crash(Slot(10), 1, Loses::Memory)
+            .restart(Slot(14), 1, Persist::Kept)
+            .sim_at(Slot(10), move |swarm, needs| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                down_at(false)(swarm, needs);
+            })
+            .sim_at(Slot(14), move |swarm, needs| down_at(true)(swarm, needs))
+            .sim_probe(Slot(10), down_at(false))
+            .sim_probe(Slot(14), down_at(true));
+        sim(&mut scenario);
+        assert_eq!(called.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn commit_times_order_the_slots_and_window_the_path_mix() {
+        let mut scenario = short().slots(30).sim_check(|swarm, _| {
+            swarm.with_node(&NodeId::dummy(0), |node| {
+                let decided = node.decided();
+                assert!(decided.len() >= 30);
+                for window in decided.windows(2) {
+                    assert!(window[0].1 <= window[1].1, "{window:?}");
+                }
+                for slot in (0..30).map(Slot) {
+                    let committed = node.commit_time(slot).expect("committed");
+                    let recorded = node.block_time(slot).expect("recorded");
+                    assert!(committed <= recorded, "{slot:?}");
+                    assert!(committed < at_deadline(slot.0 + 3), "{slot:?}");
+                }
+                let by = node.last_committed_by(at_deadline(20)).expect("a slot");
+                assert!(Slot(15) <= by && by <= Slot(25), "{by:?}");
+                assert_eq!(node.last_committed_by(Time(0)), None);
+                let all = node.path_mix_between(Time(0)..end_of(30));
+                assert_eq!(all, node.path_mix());
+                let half = node.path_mix_between(at_deadline(0)..at_deadline(15));
+                assert!(half.total() > 10 && half.total() < all.total(), "{half}");
+                assert_eq!(node.path_mix_between(Time(0)..Time(0)).total(), 0);
+            });
+        });
+        sim(&mut scenario);
+    }
+
+    #[test]
+    fn the_send_log_times_each_recipient_and_delay_sends_targets_recipients() {
+        const HOLD: Duration = Duration::from_millis(50);
+        let held = NodeId::dummy(3);
+        let mut scenario = short()
+            .slots(20)
+            .sim_node(1, move |spec| {
+                spec.validator().delay_sends(move |_, message, to| {
+                    (wire_kind(message) == "vote" && to == held).then_some(HOLD)
+                })
+            })
+            .sim_check(move |swarm, _| {
+                swarm.with_node(&NodeId::dummy(1), |node| {
+                    let votes: Vec<&Sent> =
+                        node.sends().iter().filter(|s| s.kind == "vote").collect();
+                    assert_eq!(votes.len() as u64 * 3, node.sent("vote"));
+                    for sent in votes {
+                        for (to, at) in &sent.to {
+                            let hold = if *to == held { HOLD } else { Duration::ZERO };
+                            assert_eq!(*at, sent.at + hold, "{to:?}");
+                        }
+                    }
+                    let slot = Slot(5);
+                    let first = node.first_sent_at("vote", slot).expect("a vote for slot 5");
+                    let sent = node
+                        .sends()
+                        .iter()
+                        .find(|s| s.kind == "vote" && message_slot(&s.message) == Some(slot))
+                        .expect("logged");
+                    assert_eq!(first, sent.at);
+                    assert!(matches!(
+                        cadence_of(&sent.message),
+                        Some(CadenceWireMsg::Vote { .. })
+                    ));
+                    assert_eq!(node.first_sent_at("vote", Slot(10_000)), None);
+                });
+                swarm.with_node(&NodeId::dummy(0), |node| {
+                    assert!(!node.sends().is_empty());
+                    for sent in node.sends() {
+                        assert!(sent.to.iter().all(|(_, at)| *at == sent.at));
+                    }
+                });
+            });
+        sim(&mut scenario);
     }
 
     #[test]

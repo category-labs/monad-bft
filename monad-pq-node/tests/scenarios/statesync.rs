@@ -87,7 +87,7 @@ fn swarm(case: Case, parallel: Option<Parallel<NodeId>>) -> Swarm<SimNode> {
                     return node;
                 }
                 let window = at_deadline(case.boot)..at_deadline(case.boot + 60);
-                return node.delay_sends(move |now, message| {
+                return node.delay_sends(move |now, message, _| {
                     let late = window.contains(&now) && wire_kind(message) == "state-resp";
                     late.then_some(STALE)
                 });
