@@ -15,11 +15,17 @@
 
 //! This module is used to validate that a block contains the expected
 //! valid systems transactions with the information from the block header.
-//! `validate_and_extract_system_transactions()` is used to extract the
-//! expected valid system transactions and verify that the user transactions
-//! are not from the system sender and don't invoke any system calls.
+//! `extract_system_transactions()` is used to extract the statically valid
+//! system transactions and verify that the user transactions are not from the
+//! system sender and don't invoke any system calls.
+//! `validate_system_transactions_input()` checks the extracted system
+//! transactions against the expected system calls for the block.
 //! `is_system_sender` and `is_restricted_system_call` should be used to reject
 //! invalid transactions before they are included in a proposal (TxPool)
+//!
+//! System transactions are placed before the user transactions ("leading").
+//! With MIP-11, the block additionally ends with exactly one system
+//! transaction ("trailing"): `syscallDistribute()`.
 
 use std::collections::VecDeque;
 
@@ -35,7 +41,10 @@ use monad_types::Epoch;
 use monad_validator::signature_collection::SignatureCollection;
 use tracing::{debug, info, warn};
 
-use crate::{SYSTEM_SENDER_ETH_ADDRESS, SystemCall, generate_system_calls};
+use crate::{
+    GeneratedSystemCalls, SYSTEM_SENDER_ETH_ADDRESS, SystemCall, execution_chain_params_at,
+    generate_system_calls,
+};
 
 #[derive(Debug)]
 pub enum SystemTransactionError {
@@ -65,6 +74,30 @@ pub enum SystemTransactionValidationError {
     MissingSystemTransaction,
     UnexpectedSystemTransaction,
     SystemTransactionError(SystemTransactionError),
+}
+
+/// Statically validated system transactions extracted from a block.
+#[derive(Clone, Debug, Default)]
+pub struct BlockSystemTransactions {
+    /// System transactions before the first user transaction.
+    pub leading: Vec<ValidatedTx>,
+    /// System transactions after the last user transaction.
+    pub trailing: Vec<ValidatedTx>,
+}
+
+impl BlockSystemTransactions {
+    /// System transactions in block order.
+    pub fn iter(&self) -> impl Iterator<Item = &ValidatedTx> {
+        self.leading.iter().chain(self.trailing.iter())
+    }
+
+    pub fn len(&self) -> usize {
+        self.leading.len() + self.trailing.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.leading.is_empty() && self.trailing.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,26 +161,58 @@ impl SystemTransactionValidator {
         block_header: &ConsensusBlockHeader<ST, SCT, EthExecutionProtocol>,
         mut recovered_txns: VecDeque<Recovered<TxEnvelope>>,
         chain_config: &CCT,
-    ) -> Result<(Vec<ValidatedTx>, Vec<Recovered<TxEnvelope>>), SystemTransactionValidationError>
+    ) -> Result<
+        (BlockSystemTransactions, Vec<Recovered<TxEnvelope>>),
+        SystemTransactionValidationError,
+    >
     where
         ST: CertificateSignatureRecoverable,
         SCT: SignatureCollection<NodeIdPubKey = CertificateSignaturePubKey<ST>>,
         CCT: ChainConfig<CRT>,
         CRT: ChainRevision,
     {
-        let timestamp_s: u64 = (block_header.timestamp_ns / 1_000_000_000)
-            .try_into()
-            .unwrap_or(u64::MAX);
+        let execution_chain_params =
+            execution_chain_params_at(chain_config, block_header.timestamp_ns);
 
-        if !chain_config
-            .get_execution_chain_revision(timestamp_s)
-            .execution_chain_params()
-            .validate_system_txs
-        {
-            return Ok((Vec::new(), recovered_txns.into()));
+        if !execution_chain_params.validate_system_txs {
+            return Ok((BlockSystemTransactions::default(), recovered_txns.into()));
         }
 
-        let mut sys_txns = Vec::new();
+        let static_validate = |txn: &Recovered<TxEnvelope>| {
+            Self::static_validate_system_transaction(txn, chain_config).map_err(|sys_txn_err| {
+                debug!(
+                    ?txn,
+                    ?sys_txn_err,
+                    "system transaction failed static validation"
+                );
+                SystemTransactionValidationError::SystemTransactionError(sys_txn_err)
+            })
+        };
+
+        let mut sys_txns = BlockSystemTransactions::default();
+
+        // MIP-11: every block ends with exactly one system transaction. Peel
+        // off exactly the last transaction so that a block made up only of
+        // system transactions splits unambiguously into leading and trailing.
+        // Which system call it is gets checked against the expected system
+        // calls in validate_system_transactions_input.
+        if execution_chain_params.mip_11_enabled {
+            match recovered_txns.back() {
+                Some(txn) if Self::is_system_sender(txn.signer()) => {
+                    static_validate(txn)?;
+                }
+                _ => {
+                    debug!("block doesn't end with a system transaction");
+                    return Err(SystemTransactionValidationError::MissingSystemTransaction);
+                }
+            }
+
+            sys_txns.trailing.push(ValidatedTx {
+                tx: recovered_txns.pop_back().unwrap(),
+                authorizations_7702: Vec::new(),
+            });
+        }
+
         while let Some(txn) = recovered_txns.front() {
             if !Self::is_system_sender(txn.signer()) {
                 break;
@@ -155,20 +220,9 @@ impl SystemTransactionValidator {
 
             // encountered a transaction from the system sender
             // static validate system transaction
-            if let Err(sys_txn_err) =
-                SystemTransactionValidator::static_validate_system_transaction(txn, chain_config)
-            {
-                debug!(
-                    ?txn,
-                    ?sys_txn_err,
-                    "system transaction failed static validation"
-                );
-                return Err(SystemTransactionValidationError::SystemTransactionError(
-                    sys_txn_err,
-                ));
-            };
+            static_validate(txn)?;
 
-            sys_txns.push(ValidatedTx {
+            sys_txns.leading.push(ValidatedTx {
                 tx: recovered_txns.pop_front().unwrap(),
                 authorizations_7702: Vec::new(),
             });
@@ -193,7 +247,7 @@ impl SystemTransactionValidator {
     pub fn validate_system_transactions_input<ST, SCT, CCT, CRT>(
         block_header: &ConsensusBlockHeader<ST, SCT, EthExecutionProtocol>,
         parent_block_epoch: Epoch,
-        sys_txns: &Vec<ValidatedTx>,
+        sys_txns: &BlockSystemTransactions,
         chain_config: &CCT,
     ) -> Result<(), SystemTransactionValidationError>
     where
@@ -203,15 +257,10 @@ impl SystemTransactionValidator {
         CCT: ChainConfig<CRT>,
         CRT: ChainRevision,
     {
-        let timestamp_s: u64 = (block_header.timestamp_ns / 1_000_000_000)
-            .try_into()
-            .unwrap_or(u64::MAX);
+        let execution_chain_params =
+            execution_chain_params_at(chain_config, block_header.timestamp_ns);
 
-        if !chain_config
-            .get_execution_chain_revision(timestamp_s)
-            .execution_chain_params()
-            .validate_system_txs
-        {
+        if !execution_chain_params.validate_system_txs {
             assert!(
                 sys_txns.is_empty(),
                 "system transactions shouldn't be extracted from the block"
@@ -219,30 +268,47 @@ impl SystemTransactionValidator {
             return Ok(());
         }
 
-        let expected_sys_calls = generate_system_calls(
+        let expected_systems_calls = generate_system_calls(
             block_header.seq_num,
             block_header.epoch,
             block_header.block_round,
             parent_block_epoch,
             block_header.author.pubkey().get_eth_address(),
             chain_config,
+            execution_chain_params,
         );
+        let GeneratedSystemCalls { leading, trailing } = expected_systems_calls;
 
         info!(
-            ?expected_sys_calls,
+            expected_leading_sys_calls =? leading,
+            expected_trailing_sys_calls =? trailing,
             block_seq_num =? block_header.seq_num,
             block_epoch =? block_header.epoch,
             ?parent_block_epoch,
             "generated expected system calls"
         );
 
+        Self::validate_expected_system_calls(leading, &sys_txns.leading)?;
+        Self::validate_expected_system_calls(trailing, &sys_txns.trailing)?;
+
+        Ok(())
+    }
+
+    fn validate_expected_system_calls(
+        expected_sys_calls: Vec<SystemCall>,
+        sys_txns: &[ValidatedTx],
+    ) -> Result<(), SystemTransactionValidationError> {
         if expected_sys_calls.len() != sys_txns.len() {
             warn!(
                 ?sys_txns,
                 ?expected_sys_calls,
                 "unexpected system transactions length"
             );
-            return Err(SystemTransactionValidationError::UnexpectedSystemTransaction);
+            return Err(if sys_txns.len() < expected_sys_calls.len() {
+                SystemTransactionValidationError::MissingSystemTransaction
+            } else {
+                SystemTransactionValidationError::UnexpectedSystemTransaction
+            });
         }
 
         for (expected_sys_call, sys_txn) in expected_sys_calls.into_iter().zip(sys_txns) {
@@ -289,7 +355,8 @@ mod test {
         SYSTEM_SENDER_ETH_ADDRESS, SYSTEM_SENDER_PRIV_KEY,
         test_utils::{get_valid_system_transaction, sign_with_system_sender},
         validator::{
-            SystemTransactionError, SystemTransactionValidationError, SystemTransactionValidator,
+            BlockSystemTransactions, SystemTransactionError, SystemTransactionValidationError,
+            SystemTransactionValidator,
         },
     };
 
@@ -455,7 +522,10 @@ mod test {
         let result = SystemTransactionValidator::validate_system_transactions_input(
             &block_header,
             Epoch(1),
-            &txs,
+            &BlockSystemTransactions {
+                leading: txs,
+                trailing: Vec::new(),
+            },
             &MockChainConfig::DEFAULT,
         );
         assert!(matches!(

@@ -455,7 +455,7 @@ pub fn generate_block_with_txs(
 
     EthValidatedBlock {
         block: test_block.block,
-        system_txns: Vec::new(),
+        system_txns: Default::default(),
         validated_txns: test_block.validated_txns,
         nonce_usages: test_block.nonce_usages,
         txn_fees: test_block.txn_fees,

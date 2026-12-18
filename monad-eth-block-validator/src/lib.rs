@@ -54,7 +54,10 @@ use monad_eth_types::{
 };
 use monad_execution_state_read::ExecutionStateRead;
 use monad_secp::RecoverableAddress;
-use monad_system_calls::{validator::SystemTransactionValidator, SYSTEM_SENDER_ETH_ADDRESS};
+use monad_system_calls::{
+    validator::{BlockSystemTransactions, SystemTransactionValidator},
+    SYSTEM_SENDER_ETH_ADDRESS,
+};
 use monad_types::Balance;
 use monad_validator::signature_collection::{SignatureCollection, SignatureCollectionPubKeyType};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
@@ -62,7 +65,6 @@ use tracing::{debug, trace, trace_span, warn};
 
 pub mod error;
 
-type SystemTransactions = Vec<ValidatedTx>;
 type ValidatedTxns = Vec<ValidatedTx>;
 
 /// Validates transactions as valid Ethereum transactions and also validates that
@@ -322,7 +324,15 @@ where
         header: &ConsensusBlockHeader<ST, SCT, EthExecutionProtocol>,
         body: &ConsensusBlockBody<EthExecutionProtocol>,
         chain_config: &CCT,
-    ) -> Result<(SystemTransactions, ValidatedTxns, NonceUsageMap, TxnFees), EthBlockValidationError>
+    ) -> Result<
+        (
+            BlockSystemTransactions,
+            ValidatedTxns,
+            NonceUsageMap,
+            TxnFees,
+        ),
+        EthBlockValidationError,
+    >
     where
         CCT: ChainConfig<CRT>,
         CRT: ChainRevision,
@@ -421,7 +431,10 @@ where
 
         let mut nonce_usages = NonceUsageMap::default();
 
-        for sys_txn in &system_txns {
+        // system transactions in block order: leading, then trailing. User
+        // transactions can't be sent by the system sender, so checking all
+        // system transaction nonces first is equivalent to block order.
+        for sys_txn in system_txns.iter() {
             let maybe_old_nonce_usage = nonce_usages.add_known(sys_txn.signer(), sys_txn.nonce());
             // A block is invalid if we see a smaller or equal nonce
             // after the first or if there is a nonce gap

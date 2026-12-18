@@ -19,7 +19,6 @@ use alloy_consensus::{
     constants::EMPTY_WITHDRAWALS, transaction::Recovered, TxEnvelope, EMPTY_OMMER_ROOT_HASH,
 };
 use alloy_primitives::Address;
-use alloy_rlp::Encodable;
 use itertools::{Either, Itertools};
 use monad_chain_config::{
     execution_revision::MonadExecutionRevision,
@@ -40,7 +39,9 @@ use monad_eth_block_policy::{
 use monad_eth_txpool_types::{EthTxPoolDropReason, EthTxPoolInternalDropReason, EthTxPoolSnapshot};
 use monad_eth_types::{EthBlockBody, EthExecutionProtocol, ExtractEthAddress, ProposedEthHeader};
 use monad_execution_state_read::{ExecutionStateRead, ExecutionStateReadError};
-use monad_system_calls::{SystemTransactionGenerator, SYSTEM_SENDER_ETH_ADDRESS};
+use monad_system_calls::{
+    GeneratedSystemTransactions, SystemTransactionGenerator, SYSTEM_SENDER_ETH_ADDRESS,
+};
 use monad_types::{DropTimer, Epoch, NodeId, Round, SeqNum};
 use monad_validator::signature_collection::SignatureCollection;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -337,6 +338,7 @@ where
             epoch,
             round,
             proposed_seq_num,
+            timestamp_ns,
             self_eth_address,
             &extending_blocks.iter().collect(),
             block_policy,
@@ -348,13 +350,15 @@ where
             .map(|tx| tx.length() as u64)
             .sum();
 
+        // system transactions have zero gas limit, so they only count towards
+        // the tx and byte limits
         let user_proposal = self.sequence_user_transactions(
             event_tracker,
             proposed_seq_num,
             base_fee,
-            tx_limit - system_transactions.len(),
+            tx_limit.saturating_sub(system_transactions.len()),
             proposal_gas_limit,
-            proposal_byte_limit - system_txs_size,
+            proposal_byte_limit.saturating_sub(system_txs_size),
             extending_blocks.iter().collect(),
             block_policy,
             state_read,
@@ -367,10 +371,21 @@ where
             total_size: _,
         } = user_proposal;
 
+        let GeneratedSystemTransactions {
+            leading: leading_system_transactions,
+            trailing: trailing_system_transactions,
+        } = system_transactions;
+
         let body = EthBlockBody {
-            transactions: system_transactions
+            transactions: leading_system_transactions
                 .into_iter()
+                .map(Recovered::<TxEnvelope>::from)
                 .chain(user_transactions)
+                .chain(
+                    trailing_system_transactions
+                        .into_iter()
+                        .map(Recovered::<TxEnvelope>::from),
+                )
                 .map(|tx| tx.into_inner())
                 .collect(),
             ommers: Default::default(),
@@ -569,12 +584,13 @@ where
         proposed_epoch: Epoch,
         proposed_round: Round,
         proposed_seq_num: SeqNum,
+        proposed_timestamp_ns: u128,
         block_author: Address,
         extending_blocks: &Vec<&EthValidatedBlock<ST, SCT>>,
         block_policy: &EthBlockPolicy<ST, SCT, CCT, CRT>,
         state_read: &mut ESRT,
         chain_config: &impl ChainConfig<CRT>,
-    ) -> Result<Vec<Recovered<TxEnvelope>>, ExecutionStateReadError> {
+    ) -> Result<GeneratedSystemTransactions, ExecutionStateReadError> {
         // TODO this should be inside SystemTransactionGenerator to prevent
         // exposing SYSTEM_SENDER_ETH_ADDRESS outside the crate
         let next_system_txn_nonce = *block_policy
@@ -600,6 +616,7 @@ where
             proposed_seq_num,
             proposed_epoch,
             proposed_round,
+            proposed_timestamp_ns,
             parent_block_epoch,
             block_author,
             next_system_txn_nonce,
@@ -612,10 +629,7 @@ where
             "generated system transactions"
         );
 
-        Ok(sys_txns
-            .into_iter()
-            .map(|sys_txn| sys_txn.into())
-            .collect_vec())
+        Ok(sys_txns)
     }
 
     fn sequence_user_transactions(

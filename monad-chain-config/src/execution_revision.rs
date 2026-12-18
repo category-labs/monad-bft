@@ -42,28 +42,33 @@ pub struct ExecutionChainParams {
     pub max_code_size: usize,
     pub prague_enabled: bool,
     pub validate_system_txs: bool,
+    pub mip_11_enabled: bool,
 }
 
 const EXECUTION_CHAIN_PARAMS_V_ZERO: ExecutionChainParams = ExecutionChainParams {
     max_code_size: 24 * 1024,
     prague_enabled: false,
     validate_system_txs: false,
+    mip_11_enabled: false,
 };
 
 const EXECUTION_CHAIN_PARAMS_V_ONE: ExecutionChainParams = ExecutionChainParams {
     max_code_size: 24 * 1024,
     prague_enabled: false,
     validate_system_txs: false,
+    mip_11_enabled: false,
 };
 
 const EXECUTION_CHAIN_PARAMS_V_TWO: ExecutionChainParams = ExecutionChainParams {
     max_code_size: 128 * 1024,
     prague_enabled: false,
     validate_system_txs: false,
+    mip_11_enabled: false,
 };
 
 const EXECUTION_CHAIN_PARAMS_V_FOUR: ExecutionChainParams = ExecutionChainParams {
     max_code_size: 128 * 1024,
     prague_enabled: true,
     validate_system_txs: true,
+    mip_11_enabled: false,
 };

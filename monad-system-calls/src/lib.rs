@@ -26,7 +26,9 @@ use alloy_primitives::{Address, B256, U256, hex};
 use alloy_rlp::Encodable;
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
-use monad_chain_config::{ChainConfig, revision::ChainRevision};
+use monad_chain_config::{
+    ChainConfig, execution_revision::ExecutionChainParams, revision::ChainRevision,
+};
 use monad_eth_types::ValidatedTx;
 use monad_types::{Epoch, GENESIS_SEQ_NUM, Round, SeqNum};
 use staking_contract::{StakingContractCall, StakingContractTransaction};
@@ -131,6 +133,35 @@ impl From<SystemTransaction> for Recovered<TxEnvelope> {
     }
 }
 
+fn execution_chain_params_at<CCT, CRT>(
+    chain_config: &CCT,
+    timestamp_ns: u128,
+) -> &'static ExecutionChainParams
+where
+    CCT: ChainConfig<CRT>,
+    CRT: ChainRevision,
+{
+    // timestamp_ns is untrusted for blocks under validation, so saturate
+    // instead of asserting
+    let timestamp_s: u64 = (timestamp_ns / 1_000_000_000)
+        .try_into()
+        .unwrap_or(u64::MAX);
+
+    chain_config
+        .get_execution_chain_revision(timestamp_s)
+        .execution_chain_params()
+}
+
+/// System calls expected in a block, split by where they are placed relative
+/// to the user transactions.
+#[derive(Debug, Default)]
+struct GeneratedSystemCalls {
+    /// System calls before the first user transaction.
+    leading: Vec<SystemCall>,
+    /// System calls after the last user transaction.
+    trailing: Vec<SystemCall>,
+}
+
 fn generate_system_calls<CCT, CRT>(
     proposed_seq_num: SeqNum,
     proposed_epoch: Epoch,
@@ -138,7 +169,8 @@ fn generate_system_calls<CCT, CRT>(
     parent_block_epoch: Epoch,
     block_author_address: Address,
     chain_config: &CCT,
-) -> Vec<SystemCall>
+    execution_chain_params: &ExecutionChainParams,
+) -> GeneratedSystemCalls
 where
     CCT: ChainConfig<CRT>,
     CRT: ChainRevision,
@@ -146,14 +178,14 @@ where
     let epoch_length = chain_config.get_epoch_length();
     let staking_activation = chain_config.get_staking_activation();
 
-    let mut system_calls = Vec::new();
+    let mut system_calls = GeneratedSystemCalls::default();
 
     // If staking activates in Epoch N, generate snapshot transactions
     // starting at the boundary of Epoch N-1
     let generate_snapshot_txn = proposed_seq_num.is_boundary_block(epoch_length)
         && proposed_seq_num.get_locked_epoch(epoch_length) >= staking_activation;
     if generate_snapshot_txn {
-        system_calls.push(SystemCall::StakingContractCall(
+        system_calls.leading.push(SystemCall::StakingContractCall(
             StakingContractCall::Snapshot,
         ));
     }
@@ -168,7 +200,7 @@ where
         proposed_seq_num == GENESIS_SEQ_NUM + SeqNum(1) && staking_activation == Epoch(2);
     let generate_epoch_change_txn = is_first_epoch_block || is_genesis_block;
     if generate_epoch_change_txn {
-        system_calls.push(SystemCall::StakingContractCall(
+        system_calls.leading.push(SystemCall::StakingContractCall(
             StakingContractCall::EpochChange {
                 new_epoch: proposed_epoch,
             },
@@ -182,7 +214,7 @@ where
         let block_reward_mon = chain_config.get_block_reward_mon(proposed_epoch, proposed_round);
         let block_reward = U256::from(StakingContractCall::MON) * U256::from(block_reward_mon);
 
-        system_calls.push(SystemCall::StakingContractCall(
+        system_calls.leading.push(SystemCall::StakingContractCall(
             StakingContractCall::Reward {
                 block_author_address,
                 block_reward,
@@ -190,7 +222,36 @@ where
         ));
     }
 
+    if execution_chain_params.mip_11_enabled {
+        system_calls.trailing.push(SystemCall::StakingContractCall(
+            StakingContractCall::Distribute,
+        ));
+    }
+
     system_calls
+}
+
+/// System transactions for a proposal: `leading` goes before the user
+/// transactions and `trailing` after them.
+#[derive(Debug, Clone, Default)]
+pub struct GeneratedSystemTransactions {
+    pub leading: Vec<SystemTransaction>,
+    pub trailing: Vec<SystemTransaction>,
+}
+
+impl GeneratedSystemTransactions {
+    /// System transactions in block order.
+    pub fn iter(&self) -> impl Iterator<Item = &SystemTransaction> {
+        self.leading.iter().chain(self.trailing.iter())
+    }
+
+    pub fn len(&self) -> usize {
+        self.leading.len() + self.trailing.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.leading.is_empty() && self.trailing.is_empty()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -198,38 +259,49 @@ pub struct SystemTransactionGenerator;
 
 impl SystemTransactionGenerator {
     // Used by a round leader to generate system calls for the proposing block
+    #[allow(clippy::too_many_arguments)]
     pub fn generate_system_transactions<CCT, CRT>(
         proposed_seq_num: SeqNum,
         proposed_epoch: Epoch,
         proposed_round: Round,
+        proposed_timestamp_ns: u128,
         parent_block_epoch: Epoch,
         block_author: Address,
         mut next_system_txn_nonce: u64,
         chain_config: &CCT,
-    ) -> Vec<SystemTransaction>
+    ) -> GeneratedSystemTransactions
     where
         CCT: ChainConfig<CRT>,
         CRT: ChainRevision,
     {
-        let system_calls = generate_system_calls(
+        let GeneratedSystemCalls { leading, trailing } = generate_system_calls(
             proposed_seq_num,
             proposed_epoch,
             proposed_round,
             parent_block_epoch,
             block_author,
             chain_config,
+            execution_chain_params_at(chain_config, proposed_timestamp_ns),
         );
 
-        system_calls
-            .into_iter()
-            .map(|sys_call| {
-                let system_txn = sys_call
-                    .into_signed_transaction(chain_config.chain_id(), next_system_txn_nonce);
-                next_system_txn_nonce += 1;
+        // nonces are assigned in block order: leading first, then trailing
+        let mut sign = |sys_calls: Vec<SystemCall>| -> Vec<SystemTransaction> {
+            sys_calls
+                .into_iter()
+                .map(|sys_call| {
+                    let system_txn = sys_call
+                        .into_signed_transaction(chain_config.chain_id(), next_system_txn_nonce);
+                    next_system_txn_nonce += 1;
 
-                system_txn
-            })
-            .collect()
+                    system_txn
+                })
+                .collect()
+        };
+
+        let leading = sign(leading);
+        let trailing = sign(trailing);
+
+        GeneratedSystemTransactions { leading, trailing }
     }
 }
 

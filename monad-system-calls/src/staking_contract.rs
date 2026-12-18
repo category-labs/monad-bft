@@ -31,6 +31,9 @@ pub(crate) enum StakingContractCall {
     EpochChange {
         new_epoch: Epoch,
     },
+    // always the last transaction of a block and must
+    // be preceded by a `Reward` transaction.
+    Distribute,
 }
 
 impl StakingContractCall {
@@ -44,6 +47,8 @@ impl StakingContractCall {
     pub const SNAPSHOT_FUNCTION_SELECTOR: FixedBytes<4> = FixedBytes::new(hex!("0x157eeb21"));
     // First 4 bytes of keccak("syscallOnEpochChange(uint64)")
     pub const EPOCH_CHANGE_FUNCTION_SELECTOR: FixedBytes<4> = FixedBytes::new(hex!("0x1d4e9f02"));
+    // First 4 bytes of keccak("syscallDistribute()")
+    pub const DISTRIBUTE_FUNCTION_SELECTOR: FixedBytes<4> = FixedBytes::new(hex!("0x2fafeb17"));
 
     pub const MON: u64 = 1_000_000_000_000_000_000;
 
@@ -52,7 +57,8 @@ impl StakingContractCall {
             let input = txn.input();
             return input.starts_with(Self::REWARD_FUNCTION_SELECTOR.as_slice())
                 || input.starts_with(Self::SNAPSHOT_FUNCTION_SELECTOR.as_slice())
-                || input.starts_with(Self::EPOCH_CHANGE_FUNCTION_SELECTOR.as_slice());
+                || input.starts_with(Self::EPOCH_CHANGE_FUNCTION_SELECTOR.as_slice())
+                || input.starts_with(Self::DISTRIBUTE_FUNCTION_SELECTOR.as_slice());
         }
 
         false
@@ -66,6 +72,7 @@ impl StakingContractCall {
             } => *block_reward,
             StakingContractCall::Snapshot => U256::ZERO,
             StakingContractCall::EpochChange { new_epoch: _ } => U256::ZERO,
+            StakingContractCall::Distribute => U256::ZERO,
         }
     }
 
@@ -87,6 +94,7 @@ impl StakingContractCall {
             ]
             .concat()
             .into(),
+            StakingContractCall::Distribute => Self::DISTRIBUTE_FUNCTION_SELECTOR.into(),
         }
     }
 
@@ -118,6 +126,9 @@ impl StakingContractCall {
                     self.as_legacy_transaction(chain_id, nonce),
                 ))
             }
+            StakingContractCall::Distribute => StakingContractTransaction::Distribute(
+                sign_with_system_sender(self.as_legacy_transaction(chain_id, nonce)),
+            ),
         }
     }
 
@@ -134,60 +145,21 @@ impl StakingContractCall {
         }
 
         let input = system_txn.input();
+        let expected_input = self.get_transaction_input();
+        if input != &expected_input {
+            return Err(SystemTransactionError::UnexpectedInput {
+                expected_input,
+                actual_input: input.clone(),
+            });
+        }
+
         let value = system_txn.value();
-
-        match self {
-            Self::Reward {
-                block_author_address: _,
-                block_reward,
-            } => {
-                let expected_input = self.get_transaction_input();
-                if input != &expected_input {
-                    return Err(SystemTransactionError::UnexpectedInput {
-                        expected_input,
-                        actual_input: input.clone(),
-                    });
-                }
-
-                if value != *block_reward {
-                    return Err(SystemTransactionError::UnexpectedValue {
-                        expected_value: *block_reward,
-                        actual_value: value,
-                    });
-                }
-            }
-            Self::Snapshot => {
-                let expected_input = self.get_transaction_input();
-                if input != &expected_input {
-                    return Err(SystemTransactionError::UnexpectedInput {
-                        expected_input,
-                        actual_input: input.clone(),
-                    });
-                }
-
-                if value != U256::ZERO {
-                    return Err(SystemTransactionError::UnexpectedValue {
-                        expected_value: U256::ZERO,
-                        actual_value: value,
-                    });
-                }
-            }
-            Self::EpochChange { new_epoch: _ } => {
-                let expected_input = self.get_transaction_input();
-                if input != &expected_input {
-                    return Err(SystemTransactionError::UnexpectedInput {
-                        expected_input,
-                        actual_input: input.clone(),
-                    });
-                }
-
-                if value != U256::ZERO {
-                    return Err(SystemTransactionError::UnexpectedValue {
-                        expected_value: U256::ZERO,
-                        actual_value: value,
-                    });
-                }
-            }
+        let expected_value = self.get_transaction_value();
+        if value != expected_value {
+            return Err(SystemTransactionError::UnexpectedValue {
+                expected_value,
+                actual_value: value,
+            });
         }
 
         Ok(())
@@ -199,6 +171,7 @@ pub enum StakingContractTransaction {
     Reward(Recovered<TxEnvelope>),
     Snapshot(Recovered<TxEnvelope>),
     EpochChange(Recovered<TxEnvelope>),
+    Distribute(Recovered<TxEnvelope>),
 }
 
 impl StakingContractTransaction {
@@ -207,6 +180,7 @@ impl StakingContractTransaction {
             Self::Reward(txn) => txn,
             Self::Snapshot(txn) => txn,
             Self::EpochChange(txn) => txn,
+            Self::Distribute(txn) => txn,
         }
     }
 
@@ -215,6 +189,42 @@ impl StakingContractTransaction {
             Self::Reward(txn) => txn,
             Self::Snapshot(txn) => txn,
             Self::EpochChange(txn) => txn,
+            Self::Distribute(txn) => txn,
+        }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use alloy_primitives::keccak256;
+
+    use super::StakingContractCall;
+
+    #[test]
+    fn test_function_selectors_match_signatures() {
+        for (selector, signature) in [
+            (
+                StakingContractCall::REWARD_FUNCTION_SELECTOR,
+                "syscallReward(address)",
+            ),
+            (
+                StakingContractCall::SNAPSHOT_FUNCTION_SELECTOR,
+                "syscallSnapshot()",
+            ),
+            (
+                StakingContractCall::EPOCH_CHANGE_FUNCTION_SELECTOR,
+                "syscallOnEpochChange(uint64)",
+            ),
+            (
+                StakingContractCall::DISTRIBUTE_FUNCTION_SELECTOR,
+                "syscallDistribute()",
+            ),
+        ] {
+            assert_eq!(
+                selector.as_slice(),
+                &keccak256(signature.as_bytes())[..4],
+                "{signature}"
+            );
         }
     }
 }

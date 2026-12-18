@@ -41,7 +41,9 @@ use monad_eth_types::{
     EthAccount, EthExecutionProtocol, EthHeader, ExtractEthAddress, ValidatedTx,
 };
 use monad_execution_state_read::{ExecutionStateRead, ExecutionStateReadError};
-use monad_system_calls::validator::{SystemTransactionValidationError, SystemTransactionValidator};
+use monad_system_calls::validator::{
+    BlockSystemTransactions, SystemTransactionValidationError, SystemTransactionValidator,
+};
 use monad_types::{
     Balance, BlockId, Epoch, Nonce, Round, SeqNum, GENESIS_BLOCK_ID, GENESIS_ROUND, GENESIS_SEQ_NUM,
 };
@@ -101,7 +103,7 @@ where
     SCT: SignatureCollection<NodeIdPubKey = CertificateSignaturePubKey<ST>>,
 {
     pub block: ConsensusFullBlock<ST, SCT, EthExecutionProtocol>,
-    pub system_txns: Vec<ValidatedTx>,
+    pub system_txns: BlockSystemTransactions,
     pub validated_txns: Vec<ValidatedTx>,
     pub nonce_usages: NonceUsageMap,
     pub txn_fees: TxnFees,
@@ -1010,9 +1012,12 @@ where
 
     fn system_transaction_nonce_check(
         &self,
-        system_txns: &[ValidatedTx],
+        system_txns: &BlockSystemTransactions,
         account_nonces: &mut BTreeMap<&Address, u64>,
     ) -> Result<(), BlockPolicyError> {
+        // system transactions in block order: leading, then trailing. User
+        // transactions can't be sent by the system sender, so checking all
+        // system transaction nonces first is equivalent to block order.
         for sys_txn in system_txns.iter() {
             let sys_txn_signer = sys_txn.signer();
             let sys_txn_nonce = sys_txn.nonce();
@@ -1108,7 +1113,7 @@ where
     fn extract_signers(
         &self,
         validated_txns: &[ValidatedTx],
-        system_txns: &[ValidatedTx],
+        system_txns: &BlockSystemTransactions,
     ) -> HashSet<Address> {
         // TODO fix this unnecessary copy into a new vec to generate an owned Address
         let mut tx_signers: HashSet<Address> =
@@ -1433,7 +1438,7 @@ mod test {
             generate_consensus_test_block(round, seq_num, BASE_FEE, &MockChainConfig::DEFAULT, txs);
         EthValidatedBlock {
             block: consensus_test_block.block,
-            system_txns: Vec::new(),
+            system_txns: Default::default(),
             validated_txns: consensus_test_block.validated_txns,
             nonce_usages: unsafe {
                 // Workaround for type resolution failure due to circular dependency
