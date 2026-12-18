@@ -15,10 +15,14 @@
 
 //! Only scenarios belong here: the describe pre-pass runs every test in this binary.
 
+mod catchup;
+mod coda;
 mod fast;
 mod hatches;
 mod loss;
 mod partition;
 mod persist;
+mod restart;
 mod skew;
+mod statesync;
 mod wan;

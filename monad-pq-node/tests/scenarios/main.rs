@@ -15,11 +15,7 @@
 
 //! Whole-validator scenarios on the deterministic simulator.
 
-mod catchup;
-mod coda;
 mod equivocation;
-mod restart;
 mod spoofing;
-mod statesync;
 mod sweep;
 mod wan;
