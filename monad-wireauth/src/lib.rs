@@ -23,6 +23,7 @@ mod cookie;
 mod error;
 mod filter;
 mod metrics;
+mod rate_limit;
 mod state;
 
 pub use api::API;
