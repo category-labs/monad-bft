@@ -16,7 +16,7 @@
 //! State Sync (F-cs-jump): a validator far behind (empty, or from old
 //! stores) syncs a state, anchors Chain Sync and emits every later slot.
 
-use monad_pq_harness::{prelude::*, sim::restart_without_ledger_at};
+use monad_pq_harness::prelude::*;
 
 const VALIDATORS: u64 = 4;
 const SEED: u64 = 0x57A7;
@@ -202,9 +202,7 @@ fn restart_without_the_ledger_store() -> Scenario {
     };
     base(case, SLOTS)
         .crash(Slot(CRASH), NODE, Loses::Memory)
-        .sim_at(Slot(BOOT), |swarm, _| {
-            restart_without_ledger_at(swarm, NodeId::dummy(NODE), at_deadline(BOOT))
-        })
+        .restart(Slot(BOOT), NODE, Persist::LedgerLost)
         .sim_check(|swarm, _| {
             let summary = summarize("state sync without a ledger store", swarm);
             assert_blocks_agree(swarm, Slot(SLOTS));

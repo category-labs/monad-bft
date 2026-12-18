@@ -67,15 +67,16 @@ impl Wan {
                 };
                 geo_network(&wan.geo(), &links)
             });
-        offsets
+        let scenario = offsets
             .into_iter()
             .zip(0..validators)
+            .filter(|(offset, _)| *offset != ClockDiff(0))
             .fold(scenario, |scenario, (offset, id)| {
-                scenario.sim_node(id, move |spec| {
-                    let node = spec.validator().with_clock_offset(offset);
-                    if id < live { node } else { node.start_down() }
-                })
-            })
+                scenario.clock_offset(id, offset)
+            });
+        (live..validators).fold(scenario, |scenario, id| {
+            scenario.sim_node(id, |spec| spec.validator().start_down())
+        })
     }
 }
 

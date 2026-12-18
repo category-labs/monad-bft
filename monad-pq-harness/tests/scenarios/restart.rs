@@ -20,10 +20,7 @@
 //! and view: the wire records of all its incarnations are compared.
 
 use monad_pq_coda::CodaMessage;
-use monad_pq_harness::{
-    prelude::*,
-    sim::{restart_at, timestamp_of},
-};
+use monad_pq_harness::{prelude::*, sim::timestamp_of};
 
 const VALIDATORS: u64 = 4;
 const SLOTS: u64 = 60;
@@ -37,13 +34,9 @@ fn base(validators: u64, slots: u64) -> Scenario {
         .scheme(Scheme::D33LeanSig)
 }
 
-// down from genesis until `boot`, too few slots behind for a .join
+// down from genesis until `boot`
 fn late_start(scenario: Scenario, boot: u64) -> Scenario {
-    scenario
-        .sim_node(NODE, |spec| spec.validator().start_down())
-        .sim_at(Slot(boot), move |swarm, _| {
-            restart_at(swarm, NodeId::dummy(NODE), at_deadline(boot))
-        })
+    scenario.join(Slot(boot), NODE, Stores::Empty)
 }
 
 fn last_block(swarm: &Swarm<SimNode>, id: u64) -> Option<Slot> {

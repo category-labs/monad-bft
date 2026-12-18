@@ -18,8 +18,8 @@
 //! (deviation(F-sender-auth)), and `Finalized`, Coda messages and chain
 //! votes carry no signature (deviation(F-cadence-unsigned)): whoever can
 //! send frames to a validator can speak for any other in those messages.
-//! `Swarm::inject` hands a message to a node past the network under a
-//! claimed sender, as such an attacker would.
+//! `.inject` hands a message to a node past the network under a claimed
+//! sender, as such an attacker would.
 //!
 //! The thresholds hold: a forger of at most f senders changes nothing, as f
 //! Byzantine validators change nothing, and a forged vote or path vote fails
@@ -56,7 +56,8 @@ const SLOT: Slot = Slot(20);
 const LEAD: Duration = Duration::from_millis(800);
 // the forged chain votes name this cap, far past the run
 const FORGED_CAP: Slot = Slot(100_000);
-// the last deadline before the forge time: the injections queue ahead of its events
+// the last deadline before the forge time, where the hatch that forges
+// non-member senders queues them
 const FORGE_SLOT: Slot = Slot(11);
 // the slots the forged Coda messages arrive in
 const CODA_FORGED: Range<u64> = 5..25;
@@ -104,10 +105,13 @@ fn base(validators: u64) -> Scenario {
         .scheme(Scheme::D33LeanSig)
 }
 
-// `validators` correct validators on a 10 ms network; `forge` injects at the
-// forge time
-fn run(validators: u64, forge: impl Fn(&mut Swarm<SimNode>) + 'static) -> Scenario {
-    base(validators).sim_at(FORGE_SLOT, move |swarm, _| forge(swarm))
+fn injection(at: Time, to: u64, claimed: u64, message: &SimMessage) -> Injection {
+    Injection {
+        at,
+        to,
+        claimed,
+        message: message.message.clone(),
+    }
 }
 
 // every validator commits every slot on the fast path, emits the same
@@ -133,20 +137,21 @@ fn untouched(name: String, scenario: Scenario) -> Scenario {
 // to every validator: `message` as from each of the first `senders` other
 // validators
 fn forge_from_validators(
-    swarm: &mut Swarm<SimNode>,
     validators: u64,
     senders: u64,
     at: Time,
     message: &SimMessage,
-) {
+) -> Vec<Injection> {
+    let mut injections = Vec::new();
     for to in 0..validators {
         let claimed = (0..validators)
             .filter(|id| *id != to)
             .take(senders as usize);
         for from in claimed {
-            swarm.inject(at, &NodeId::dummy(to), NodeId::dummy(from), message.clone());
+            injections.push(injection(at, to, from, message));
         }
     }
+    injections
 }
 
 // The control of every test below: the forgeries reach an open slot in time.
@@ -155,9 +160,12 @@ fn forge_from_validators(
 fn finalized_from_f_senders(validators: u64) -> Scenario {
     let message = finalized_bottom(validators);
     let senders = f(validators);
-    let scenario = run(validators, move |swarm| {
-        forge_from_validators(swarm, validators, senders, forge_time(), &message);
-    });
+    let scenario = base(validators).inject(forge_from_validators(
+        validators,
+        senders,
+        forge_time(),
+        &message,
+    ));
     untouched(format!("spoofing finalized f {validators}"), scenario)
 }
 
@@ -173,12 +181,11 @@ fn votes_with_a_foreign_key(validators: u64) -> Scenario {
     let vote = cadence(CadenceWireMsg::signed_vote(SLOT, bottom(validators), &key));
     let fast_bottom = Lanes::new(lanes, |_| PathEntry::Fast(Entry::Excluded));
     let path_vote = cadence(CadenceWireMsg::signed_path_vote(SLOT, fast_bottom, &key));
-    let scenario = run(validators, move |swarm| {
-        for message in [&vote, &path_vote] {
-            let everyone = validators - 1;
-            forge_from_validators(swarm, validators, everyone, forge_time(), message);
-        }
-    });
+    let everyone = validators - 1;
+    let scenario =
+        base(validators).inject([&vote, &path_vote].into_iter().flat_map(|message| {
+            forge_from_validators(validators, everyone, forge_time(), message)
+        }));
     untouched(format!("spoofing votes {validators}"), scenario)
 }
 
@@ -190,18 +197,22 @@ fn chain_votes_from_f_senders(validators: u64) -> Scenario {
         chain_hash: ChainHash([0xF0; 32]),
     });
     let senders = f(validators);
-    let scenario = run(validators, move |swarm| {
-        forge_from_validators(swarm, validators, senders, forge_time(), &vote);
-    });
+    let scenario = base(validators).inject(forge_from_validators(
+        validators,
+        senders,
+        forge_time(),
+        &vote,
+    ));
     untouched(format!("spoofing chain votes f {validators}"), scenario)
 }
 
 // a claimed sender outside the validator set has no seat, however many of
-// them there are
+// them there are. A hatch: `.inject` refuses a sender that is not a member
+// on the sim, whose transport has no member check to drop it
 fn finalized_from_non_validators() -> Scenario {
     let validators = 4;
     let message = finalized_bottom(validators);
-    let scenario = run(validators, move |swarm| {
+    let scenario = base(validators).sim_at(FORGE_SLOT, move |swarm, _| {
         for to in 0..validators {
             for stranger in validators..3 * validators {
                 let (to, from) = (NodeId::dummy(to), NodeId::dummy(stranger));
@@ -236,7 +247,21 @@ fn coda_from_f_senders() -> Scenario {
             forged.push(CodaMessage::Echo { view, lane, value });
         }
     }
-    let claimed = NodeId::dummy(1);
+    let claimed = 1;
+    let mut injections = Vec::new();
+    for slot in CODA_FORGED {
+        for step in 0..40 {
+            let at = at_deadline(slot) + Duration::from_millis(20 * step);
+            for to in (0..validators).filter(|to| *to != claimed) {
+                for message in &forged {
+                    let message = message.clone();
+                    let slot = Slot(slot);
+                    let message = cadence(CadenceWireMsg::Coda { slot, message });
+                    injections.push(injection(at, to, claimed, &message));
+                }
+            }
+        }
+    }
     base(validators)
         .sim_drop_during(Slot(10), Slot(20), [0], |_| {
             let starved = [NodeId::dummy(2), NodeId::dummy(3)];
@@ -250,24 +275,7 @@ fn coda_from_f_senders() -> Scenario {
         })
         // Coda keeps nothing before it starts, at the slot's deadline plus
         // delta at the earliest: the forgeries come every 20 ms
-        .sim_at(Slot(CODA_FORGED.start - 1), move |swarm, _| {
-            for slot in CODA_FORGED {
-                for step in 0..40 {
-                    let at = at_deadline(slot) + Duration::from_millis(20 * step);
-                    for to in (0..validators)
-                        .map(NodeId::dummy)
-                        .filter(|to| *to != claimed)
-                    {
-                        for message in &forged {
-                            let message = message.clone();
-                            let slot = Slot(slot);
-                            let message = cadence(CadenceWireMsg::Coda { slot, message });
-                            swarm.inject(at, &to, claimed, message);
-                        }
-                    }
-                }
-            }
-        })
+        .inject(injections)
         .sim_check(move |swarm, _| {
             let summary = summarize("spoofing coda f", swarm);
             assert_blocks_agree(swarm, Slot(SLOTS));
@@ -276,7 +284,7 @@ fn coda_from_f_senders() -> Scenario {
                     let coda = node.committed_on(CommitPath::Coda);
                     assert!(!coda.is_empty(), "no Coda commit at {id:?}\n{summary}");
                     // the forgeries were delivered (20 slots, 40 times, 2 views)
-                    if id != claimed {
+                    if id != NodeId::dummy(claimed) {
                         assert!(node.delivered("coda-vote1") >= 1600, "{id:?}\n{summary}");
                     }
                 });
@@ -291,12 +299,8 @@ const TARGET: u64 = 3;
 fn forge_finalized_at_the_target() -> Scenario {
     let validators = 7;
     let message = finalized_bottom(validators);
-    run(validators, move |swarm| {
-        for from in 0..f(validators) + 1 {
-            let (to, from) = (NodeId::dummy(TARGET), NodeId::dummy(from));
-            swarm.inject(forge_time(), &to, from, message.clone());
-        }
-    })
+    base(validators)
+        .inject((0..f(validators) + 1).map(|from| injection(forge_time(), TARGET, from, &message)))
 }
 
 // The same run, pinned as it is today. Validator 3 commits ⊥ for the slot
@@ -360,10 +364,13 @@ fn forge_chain_votes_everywhere() -> Scenario {
         cap: FORGED_CAP,
         chain_hash: ChainHash([0xF0; 32]),
     });
-    run(validators, move |swarm| {
-        let senders = f(validators) + 1;
-        forge_from_validators(swarm, validators, senders, forge_time(), &vote);
-    })
+    let senders = f(validators) + 1;
+    base(validators).inject(forge_from_validators(
+        validators,
+        senders,
+        forge_time(),
+        &vote,
+    ))
 }
 
 // The same run, pinned as it is today. Each validator sees f+1 matching

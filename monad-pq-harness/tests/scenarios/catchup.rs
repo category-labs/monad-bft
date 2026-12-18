@@ -19,7 +19,7 @@
 //! it pulls their metablocks (and proposals) from the peers and emits the
 //! same BlockEntries, committed by Chain Sync.
 
-use monad_pq_harness::{prelude::*, sim::restart_at};
+use monad_pq_harness::prelude::*;
 
 const SEED: u64 = 0xCA7C;
 const BOOT: u64 = 130;
@@ -31,10 +31,7 @@ fn late_start(validators: u64) -> Scenario {
         .seed(SEED)
         .slots(SLOTS)
         .scheme(Scheme::D33LeanSig)
-        .sim_node(late, |spec| spec.validator().start_down())
-        .sim_at(Slot(BOOT), move |swarm, _| {
-            restart_at(swarm, NodeId::dummy(late), at_deadline(BOOT))
-        })
+        .join(Slot(BOOT), late, Stores::Empty)
         .sim_check(move |swarm, _| {
             let summary = summarize(&format!("catchup {validators}"), swarm);
             assert_blocks_agree(swarm, Slot(SLOTS));

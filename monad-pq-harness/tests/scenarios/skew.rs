@@ -63,7 +63,7 @@ fn skewed(offsets_ms: Vec<i64>) -> Scenario {
         .filter(|(ms, _)| *ms != 0)
         .fold(scenario, |scenario, (ms, id)| {
             let offset = ClockDiff(i128::from(ms) * 1_000_000);
-            scenario.sim_node(id, move |spec| spec.validator().with_clock_offset(offset))
+            scenario.clock_offset(id, offset)
         })
 }
 
