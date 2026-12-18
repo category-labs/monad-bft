@@ -31,7 +31,7 @@ use std::{error::Error, fs, net::SocketAddr};
 
 use monad_mcp_ledger::LedgerReader;
 use monad_mcp_node::ledger::LedgerSink;
-use monad_pq_net::transport::{Link, udp::UdpTransport};
+use monad_pq_net::transport::{self, Transport, dataplane::Dataplane};
 use monad_pq_proposing::TxIngress;
 use tracing::Instrument as _;
 
@@ -79,18 +79,18 @@ async fn run(config: Config) -> Result<(), RunError> {
     config.validate()?;
     let tx_ingress = tx_ingress(&config).await?;
     let node = Node::with_tx_ingress(&config, stores(&config)?, tx_ingress)?;
-    let epoch_handle = node.epoch_handle().clone();
     let ledger = LedgerSink::spawn(&config.node.ledger.dir)?;
     let ledger_tip = LedgerReader::new(&config.node.ledger.dir)
         .scan()?
         .into_iter()
         .max();
 
-    let address = SocketAddr::from(([0, 0, 0, 0], config.node.network.port));
-    let udp =
-        UdpTransport::bind(config.node.node_id, address, config.peers(), epoch_handle).await?;
-    let (handle, link) = Link::pair();
-    let _udp = udp.spawn(link);
+    // the node gives the peer table to the transport when it starts
+    let network = config.network();
+    let dataplane = Dataplane::bind(&network).await?;
+    let credential = config.node.credential();
+    let transport = Transport::new(&credential.transport_key, &network, dataplane.spawn());
+    let handle = transport::spawn(transport);
 
     AsyncNode::new(node, Clock::start(), handle)
         .with_ledger(ledger, ledger_tip)

@@ -13,74 +13,94 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! The wire form of an app message and the frame that carries it: sender
-//! node id (8 bytes, little endian), kind (1 byte), payload; one frame per
-//! datagram, a fragment of a larger message included.
+//! The wire form of an app message: its bytes and its tag. The transport
+//! sends the tag as the protocol byte of the session, so no frame of this
+//! crate goes around the bytes.
 //!
-//! Kinds: 1 Cadence, 2 Chunk (one 1440-byte v2 chunk packet), 3 Pull,
-//! 5 ChainSync, 6 StateSync, 7 Fragment, 8 SignedHeader. Kind 4 was mcp's
-//! Tx: a transaction is not a message between nodes here.
-//!
-//! deviation(F-pq-datagram): a message over [`MAX_FRAME_LEN`] (a ML-DSA vote
-//! of 2420 B, a leanSig signed header, a `ProposalResp`) is split into
-//! frames of kind 7, a [`Fragment`], and reassembled by the receiving
-//! transport.
+//! deviation(F-pq-datagram): a message over one datagram (a ML-DSA vote of
+//! 2420 B, a leanSig signed header, a `ProposalResp`) is fragmented by the
+//! transport. A chunk is never fragmented: a v2 chunk packet fills one
+//! datagram.
 
 use std::{convert::Infallible, fmt::Debug};
 
 use alloy_rlp::{Decodable, Encodable};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use monad_mcp_da::stub::MalformedPacket;
 use monad_pq_api::{
-    NodeId,
     da::{Dissemination, SignedHeaderMsg},
     network::AppMessage,
 };
 
-// the packet kinds of the frame header
-pub const CADENCE: u8 = 1;
-pub const CHUNK: u8 = 2;
-pub const PULL: u8 = 3;
-pub const CHAIN_SYNC: u8 = 5;
-pub const STATE_SYNC: u8 = 6;
-pub const FRAGMENT: u8 = 7;
-pub const SIGNED_HEADER: u8 = 8;
+use crate::transport::MAX_DATAGRAM_PAYLOAD_LEN;
 
-const SENDER_LEN: usize = 8;
-pub const HEADER_LEN: usize = SENDER_LEN + 1;
-
-// MTU 1500 less the IPv4 and UDP headers
-pub const MAX_FRAME_LEN: usize = 1500 - 20 - 8;
-
-// msg_id (8), index (2), count (2), inner kind (1)
-const FRAGMENT_FIELDS_LEN: usize = 13;
-// every fragment but the last of a message carries exactly this many bytes
-pub const FRAGMENT_PAYLOAD_LEN: usize = MAX_FRAME_LEN - HEADER_LEN - FRAGMENT_FIELDS_LEN;
-// bounds of a fragmented message
-pub const MAX_MESSAGE_LEN: usize = 64 * 1024;
-pub const MAX_FRAGMENTS: usize = MAX_MESSAGE_LEN.div_ceil(FRAGMENT_PAYLOAD_LEN);
-
-// Whether a wire message can cross the transport, in one frame or
-// fragmented: one that cannot is dropped there, so there is no point in
-// repeating it.
-pub trait Datagram {
-    fn fits(&self) -> bool;
+// The case of a wire message, in one byte.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum WireAppTag {
+    // 0 is the legacy value of the session protocol
+    Cadence = 1,
+    Chunk = 2,
+    SignedHeader = 3,
+    ChunkPull = 4,
+    ChainSync = 5,
+    StateSync = 6,
 }
 
-impl Datagram for WireMessage {
-    fn fits(&self) -> bool {
-        self.payload().len() <= MAX_MESSAGE_LEN
+impl From<WireAppTag> for u8 {
+    fn from(tag: WireAppTag) -> Self {
+        tag as u8
     }
 }
 
-impl<C> Datagram for AppMessage<C> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UnknownTag(pub u8);
+
+impl TryFrom<u8> for WireAppTag {
+    type Error = UnknownTag;
+
+    fn try_from(byte: u8) -> Result<Self, UnknownTag> {
+        let tag = match byte {
+            1 => Self::Cadence,
+            2 => Self::Chunk,
+            3 => Self::SignedHeader,
+            4 => Self::ChunkPull,
+            5 => Self::ChainSync,
+            6 => Self::StateSync,
+            _ => return Err(UnknownTag(byte)),
+        };
+        Ok(tag)
+    }
+}
+
+// the longest message the transport fragments: the receiver drops a longer one
+pub const MAX_MESSAGE_LEN: usize = 512 * 1024;
+
+// Whether a wire message can cross the transport, in one datagram or
+// fragmented: one that cannot is dropped there, so there is no point in
+// repeating it.
+pub trait Fits {
+    fn fits(&self) -> bool;
+}
+
+impl Fits for WireMessage {
+    fn fits(&self) -> bool {
+        let limit = match self {
+            Self::Chunk(_) => MAX_DATAGRAM_PAYLOAD_LEN,
+            _ => MAX_MESSAGE_LEN,
+        };
+        self.payload().len() <= limit
+    }
+}
+
+impl<C> Fits for AppMessage<C> {
     fn fits(&self) -> bool {
         true
     }
 }
 
 // A form of M on the wire. One message can need several wire messages.
-pub trait Wire<M>: Clone + PartialEq + Sized + Datagram {
+pub trait Wire<M>: Clone + PartialEq + Sized + Fits {
     type Malformed: Debug;
 
     fn to_wire(message: &M) -> impl Iterator<Item = Self>;
@@ -88,7 +108,7 @@ pub trait Wire<M>: Clone + PartialEq + Sized + Datagram {
     fn from_wire(wire: Self) -> Result<M, Self::Malformed>;
 }
 
-// the app message of the transport: the kind is a field of the frame header
+// the app message of the transport: its case is the tag
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum WireMessage {
     Cadence(Bytes),
@@ -102,14 +122,14 @@ pub enum WireMessage {
 }
 
 impl WireMessage {
-    pub fn kind(&self) -> u8 {
+    pub fn tag(&self) -> WireAppTag {
         match self {
-            Self::Cadence(_) => CADENCE,
-            Self::SignedHeader(_) => SIGNED_HEADER,
-            Self::Chunk(_) => CHUNK,
-            Self::Pull(_) => PULL,
-            Self::ChainSync(_) => CHAIN_SYNC,
-            Self::StateSync(_) => STATE_SYNC,
+            Self::Cadence(_) => WireAppTag::Cadence,
+            Self::SignedHeader(_) => WireAppTag::SignedHeader,
+            Self::Chunk(_) => WireAppTag::Chunk,
+            Self::Pull(_) => WireAppTag::ChunkPull,
+            Self::ChainSync(_) => WireAppTag::ChainSync,
+            Self::StateSync(_) => WireAppTag::StateSync,
         }
     }
 
@@ -124,106 +144,27 @@ impl WireMessage {
         }
     }
 
-    // None for an unknown kind
-    pub fn from_parts(kind: u8, payload: Bytes) -> Option<Self> {
-        let message = match kind {
-            CADENCE => Self::Cadence(payload),
-            SIGNED_HEADER => Self::SignedHeader(payload),
-            CHUNK => Self::Chunk(payload),
-            PULL => Self::Pull(payload),
-            CHAIN_SYNC => Self::ChainSync(payload),
-            STATE_SYNC => Self::StateSync(payload),
-            _ => return None,
-        };
-        Some(message)
+    pub fn into_payload(self) -> Bytes {
+        match self {
+            Self::Cadence(payload)
+            | Self::SignedHeader(payload)
+            | Self::Chunk(payload)
+            | Self::Pull(payload)
+            | Self::ChainSync(payload)
+            | Self::StateSync(payload) => payload,
+        }
     }
-}
 
-pub fn encode_frame(sender: NodeId, message: &WireMessage) -> Bytes {
-    let payload = message.payload();
-    let mut frame = BytesMut::with_capacity(HEADER_LEN + payload.len());
-    frame.put_u64_le(u64::from(sender));
-    frame.put_u8(message.kind());
-    frame.put_slice(payload);
-    frame.freeze()
-}
-
-// None for a frame without a header or of an unknown kind. The length is not
-// bounded here: the receiver bounds its datagram.
-pub fn decode_frame(frame: &[u8]) -> Option<(NodeId, WireMessage)> {
-    let (sender, rest) = frame.split_first_chunk::<SENDER_LEN>()?;
-    let (kind, payload) = rest.split_first()?;
-    let sender = NodeId::dummy(u64::from_le_bytes(*sender));
-    let message = WireMessage::from_parts(*kind, Bytes::copy_from_slice(payload))?;
-    Some((sender, message))
-}
-
-// a piece of a message that does not fit one frame
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Fragment {
-    // tells the fragments of one sender's messages apart
-    pub msg_id: u64,
-    pub index: u16,
-    pub count: u16,
-    // the kind of the whole message
-    pub inner_kind: u8,
-    pub bytes: Bytes,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Frame {
-    Message(WireMessage),
-    Fragment(Fragment),
-}
-
-// None for a frame without a header or fields, or of an unknown kind
-pub fn decode_any_frame(frame: &[u8]) -> Option<(NodeId, Frame)> {
-    let (sender, rest) = frame.split_first_chunk::<SENDER_LEN>()?;
-    let (kind, payload) = rest.split_first()?;
-    let sender = NodeId::dummy(u64::from_le_bytes(*sender));
-    if *kind != FRAGMENT {
-        let message = WireMessage::from_parts(*kind, Bytes::copy_from_slice(payload))?;
-        return Some((sender, Frame::Message(message)));
+    pub fn from_parts(tag: WireAppTag, payload: Bytes) -> Self {
+        match tag {
+            WireAppTag::Cadence => Self::Cadence(payload),
+            WireAppTag::SignedHeader => Self::SignedHeader(payload),
+            WireAppTag::Chunk => Self::Chunk(payload),
+            WireAppTag::ChunkPull => Self::Pull(payload),
+            WireAppTag::ChainSync => Self::ChainSync(payload),
+            WireAppTag::StateSync => Self::StateSync(payload),
+        }
     }
-    let (msg_id, payload) = payload.split_first_chunk::<8>()?;
-    let (index, payload) = payload.split_first_chunk::<2>()?;
-    let (count, payload) = payload.split_first_chunk::<2>()?;
-    let (inner_kind, bytes) = payload.split_first()?;
-    let fragment = Fragment {
-        msg_id: u64::from_le_bytes(*msg_id),
-        index: u16::from_le_bytes(*index),
-        count: u16::from_le_bytes(*count),
-        inner_kind: *inner_kind,
-        bytes: Bytes::copy_from_slice(bytes),
-    };
-    Some((sender, Frame::Fragment(fragment)))
-}
-
-// The frames of a message: one frame, byte-identical to `encode_frame`, if it
-// fits, else fragments. None if it is over MAX_MESSAGE_LEN.
-pub fn frames_of(sender: NodeId, msg_id: u64, message: &WireMessage) -> Option<Vec<Bytes>> {
-    let frame = encode_frame(sender, message);
-    if frame.len() <= MAX_FRAME_LEN {
-        return Some(vec![frame]);
-    }
-    let payload = message.payload();
-    if payload.len() > MAX_MESSAGE_LEN {
-        return None;
-    }
-    let count = payload.len().div_ceil(FRAGMENT_PAYLOAD_LEN);
-    let mut frames = Vec::with_capacity(count);
-    for (index, piece) in payload.chunks(FRAGMENT_PAYLOAD_LEN).enumerate() {
-        let mut frame = BytesMut::with_capacity(HEADER_LEN + FRAGMENT_FIELDS_LEN + piece.len());
-        frame.put_u64_le(u64::from(sender));
-        frame.put_u8(FRAGMENT);
-        frame.put_u64_le(msg_id);
-        frame.put_u16_le(index as u16);
-        frame.put_u16_le(count as u16);
-        frame.put_u8(message.kind());
-        frame.put_slice(piece);
-        frames.push(frame.freeze());
-    }
-    Some(frames)
 }
 
 #[derive(Debug)]
@@ -330,14 +271,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::test_util::{Dummy, dissemination, node, signed_header};
+    use crate::test_util::{Dummy, dissemination, signed_header};
 
     type Msg = AppMessage<Dummy>;
 
-    // a v2 chunk packet fills one udp segment
-    const CHUNK_PACKET_LEN: usize = 1440;
-
-    // the messages of the wire kinds that are one wire message
     fn pid() -> ProposalId {
         let bytes = alloy_rlp::encode([3u8; 32]);
         ProposalId::decode(&mut bytes.as_slice()).expect("32 bytes")
@@ -353,7 +290,8 @@ mod tests {
         }
     }
 
-    fn one_wire_messages() -> Vec<(u8, Msg)> {
+    // the messages that are one wire message, with the tag of each
+    fn one_wire_messages() -> Vec<(WireAppTag, Msg)> {
         let vote = ChainVote {
             cap: Slot(8),
             chain_hash: ChainHash([1; 32]),
@@ -368,58 +306,64 @@ mod tests {
         };
         let scope = ProposalScope::new(Slot(5), Lane::new_unchecked(1));
         vec![
-            (CADENCE, AppMessage::Cadence(Dummy { value: 77 })),
-            (PULL, AppMessage::Pull(pull())),
             (
-                SIGNED_HEADER,
+                WireAppTag::Cadence,
+                AppMessage::Cadence(Dummy { value: 77 }),
+            ),
+            (WireAppTag::ChunkPull, AppMessage::Pull(pull())),
+            (
+                WireAppTag::SignedHeader,
                 AppMessage::SignedHeader(signed_header(Scheme::D33Secp)),
             ),
             (
-                SIGNED_HEADER,
+                WireAppTag::SignedHeader,
                 AppMessage::SignedHeader(signed_header(Scheme::D33LeanSig)),
             ),
             (
-                CHAIN_SYNC,
+                WireAppTag::ChainSync,
                 AppMessage::ChainSync(ChainSyncMessage::ChainVote(vote)),
             ),
             (
-                CHAIN_SYNC,
+                WireAppTag::ChainSync,
                 AppMessage::ChainSync(ChainSyncMessage::MetablockReq {
                     slots: Slot(1)..Slot(9),
                 }),
             ),
             (
-                STATE_SYNC,
+                WireAppTag::StateSync,
                 AppMessage::StateSync(StateSyncMessage::StateResp(response)),
             ),
             (
-                CHAIN_SYNC,
+                WireAppTag::ChainSync,
                 AppMessage::ChainSync(ChainSyncMessage::ProposalReq { scope, pid: pid() }),
             ),
         ]
     }
 
-    fn roundtrip(message: &Msg) -> Msg {
-        let wires: Vec<WireMessage> = WireMessage::to_wire(message).collect();
-        assert_eq!(wires.len(), 1);
-        let frame = encode_frame(node(7), &wires[0]);
-        let (sender, wire) = decode_frame(&frame).expect("a frame");
-        assert_eq!(sender, node(7));
-        assert_eq!(wire, wires[0]);
-        WireMessage::from_wire(wire).expect("decodes")
-    }
-
     #[test]
-    fn every_kind_survives_the_frame() {
-        for (kind, message) in one_wire_messages() {
+    fn every_case_survives_its_tag_and_bytes() {
+        for (tag, message) in one_wire_messages() {
             let wires: Vec<WireMessage> = WireMessage::to_wire(&message).collect();
-            assert_eq!(wires[0].kind(), kind);
-            assert_eq!(roundtrip(&message), message);
+            assert_eq!(wires.len(), 1);
+            assert_eq!(wires[0].tag(), tag);
+            // what the transport carries: the byte of the tag and the payload
+            let byte = u8::from(wires[0].tag());
+            let tag = WireAppTag::try_from(byte).expect("a tag");
+            let wire = WireMessage::from_parts(tag, wires[0].payload().clone());
+            assert_eq!(wire, wires[0]);
+            assert_eq!(WireMessage::from_wire(wire).expect("decodes"), message);
         }
     }
 
     #[test]
-    fn a_dissemination_crosses_as_one_frame_per_chunk() {
+    fn a_byte_that_is_no_tag_is_refused() {
+        for byte in [0u8, 7, 8, 255] {
+            assert_eq!(WireAppTag::try_from(byte), Err(UnknownTag(byte)));
+        }
+    }
+
+    #[test]
+    fn a_dissemination_crosses_as_one_datagram_per_chunk() {
         let dissemination = dissemination(3000);
         assert!(dissemination.chunks.len() > 1);
         let message: Msg = AppMessage::Chunk(dissemination.clone());
@@ -427,12 +371,11 @@ mod tests {
         assert_eq!(wires.len(), dissemination.chunks.len());
 
         for (wire, chunk) in wires.into_iter().zip(&dissemination.chunks) {
-            assert_eq!(wire.kind(), CHUNK);
-            let frame = encode_frame(node(2), &wire);
-            assert_eq!(frame.len(), HEADER_LEN + CHUNK_PACKET_LEN);
-            assert!(frame.len() <= MAX_FRAME_LEN);
-            let (_, packet) = decode_frame(&frame).expect("a frame");
-            let received = <WireMessage as Wire<Msg>>::from_wire(packet).expect("a packet");
+            assert_eq!(wire.tag(), WireAppTag::Chunk);
+            // a v2 chunk packet fills the datagram: no byte is left for a header
+            assert_eq!(wire.payload().len(), MAX_DATAGRAM_PAYLOAD_LEN);
+            assert!(wire.fits());
+            let received = <WireMessage as Wire<Msg>>::from_wire(wire).expect("a packet");
             let single = Dissemination {
                 header: dissemination.header.clone(),
                 chunks: vec![chunk.clone()],
@@ -441,17 +384,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_chunk_over_one_datagram_does_not_fit_and_another_message_does() {
+        let len = MAX_DATAGRAM_PAYLOAD_LEN + 1;
+        assert!(!WireMessage::Chunk(Bytes::from(vec![0; len])).fits());
+        assert!(WireMessage::Cadence(Bytes::from(vec![0; len])).fits());
+        assert!(WireMessage::Cadence(Bytes::from(vec![0; MAX_MESSAGE_LEN])).fits());
+        assert!(!WireMessage::Cadence(Bytes::from(vec![0; MAX_MESSAGE_LEN + 1])).fits());
+    }
+
     // a leanSig header needs fragments (the transport tests reassemble one)
     #[test]
-    fn a_secp_signed_header_fits_a_frame_and_a_leansig_one_does_not() {
-        let frame_of = |scheme| {
+    fn a_secp_signed_header_fits_a_datagram_and_a_leansig_one_does_not() {
+        let len_of = |scheme| {
             let message: Msg = AppMessage::SignedHeader(signed_header(scheme));
             let wires: Vec<WireMessage> = WireMessage::to_wire(&message).collect();
             assert_eq!(wires.len(), 1);
-            encode_frame(node(2), &wires[0]).len()
+            wires[0].payload().len()
         };
-        assert!(frame_of(Scheme::D33Secp) <= MAX_FRAME_LEN);
-        assert!(frame_of(Scheme::D33LeanSig) > MAX_FRAME_LEN);
+        assert!(len_of(Scheme::D33Secp) <= MAX_DATAGRAM_PAYLOAD_LEN);
+        assert!(len_of(Scheme::D33LeanSig) > MAX_DATAGRAM_PAYLOAD_LEN);
     }
 
     #[test]
@@ -474,16 +426,16 @@ mod tests {
             WireMessage::StateSync(junk),
         ] {
             let decoded = <WireMessage as Wire<Msg>>::from_wire(wire.clone());
-            let kind = match decoded {
-                Err(Malformed::Cadence(_)) => CADENCE,
-                Err(Malformed::SignedHeader(_)) => SIGNED_HEADER,
-                Err(Malformed::Chunk(_)) => CHUNK,
-                Err(Malformed::Pull(_)) => PULL,
-                Err(Malformed::ChainSync(_)) => CHAIN_SYNC,
-                Err(Malformed::StateSync(_)) => STATE_SYNC,
+            let tag = match decoded {
+                Err(Malformed::Cadence(_)) => WireAppTag::Cadence,
+                Err(Malformed::SignedHeader(_)) => WireAppTag::SignedHeader,
+                Err(Malformed::Chunk(_)) => WireAppTag::Chunk,
+                Err(Malformed::Pull(_)) => WireAppTag::ChunkPull,
+                Err(Malformed::ChainSync(_)) => WireAppTag::ChainSync,
+                Err(Malformed::StateSync(_)) => WireAppTag::StateSync,
                 Ok(_) => panic!("{wire:?} decoded"),
             };
-            assert_eq!(kind, wire.kind(), "{wire:?}");
+            assert_eq!(tag, wire.tag(), "{wire:?}");
         }
         // a DA packet of the right length but a bad version is malformed
         let mut chunk = dissemination(3000).write()[0].to_vec();
@@ -504,30 +456,5 @@ mod tests {
         vote.push(0);
         let decoded = <WireMessage as Wire<Msg>>::from_wire(WireMessage::Cadence(vote.into()));
         assert!(decoded.is_err());
-    }
-
-    #[test]
-    fn frames_are_malformed_without_a_header_or_with_an_unknown_kind() {
-        let message = WireMessage::Cadence(Bytes::from_static(b"hello"));
-        let frame = encode_frame(node(7), &message);
-        assert_eq!(frame.len(), HEADER_LEN + 5);
-        assert_eq!(&frame[..8], &7u64.to_le_bytes());
-        assert_eq!(frame[8], CADENCE);
-
-        for kind in [0u8, 4, 7, 9, 255] {
-            let mut bad = frame.to_vec();
-            bad[8] = kind;
-            assert!(decode_frame(&bad).is_none(), "kind {kind}");
-        }
-        assert!(decode_frame(&frame[..HEADER_LEN - 1]).is_none());
-        // an empty payload is a frame
-        assert!(decode_frame(&frame[..HEADER_LEN]).is_some());
-    }
-
-    #[test]
-    fn a_vote_with_a_pq_signature_would_not_fit_a_frame() {
-        // ML-DSA-44 signatures are 2420 bytes
-        let vote = WireMessage::Cadence(Bytes::from(vec![0; 2420]));
-        assert!(encode_frame(node(1), &vote).len() > MAX_FRAME_LEN);
     }
 }

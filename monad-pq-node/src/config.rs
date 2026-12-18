@@ -29,13 +29,20 @@ use std::{
 };
 
 use monad_mcp_node::config::NodeConfig;
-use monad_pq_api::{TimestampDelta, da::Scheme, transport::PeerTable};
+use monad_pq_api::{
+    TimestampDelta,
+    da::Scheme,
+    transport::{NameRecord, PeerTable},
+};
 use monad_pq_cadence::{
     CadenceConfig,
     conductor::{ConductorConfig, InvalidConductorConfig},
 };
 use monad_pq_ledger::LedgerConfig;
-use monad_pq_net::network::RepeaterConfig;
+use monad_pq_net::{
+    network::RepeaterConfig,
+    transport::{NetworkConfig, dataplane::DataplaneVariant},
+};
 use monad_pq_sync::{chain_sync::ChainSyncConfig, state_sync::StateSyncConfig};
 use serde::Deserialize;
 
@@ -244,6 +251,21 @@ impl Config {
         LedgerConfig::default()
     }
 
+    // The sessions accept at most 8 peers at one IP address by default. A
+    // swarm on one host has all its validators there, and the peer table
+    // names them, so the limit is at least their count.
+    pub fn network(&self) -> NetworkConfig {
+        let mut network = NetworkConfig::new(self.node.network.port);
+        let section = &self.pq.network;
+        set(&mut network.dataplane_variant, section.dataplane);
+        set(&mut network.uplink_mbps, section.uplink_mbps);
+        let sessions = &mut network.wireauth_config;
+        let validators = self.node.validators.len();
+        sessions.max_established_peers_per_ip =
+            sessions.max_established_peers_per_ip.max(validators);
+        network
+    }
+
     // Where the mempool of this node takes transactions. None: it has no
     // input, and a mempool proposer seals empty batches.
     pub fn tx_address(&self) -> Option<SocketAddr> {
@@ -259,7 +281,10 @@ impl Config {
         self.node
             .validators
             .iter()
-            .map(|validator| (validator.node_id, validator.address))
+            .map(|validator| {
+                let address = validator.address;
+                (validator.node_id, NameRecord { address })
+            })
             .collect()
     }
 }
@@ -289,6 +314,17 @@ pub struct PqSection {
     pub ephemeral: bool,
     pub chain_sync: ChainSyncSection,
     pub state_sync: StateSyncSection,
+    pub network: NetworkSection,
+}
+
+// the transport beyond the port of the mcp [network] table
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkSection {
+    // "tokio-udp" when absent
+    pub dataplane: Option<DataplaneVariant>,
+    // the uplink of the host, for a dataplane that paces; absent: 1000
+    pub uplink_mbps: Option<u64>,
 }
 
 // absent fields keep the component's defaults
@@ -381,7 +417,7 @@ statesync_to_live = 1500
         );
         assert_eq!(config.state_sync().statesync_to_live, 1500);
         assert_eq!(config.state_sync().live_to_statesync, 3000);
-        assert_eq!(config.peers().len(), 2);
+        assert_eq!(config.peers().iter().count(), 2);
         config.cadence().expect("a valid conductor");
     }
 
@@ -483,5 +519,31 @@ statesync_to_live = 1500
         assert!(load("repeater_interval_ms = 100\nrepeater_backoff_limit_ms = 99").is_err());
         // below the default interval of twice the delta
         assert!(load("repeater_backoff_limit_ms = 1").is_err());
+    }
+
+    #[test]
+    fn the_transport_is_the_port_of_the_node_and_the_pq_network_table() {
+        let config = Config::from_toml(CONFIG).expect("parses");
+        let network = config.network();
+        assert_eq!(network.port, 9001);
+        assert_eq!(network.dataplane_variant, DataplaneVariant::TokioUdp);
+        assert_eq!(network.uplink_mbps, 1_000);
+        // the default limit of the sessions holds two validators at one address
+        assert_eq!(network.wireauth_config.max_established_peers_per_ip, 8);
+        assert_eq!(config.tx_address(), None);
+
+        let text = CONFIG.replace(
+            "address = \"127.0.0.1:9001\"",
+            "address = \"127.0.0.1:9001\"\ntx_address = \"127.0.0.1:9101\"",
+        );
+        let text = format!("{text}\n[pq.network]\ndataplane = \"tokio-udp\"\nuplink_mbps = 250\n");
+        let config = Config::from_toml(&text).expect("parses");
+        assert_eq!(config.network().uplink_mbps, 250);
+        assert_eq!(config.tx_address(), Some("127.0.0.1:9101".parse().unwrap()));
+        let rpc_target = config.node.tx_peers()[&config.node.node_id];
+        assert_eq!(Some(rpc_target), config.tx_address());
+
+        let unknown = format!("{CONFIG}\n[pq.network]\ndataplane = \"quic\"\n");
+        assert!(Config::from_toml(&unknown).is_err());
     }
 }

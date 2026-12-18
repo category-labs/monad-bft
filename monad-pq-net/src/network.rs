@@ -25,7 +25,7 @@ use monad_pq_api::{
 pub use crate::repeater::RepeaterConfig;
 use crate::{
     repeater::Repeater,
-    wire::{Datagram, Wire},
+    wire::{Fits, Wire},
 };
 
 // The lowest layer of the node. It resolves the recipients of a message to
@@ -81,7 +81,7 @@ impl<C, W> Network<C, W> {
 
     fn deliver(&mut self, now: Timestamp, to: Vec<NodeId>, message: W, qos: Qos)
     where
-        W: Clone + PartialEq + Datagram,
+        W: Clone + PartialEq + Fits,
     {
         // deviation(F-repeat): both events end at the cap; see the repeater
         let slot = qos.repeat_until.map(|until| match until {
@@ -481,9 +481,9 @@ mod tests {
 
     #[test]
     fn a_fragmentable_message_repeats_and_one_past_the_maximum_does_not() {
-        use crate::wire::{MAX_FRAME_LEN, MAX_MESSAGE_LEN};
+        use crate::wire::MAX_MESSAGE_LEN;
 
-        for (len, repeats) in [(MAX_FRAME_LEN, true), (MAX_MESSAGE_LEN + 1, false)] {
+        for (len, repeats) in [(MAX_MESSAGE_LEN, true), (MAX_MESSAGE_LEN + 1, false)] {
             let mut network: Bytes_ = network();
             let large = WireMessage::Cadence(Bytes::from(vec![0; len]));
             assert_eq!(large.fits(), repeats);

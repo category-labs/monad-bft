@@ -20,17 +20,45 @@ use crate::{
     network::{WireInbound, WireOutbound},
 };
 
-// node id -> address; placeholder for "socket addr/ports/transport proto
-// capabilities"
-pub type PeerTable = BTreeMap<NodeId, SocketAddr>;
+// What a node says about where it is.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NameRecord {
+    pub address: SocketAddr,
+    // later: capabilities, role
+}
+
+// The nodes that the transport keeps a session with.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct PeerTable {
+    records: BTreeMap<NodeId, NameRecord>,
+}
+
+impl PeerTable {
+    pub fn get(&self, node: &NodeId) -> Option<&NameRecord> {
+        self.records.get(node)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&NodeId, &NameRecord)> {
+        self.records.iter()
+    }
+}
+
+impl FromIterator<(NodeId, NameRecord)> for PeerTable {
+    fn from_iter<T: IntoIterator<Item = (NodeId, NameRecord)>>(records: T) -> Self {
+        let records = records.into_iter().collect();
+        Self { records }
+    }
+}
 
 pub type LinkLatency = BTreeMap<NodeId, Duration>;
 
 // the transport is effectful (a socket); this is the interface of its driver
 pub enum TransportInput<W> {
     ToWire(WireOutbound<W>),
-    // valset for whitelisting
+    // the validators, for a policy by node id. The peer table is the allow
+    // list, so the first transport does not read it.
     Epoch(EpochHandle),
+    // replaces the table: static from the config until discovery is real
     Peers(PeerTable),
 }
 

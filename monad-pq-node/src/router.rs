@@ -575,7 +575,7 @@ mod tests {
             [Routed::Translation(_), Routed::Observer(_)]
         ));
         assert!(router.committed.is_empty());
-        let peers = PeerTable::new();
+        let peers = PeerTable::default();
         assert_eq!(
             destinations(Effect::Discovery(DiscoveryOutput::Peers(peers))),
             ["transport"]

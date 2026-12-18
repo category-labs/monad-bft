@@ -54,13 +54,16 @@ impl Component for PeerDiscovery {
 
 #[cfg(test)]
 mod tests {
-    use monad_pq_api::NodeId;
+    use monad_pq_api::{NodeId, transport::NameRecord};
 
     use super::*;
 
     #[test]
     fn the_static_table_is_announced_once() {
-        let table = PeerTable::from([(NodeId::dummy(1), "127.0.0.1:9001".parse().unwrap())]);
+        let record = NameRecord {
+            address: "127.0.0.1:9001".parse().unwrap(),
+        };
+        let table = PeerTable::from_iter([(NodeId::dummy(1), record)]);
         let mut discovery = PeerDiscovery::new(table.clone());
         let Some(DiscoveryOutput::Peers(announced)) = discovery.poll() else {
             panic!("announced at start");

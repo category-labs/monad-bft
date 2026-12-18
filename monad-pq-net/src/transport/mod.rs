@@ -13,31 +13,46 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! What carries the wire messages between nodes: a sans-IO core
-//! ([`Transport`]) that maps inputs to datagrams and datagrams to inputs,
-//! and the effectful driver around it ([`udp::UdpTransport`]).
+//! What carries the wire messages between nodes. A message goes down
+//! through three layers, each with its own address:
+//!
+//! - the transport takes a wire message for node ids. A chunk fills one
+//!   datagram. Every other message is fragmented (leanudp).
+//! - the sessions ([`sessions`]) take a tagged payload for one node id, and
+//!   give an encrypted datagram for a socket address. An inbound datagram
+//!   gets the node id of its session, so every message that the node sees is
+//!   from a peer that the peer table names.
+//! - the dataplane ([`dataplane`]) moves datagrams. It is the only layer
+//!   that does IO.
 //!
 //! deviation(F-transport-unused): `TransportOutput::LinkLatency` is never
 //! produced; this transport measures nothing. Peer Discovery has no
 //! `AppMessage` variant and no path to the transport (F-disc-path): the peer
 //! table arrives only as `TransportInput::Peers`.
 
-mod reassembly;
-pub mod udp;
+pub mod dataplane;
+pub mod sessions;
 
-use std::net::SocketAddr;
+use std::{future::pending, time::Instant};
 
-use bytes::Bytes;
-use monad_mcp_common::spec::ValidatorData as _;
+use bytes::{Bytes, BytesMut};
+use monad_leanudp::{DecodeOutcome, Decoder, Encoder, FragmentPolicy, IdentityScore, SystemClock};
+use monad_mcp_common::stub::TransportKeyPair;
 use monad_pq_api::{
-    EpochHandle, NodeId, Timestamp, TimestampDelta,
+    Inbound, NodeId, Outbound,
     network::{WireInbound, WireOutbound},
     transport::{PeerTable, TransportInput, TransportOutput},
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tracing::Span;
+use zerocopy::IntoBytes as _;
 
-use self::reassembly::{DEFAULT_TIMEOUT, Reassembly};
-use crate::wire::{Frame, MAX_FRAME_LEN, WireMessage, decode_any_frame, frames_of};
+pub use self::sessions::{MAX_DATAGRAM_PAYLOAD_LEN, UDP_SEG_LEN};
+use self::{
+    dataplane::{DataplaneHandle, DataplaneOutput, DataplaneVariant},
+    sessions::{AuthenticatedSessions, Tagged},
+};
+use crate::wire::{WireAppTag, WireMessage};
 
 // the end of a channel pair: receives I, sends O
 pub struct Link<I, O> {
@@ -76,356 +91,217 @@ impl<I, O> Link<I, O> {
 pub type TransportHandle = Link<TransportOutput<WireMessage>, TransportInput<WireMessage>>;
 
 // the transport's end of the link to the node
-pub type NodeLink = Link<TransportInput<WireMessage>, TransportOutput<WireMessage>>;
+type NodeLink = Link<TransportInput<WireMessage>, TransportOutput<WireMessage>>;
 
-// The transport without its socket. A frame leaves for the address of each
-// recipient in the peer table; a datagram is accepted if its claimed sender
-// is a peer or a validator.
+#[derive(Clone)]
+pub struct NetworkConfig {
+    // the UDP port of the transport
+    pub port: u16,
+    pub dataplane_variant: DataplaneVariant,
+    // the uplink of the host, for a dataplane that paces
+    pub uplink_mbps: u64,
+    // opaque to the transport: only leanudp and the sessions read them
+    pub leanudp_config: monad_leanudp::Config,
+    pub wireauth_config: monad_wireauth::Config,
+}
+
+impl NetworkConfig {
+    pub fn new(port: u16) -> Self {
+        Self {
+            port,
+            dataplane_variant: DataplaneVariant::default(),
+            uplink_mbps: 1_000,
+            leanudp_config: monad_leanudp::Config::default(),
+            wireauth_config: monad_wireauth::Config::default(),
+        }
+    }
+}
+
+// Each peer of the table has a reassembly pool of its own. No other sender
+// is preferred: a policy by node id comes with the first reason for one.
+struct Regular;
+
+impl IdentityScore for Regular {
+    type Identity = NodeId;
+
+    fn score(&self, _node: &NodeId) -> FragmentPolicy {
+        FragmentPolicy::Regular
+    }
+}
+
 pub struct Transport {
-    self_id: NodeId,
+    me: NodeId,
+    sessions: AuthenticatedSessions,
+    // the nodes that have a session, as last told
     peers: PeerTable,
-    // the validators of the epoch: the whitelist beside the peer table
-    epoch_handle: EpochHandle,
-    // the id of the next fragmented message
-    next_msg_id: u64,
-    reassembly: Reassembly,
+    encoder: Encoder,
+    decoder: Decoder<NodeId, Regular, SystemClock>,
+    // a longer message is dropped here: the receiver would drop it
+    max_message_len: usize,
+    dataplane: DataplaneHandle,
 }
 
 impl Transport {
-    pub fn new(self_id: NodeId, peers: PeerTable, epoch_handle: EpochHandle) -> Self {
+    pub fn new(key: &TransportKeyPair, config: &NetworkConfig, dataplane: DataplaneHandle) -> Self {
+        let sessions = AuthenticatedSessions::new(key, config.wireauth_config.clone());
+        // a fragment with its header fills the datagram of a session
+        let mut leanudp = config.leanudp_config.clone();
+        leanudp.max_fragment_payload = MAX_DATAGRAM_PAYLOAD_LEN;
+        let max_message_size = leanudp.max_message_size;
+        let (encoder, decoder) = leanudp.build(Regular);
+        let max_message_len = max_message_size.min(encoder.max_payload_size());
         Self {
-            self_id,
-            peers,
-            epoch_handle,
-            next_msg_id: 0,
-            reassembly: Reassembly::new(DEFAULT_TIMEOUT),
+            me: key.node_id(),
+            sessions,
+            peers: PeerTable::default(),
+            encoder,
+            decoder,
+            max_message_len,
+            dataplane,
         }
     }
 
-    // The first message id: a restarted node should not reuse the ids of
-    // the messages its peers still hold partial.
-    pub fn with_msg_id_seed(mut self, seed: u64) -> Self {
-        self.next_msg_id = seed;
-        self
-    }
-
-    // How long a partial message is held; a small multiple of the repeat
-    // interval of the network above, whose repeats replace a lost message.
-    pub fn with_reassembly_timeout(mut self, timeout: TimestampDelta) -> Self {
-        self.reassembly = Reassembly::new(timeout);
-        self
-    }
-
-    // The datagrams to send for an input, in order.
-    pub fn handle(&mut self, input: TransportInput<WireMessage>) -> Vec<(SocketAddr, Bytes)> {
+    fn handle(&mut self, input: TransportInput<WireMessage>) {
         match input {
-            TransportInput::ToWire(outbound) => self.frames(outbound),
-            TransportInput::Epoch(epoch_handle) => {
-                self.epoch_handle = epoch_handle;
-                Vec::new()
-            }
-            TransportInput::Peers(peers) => {
-                self.peers = peers;
-                Vec::new()
-            }
+            TransportInput::ToWire(outbound) => self.send(outbound),
+            TransportInput::Peers(peers) => self.set_peers(peers),
+            // the peer table is the allow list
+            TransportInput::Epoch(_) => {}
         }
     }
 
-    // the priority is not read: this transport has one queue
-    fn frames(&mut self, outbound: WireOutbound<WireMessage>) -> Vec<(SocketAddr, Bytes)> {
-        let msg_id = self.next_msg_id;
-        let Some(frames) = frames_of(self.self_id, msg_id, &outbound.message) else {
-            let (kind, len) = (outbound.message.kind(), outbound.message.payload().len());
-            tracing::warn!(kind, len, "message exceeds the maximum, dropped");
-            return Vec::new();
-        };
-        if frames.len() > 1 {
-            self.next_msg_id = msg_id.wrapping_add(1);
+    // A new node or a new address gets a session, and a node that left the
+    // table loses its session.
+    fn set_peers(&mut self, peers: PeerTable) {
+        let known = self.peers.iter().map(|(node, _)| *node);
+        let removed: Vec<NodeId> = known.filter(|node| peers.get(node).is_none()).collect();
+        for node in removed {
+            self.sessions.disconnect(node);
         }
-        let mut sends = Vec::new();
-        for to in outbound.to {
-            if to == self.self_id {
+        let me = self.me;
+        let others = || peers.iter().filter(move |(node, _)| **node != me);
+        for (node, record) in others() {
+            self.sessions.connect(*node, record.address);
+        }
+        self.decoder
+            .set_dedicated_identities(others().map(|(node, _)| *node));
+        self.peers = peers;
+    }
+
+    fn send(&mut self, outbound: WireOutbound<WireMessage>) {
+        let Outbound { to, message, qos } = outbound;
+        let tag = message.tag();
+        let Some(payloads) = self.datagram_payloads(message) else {
+            return;
+        };
+        for node in to {
+            if node == self.me {
                 continue;
             }
-            let Some(address) = self.peers.get(&to) else {
-                tracing::debug!(?to, "unknown recipient");
+            if self.peers.get(&node).is_none() {
+                tracing::debug!(to = ?node, "unknown recipient");
                 continue;
-            };
-            sends.extend(frames.iter().map(|frame| (*address, frame.clone())));
+            }
+            for payload in &payloads {
+                let payload = payload.clone();
+                let message = Tagged { tag, payload };
+                let to = node;
+                self.sessions.send(Outbound { to, message, qos });
+            }
         }
-        sends
     }
 
-    // None, logged, for a datagram that is malformed, too long or from an
-    // unknown sender. deviation(F-sender-auth): the sender is the id the
-    // frame claims, checked for membership only (as mcp, so that the rpc can
-    // sign with its validator's id); authenticating the sender is the job of
-    // a PQ channel in the transport, which this one lacks. A fragment is held
-    // until its message is whole.
-    pub fn receive(
-        &mut self,
-        now: Timestamp,
-        datagram: &[u8],
-        from: SocketAddr,
-    ) -> Option<WireInbound<WireMessage>> {
-        self.reassembly.evict(now);
-        if datagram.len() > MAX_FRAME_LEN {
-            tracing::debug!(%from, len = datagram.len(), "oversized datagram");
-            return None;
-        }
-        let Some((sender, frame)) = decode_any_frame(datagram) else {
-            tracing::debug!(%from, "malformed frame");
-            return None;
+    // The payload of each datagram of a message: a chunk as it is, another
+    // message as its fragments. None, logged, for a message that is too long.
+    fn datagram_payloads(&mut self, message: WireMessage) -> Option<Vec<Bytes>> {
+        let (tag, len) = (message.tag(), message.payload().len());
+        let limit = match tag {
+            WireAppTag::Chunk => MAX_DATAGRAM_PAYLOAD_LEN,
+            _ => self.max_message_len,
         };
-        // the network loops back by itself, so a frame as from this node is forged
-        if sender == self.self_id {
-            tracing::debug!(?sender, %from, "frame as from this node");
+        if len > limit {
+            tracing::warn!(?tag, len, limit, "message exceeds the maximum, dropped");
             return None;
         }
-        if !self.is_member(&sender) {
-            tracing::debug!(?sender, %from, "unknown sender");
-            return None;
+        let payload = message.into_payload();
+        if tag == WireAppTag::Chunk {
+            return Some(vec![payload]);
         }
-        let message = match frame {
-            Frame::Message(message) => message,
-            Frame::Fragment(fragment) => self.reassembly.insert(now, sender, fragment)?,
-        };
-        Some(WireInbound { sender, message })
+        let fragments = self.encoder.fragment(payload).ok()?;
+        let payloads = fragments.map(|(header, data)| {
+            let mut fragment = BytesMut::with_capacity(header.as_bytes().len() + data.len());
+            fragment.extend_from_slice(header.as_bytes());
+            fragment.extend_from_slice(&data);
+            fragment.freeze()
+        });
+        Some(payloads.collect())
     }
 
-    // deviation(F-membership): the handle has no membership query without a
-    // slot and the transport has no current slot; the epoch's first slot
-    // stands for the current validator set, as the epoch is static.
-    fn is_member(&self, node: &NodeId) -> bool {
-        if self.peers.contains_key(node) {
-            return true;
+    // The message that a datagram completes, from the node of its session.
+    fn receive(&mut self, datagram: DataplaneOutput) -> Option<WireInbound<WireMessage>> {
+        let Inbound { sender, message } = self.sessions.recv(datagram)?;
+        let Tagged { tag, payload } = message;
+        if tag == WireAppTag::Chunk {
+            let message = WireMessage::from_parts(tag, payload);
+            return Some(Inbound { sender, message });
         }
-        let first = self.epoch_handle.slots().start;
-        let validators = self.epoch_handle.validators_at(first);
-        validators.is_ok_and(|validators| validators.index_of(node).is_some())
+        match self.decoder.decode(sender, payload) {
+            Ok(DecodeOutcome::Complete(payload)) => {
+                let message = WireMessage::from_parts(tag, payload);
+                Some(Inbound { sender, message })
+            }
+            Ok(DecodeOutcome::Pending) => None,
+            Err(error) => {
+                tracing::debug!(?sender, ?tag, %error, "fragment refused");
+                None
+            }
+        }
     }
+
+    // until the node or the dataplane is gone
+    async fn run(mut self, mut node: NodeLink) {
+        loop {
+            tokio::select! {
+                input = node.recv() => {
+                    let Some(input) = input else {
+                        return;
+                    };
+                    self.handle(input);
+                }
+                datagram = self.dataplane.recv() => {
+                    let Some(datagram) = datagram else {
+                        return;
+                    };
+                    if let Some(inbound) = self.receive(datagram) {
+                        node.send(TransportOutput::FromWire(inbound));
+                    }
+                }
+                () = sleep_until_due(self.sessions.next_due()) => self.sessions.handle_due(),
+            }
+            while let Some(datagram) = self.sessions.poll_datagram() {
+                self.dataplane.send(datagram);
+            }
+        }
+    }
+}
+
+// Starts the loop of the transport in a task. The task ends when the handle
+// is dropped, and the dataplane with it.
+pub fn spawn(transport: Transport) -> TransportHandle {
+    use tracing::Instrument as _;
+
+    let (handle, link) = Link::pair();
+    tokio::spawn(transport.run(link).instrument(Span::current()));
+    handle
+}
+
+// pends forever while no timer is armed
+async fn sleep_until_due(due: Option<Instant>) {
+    let Some(due) = due else {
+        return pending().await;
+    };
+    tokio::time::sleep_until(due.into()).await
 }
 
 #[cfg(test)]
-mod tests {
-    use bytes::Bytes;
-    use monad_pq_api::{Outbound, WirePriority, da::Scheme, network::AppMessage};
-
-    use super::*;
-    use crate::{
-        test_util::{Dummy, epoch, node, signed_header},
-        wire::{FRAGMENT, SIGNED_HEADER, Wire, encode_frame},
-    };
-
-    fn address(port: u16) -> SocketAddr {
-        SocketAddr::from(([127, 0, 0, 1], port))
-    }
-
-    fn outbound(to: Vec<NodeId>) -> TransportInput<WireMessage> {
-        let message = WireMessage::Cadence(Bytes::from_static(b"m"));
-        TransportInput::ToWire(Outbound {
-            to,
-            message,
-            qos: WirePriority::Regular,
-        })
-    }
-
-    #[test]
-    fn recipients_resolve_through_the_peer_table() {
-        let peers = PeerTable::from([(node(1), address(1)), (node(2), address(2))]);
-        let mut transport = Transport::new(node(0), peers, epoch(3));
-        let frame = encode_frame(node(0), &WireMessage::Cadence(Bytes::from_static(b"m")));
-
-        // node 0 has no address of its own in the table
-        let sent = transport.handle(outbound(vec![node(0), node(1), node(2)]));
-        assert_eq!(
-            sent,
-            vec![(address(1), frame.clone()), (address(2), frame.clone())]
-        );
-
-        let sent = transport.handle(outbound(vec![node(2), node(7)]));
-        assert_eq!(sent, vec![(address(2), frame.clone())]);
-
-        // Peers replaces the table
-        transport.handle(TransportInput::Peers(PeerTable::from([(
-            node(2),
-            address(9),
-        )])));
-        let sent = transport.handle(outbound(vec![node(2)]));
-        assert_eq!(sent, vec![(address(9), frame)]);
-    }
-
-    #[test]
-    fn a_sender_is_a_peer_or_a_validator() {
-        let peers = PeerTable::from([(node(50), address(1))]);
-        let mut transport = Transport::new(node(0), peers, epoch(3));
-        let from = address(5);
-        let datagram = |sender: u64| {
-            encode_frame(
-                node(sender),
-                &WireMessage::Cadence(Bytes::from_static(b"t")),
-            )
-        };
-        let receive = |transport: &mut Transport, datagram: &[u8]| {
-            transport.receive(Timestamp::from_millis(0), datagram, from)
-        };
-        // this node's own id is never an address to send to
-        let to_self = vec![node(0)];
-        let peers = PeerTable::from([(node(0), address(3))]);
-        transport.handle(TransportInput::Peers(peers));
-        assert!(transport.handle(outbound(to_self)).is_empty());
-        transport.handle(TransportInput::Peers(PeerTable::from([(
-            node(50),
-            address(1),
-        )])));
-
-        // a validator, a peer outside the validators, a stranger
-        assert!(receive(&mut transport, &datagram(2)).is_some());
-        assert!(receive(&mut transport, &datagram(50)).is_some());
-        assert!(receive(&mut transport, &datagram(9)).is_none());
-
-        // a new epoch changes the validators
-        transport.handle(TransportInput::Epoch(epoch(10)));
-        assert!(receive(&mut transport, &datagram(9)).is_some());
-    }
-
-    #[test]
-    fn a_frame_as_from_this_node_is_dropped() {
-        let mut transport = Transport::new(node(0), PeerTable::new(), epoch(3));
-        let from = address(5);
-        let now = Timestamp::from_millis(0);
-        let payload = Bytes::from_static(b"p");
-        let messages = [
-            WireMessage::Cadence(payload.clone()),
-            WireMessage::SignedHeader(payload.clone()),
-            WireMessage::Chunk(payload.clone()),
-            WireMessage::Pull(payload.clone()),
-            WireMessage::ChainSync(payload.clone()),
-            WireMessage::StateSync(payload),
-        ];
-        for message in messages {
-            let frame = encode_frame(node(0), &message);
-            assert!(
-                transport.receive(now, &frame, from).is_none(),
-                "{message:?}"
-            );
-        }
-        // a fragment as from self
-        for frame in frames_of(node(0), 1, &big(3000)).expect("fragments") {
-            assert!(transport.receive(now, &frame, from).is_none());
-        }
-    }
-
-    fn big(len: usize) -> WireMessage {
-        let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-        WireMessage::ChainSync(Bytes::from(bytes))
-    }
-
-    // the datagrams a transport sends to node 1 for a message
-    fn datagrams(sender: &mut Transport, message: WireMessage) -> Vec<Bytes> {
-        let to = vec![node(1)];
-        let outbound = Outbound {
-            to,
-            message,
-            qos: WirePriority::Regular,
-        };
-        let sent = sender.handle(TransportInput::ToWire(outbound));
-        sent.into_iter().map(|(_, frame)| frame).collect()
-    }
-
-    fn pair() -> (Transport, Transport) {
-        let peers = PeerTable::from([(node(0), address(1)), (node(1), address(2))]);
-        let sender = Transport::new(node(0), peers.clone(), epoch(3));
-        (sender, Transport::new(node(1), peers, epoch(3)))
-    }
-
-    #[test]
-    fn a_big_message_is_fragmented_and_reassembled() {
-        let (mut sender, mut receiver) = pair();
-        let message = big(5000);
-        let frames = datagrams(&mut sender, message.clone());
-        assert_eq!(frames.len(), 4);
-        assert!(frames.iter().all(|frame| frame.len() <= MAX_FRAME_LEN));
-        assert_eq!(frames[0].len(), MAX_FRAME_LEN);
-
-        let now = Timestamp::from_millis(0);
-        let mut done = None;
-        for frame in &frames {
-            assert!(done.is_none());
-            done = receiver.receive(now, frame, address(1));
-        }
-        let inbound = done.expect("whole");
-        assert_eq!((inbound.sender, inbound.message), (node(0), message));
-
-        // a message that fits is one frame of the mcp layout
-        let small = WireMessage::ChainSync(Bytes::from_static(b"s"));
-        let frames = datagrams(&mut sender, small.clone());
-        assert_eq!(frames, vec![encode_frame(node(0), &small)]);
-        // a message past the maximum is dropped
-        assert!(datagrams(&mut sender, big(crate::wire::MAX_MESSAGE_LEN + 1)).is_empty());
-    }
-
-    #[test]
-    fn a_leansig_signed_header_is_fragmented_and_reassembled() {
-        let (mut sender, mut receiver) = pair();
-        let message: AppMessage<Dummy> =
-            AppMessage::SignedHeader(signed_header(Scheme::D33LeanSig));
-        let wires: Vec<WireMessage> = WireMessage::to_wire(&message).collect();
-        assert_eq!(wires.len(), 1);
-        assert_eq!(wires[0].kind(), SIGNED_HEADER);
-        let frames = datagrams(&mut sender, wires[0].clone());
-        assert!(frames.len() > 1);
-        assert!(frames.iter().all(|frame| frame.len() <= MAX_FRAME_LEN));
-        assert!(frames.iter().all(|frame| frame[8] == FRAGMENT));
-
-        let now = Timestamp::from_millis(0);
-        let mut done = None;
-        for frame in &frames {
-            assert!(done.is_none());
-            done = receiver.receive(now, frame, address(1));
-        }
-        let inbound = done.expect("whole");
-        assert_eq!(inbound.sender, node(0));
-        let received = <WireMessage as Wire<AppMessage<Dummy>>>::from_wire(inbound.message);
-        assert_eq!(received.expect("decodes"), message);
-    }
-
-    #[test]
-    fn a_lost_fragment_drops_the_message_and_keeps_nothing() {
-        let (mut sender, mut receiver) = pair();
-        let mut frames = datagrams(&mut sender, big(5000));
-        frames.remove(1);
-        let now = Timestamp::from_millis(0);
-        for frame in &frames {
-            assert!(receiver.receive(now, frame, address(1)).is_none());
-        }
-        assert_eq!(receiver.reassembly.len(), 1);
-
-        // any later datagram evicts it after the timeout
-        let later = Timestamp::from_millis(5_000);
-        let ping = encode_frame(node(0), &WireMessage::Cadence(Bytes::from_static(b"x")));
-        assert!(receiver.receive(later, &ping, address(1)).is_some());
-        assert_eq!(receiver.reassembly.len(), 0);
-    }
-
-    #[test]
-    fn consecutive_big_messages_have_distinct_ids() {
-        let (mut sender, mut receiver) = pair();
-        let first = datagrams(&mut sender, big(3000));
-        let second = datagrams(&mut sender, big(4000));
-        let now = Timestamp::from_millis(0);
-        // interleaved
-        let mut done = Vec::new();
-        for (a, b) in first.iter().zip(&second) {
-            done.extend(receiver.receive(now, a, address(1)));
-            done.extend(receiver.receive(now, b, address(1)));
-        }
-        done.extend(
-            second[first.len()..]
-                .iter()
-                .filter_map(|f| receiver.receive(now, f, address(1))),
-        );
-        let messages: Vec<_> = done.into_iter().map(|inbound| inbound.message).collect();
-        assert_eq!(messages, vec![big(3000), big(4000)]);
-    }
-}
+mod tests;

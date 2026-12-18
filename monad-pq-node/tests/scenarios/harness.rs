@@ -847,7 +847,7 @@ impl SimNode {
         let hasher = &mut self.delivery_hasher;
         hasher.write(&at.0.to_le_bytes());
         hasher.write(&u64::from(from).to_le_bytes());
-        hasher.write(&[message.kind()]);
+        hasher.write(&[u8::from(message.tag())]);
         let bytes = message.payload();
         hasher.write(&(bytes.len() as u64).to_le_bytes());
         hasher.write(bytes);

@@ -6194,13 +6194,19 @@ version = "0.1.0"
 dependencies = [
  "alloy-rlp",
  "bytes",
+ "monad-leanudp",
  "monad-mcp-common",
  "monad-mcp-da",
  "monad-mcp-epoch",
  "monad-pq-api",
  "monad-pq-test-util",
+ "monad-secp",
+ "monad-wireauth",
+ "secp256k1 0.31.1",
+ "serde",
  "tokio",
  "tracing",
+ "zerocopy",
 ]
 
 [[package]]
