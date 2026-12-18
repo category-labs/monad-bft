@@ -17,3 +17,4 @@
 
 mod fast;
 mod hatches;
+mod persist;
