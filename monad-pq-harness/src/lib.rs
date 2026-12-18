@@ -32,7 +32,7 @@ pub mod prelude {
         config::Config,
         router::{Effect, NodeRouter, Routed, Router, Sink},
     };
-    pub use monad_sim::Time;
+    pub use monad_sim::{ClockDiff, Time};
     pub use monad_sim_swarm::{Network, Swarm};
 
     pub use crate::{
@@ -40,8 +40,8 @@ pub mod prelude {
         oracle::Safety,
         scenario,
         scenario::{
-            Loses, Needs, OpKind, Outcome, Persist, PersistLog, Question, Scenario, Source, Stores,
-            TimingPreset,
+            Injection, Loses, Needs, OpKind, Outcome, Persist, PersistLog, Question, Scenario,
+            Source, Stores, TimingPreset,
         },
         select::Backend,
         sim::{

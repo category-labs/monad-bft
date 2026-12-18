@@ -18,6 +18,7 @@ use std::{
     env,
     ffi::OsString,
     fmt,
+    time::Duration,
 };
 
 use monad_pq_api::da::Scheme;
@@ -25,9 +26,10 @@ use serde::Serialize;
 
 use crate::{
     configgen::{SIM_SCHEME_ENV, parse_scheme, scheme_name, scheme_spellings},
-    oracle::nodes,
+    oracle::{list, nodes},
     scenario::{
-        LinkLatency, Loses, Needs, Op, Outcome, Persist, Question, Step, WireAction, outages,
+        CLOCK_TAIL_DELTAS, Inject, LinkLatency, Loses, Needs, Op, Outcome, Persist, Question, Step,
+        WireAction, outages,
     },
     sim::{LATENCY, parallel_check_threads},
 };
@@ -107,6 +109,15 @@ impl Backend {
                     ..
                 },
             ) => Label::Unsupported("the sim's stores are in memory, with no log tail to tear"),
+            (
+                Self::InProcess | Self::Udp,
+                Op::Restart {
+                    persist: Persist::LedgerLost,
+                    ..
+                },
+            ) => Label::Unsupported(
+                "the plan describes no lowering of a lost ledger store on this backend yet",
+            ),
             (_, Op::Restart { .. }) => Label::Native,
             (_, Op::Join { .. }) => Label::Native,
         }
@@ -119,6 +130,40 @@ impl Backend {
                 Label::Unsupported("the link template's lowering here lands in build step 4")
             }
         }
+    }
+
+    fn clock_label(self) -> Label {
+        match self {
+            Self::Sim => Label::Native,
+            Self::InProcess | Self::Udp => {
+                Label::Unsupported("a skewed clock needs the clock seam, a later seam (L0)")
+            }
+        }
+    }
+
+    fn inject_label(self, inject: &Inject, nodes: u64) -> Label {
+        let foreign = inject.claimed.iter().any(|claimed| *claimed >= nodes);
+        match self {
+            Self::Sim if foreign || inject.own_id_claims > 0 => Label::Unsupported(
+                "the sim has no transport, so a message a real one drops (claiming the \
+                 recipient's own id, or a non-member's) would reach the node",
+            ),
+            Self::Sim | Self::InProcess | Self::Udp => Label::Native,
+        }
+    }
+
+    fn typed(self, needs: &Needs) -> Vec<NamedLabel> {
+        let clocks = needs.clock_offsets.iter().map(|offset| NamedLabel {
+            op: offset.to_string(),
+            label: self.clock_label(),
+            detail: None,
+        });
+        let injects = needs.injects.iter().map(|inject| NamedLabel {
+            op: inject.to_string(),
+            label: self.inject_label(inject, needs.nodes),
+            detail: Some(inject.summary()),
+        });
+        clocks.chain(injects).collect()
     }
 
     fn unmet(self, needs: &Needs) -> Vec<String> {
@@ -158,6 +203,11 @@ impl Backend {
             );
             if let Some(max) = needs.jitter {
                 unmet.push(format!(".jitter({max:?}) is unsupported: {why}"));
+            }
+        }
+        for typed in self.typed(needs) {
+            if let Label::Unsupported(why) = typed.label {
+                unmet.push(format!("{} is unsupported: {why}", typed.op));
             }
         }
         if self != Self::Sim {
@@ -251,11 +301,19 @@ pub(crate) struct LinkLabel {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct NamedLabel {
+    pub op: String,
+    pub label: Label,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Selection {
     pub backend: Backend,
     pub reason: String,
     pub labels: Vec<OpLabel>,
     pub links: Vec<LinkLabel>,
+    pub typed: Vec<NamedLabel>,
     pub preconditions: Vec<String>,
     #[serde(skip)]
     pub env: Env,
@@ -273,6 +331,12 @@ impl fmt::Display for Selection {
         }
         for LinkLabel { op, label } in &self.links {
             writeln!(f, "  {op}: {label}")?;
+        }
+        for NamedLabel { op, label, detail } in &self.typed {
+            match detail {
+                Some(detail) => writeln!(f, "  {op}: {label}; {detail}")?,
+                None => writeln!(f, "  {op}: {label}")?,
+            }
         }
         for hatch in &self.needs.sim_hatches {
             writeln!(f, "  {hatch}")?;
@@ -354,6 +418,46 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
              model, so it scopes nothing"
         ));
     }
+    if !needs.clock_offsets.is_empty() {
+        let offsets = needs.clock_offsets.iter().map(|offset| {
+            let by = Duration::from_nanos_u128(offset.offset.0.unsigned_abs());
+            let way = if offset.offset.0 < 0 {
+                "behind"
+            } else {
+                "ahead"
+            };
+            format!("node {} {by:?} {way}", offset.node)
+        });
+        preconditions.push(format!(
+            "clocks: {} of true time (.clock_offset), constant; part of the timing model, not a \
+             disruption: not counted toward f, and it scopes nothing",
+            list(offsets)
+        ));
+    }
+    if let Some(tail) = needs.clock_tail {
+        let f = (needs.nodes - 1) / 3;
+        preconditions.push(format!(
+            "run end: {} clocks run behind, more than f = {f}, so finality runs at the pace of the \
+             quorum's clocks, {:?} behind; the run goes on {:?} past its usual end (that lag and \
+             {CLOCK_TAIL_DELTAS} delta), so the last slots finalize within it and stay judged",
+            tail.behind, tail.lag, tail.extension
+        ));
+    }
+    for inject in &needs.injects {
+        let honest: BTreeSet<u64> = inject
+            .signed_as
+            .iter()
+            .filter(|node| **node < needs.nodes && !needs.byzantine.contains(node))
+            .copied()
+            .collect();
+        if !honest.is_empty() {
+            preconditions.push(format!(
+                "{inject} carries the signature of {}, not declared .byzantine: outside the \
+                 threat model: assumes forgeable signatures",
+                nodes(&honest)
+            ));
+        }
+    }
     if backend == Backend::Sim {
         preconditions.push("persist logs in memory: the file format is not exercised".to_owned());
     }
@@ -383,12 +487,18 @@ fn counted_correct(needs: &Needs) -> Vec<String> {
         .iter()
         .filter(|scope| scope.action == WireAction::Drop)
         .flat_map(|scope| scope.nodes.iter().copied());
+    let spoofed = needs
+        .injects
+        .iter()
+        .flat_map(|inject| inject.spoofed.iter().copied())
+        .filter(|node| *node < needs.nodes);
     let suspect: BTreeSet<u64> = needs
         .sim_nodes
         .iter()
         .chain(&needs.byzantine)
         .copied()
         .chain(withholding)
+        .chain(spoofed)
         .collect();
     let f = (needs.nodes - 1) / 3;
     if suspect.len() as u64 > f {
@@ -397,9 +507,9 @@ fn counted_correct(needs: &Needs) -> Vec<String> {
             _ => ("carry", "have", "are"),
         };
         labels.push(format!(
-            "{} {carry} a .sim_node, {have} sends a .sim_drop may withhold, or {are} declared \
-             .byzantine: {} exceeds f = {f}, beyond the fault threshold the protocol tolerates if \
-             they misbehave",
+            "{} {carry} a .sim_node, {have} sends a .sim_drop may withhold, {are} a claimed sender \
+             of an .inject, or {are} declared .byzantine: {} exceeds f = {f}, beyond the fault \
+             threshold the protocol tolerates if they misbehave",
             nodes(&suspect),
             suspect.len()
         ));
@@ -491,6 +601,7 @@ pub(crate) fn select(needs: Needs, env: Env) -> Result<Selection, Refusal> {
                 reason,
                 labels,
                 links,
+                typed: backend.typed(&needs),
                 preconditions: preconditions(backend, &needs),
                 env,
                 needs,
@@ -517,13 +628,20 @@ pub(crate) fn select(needs: Needs, env: Env) -> Result<Selection, Refusal> {
 mod tests {
     use std::os::unix::ffi::OsStringExt as _;
 
-    use monad_pq_api::Slot;
+    use monad_pq_api::{Entry, Lanes, NodeId, Slot};
+    use monad_pq_cadence::CadenceWireMsg;
+    use monad_pq_net::wire::WireMessage;
+    use monad_sim::{ClockDiff, Time};
 
     use super::*;
     use crate::{
         configgen::SyncProfile,
-        oracle::Safety,
-        scenario::{OpKind, Outcome, PersistLog, Scenario, Source, Stores},
+        oracle::{Safety, Until},
+        scenario::{
+            ClockTail, Injection, OpKind, Outcome, PersistLog, Scenario, Source, Stores,
+            TimingPreset,
+        },
+        sim::{at_deadline, cadence_message},
     };
 
     fn plan(scenario: &Scenario, env: Env) -> Result<Selection, Refusal> {
@@ -928,69 +1046,170 @@ mod tests {
 
     #[test]
     fn the_sync_threshold_needs_a_margin() {
-        let reasons = refused(plain(4).slots(600).join(Slot(310), 3, Stores::Empty));
-        assert_eq!(reasons.len(), 1);
-        assert!(reasons[0].contains("310 slots behind"), "{reasons:?}");
-        assert!(
-            reasons[0].contains("join at Slot(311) or later"),
-            "{reasons:?}"
+        let pinned = |join: u64| {
+            plain(4)
+                .slots(600)
+                .sync_profile(SyncProfile::Small)
+                .join(Slot(join), 3, Stores::Empty)
+        };
+        let reasons = refused(pinned(310));
+        assert_eq!(
+            reasons,
+            [
+                ".join(Slot(310), 3, Stores::Empty) is 310 slots behind, from 50 slots below to 10 \
+                 slots above the small sync profile's threshold of 300: it may catch up by Chain \
+                 Sync or by State Sync, so neither its catch-up allowance nor its anchored \
+                 milestone is known; join at Slot(249) or earlier to catch up by Chain Sync, or \
+                 join at Slot(311) or later to State Sync, or remove .sync_profile(..) to let the \
+                 runner derive the default profile"
+            ]
         );
-        let needs = plain(4)
+        for within in [250, 288] {
+            assert!(!refused(pinned(within))[0].is_empty());
+        }
+        let chain = pinned(249).needs().expect("short of the margin");
+        assert_eq!(chain.sync.profile, SyncProfile::Small);
+        assert_eq!(chain.scopes[0].until, Until::Slot(269));
+        let default = |join: u64| {
+            plain(4)
+                .slots(3_100)
+                .sync_profile(SyncProfile::Default)
+                .join(Slot(join), 3, Stores::Empty)
+        };
+        for within in [2_950, 2_968] {
+            assert!(
+                refused(default(within))[0].contains("join at Slot(2949) or earlier"),
+                "{within}"
+            );
+        }
+        let chain = default(2_949).needs().expect("short of the margin");
+        assert_eq!(chain.scopes[0].until, Until::Slot(2_969));
+        let state = pinned(311).needs().expect("past the margin");
+        assert_eq!(state.scopes[0].until, Until::Anchored { bound: 361 });
+        let derived = plain(4)
             .slots(600)
             .join(Slot(311), 3, Stores::Empty)
             .needs()
-            .expect("past the margin");
-        assert_eq!(needs.sync.profile, SyncProfile::Small);
+            .expect("derived");
+        assert_eq!(derived.sync.profile, SyncProfile::Small);
+        let derived = plain(4)
+            .slots(600)
+            .join(Slot(310), 3, Stores::Empty)
+            .needs()
+            .expect("a Chain Sync catch-up under the default profile");
+        assert_eq!(derived.sync.profile, SyncProfile::Default);
+        assert_eq!(derived.scopes[0].until, Until::Slot(330));
     }
 
     #[test]
-    fn a_join_needs_room_to_sync() {
+    fn a_join_that_state_syncs_needs_room_to_sync() {
         let reasons = refused(plain(4).slots(360).join(Slot(320), 3, Stores::Empty));
         assert_eq!(
             reasons,
             [
                 ".join(Slot(320), 3, Stores::Empty) leaves 40 slots after the join, and a join \
-              needs 50 to sync: set .slots(370) or more"
+                 that State Syncs needs 50: set .slots(370) or more"
             ]
+        );
+        let reasons = refused(plain(4).slots(45).join(Slot(25), 3, Stores::Empty));
+        assert_eq!(
+            reasons,
+            [
+                ".join(Slot(25), 3, Stores::Empty): the recovery allowance (10 slots) and K (10 \
+                 slots) after slot 25 runs to the end of the run at slot 45, so the floor judges \
+                 nothing after it: set .slots(46) or more"
+            ]
+        );
+        let needs = plain(4)
+            .slots(46)
+            .join(Slot(25), 3, Stores::Empty)
+            .needs()
+            .expect("a Chain Sync catch-up leaves a slot judged");
+        assert_eq!(needs.scopes[0].until, Until::Slot(45));
+    }
+
+    #[test]
+    fn a_short_late_start_catches_up_by_chain_sync_with_no_milestone() {
+        let needs = plain(4)
+            .join(Slot(15), 3, Stores::Empty)
+            .join(
+                Slot(40),
+                2,
+                Stores::Stale {
+                    frozen_at: Slot(20),
+                },
+            )
+            .needs()
+            .expect("a short late start");
+        assert_eq!(needs.sync.profile, SyncProfile::Default);
+        assert!(needs.sync.derived_reason.is_none());
+        let scopes: Vec<String> = needs.scopes.iter().map(|scope| scope.to_string()).collect();
+        assert_eq!(
+            scopes,
+            [
+                "node 3, slots 0..35, by .join(Slot(15), 3, Stores::Empty): a late start that \
+                 catches up by Chain Sync: the recovery allowance (10 slots) and K (10 slots) \
+                 after the join",
+                "node 2, slots 18..60, by .join(Slot(40), 2, Stores::Stale { frozen_at: Slot(20) \
+                 }): a late start that catches up by Chain Sync: the recovery allowance (10 \
+                 slots) and K (10 slots) after the join",
+            ]
+        );
+        assert_eq!(
+            needs.sync.restarts,
+            [
+                ".join(Slot(15), 3, Stores::Empty) is 15 slots behind, under the default \
+                 profile's threshold of 3000: a late start that catches up by Chain Sync, with no \
+                 anchored milestone",
+                ".join(Slot(40), 2, Stores::Stale { frozen_at: Slot(20) }) is 20 slots behind, \
+                 under the default profile's threshold of 3000: a late start that catches up by \
+                 Chain Sync, with no anchored milestone",
+            ]
+        );
+        let selection = select(needs, Env::default()).expect("selected");
+        assert!(
+            selection
+                .preconditions
+                .contains(&selection.needs.sync.restarts[0])
         );
     }
 
     #[test]
-    fn a_vacuous_join_is_refused_naming_what_would_work() {
-        let reasons = refused(plain(4).slots(600).join(
-            Slot(400),
-            3,
-            Stores::Stale {
-                frozen_at: Slot(200),
-            },
-        ));
-        assert_eq!(reasons.len(), 1);
-        let why = &reasons[0];
-        assert!(why.contains("vacuous"), "{why}");
-        assert!(
-            why.contains("freeze its stores at Slot(89) or earlier"),
-            "{why}"
-        );
-        assert!(why.contains("join at Slot(511) or later, or"), "{why}");
-        assert!(
-            why.contains(
-                ".crash(Slot(0), 3, Loses::Memory) and .restart(Slot(400), 3, Persist::Lost)"
-            ),
-            "{why}"
-        );
+    fn a_join_within_the_margin_is_refused_naming_what_would_work() {
+        let stale = Stores::Stale {
+            frozen_at: Slot(200),
+        };
         let reasons = refused(
             plain(4)
-                .slots(600)
-                .join(Slot(400), 3, Stores::Empty)
-                .sync_profile(SyncProfile::Default),
+                .slots(3_300)
+                .sync_profile(SyncProfile::Default)
+                .join(Slot(3_200), 3, stale),
         );
-        assert!(reasons[0].contains("default sync profile"), "{reasons:?}");
+        assert_eq!(reasons.len(), 1);
+        let why = &reasons[0];
+        assert!(!why.contains(".crash(Slot(0)"), "{why}");
+        for fix in [
+            "3000 slots behind, from 50 slots below to 10 slots above the default sync profile's \
+             threshold of 3000",
+            "join at Slot(3149) or earlier to catch up by Chain Sync, or freeze its stores at \
+             Slot(189) or earlier, or join at Slot(3211) or later to State Sync, or remove \
+             .sync_profile(..) to let the runner derive the small profile",
+        ] {
+            assert!(why.contains(fix), "{fix}\n{why}");
+        }
+        let derived = plain(4)
+            .slots(3_300)
+            .join(Slot(3_200), 3, stale)
+            .needs()
+            .expect("the small profile syncs it");
+        assert_eq!(derived.sync.profile, SyncProfile::Small);
+        let reasons = refused(plain(4).slots(340).sync_profile(SyncProfile::Small).join(
+            Slot(300),
+            3,
+            Stores::Empty,
+        ));
         assert!(
-            reasons[0].contains("join at Slot(3011) or later with .slots(3061)"),
-            "{reasons:?}"
-        );
-        assert!(
-            reasons[0].contains("remove .sync_profile(..)"),
+            reasons[0].contains("join at Slot(311) or later with .slots(361) to State Sync"),
             "{reasons:?}"
         );
     }
@@ -1192,8 +1411,8 @@ mod tests {
         );
         assert!(
             header.contains(
-                "nodes 1, 2, 3 carry a .sim_node, have sends a .sim_drop may withhold, or are \
-                 declared .byzantine: 3 exceeds f = 1"
+                "nodes 1, 2, 3 carry a .sim_node, have sends a .sim_drop may withhold, are a \
+                 claimed sender of an .inject, or are declared .byzantine: 3 exceeds f = 1"
             ),
             "{header}"
         );
@@ -1333,8 +1552,8 @@ mod tests {
         let header = selection.to_string();
         assert!(
             header.contains(
-                "nodes 1, 2 carry a .sim_node, have sends a .sim_drop may withhold, or are \
-                 declared .byzantine: 2 exceeds f = 1"
+                "nodes 1, 2 carry a .sim_node, have sends a .sim_drop may withhold, are a claimed \
+                 sender of an .inject, or are declared .byzantine: 2 exceeds f = 1"
             ),
             "{header}"
         );
@@ -1407,5 +1626,313 @@ mod tests {
                  end by slot 100",
             ]
         );
+    }
+
+    fn offset_ms(ms: i128) -> ClockDiff {
+        ClockDiff(ms * 1_000_000)
+    }
+
+    #[test]
+    fn a_clock_offset_is_native_on_the_sim_a_precondition_and_scopes_nothing() {
+        let scenario = plain(4)
+            .clock_offset(2, offset_ms(-150))
+            .clock_offset(0, offset_ms(150));
+        let selection = plan(&scenario, Env::default()).expect("selected");
+        assert_eq!(selection.backend, Backend::Sim);
+        assert!(selection.needs.scopes.is_empty(), "{selection}");
+        assert_eq!(
+            selection
+                .needs
+                .clock_offsets
+                .iter()
+                .map(|o| o.node)
+                .collect::<Vec<_>>(),
+            [0, 2]
+        );
+        let header = selection.to_string();
+        for line in [
+            "  .clock_offset(0, 150ms): native\n",
+            "  .clock_offset(2, -150ms): native\n",
+            "  precondition: clocks: node 0 150ms ahead, node 2 150ms behind of true time \
+             (.clock_offset), constant; part of the timing model, not a disruption: not counted \
+             toward f, and it scopes nothing\n",
+        ] {
+            assert!(header.contains(line), "{line}\n{header}");
+        }
+        assert!(!header.contains("exceeds f"), "{header}");
+        assert!(!header.contains("run end"), "{header}");
+        assert_eq!(selection.needs.clock_tail, None);
+        let lagging = plain(4)
+            .timing(TimingPreset::Wan { delta_ms: 400 })
+            .clock_offset(2, offset_ms(-3_000))
+            .clock_offset(0, offset_ms(-1_000))
+            .clock_offset(1, offset_ms(2_000));
+        let needs = lagging.needs().expect("needs");
+        assert!(needs.scopes.is_empty());
+        assert_eq!(
+            needs.clock_tail,
+            Some(ClockTail {
+                behind: 2,
+                lag: Duration::from_secs(1),
+                extension: Duration::from_millis(2_200),
+            })
+        );
+        let runtime = Scenario::new(Question::Runtime, 4)
+            .seed(1)
+            .slots(100)
+            .scheme(Scheme::D33LeanSig)
+            .clock_offset(0, offset_ms(150));
+        let refusal = plan(&runtime, Env::default()).expect_err("no runtime clock seam");
+        assert!(
+            unmet(&refusal, Backend::InProcess).contains(
+                &".clock_offset(0, 150ms) is unsupported: a skewed clock needs the clock seam, a \
+                  later seam (L0)"
+                    .to_owned()
+            ),
+            "{refusal}"
+        );
+        let value = serde_json::to_value(&selection.needs).expect("serializes");
+        assert_eq!(
+            value["clock_offsets"][1],
+            serde_json::json!({ "node": 2, "offset_ns": -150_000_000 })
+        );
+    }
+
+    #[test]
+    fn a_malformed_clock_offset_is_refused() {
+        let reasons = refused(
+            plain(4)
+                .clock_offset(4, offset_ms(1))
+                .clock_offset(1, offset_ms(1))
+                .clock_offset(1, offset_ms(2))
+                .clock_offset(3, ClockDiff(0)),
+        );
+        assert_eq!(
+            reasons,
+            [
+                ".clock_offset(4, 1ms): node ids are 0..4",
+                ".clock_offset(1, ..) is given twice: a node has one clock",
+                ".clock_offset(3, 0ns): a zero offset changes nothing",
+            ]
+        );
+    }
+
+    fn injection(at: Time, to: u64, claimed: u64) -> Injection {
+        let message = CadenceWireMsg::Finalized {
+            slot: Slot(20),
+            metablock: Lanes::new(4, |_| Entry::Excluded),
+        };
+        Injection {
+            at,
+            to,
+            claimed,
+            message: crate::sim::cadence_message(message).message,
+        }
+    }
+
+    #[test]
+    fn an_injection_is_native_on_the_sim_and_scopes_its_recipients_for_its_window() {
+        let at = at_deadline(12);
+        let scenario = plain(4).inject((0..4).map(|to| injection(at, to, (to + 1) % 4)));
+        let selection = plan(&scenario, Env::default()).expect("selected");
+        let header = selection.to_string();
+        assert!(
+            header.contains(
+                "  .inject(..) at 1.4s: native; 4 finalized to nodes 0, 1, 2, 3, under claimed \
+                 senders 0, 1, 2, 3\n"
+            ),
+            "{header}"
+        );
+        let scopes: Vec<String> = selection
+            .needs
+            .scopes
+            .iter()
+            .map(|scope| scope.to_string())
+            .collect();
+        assert_eq!(scopes.len(), 4);
+        assert_eq!(
+            scopes[0],
+            "node 0, slots 10..22, by .inject(..) at 1.4s: it receives messages under claimed \
+             senders (2 slots in flight before the first), then the recovery allowance (10 \
+             slots) after the last"
+        );
+        assert!(
+            header.contains(
+                "nodes 0, 1, 2, 3 carry a .sim_node, have sends a .sim_drop may withhold, are a \
+                 claimed sender of an .inject, or are declared .byzantine: 4 exceeds f = 1"
+            ),
+            "{header}"
+        );
+        let one = plan(
+            &plain(4).inject((1..4).map(|to| injection(at, to, 0))),
+            Env::default(),
+        )
+        .expect("selected");
+        assert!(!one.to_string().contains("exceeds f"), "{one}");
+        let spread = plain(4).inject([injection(at_deadline(5), 1, 0), injection(at, 2, 0)]);
+        let needs = spread.needs().expect("needs");
+        assert_eq!(
+            needs.injects[0].to_string(),
+            ".inject(..) from 700ms to 1.4s"
+        );
+        assert_eq!(
+            (needs.scopes[0].from, needs.scopes[0].until),
+            (3, Until::Slot(22))
+        );
+        let value = serde_json::to_value(&needs.injects[0]).expect("serializes");
+        assert_eq!(value["kinds"], serde_json::json!({ "finalized": 2 }));
+        assert_eq!(value["first_ns"], 700_000_000);
+    }
+
+    #[test]
+    fn an_injection_a_real_transport_would_drop_is_unsupported_on_the_sim() {
+        let at = at_deadline(12);
+        for claimed in [2, 9] {
+            let refusal = plan(
+                &plain(4).inject([injection(at, 2, claimed)]),
+                Env::default(),
+            )
+            .expect_err("refused");
+            let sim = unmet(&refusal, Backend::Sim);
+            assert_eq!(
+                sim.last().map(String::as_str),
+                Some(
+                    ".inject(..) at 1.4s is unsupported: the sim has no transport, so a message a \
+                     real one drops (claiming the recipient's own id, or a non-member's) would \
+                     reach the node"
+                ),
+                "{refusal}"
+            );
+        }
+        let tx = Injection {
+            message: WireMessage::Tx(Default::default()),
+            ..injection(at, 2, 2)
+        };
+        assert!(plan(&plain(4).inject([tx]), Env::default()).is_ok());
+    }
+
+    fn vote(signer: u64) -> WireMessage {
+        let message = CadenceWireMsg::signed_vote(
+            Slot(20),
+            Lanes::new(4, |_| Entry::Excluded),
+            &NodeId::dummy(signer).keypair(),
+        );
+        cadence_message(message).message
+    }
+
+    #[test]
+    fn an_injection_signed_as_a_correct_validator_runs_only_under_characterize() {
+        let signed = |claimed: u64, signer: u64| Injection {
+            message: vote(signer),
+            ..injection(at_deadline(12), 2, claimed)
+        };
+        let reasons = refused(plain(4).inject([signed(1, 1)]));
+        assert_eq!(
+            reasons,
+            [
+                ".inject(..) at 1.4s carries the signature of node 1, not declared .byzantine: \
+                 signing as a correct validator assumes forgeable signatures, outside the threat \
+                 model, so it runs only under Outcome::Characterize; declare the signer \
+                 .byzantine, or sign with another key"
+            ]
+        );
+        let selection = plan(
+            &plain(4)
+                .outcome(Outcome::Characterize)
+                .inject([signed(1, 1)]),
+            Env::default(),
+        )
+        .expect("characterize");
+        assert!(
+            selection.preconditions.contains(
+                &".inject(..) at 1.4s carries the signature of node 1, not declared .byzantine: \
+                  outside the threat model: assumes forgeable signatures"
+                    .to_owned()
+            ),
+            "{selection}"
+        );
+        let byzantine = plan(
+            &plain(4).byzantine(1).inject([signed(1, 1)]),
+            Env::default(),
+        )
+        .expect("a byzantine signer");
+        assert!(!byzantine.to_string().contains("forgeable"), "{byzantine}");
+        let foreign = plan(
+            &plain(4).inject([signed(0, 9), signed(1, 9), signed(3, 9)]),
+            Env::default(),
+        )
+        .expect("a foreign key fails its signature");
+        let header = foreign.to_string();
+        assert!(!header.contains("forgeable"), "{header}");
+        assert!(!header.contains("exceeds f"), "{header}");
+    }
+
+    #[test]
+    fn a_malformed_injection_is_refused() {
+        let reasons = refused(
+            plain(4)
+                .inject([])
+                .inject([injection(at_deadline(12), 4, 0)])
+                .inject([injection(Time(-1), 1, 0)])
+                .inject([injection(at_deadline(95), 1, 0)]),
+        );
+        assert_eq!(
+            reasons,
+            [
+                ".inject(..) injects nothing: give it at least one Injection",
+                ".inject(..) at 1.4s: recipient 4 is out of range, node ids are 0..4",
+                ".inject(..) at -1ns: an injection at Time(-1ns) comes before genesis",
+                ".inject(..) at 9.7s: the recovery allowance (10 slots) after slot 95 runs to the \
+                 end of the run at slot 100, so the floor judges nothing after it: set \
+                 .slots(106) or more",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_restart_over_a_lost_ledger_store_is_native_on_the_sim_and_behind_from_its_crash() {
+        let restart = |crash: u64| {
+            plain(4)
+                .slots(400)
+                .sync_profile(SyncProfile::Small)
+                .crash(Slot(crash), 3, Loses::Memory)
+                .restart(Slot(340), 3, Persist::LedgerLost)
+        };
+        let selection = plan(&restart(330), Env::default()).expect("selected");
+        assert_eq!(selection.labels[1].label, Label::Native);
+        assert!(selection.needs.sync.restarts.is_empty());
+        let header = selection.to_string();
+        assert!(
+            header.contains(".restart(Slot(340), 3, Persist::LedgerLost): native"),
+            "{header}"
+        );
+        let far = plan(&restart(20), Env::default()).expect("selected");
+        assert_eq!(
+            far.needs.sync.restarts,
+            [
+                ".restart(Slot(340), 3, Persist::LedgerLost) is 320 slots behind against the small \
+                 profile's threshold of 300: it is expected to State Sync, and its scope runs at \
+                 least to its anchor"
+            ]
+        );
+        let runtime = Scenario::new(Question::Runtime, 4)
+            .seed(1)
+            .slots(100)
+            .scheme(Scheme::D33LeanSig)
+            .crash(Slot(30), 3, Loses::Memory)
+            .restart(Slot(40), 3, Persist::LedgerLost);
+        let refusal = plan(&runtime, Env::default()).expect_err("no lowering described");
+        for backend in [Backend::InProcess, Backend::Udp] {
+            assert!(
+                unmet(&refusal, backend).contains(
+                    &".restart(Slot(40), 3, Persist::LedgerLost) is unsupported: the plan \
+                      describes no lowering of a lost ledger store on this backend yet"
+                        .to_owned()
+                ),
+                "{refusal}"
+            );
+        }
+        let value = serde_json::to_value(&selection.needs.schedule[1]).expect("serializes");
+        assert_eq!(value["op"]["persist"], "ledger_lost");
     }
 }

@@ -35,14 +35,14 @@ use crate::{
     configgen::ConfigGen,
     oracle::{Verdict, judge},
     scenario::{
-        Needs, Op, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild, SimObserver,
-        Stores, WireScope,
+        Injection, Needs, Op, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild,
+        SimObserver, Stores, WireScope,
     },
     select::{Backend, Env, Refusal, Selection, select},
     sim::{
         LATENCY, NodeSpec, Observer, Scoped, ScopedDelay, ScopedDrop, SimMessage, SimNode,
-        at_deadline, crash_at, end_of, jittered_over, parallel_check_threads, restart_at,
-        restart_lost_at, run_digest, start_swarm,
+        at_deadline, crash_at, inject_at, jittered_over, parallel_check_threads, restart_at,
+        restart_lost_at, restart_without_ledger_at, run_digest, start_swarm,
     },
 };
 
@@ -113,13 +113,20 @@ pub(crate) fn verdict_of(scenario: &mut Scenario) -> Verdict {
 pub(crate) fn sequential_run(scenario: &mut Scenario) -> (SimRun, Selection) {
     let selection = selected(scenario);
     let (generator, mut hatches) = sim_setup(scenario, &selection.needs);
-    let run = run_swarm(&generator, &mut hatches, &selection.needs, None);
+    let run = run_swarm(
+        &generator,
+        &mut hatches,
+        scenario.injections(),
+        &selection.needs,
+        None,
+    );
     (run, selection)
 }
 
 pub(crate) struct SimRun {
     pub swarm: Swarm<SimNode>,
     pub counts: Vec<u64>,
+    pub injected: Vec<u64>,
 }
 
 enum Event<'a> {
@@ -139,7 +146,8 @@ fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
     let needs = &selection.needs;
     let (generator, mut hatches) = sim_setup(scenario, needs);
     print!("{selection}");
-    let sequential = run_swarm(&generator, &mut hatches, needs, None);
+    let injections = scenario.injections();
+    let sequential = run_swarm(&generator, &mut hatches, injections, needs, None);
     let verdict = judge(&sequential, selection);
     println!("{}", verdict.judged());
     let follow = match (hatches.checks.is_empty(), needs.sim_parallel_check) {
@@ -158,7 +166,7 @@ fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
         let digest = run_digest(&sequential.swarm);
         drop(sequential);
         let parallel = Parallel::default().threads(parallel_check_threads());
-        let parallel = run_swarm(&generator, &mut hatches, needs, Some(parallel));
+        let parallel = run_swarm(&generator, &mut hatches, injections, needs, Some(parallel));
         assert_eq!(
             run_digest(&parallel.swarm),
             digest,
@@ -242,6 +250,7 @@ fn timeline<'a>(
 fn run_swarm(
     generator: &ConfigGen,
     hatches: &mut SimHatches,
+    injections: &[Vec<Injection>],
     needs: &Needs,
     parallel: Option<Parallel<NodeId>>,
 ) -> SimRun {
@@ -292,6 +301,10 @@ fn run_swarm(
             let node = node
                 .with_wire_rules(Arc::clone(&drops), Arc::clone(&delays))
                 .log_sends();
+            let node = match needs.clock_offsets.iter().find(|offset| offset.node == id) {
+                Some(offset) => node.with_clock_offset(offset.offset),
+                None => node,
+            };
             let node = match observers.remove(&id) {
                 Some(observer) => node.observed_by(observer),
                 None => node,
@@ -318,6 +331,10 @@ fn run_swarm(
                 ..
             } => restart_lost_at(&mut swarm, id, at),
             Op::Restart {
+                persist: Persist::LedgerLost,
+                ..
+            } => restart_without_ledger_at(&mut swarm, id, at),
+            Op::Restart {
                 persist: Persist::Torn { .. },
                 ..
             } => panic!("{step} was selected for the sim, which cannot tear a log"),
@@ -334,6 +351,21 @@ fn run_swarm(
             }
         }
     }
+    let injected: Vec<Arc<AtomicU64>> = injections
+        .iter()
+        .map(|_| Arc::new(AtomicU64::new(0)))
+        .collect();
+    for (injections, delivered) in injections.iter().zip(&injected) {
+        for injection in injections {
+            let (to, claimed) = (
+                NodeId::dummy(injection.to),
+                NodeId::dummy(injection.claimed),
+            );
+            let message = injection.message.clone();
+            let delivered = Arc::clone(delivered);
+            inject_at(&mut swarm, injection.at, to, claimed, message, delivered);
+        }
+    }
     for (at, event) in timeline(hatches, needs, sequential) {
         swarm.run_until_time(at_deadline(at));
         match event {
@@ -342,14 +374,22 @@ fn run_swarm(
             Event::Probe(probe) => probe(&swarm, needs),
         }
     }
-    swarm.run_until_time(end_of(needs.slots));
+    swarm.run_until_time(needs.run_end());
     let counts = drops
         .iter()
         .map(|drop| &drop.count)
         .chain(delays.iter().map(|delay| &delay.count))
         .map(|count| count.load(Ordering::Relaxed))
         .collect();
-    SimRun { swarm, counts }
+    let injected = injected
+        .iter()
+        .map(|delivered| delivered.load(Ordering::Relaxed))
+        .collect();
+    SimRun {
+        swarm,
+        counts,
+        injected,
+    }
 }
 
 fn current_test() -> String {
@@ -388,7 +428,7 @@ mod tests {
         scenario::{Loses, Question},
         sim::{
             ConfigSource as _, DropRule, Mute, Sent, cadence_of, deadline_of_slot, drop_any,
-            factory, message_slot, reliable, wire_kind,
+            end_of, factory, message_slot, reliable, wire_kind,
         },
     };
 

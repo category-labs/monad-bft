@@ -19,23 +19,32 @@ use std::{
     time::Duration,
 };
 
-use monad_mcp_common::MAX_VALIDATORS;
+use monad_mcp_common::{MAX_VALIDATORS, spec::KeyPair as _};
 use monad_mcp_node::config::SourceKind;
 use monad_pq_api::{NodeId, Slot, Timestamp, TimestampDelta, da::Scheme};
+use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_net::wire::WireMessage;
 use monad_pq_node::{config::Config, router::Effect};
+use monad_sim::{ClockDiff, Time};
 use monad_sim_swarm::{Network, Swarm};
 use serde::{Serialize, Serializer};
 
 use crate::{
     configgen::{ConfigGen, SyncProfile, Timing, scheme_name, schemes},
-    oracle::{CATCH_UP_K, IN_FLIGHT, RECOVERY_ALLOWANCE, Safety, Scope, Until, list, nodes},
+    oracle::{
+        CATCH_UP_K, IN_FLIGHT, Incarnations, RECOVERY_ALLOWANCE, Safety, Scope, Until, list, nodes,
+    },
     select::{Backend, Refusal},
-    sim::{DelayRule, DropRule, LATENCY, NodeSpec, SimMessage, SimNode},
+    sim::{
+        DelayRule, DropRule, LATENCY, NodeSpec, SimMessage, SimNode, cadence_of, end_of, slot_at,
+        wire_kind,
+    },
 };
 
 const SYNC_MARGIN: u64 = 10;
+const CHAIN_SYNC_MARGIN: u64 = 50;
 const SYNC_ROOM: u64 = 50;
+pub(crate) const CLOCK_TAIL_DELTAS: u32 = 3;
 
 /// A scenario test: the block builds the scenario value, and nothing else runs in the test.
 #[macro_export]
@@ -78,6 +87,10 @@ fn some_micros<S: Serializer>(delay: &Option<Duration>, serializer: S) -> Result
         Some(delay) => serializer.serialize_u128(delay.as_micros()),
         None => serializer.serialize_none(),
     }
+}
+
+fn nanos<S: Serializer>(offset: &ClockDiff, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_i128(offset.0)
 }
 
 fn serialize_some_scheme<S: Serializer>(
@@ -199,6 +212,7 @@ pub enum PersistLog {
 pub enum Persist {
     Kept,
     Lost,
+    LedgerLost,
     Torn { logs: Vec<PersistLog> },
 }
 
@@ -207,6 +221,7 @@ impl fmt::Display for Persist {
         match self {
             Self::Kept => f.write_str("Persist::Kept"),
             Self::Lost => f.write_str("Persist::Lost"),
+            Self::LedgerLost => f.write_str("Persist::LedgerLost"),
             Self::Torn { logs } => {
                 let logs: Vec<String> = logs
                     .iter()
@@ -456,6 +471,140 @@ impl fmt::Display for LinkLatency {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ClockOffset {
+    pub node: u64,
+    #[serde(serialize_with = "nanos", rename = "offset_ns")]
+    pub offset: ClockDiff,
+}
+
+impl fmt::Display for ClockOffset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, ".clock_offset({}, {:?})", self.node, self.offset)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ClockTail {
+    pub behind: u64,
+    #[serde(serialize_with = "millis", rename = "lag_ms")]
+    pub lag: Duration,
+    #[serde(serialize_with = "millis", rename = "extension_ms")]
+    pub extension: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub struct Injection {
+    pub at: Time,
+    pub to: u64,
+    pub claimed: u64,
+    pub message: WireMessage,
+}
+
+impl Injection {
+    fn signed_by_claimed(&self) -> Option<bool> {
+        match &self.message {
+            WireMessage::SignedHeader(_) => Some(true),
+            message => match cadence_of(message) {
+                Some(vote @ (CadenceWireMsg::Vote { .. } | CadenceWireMsg::PathVote { .. })) => {
+                    let key = NodeId::dummy(self.claimed).keypair().pubkey();
+                    Some(vote.signature_valid(&key))
+                }
+                _ => None,
+            },
+        }
+    }
+
+    fn taken_as_claimed(&self) -> bool {
+        !matches!(self.message, WireMessage::Tx(_)) && self.signed_by_claimed() != Some(false)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Inject {
+    #[serde(serialize_with = "nanos", rename = "first_ns")]
+    pub first: ClockDiff,
+    #[serde(serialize_with = "nanos", rename = "last_ns")]
+    pub last: ClockDiff,
+    pub kinds: BTreeMap<&'static str, u64>,
+    pub to: BTreeSet<u64>,
+    pub claimed: BTreeSet<u64>,
+    pub own_id_claims: u64,
+    pub spoofed: BTreeSet<u64>,
+    pub signed_as: BTreeSet<u64>,
+}
+
+impl Inject {
+    fn of(injections: &[Injection]) -> Option<Self> {
+        let first = injections.iter().map(|injection| injection.at).min()? - Time(0);
+        let last = injections.iter().map(|injection| injection.at).max()? - Time(0);
+        let mut kinds: BTreeMap<&'static str, u64> = BTreeMap::new();
+        for injection in injections {
+            *kinds.entry(wire_kind(&injection.message)).or_default() += 1;
+        }
+        let own_id_claims = injections
+            .iter()
+            .filter(|injection| {
+                injection.claimed == injection.to
+                    && !matches!(injection.message, WireMessage::Tx(_))
+            })
+            .count() as u64;
+        Some(Self {
+            first,
+            last,
+            kinds,
+            to: injections.iter().map(|injection| injection.to).collect(),
+            claimed: injections
+                .iter()
+                .map(|injection| injection.claimed)
+                .collect(),
+            own_id_claims,
+            spoofed: injections
+                .iter()
+                .filter(|injection| injection.taken_as_claimed())
+                .map(|injection| injection.claimed)
+                .collect(),
+            signed_as: injections
+                .iter()
+                .filter(|injection| injection.signed_by_claimed() == Some(true))
+                .map(|injection| injection.claimed)
+                .collect(),
+        })
+    }
+
+    pub fn messages(&self) -> u64 {
+        self.kinds.values().sum()
+    }
+
+    pub(crate) fn slots(&self) -> (u64, u64) {
+        (slot_at(Time(0) + self.first), slot_at(Time(0) + self.last))
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        let kinds = self
+            .kinds
+            .iter()
+            .map(|(kind, count)| format!("{count} {kind}"));
+        format!(
+            "{} to {}, under claimed senders {}",
+            list(kinds),
+            nodes(&self.to),
+            list(&self.claimed)
+        )
+    }
+}
+
+impl fmt::Display for Inject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (first, last) = (self.first, self.last);
+        if first == last {
+            write!(f, ".inject(..) at {first:?}")
+        } else {
+            write!(f, ".inject(..) from {first:?} to {last:?}")
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct Scenario {
     question: Question,
@@ -473,6 +622,9 @@ pub struct Scenario {
     links: Vec<LinkLatency>,
     #[serde(serialize_with = "some_micros", rename = "jitter_us")]
     jitter: Option<Duration>,
+    clock_offsets: Vec<ClockOffset>,
+    #[serde(skip)]
+    injections: Vec<Vec<Injection>>,
     byzantine: BTreeSet<u64>,
     allow_emulated: BTreeSet<OpKind>,
     pin: Option<Backend>,
@@ -497,6 +649,8 @@ impl Scenario {
             schedule: Vec::new(),
             links: Vec::new(),
             jitter: None,
+            clock_offsets: Vec::new(),
+            injections: Vec::new(),
             byzantine: BTreeSet::new(),
             allow_emulated: BTreeSet::new(),
             pin: None,
@@ -564,6 +718,16 @@ impl Scenario {
 
     pub fn jitter(mut self, max: Duration) -> Self {
         self.jitter = Some(max);
+        self
+    }
+
+    pub fn clock_offset(mut self, node: u64, offset: ClockDiff) -> Self {
+        self.clock_offsets.push(ClockOffset { node, offset });
+        self
+    }
+
+    pub fn inject(mut self, injections: impl IntoIterator<Item = Injection>) -> Self {
+        self.injections.push(injections.into_iter().collect());
         self
     }
 
@@ -703,6 +867,10 @@ impl Scenario {
         std::mem::take(&mut self.sim)
     }
 
+    pub(crate) fn injections(&self) -> &[Vec<Injection>] {
+        &self.injections
+    }
+
     pub(crate) fn config_gen(&self, needs: &Needs) -> ConfigGen {
         let generator = ConfigGen::sim_with(needs.nodes, needs.seed, needs.scheme)
             .timing(needs.timing.timing())
@@ -811,7 +979,7 @@ impl Scenario {
                         "{scope}: the window must be non-empty and end by slot {}",
                         self.slots
                     ));
-                } else if let Some(short) = self.recovery_past_end(&scope, to) {
+                } else if let Some(short) = self.recovery_past_end(&scope, to, 0) {
                     reasons.push(short);
                 }
             }
@@ -833,6 +1001,9 @@ impl Scenario {
             }
         }
         reasons.extend(self.link_errors());
+        reasons.extend(self.clock_errors());
+        let injects = self.injects();
+        reasons.extend(self.inject_errors(&injects));
         let mut schedule = self.schedule.clone();
         schedule.sort_by_key(|step| step.at);
         reasons.extend(self.schedule_errors(&schedule));
@@ -843,7 +1014,10 @@ impl Scenario {
                 None
             }
         };
-        let scopes = self.scopes(&schedule);
+        let profile = sync
+            .as_ref()
+            .map_or(SyncProfile::Default, |sync| sync.profile);
+        let scopes = self.scopes(&schedule, profile, &injects);
         match (self.scheme, sync) {
             (Some(scheme), Some(sync)) if reasons.is_empty() => Ok(Needs {
                 question: self.question,
@@ -858,6 +1032,9 @@ impl Scenario {
                 links: self.sorted_links(),
                 wire_rules: self.wire_scopes().cloned().collect(),
                 jitter: self.jitter,
+                clock_offsets: self.sorted_clock_offsets(),
+                clock_tail: self.clock_tail(),
+                injects: injects.into_iter().flatten().collect(),
                 byzantine: self.byzantine.clone(),
                 sim_nodes: self.sim.nodes.iter().map(|(node, _)| *node).collect(),
                 scopes,
@@ -875,17 +1052,116 @@ impl Scenario {
         drops.chain(self.sim.delays.iter().map(|(scope, _)| scope))
     }
 
-    fn recovery_past_end(&self, what: &dyn fmt::Display, to: u64) -> Option<String> {
-        let judged_from = to + RECOVERY_ALLOWANCE;
+    fn recovery_past_end(&self, what: &dyn fmt::Display, to: u64, k: u64) -> Option<String> {
+        let judged_from = to + RECOVERY_ALLOWANCE + k;
+        let allowance = match k {
+            0 => format!("the recovery allowance ({RECOVERY_ALLOWANCE} slots)"),
+            k => format!("the recovery allowance ({RECOVERY_ALLOWANCE} slots) and K ({k} slots)"),
+        };
         (judged_from >= self.slots).then(|| {
             format!(
-                "{what}: the recovery allowance ({RECOVERY_ALLOWANCE} slots) after slot {to} runs to \
-                 the end of the run at slot {}, so the floor judges nothing after it: set \
-                 .slots({}) or more",
+                "{what}: {allowance} after slot {to} runs to the end of the run at slot {}, so the \
+                 floor judges nothing after it: set .slots({}) or more",
                 self.slots,
                 judged_from + 1
             )
         })
+    }
+
+    fn sorted_clock_offsets(&self) -> Vec<ClockOffset> {
+        let mut offsets = self.clock_offsets.clone();
+        offsets.sort_by_key(|offset| offset.node);
+        offsets
+    }
+
+    fn clock_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut seen = BTreeSet::new();
+        for offset in &self.clock_offsets {
+            if offset.node >= self.nodes {
+                errors.push(format!("{offset}: node ids are 0..{}", self.nodes));
+            } else if !seen.insert(offset.node) {
+                errors.push(format!(
+                    ".clock_offset({}, ..) is given twice: a node has one clock",
+                    offset.node
+                ));
+            }
+            if offset.offset.0 == 0 {
+                errors.push(format!("{offset}: a zero offset changes nothing"));
+            }
+        }
+        errors
+    }
+
+    fn clock_tail(&self) -> Option<ClockTail> {
+        let mut behind: Vec<i128> = self
+            .clock_offsets
+            .iter()
+            .map(|offset| offset.offset.0)
+            .filter(|offset| *offset < 0)
+            .collect();
+        behind.sort_unstable();
+        let f = ((self.nodes - 1) / 3) as usize;
+        let lag = Duration::from_nanos_u128(behind.get(f)?.unsigned_abs());
+        let delta = self.timing.timing().delta.as_duration();
+        Some(ClockTail {
+            behind: behind.len() as u64,
+            lag,
+            extension: lag + delta * CLOCK_TAIL_DELTAS,
+        })
+    }
+
+    fn injects(&self) -> Vec<Option<Inject>> {
+        self.injections
+            .iter()
+            .map(|injections| Inject::of(injections))
+            .collect()
+    }
+
+    fn inject_errors(&self, injects: &[Option<Inject>]) -> Vec<String> {
+        let mut errors = Vec::new();
+        for inject in injects {
+            let Some(inject) = inject else {
+                errors
+                    .push(".inject(..) injects nothing: give it at least one Injection".to_owned());
+                continue;
+            };
+            if let Some(to) = inject.to.iter().find(|to| **to >= self.nodes) {
+                errors.push(format!(
+                    "{inject}: recipient {to} is out of range, node ids are 0..{}",
+                    self.nodes
+                ));
+            }
+            if inject.first < ClockDiff(0) {
+                errors.push(format!(
+                    "{inject}: an injection at {:?} comes before genesis",
+                    Time(0) + inject.first
+                ));
+            }
+            if let Some(short) = self.recovery_past_end(inject, inject.slots().1, 0) {
+                errors.push(short);
+            }
+            let honest = self.signed_as_honest(inject);
+            if !honest.is_empty() && self.outcome != Outcome::Characterize {
+                errors.push(format!(
+                    "{inject} carries the signature of {}, not declared .byzantine: signing as a \
+                     correct validator assumes forgeable signatures, outside the threat model, so \
+                     it runs only under Outcome::Characterize; declare the signer .byzantine, or \
+                     sign with another key",
+                    nodes(&honest)
+                ));
+            }
+        }
+        errors
+    }
+
+    fn signed_as_honest(&self, inject: &Inject) -> BTreeSet<u64> {
+        inject
+            .signed_as
+            .iter()
+            .filter(|node| **node < self.nodes && !self.byzantine.contains(node))
+            .copied()
+            .collect()
     }
 
     fn sorted_links(&self) -> Vec<LinkLatency> {
@@ -903,7 +1179,7 @@ impl Scenario {
                     "{link}: restore after it starts, and before the run ends at slot {}",
                     self.slots
                 ));
-            } else if let Some(short) = self.recovery_past_end(link, link.to.0) {
+            } else if let Some(short) = self.recovery_past_end(link, link.to.0, 0) {
                 errors.push(short);
             }
             if link.delay <= LATENCY {
@@ -1010,7 +1286,12 @@ impl Scenario {
         errors
     }
 
-    fn scopes(&self, schedule: &[Step]) -> Vec<Scope> {
+    fn scopes(
+        &self,
+        schedule: &[Step],
+        profile: SyncProfile,
+        injects: &[Option<Inject>],
+    ) -> Vec<Scope> {
         let until = |end: u64| Until::Slot(end.min(self.slots));
         let mut scopes: Vec<Scope> = self
             .byzantine
@@ -1047,7 +1328,8 @@ impl Scenario {
                  the restore"
             );
             let end = until(link.to.0 + RECOVERY_ALLOWANCE);
-            scopes.push(Scope::every_node(link.from.0, end, link.to_string(), why));
+            let scope = Scope::every_node(link.from.0, end, link.to_string(), why);
+            scopes.push(scope.anchored_in(Incarnations::ALL, link.to.0 + SYNC_ROOM));
         }
         for scope in self.wire_scopes() {
             let what = match scope.action {
@@ -1066,13 +1348,25 @@ impl Scenario {
                 ),
             };
             for node in &scope.nodes {
-                scopes.push(Scope::node(
-                    *node,
-                    from,
-                    end,
-                    scope.to_string(),
-                    why.clone(),
-                ));
+                let rule = Scope::node(*node, from, end, scope.to_string(), why.clone());
+                scopes.push(match scope.window {
+                    Some((_, to)) => rule.anchored_in(Incarnations::ALL, to + SYNC_ROOM),
+                    None => rule,
+                });
+            }
+        }
+        for inject in injects.iter().flatten() {
+            let (first, last) = inject.slots();
+            let why = format!(
+                "it receives messages under claimed senders ({IN_FLIGHT} slots in flight before \
+                 the first), then the recovery allowance ({RECOVERY_ALLOWANCE} slots) after the \
+                 last"
+            );
+            let from = first.saturating_sub(IN_FLIGHT);
+            for node in &inject.to {
+                let end = until(last + RECOVERY_ALLOWANCE);
+                let scope = Scope::node(*node, from, end, inject.to_string(), why.clone());
+                scopes.push(scope.anchored_in(Incarnations::ALL, last + SYNC_ROOM));
             }
         }
         for outage in outages(schedule) {
@@ -1088,6 +1382,7 @@ impl Scenario {
                     );
                     let by = format!(".crash({down:?}, {node}, ..) and {step}");
                     Scope::node(node, from, until(end), by, why)
+                        .anchored_in(incarnations(schedule, step), step.at.0 + SYNC_ROOM)
                 }
                 None => {
                     let why =
@@ -1100,135 +1395,182 @@ impl Scenario {
         }
         for step in schedule {
             if let Op::Join { node, stores } = step.op {
-                let bound = step.at.0 + SYNC_ROOM;
-                let why = format!(
-                    "exempt until its anchored milestone, at most {SYNC_ROOM} slots after the join"
-                );
                 let from = stores.frozen_at().0.saturating_sub(IN_FLIGHT);
                 let by = step.to_string();
-                scopes.push(Scope::node(node, from, Until::Anchored { bound }, by, why));
+                let (until, why) = match catch_up(behind(step, stores), profile) {
+                    CatchUp::ChainSync => (
+                        until(step.at.0 + RECOVERY_ALLOWANCE + CATCH_UP_K),
+                        format!(
+                            "a late start that catches up by Chain Sync: the recovery allowance \
+                             ({RECOVERY_ALLOWANCE} slots) and K ({CATCH_UP_K} slots) after the join"
+                        ),
+                    ),
+                    CatchUp::Either | CatchUp::StateSync => (
+                        Until::Anchored {
+                            bound: step.at.0 + SYNC_ROOM,
+                        },
+                        format!(
+                            "exempt until its anchored milestone, at most {SYNC_ROOM} slots after \
+                             the join"
+                        ),
+                    ),
+                };
+                let scope = Scope::node(node, from, until, by, why);
+                scopes.push(scope.anchored_in(incarnations(schedule, step), step.at.0 + SYNC_ROOM));
             }
         }
         scopes
     }
 
     fn derive_sync(&self, schedule: &[Step]) -> Result<SyncNeed, Vec<String>> {
-        let joins: Vec<(&Step, u64, Stores)> = schedule
+        let joins: Vec<(&Step, Stores)> = schedule
             .iter()
             .filter_map(|step| match step.op {
                 Op::Join { node, stores }
                     if node < self.nodes
                         && !matches!(stores, Stores::Stale { frozen_at } if frozen_at >= step.at) =>
                 {
-                    Some((step, node, stores))
+                    Some((step, stores))
                 }
                 _ => None,
             })
             .collect();
-        let mut errors: Vec<String> = joins
-            .iter()
-            .filter(|(step, ..)| step.at.0 < self.slots && self.slots - step.at.0 < SYNC_ROOM)
-            .map(|(step, ..)| {
-                format!(
-                    "{step} leaves {} slots after the join, and a join needs {SYNC_ROOM} to \
-                     sync: set .slots({}) or more",
-                    self.slots - step.at.0,
-                    step.at.0 + SYNC_ROOM
-                )
-            })
-            .collect();
-        let short = |profile: SyncProfile| {
-            let need = profile.live_to_statesync() + SYNC_MARGIN + 1;
-            joins
-                .iter()
-                .find(|(step, _, stores)| step.at.0.saturating_sub(stores.frozen_at().0) < need)
-                .copied()
+        let needs_small = joins.iter().find(|(step, stores)| {
+            let behind = behind(step, *stores);
+            catch_up(behind, SyncProfile::Small) == CatchUp::StateSync
+                && catch_up(behind, SyncProfile::Default) != CatchUp::StateSync
+        });
+        let (profile, derived_reason) = match (self.sync, needs_small) {
+            (Some(profile), _) => (profile, None),
+            (None, Some((step, stores))) => (
+                SyncProfile::Small,
+                Some(format!(
+                    "{step} is {} slots behind, short of the default profile's threshold of {}",
+                    behind(step, *stores),
+                    SyncProfile::Default.live_to_statesync()
+                )),
+            ),
+            (None, None) => (SyncProfile::Default, None),
         };
-        let vacuous = |profile: SyncProfile,
-                       pinned: bool,
-                       (step, node, stores): (&Step, u64, Stores)| {
-            let threshold = profile.live_to_statesync();
-            let need = threshold + SYNC_MARGIN + 1;
-            let at = step.at;
-            let behind = at.0.saturating_sub(stores.frozen_at().0);
-            let join_from = |slot: u64| {
-                let room = slot + SYNC_ROOM;
-                if room > self.slots {
-                    format!("join at {:?} or later with .slots({room})", Slot(slot))
-                } else {
-                    format!("join at {:?} or later", Slot(slot))
+        let mut errors = Vec::new();
+        for (step, stores) in &joins {
+            match catch_up(behind(step, *stores), profile) {
+                CatchUp::ChainSync if step.at.0 < self.slots => {
+                    errors.extend(self.recovery_past_end(step, step.at.0, CATCH_UP_K))
                 }
-            };
-            let mut fixes = match stores {
-                Stores::Empty => vec![join_from(need)],
-                Stores::Stale { frozen_at } => {
-                    let mut fixes = Vec::new();
-                    if at.0 >= need {
-                        fixes.push(format!(
-                            "freeze its stores at {:?} or earlier",
-                            Slot(at.0 - need)
+                CatchUp::ChainSync => {}
+                CatchUp::Either => errors.push(self.ambiguous_join(step, *stores, profile)),
+                CatchUp::StateSync => {
+                    if step.at.0 < self.slots && self.slots - step.at.0 < SYNC_ROOM {
+                        errors.push(format!(
+                            "{step} leaves {} slots after the join, and a join that State Syncs \
+                             needs {SYNC_ROOM}: set .slots({}) or more",
+                            self.slots - step.at.0,
+                            step.at.0 + SYNC_ROOM
                         ));
                     }
-                    fixes.push(join_from(frozen_at.0 + need));
-                    fixes
                 }
-            };
-            if pinned && profile != SyncProfile::Small && short(SyncProfile::Small).is_none() {
-                fixes.push(
-                    "remove .sync_profile(..) to let the runner derive the small profile"
-                        .to_owned(),
-                );
-            }
-            fixes.push(format!(
-                "for a short late start use .crash(Slot(0), {node}, Loses::Memory) and \
-                 .restart({at:?}, {node}, Persist::Lost)"
-            ));
-            format!(
-                "{step} is {behind} slots behind, not more than {SYNC_MARGIN} past the {profile} \
-                 sync profile's threshold of {threshold}: it would catch up by Chain Sync alone \
-                 and its anchored milestone would be vacuous; {}",
-                fixes.join(", or ")
-            )
-        };
-        let derived = match self.sync {
-            Some(profile) => match short(profile) {
-                None => Ok(SyncNeed {
-                    profile,
-                    derived_reason: None,
-                    restarts: Vec::new(),
-                }),
-                Some(join) => Err(vacuous(profile, true, join)),
-            },
-            None => match (short(SyncProfile::Default), short(SyncProfile::Small)) {
-                (None, _) => Ok(SyncNeed {
-                    profile: SyncProfile::Default,
-                    derived_reason: None,
-                    restarts: Vec::new(),
-                }),
-                (Some((step, _, stores)), None) => Ok(SyncNeed {
-                    profile: SyncProfile::Small,
-                    derived_reason: Some(format!(
-                        "{step} is {} slots behind, short of the default profile's threshold of {}",
-                        step.at.0.saturating_sub(stores.frozen_at().0),
-                        SyncProfile::Default.live_to_statesync()
-                    )),
-                    restarts: Vec::new(),
-                }),
-                (_, Some(join)) => Err(vacuous(SyncProfile::Small, false, join)),
-            },
-        };
-        match derived {
-            Ok(sync) if errors.is_empty() => Ok(SyncNeed {
-                restarts: restart_labels(schedule, sync.profile),
-                ..sync
-            }),
-            Ok(_) => Err(errors),
-            Err(why) => {
-                errors.push(why);
-                Err(errors)
             }
         }
+        if errors.is_empty() {
+            Ok(SyncNeed {
+                profile,
+                derived_reason,
+                restarts: sync_labels(schedule, profile),
+            })
+        } else {
+            Err(errors)
+        }
     }
+
+    fn ambiguous_join(&self, step: &Step, stores: Stores, profile: SyncProfile) -> String {
+        let threshold = profile.live_to_statesync();
+        let frozen = stores.frozen_at().0;
+        let join_from = |slot: u64| {
+            let room = slot + SYNC_ROOM;
+            if room > self.slots {
+                format!(
+                    "join at {:?} or later with .slots({room}) to State Sync",
+                    Slot(slot)
+                )
+            } else {
+                format!("join at {:?} or later to State Sync", Slot(slot))
+            }
+        };
+        let mut fixes = Vec::new();
+        if let Some(last) = (frozen + threshold).checked_sub(CHAIN_SYNC_MARGIN + 1)
+            && last > frozen
+        {
+            fixes.push(format!(
+                "join at {:?} or earlier to catch up by Chain Sync",
+                Slot(last)
+            ));
+        }
+        let need = threshold + SYNC_MARGIN + 1;
+        if let Stores::Stale { .. } = stores
+            && step.at.0 >= need
+        {
+            fixes.push(format!(
+                "freeze its stores at {:?} or earlier",
+                Slot(step.at.0 - need)
+            ));
+        }
+        fixes.push(join_from(frozen + need));
+        let other = match profile {
+            SyncProfile::Default => SyncProfile::Small,
+            SyncProfile::Small => SyncProfile::Default,
+        };
+        if self.sync.is_some() && catch_up(behind(step, stores), other) != CatchUp::Either {
+            fixes.push(format!(
+                "remove .sync_profile(..) to let the runner derive the {other} profile"
+            ));
+        }
+        format!(
+            "{step} is {} slots behind, from {CHAIN_SYNC_MARGIN} slots below to {SYNC_MARGIN} \
+             slots above the {profile} sync profile's threshold of {threshold}: it may catch up by \
+             Chain Sync or by State Sync, so neither its catch-up allowance nor its anchored \
+             milestone is known; {}",
+            behind(step, stores),
+            fixes.join(", or ")
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatchUp {
+    ChainSync,
+    Either,
+    StateSync,
+}
+
+fn catch_up(behind: u64, profile: SyncProfile) -> CatchUp {
+    let threshold = profile.live_to_statesync();
+    if behind + CHAIN_SYNC_MARGIN < threshold {
+        CatchUp::ChainSync
+    } else if behind > threshold + SYNC_MARGIN {
+        CatchUp::StateSync
+    } else {
+        CatchUp::Either
+    }
+}
+
+fn behind(step: &Step, stores: Stores) -> u64 {
+    step.at.0.saturating_sub(stores.frozen_at().0)
+}
+
+// the incarnations a restart or join starts: its own, up to the node's next one
+fn incarnations(schedule: &[Step], start: &Step) -> Incarnations {
+    let node = start.op.node();
+    let starts: Vec<Slot> = schedule
+        .iter()
+        .filter(|step| {
+            step.op.node() == node && matches!(step.op, Op::Restart { .. } | Op::Join { .. })
+        })
+        .map(|step| step.at)
+        .collect();
+    let from = starts.iter().filter(|at| **at <= start.at).count() as u32;
+    let to = starts.iter().any(|at| *at > start.at).then_some(from + 1);
+    Incarnations { from, to }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1268,7 +1610,7 @@ pub(crate) fn outages(schedule: &[Step]) -> Vec<Outage<'_>> {
     outages
 }
 
-fn restart_labels(schedule: &[Step], profile: SyncProfile) -> Vec<String> {
+fn sync_labels(schedule: &[Step], profile: SyncProfile) -> Vec<String> {
     let threshold = profile.live_to_statesync();
     let mut labels = Vec::new();
     for outage in outages(schedule) {
@@ -1277,20 +1619,33 @@ fn restart_labels(schedule: &[Step], profile: SyncProfile) -> Vec<String> {
         };
         let behind = match persist {
             Persist::Lost => step.at.0,
-            Persist::Kept | Persist::Torn { .. } => step.at.0 - outage.down.0,
+            Persist::Kept | Persist::LedgerLost | Persist::Torn { .. } => step.at.0 - outage.down.0,
         };
-        if behind + SYNC_MARGIN < threshold {
-            continue;
-        }
-        let how = if behind > threshold + SYNC_MARGIN {
-            "it is expected to State Sync, and the floor judges it from its latest anchor"
-        } else {
-            "within the margin of it: it may catch up by Chain Sync or by State Sync"
+        let how = match catch_up(behind, profile) {
+            CatchUp::ChainSync => continue,
+            CatchUp::Either => {
+                "within the margin of it: it may catch up by Chain Sync or by State Sync"
+            }
+            CatchUp::StateSync => {
+                "it is expected to State Sync, and its scope runs at least to its anchor"
+            }
         };
         labels.push(format!(
             "{step} is {behind} slots behind against the {profile} profile's threshold of \
              {threshold}: {how}"
         ));
+    }
+    for step in schedule {
+        if let Op::Join { stores, .. } = step.op
+            && catch_up(behind(step, stores), profile) == CatchUp::ChainSync
+        {
+            labels.push(format!(
+                "{step} is {} slots behind, under the {profile} profile's threshold of \
+                 {threshold}: a late start that catches up by Chain Sync, with no anchored \
+                 milestone",
+                behind(step, stores)
+            ));
+        }
     }
     labels
 }
@@ -1311,6 +1666,9 @@ pub struct Needs {
     pub wire_rules: Vec<WireScope>,
     #[serde(serialize_with = "some_micros", rename = "jitter_us")]
     pub jitter: Option<Duration>,
+    pub clock_offsets: Vec<ClockOffset>,
+    pub clock_tail: Option<ClockTail>,
+    pub injects: Vec<Inject>,
     pub byzantine: BTreeSet<u64>,
     pub sim_nodes: BTreeSet<u64>,
     pub scopes: Vec<Scope>,
@@ -1327,5 +1685,10 @@ impl Needs {
 
     pub fn slot_interval(&self) -> Duration {
         self.timing.timing().slot_interval.as_duration()
+    }
+
+    pub fn run_end(&self) -> Time {
+        let end = end_of(self.slots);
+        self.clock_tail.map_or(end, |tail| end + tail.extension)
     }
 }

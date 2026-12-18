@@ -32,7 +32,6 @@ use crate::{
 pub(crate) const RECOVERY_ALLOWANCE: u64 = 10;
 pub(crate) const CATCH_UP_K: u64 = 10;
 pub(crate) const IN_FLIGHT: u64 = 2;
-const JOIN_INCARNATION: u32 = 1;
 const LISTED: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -61,11 +60,32 @@ pub enum Until {
     Anchored { bound: u64 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Incarnations {
+    pub from: u32,
+    pub to: Option<u32>,
+}
+
+impl Incarnations {
+    pub(crate) const ALL: Self = Self { from: 0, to: None };
+
+    fn contains(&self, incarnation: u32) -> bool {
+        incarnation >= self.from && self.to.is_none_or(|to| incarnation < to)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Anchoring {
+    pub incarnations: Incarnations,
+    pub bound: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Scope {
     pub nodes: Option<u64>,
     pub from: u64,
     pub until: Until,
+    pub anchored_in: Option<Anchoring>,
     pub by: String,
     pub why: String,
 }
@@ -76,6 +96,7 @@ impl Scope {
             nodes: Some(node),
             from,
             until,
+            anchored_in: None,
             by,
             why,
         }
@@ -86,22 +107,73 @@ impl Scope {
             nodes: None,
             from,
             until,
+            anchored_in: None,
             by,
             why,
         }
+    }
+
+    pub(crate) fn anchored_in(mut self, incarnations: Incarnations, bound: u64) -> Self {
+        self.anchored_in = Some(Anchoring {
+            incarnations,
+            bound,
+        });
+        self
     }
 
     fn covers(&self, node: u64) -> bool {
         self.nodes.is_none_or(|covered| covered == node)
     }
 
-    fn end(&self, joined_anchor: Option<Slot>, slots: u64) -> u64 {
+    fn anchor(&self, swarm: &Swarm<SimNode>, node: u64, slots: u64) -> Option<Anchor> {
+        let anchoring = self.anchored_in?;
+        let slot = swarm.with_node(&NodeId::dummy(node), |sim| {
+            sim.anchors()
+                .iter()
+                .filter(|(incarnation, slot)| {
+                    anchoring.incarnations.contains(*incarnation) && slot.0 >= self.from
+                })
+                .map(|(_, slot)| slot.0)
+                .next_back()
+        })?;
+        let end = (slot < anchoring.bound).then(|| {
+            let end = match self.until {
+                Until::Slot(end) => end.max(slot + 1),
+                Until::End => slots,
+                Until::Anchored { .. } => slot + 1,
+            };
+            end.min(slots)
+        });
+        Some(Anchor { slot, end })
+    }
+
+    fn end(&self, slots: u64) -> u64 {
         let end = match self.until {
-            Until::Slot(end) => end,
+            Until::Slot(end) | Until::Anchored { bound: end } => end,
             Until::End => slots,
-            Until::Anchored { bound } => joined_anchor.map_or(bound, |anchor| anchor.0 + 1),
         };
         end.min(slots)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Anchor {
+    pub slot: u64,
+    pub end: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Resolved {
+    pub end: u64,
+    pub anchors: BTreeMap<u64, Anchor>,
+}
+
+impl Resolved {
+    pub(crate) fn end_for(&self, node: u64) -> u64 {
+        self.anchors
+            .get(&node)
+            .and_then(|anchor| anchor.end)
+            .unwrap_or(self.end)
     }
 }
 
@@ -232,16 +304,38 @@ pub(crate) struct WireRule {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Injected {
+    pub op: String,
+    pub messages: u64,
+    pub delivered: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CatchUpBy {
+    ChainSync,
+    StateSync { bound: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Anchored {
     pub node: u64,
     pub joined_at: u64,
-    pub bound: u64,
-    pub anchor: Option<u64>,
+    pub by: CatchUpBy,
+    pub anchor: Option<Anchor>,
+}
+
+impl Anchored {
+    fn held(&self) -> bool {
+        match self.by {
+            CatchUpBy::ChainSync => self.anchor.is_none(),
+            CatchUpBy::StateSync { .. } => self.anchor.is_some_and(|anchor| anchor.end.is_some()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct FloorNode {
-    pub from: u64,
     pub judged: Vec<(u64, u64)>,
     pub missing: Vec<u64>,
 }
@@ -266,6 +360,7 @@ pub(crate) struct Floor {
     pub status: FloorStatus,
     pub window: (u64, u64),
     pub nodes: BTreeMap<u64, FloorNode>,
+    pub scopes: Vec<Resolved>,
 }
 
 impl Floor {
@@ -337,6 +432,7 @@ pub(crate) struct Verdict {
     pub safety: Vec<SafetyReport>,
     pub ops: Vec<Activation>,
     pub wire_rules: Vec<WireRule>,
+    pub injected: Vec<Injected>,
     pub anchored: Vec<Anchored>,
     pub floor: Floor,
     pub path_mix: BTreeMap<u64, PathMix>,
@@ -460,17 +556,43 @@ impl fmt::Display for Judged<'_> {
             };
             writeln!(f, "  wire rule {}: {state}", rule.rule)?;
         }
+        for injected in &verdict.injected {
+            let delivered = match injected.delivered {
+                0 => "NOTHING".to_owned(),
+                count => count.to_string(),
+            };
+            writeln!(
+                f,
+                "  op {}: delivered {delivered} of {} messages to a live recipient",
+                injected.op, injected.messages
+            )?;
+        }
         for milestone in &verdict.anchored {
-            match milestone.anchor {
-                Some(anchor) => writeln!(
+            let (node, joined_at) = (milestone.node, milestone.joined_at);
+            match (milestone.by, milestone.anchor) {
+                (CatchUpBy::StateSync { .. }, Some(Anchor { slot, end: Some(_) })) => writeln!(
                     f,
-                    "  milestone anchored(node {}): reached, latest anchor at slot {anchor}",
-                    milestone.node
+                    "  milestone anchored(node {node}): reached, latest anchor at slot {slot}"
                 )?,
-                None => writeln!(
+                (CatchUpBy::StateSync { bound }, Some(Anchor { slot, end: None })) => writeln!(
                     f,
-                    "  milestone anchored(node {}): NOT reached (joined at slot {}, bound {})",
-                    milestone.node, milestone.joined_at, milestone.bound
+                    "  milestone anchored(node {node}): NOT reached by its bound {bound} (joined \
+                     at slot {joined_at}, anchored at slot {slot})"
+                )?,
+                (CatchUpBy::StateSync { bound }, None) => writeln!(
+                    f,
+                    "  milestone anchored(node {node}): NOT reached (joined at slot {joined_at}, \
+                     bound {bound})"
+                )?,
+                (CatchUpBy::ChainSync, None) => writeln!(
+                    f,
+                    "  milestone chain-synced(node {node}): held, no State Sync anchor since its \
+                     join at slot {joined_at}"
+                )?,
+                (CatchUpBy::ChainSync, Some(Anchor { slot, .. })) => writeln!(
+                    f,
+                    "  milestone chain-synced(node {node}): NOT held, it State Synced at slot \
+                     {slot} (joined at slot {joined_at})"
                 )?,
             }
         }
@@ -495,14 +617,40 @@ impl fmt::Display for Judged<'_> {
                 writeln!(f, "    {}: judged at slots {}", nodes(ids), list(judged))?;
             }
         }
-        for scope in &needs.scopes {
-            writeln!(f, "    scoped out: {scope}")?;
+        for (scope, resolved) in needs.scopes.iter().zip(&floor.scopes) {
+            write!(f, "    scoped out: {scope}")?;
+            for (node, anchor) in &resolved.anchors {
+                let whose = match scope.nodes {
+                    Some(_) => String::new(),
+                    None => format!("node {node} "),
+                };
+                match (scope.until, anchor.end, scope.anchored_in) {
+                    (Until::Anchored { .. }, Some(end), _) => write!(
+                        f,
+                        "; anchored at slot {}, so slots {}..{end}",
+                        anchor.slot, scope.from
+                    )?,
+                    (_, Some(end), _) if end > resolved.end => write!(
+                        f,
+                        "; {whose}extended to slot {end} by its State Sync anchor at slot {}, \
+                         below which it emits nothing",
+                        anchor.slot
+                    )?,
+                    (_, None, Some(anchoring)) => write!(
+                        f,
+                        "; {whose}anchored at slot {}, past the bound of slot {}, so the anchor \
+                         does not extend the scope",
+                        anchor.slot, anchoring.bound
+                    )?,
+                    _ => {}
+                }
+            }
+            writeln!(f)?;
         }
         for (node, missing) in floor.missing() {
             writeln!(
                 f,
-                "    node {node} (judged from slot {}) finalized no block at slot {}",
-                missing.from,
+                "    node {node} finalized no block at slot {}",
                 runs(missing.missing.iter().copied())
             )?;
         }
@@ -704,17 +852,7 @@ fn activations(swarm: &Swarm<SimNode>, needs: &Needs) -> Vec<Activation> {
     activations
 }
 
-fn latest_anchor(swarm: &Swarm<SimNode>, node: u64, since: u32) -> Option<Slot> {
-    swarm.with_node(&NodeId::dummy(node), |sim| {
-        sim.anchors()
-            .iter()
-            .filter(|(incarnation, _)| *incarnation >= since)
-            .map(|(_, slot)| *slot)
-            .next_back()
-    })
-}
-
-fn anchored(swarm: &Swarm<SimNode>, needs: &Needs) -> Vec<Anchored> {
+fn anchored(needs: &Needs, resolved: &[Resolved]) -> Vec<Anchored> {
     needs
         .schedule
         .iter()
@@ -722,34 +860,54 @@ fn anchored(swarm: &Swarm<SimNode>, needs: &Needs) -> Vec<Anchored> {
             let Op::Join { node, .. } = step.op else {
                 return None;
             };
-            let bound = needs.scopes.iter().find_map(|scope| match scope.until {
-                Until::Anchored { bound } if scope.nodes == Some(node) => Some(bound),
-                _ => None,
-            })?;
-            Some(Anchored {
-                node,
-                joined_at: step.at.0,
-                bound,
-                anchor: latest_anchor(swarm, node, JOIN_INCARNATION).map(|slot| slot.0),
-            })
+            let by = step.to_string();
+            needs
+                .scopes
+                .iter()
+                .zip(resolved)
+                .find_map(|(scope, resolved)| {
+                    let by = match scope.until {
+                        _ if scope.by != by => return None,
+                        Until::Anchored { bound } => CatchUpBy::StateSync { bound },
+                        Until::Slot(_) | Until::End => CatchUpBy::ChainSync,
+                    };
+                    Some(Anchored {
+                        node,
+                        joined_at: step.at.0,
+                        by,
+                        anchor: resolved.anchors.get(&node).copied(),
+                    })
+                })
         })
         .collect()
 }
 
-fn floor(swarm: &Swarm<SimNode>, needs: &Needs) -> Floor {
+fn resolve(swarm: &Swarm<SimNode>, needs: &Needs) -> Vec<Resolved> {
+    needs
+        .scopes
+        .iter()
+        .map(|scope| Resolved {
+            end: scope.end(needs.slots),
+            anchors: (0..needs.nodes)
+                .filter(|node| scope.covers(*node))
+                .filter_map(|node| Some((node, scope.anchor(swarm, node, needs.slots)?)))
+                .collect(),
+        })
+        .collect()
+}
+
+fn floor(swarm: &Swarm<SimNode>, needs: &Needs, scopes: Vec<Resolved>) -> Floor {
     let window = (0, needs.slots);
     let mut nodes = BTreeMap::new();
     for node in 0..needs.nodes {
-        let anchor = latest_anchor(swarm, node, 0);
-        let joined_anchor = latest_anchor(swarm, node, JOIN_INCARNATION);
-        let from = anchor.map_or(window.0, |anchor| window.0.max(anchor.0 + 1));
         let exempt: Vec<(u64, u64)> = needs
             .scopes
             .iter()
-            .filter(|scope| scope.covers(node))
-            .map(|scope| (scope.from, scope.end(joined_anchor, needs.slots)))
+            .zip(&scopes)
+            .filter(|(scope, _)| scope.covers(node))
+            .map(|(scope, resolved)| (scope.from, resolved.end_for(node)))
             .collect();
-        let judged = (from..window.1).filter(|slot| {
+        let judged = (window.0..window.1).filter(|slot| {
             !exempt
                 .iter()
                 .any(|(start, end)| (*start..*end).contains(slot))
@@ -765,7 +923,6 @@ fn floor(swarm: &Swarm<SimNode>, needs: &Needs) -> Floor {
         nodes.insert(
             node,
             FloorNode {
-                from,
                 judged: spans(judged),
                 missing,
             },
@@ -775,6 +932,7 @@ fn floor(swarm: &Swarm<SimNode>, needs: &Needs) -> Floor {
         status: FloorStatus::Reported,
         window,
         nodes,
+        scopes,
     };
     if needs.outcome == Outcome::Assert {
         floor.status = if floor.checked() == 0 {
@@ -792,6 +950,7 @@ fn vacuity(
     safety: &[SafetyReport],
     ops: &[Activation],
     wire_rules: &[WireRule],
+    injected: &[Injected],
     anchored: &[Anchored],
 ) -> Vec<String> {
     let mut reasons = Vec::new();
@@ -808,14 +967,30 @@ fn vacuity(
     for rule in wire_rules.iter().filter(|rule| rule.count == 0) {
         reasons.push(format!("{} {} nothing", rule.rule, rule.action.past()));
     }
-    for milestone in anchored
-        .iter()
-        .filter(|milestone| milestone.anchor.is_none())
-    {
+    for injected in injected.iter().filter(|injected| injected.delivered == 0) {
         reasons.push(format!(
-            "node {} joined at slot {} and never anchored: the anchored milestone was not reached",
-            milestone.node, milestone.joined_at
+            "{} delivered nothing: every recipient was down",
+            injected.op
         ));
+    }
+    for milestone in anchored.iter().filter(|milestone| !milestone.held()) {
+        let (node, joined_at) = (milestone.node, milestone.joined_at);
+        reasons.push(match (milestone.by, milestone.anchor) {
+            (CatchUpBy::ChainSync, Some(anchor)) => format!(
+                "node {node} joined at slot {joined_at}: expected a Chain Sync catch-up, but it \
+                 State Synced at slot {}",
+                anchor.slot
+            ),
+            (CatchUpBy::StateSync { bound }, Some(anchor)) => format!(
+                "node {node} joined at slot {joined_at} and anchored only at slot {}, past its \
+                 bound {bound}: the anchored milestone was not reached",
+                anchor.slot
+            ),
+            _ => format!(
+                "node {node} joined at slot {joined_at} and never anchored: the anchored \
+                 milestone was not reached"
+            ),
+        });
     }
     reasons
 }
@@ -947,9 +1122,21 @@ pub(crate) fn judge(run: &SimRun, selection: &Selection) -> Verdict {
             count: *count,
         })
         .collect();
-    let anchored = anchored(swarm, needs);
-    let floor = floor(swarm, needs);
-    let vacuous = vacuity(&safety, &ops, &wire_rules, &anchored);
+    let injected: Vec<Injected> = needs
+        .injects
+        .iter()
+        .zip(&run.injected)
+        .map(|(inject, delivered)| Injected {
+            op: inject.to_string(),
+            messages: inject.messages(),
+            delivered: *delivered,
+        })
+        .collect();
+    let resolved = resolve(swarm, needs);
+    let anchored = anchored(needs, &resolved);
+    let scope_mix = scope_mix(swarm, needs, &resolved);
+    let floor = floor(swarm, needs, resolved);
+    let vacuous = vacuity(&safety, &ops, &wire_rules, &injected, &anchored);
     let result = result(needs, &safety, &floor, vacuous);
     let path_mix = (0..needs.nodes)
         .map(|node| {
@@ -957,12 +1144,12 @@ pub(crate) fn judge(run: &SimRun, selection: &Selection) -> Verdict {
             (node, mix)
         })
         .collect();
-    let scope_mix = scope_mix(swarm, needs);
     Verdict {
         selection: selection.clone(),
         safety,
         ops,
         wire_rules,
+        injected,
         anchored,
         floor,
         path_mix,
@@ -971,16 +1158,15 @@ pub(crate) fn judge(run: &SimRun, selection: &Selection) -> Verdict {
     }
 }
 
-fn scope_mix(swarm: &Swarm<SimNode>, needs: &Needs) -> Vec<ScopeMix> {
+fn scope_mix(swarm: &Swarm<SimNode>, needs: &Needs, resolved: &[Resolved]) -> Vec<ScopeMix> {
     let mut mixes = Vec::new();
-    for scope in &needs.scopes {
+    for (scope, resolved) in needs.scopes.iter().zip(resolved) {
         let covered: Vec<u64> = (0..needs.nodes)
             .filter(|node| scope.covers(*node))
             .collect();
-        let Some(first) = covered.first() else {
+        let Some(end) = covered.iter().map(|node| resolved.end_for(*node)).max() else {
             continue;
         };
-        let end = scope.end(latest_anchor(swarm, *first, JOIN_INCARNATION), needs.slots);
         if scope.from >= end || (scope.from == 0 && end >= needs.slots) {
             continue;
         }
@@ -1013,7 +1199,8 @@ mod tests {
     use alloy_rlp::Decodable as _;
     use monad_mcp_common::stub::KeyPair;
     use monad_pq_api::{
-        Entry, Outbound, ProposalId, Timestamp, cadence::CadenceOutput, da::Scheme,
+        CommitPath, Entry, Lanes, Outbound, ProposalId, Timestamp, WirePriority,
+        cadence::CadenceOutput, da::Scheme,
     };
     use monad_pq_cadence::CadenceWireMsg;
     use monad_pq_net::wire::WireMessage;
@@ -1021,14 +1208,16 @@ mod tests {
         config::Config,
         router::{Effect, NodeRouter, Observation, Routed, Router, Sink},
     };
+    use monad_sim::ClockDiff;
 
     use super::*;
     use crate::{
+        configgen::SyncProfile,
         runner::{sequential_run, verdict_of},
-        scenario::{Loses, Persist, Question, Scenario},
+        scenario::{Injection, Loses, Persist, Question, Scenario, TimingPreset},
         sim::{
-            DropRule, cadence_of, drop_any, relayed_chunks, reliable, run_digest, silent_proposers,
-            wire_kind,
+            DropRule, SimMessage, cadence_message, cadence_of, drop_any, end_of, relayed_chunks,
+            reliable, run_digest, silent_proposers, wire_kind,
         },
     };
 
@@ -1797,6 +1986,341 @@ mod tests {
                  by .sim_drop([0, 1, 2, 3], ..))"
             ),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn a_short_late_start_is_judged_after_its_catch_up_allowance() {
+        let mut scenario = plain().slots(60).join(Slot(15), 3, Stores::Empty);
+        let (run, selection) = sequential_run(&mut scenario);
+        let verdict = judge(&run, &selection);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert_eq!(verdict.anchored[0].by, CatchUpBy::ChainSync, "{verdict}");
+        assert!(verdict.anchored[0].held(), "{verdict}");
+        assert_eq!(verdict.floor.nodes[&3].judged, [(35, 60)]);
+        run.swarm.with_node(&NodeId::dummy(3), |sim| {
+            assert_eq!(sim.incarnation(), 1);
+            assert!(sim.blocks_on(CommitPath::ChainSync).contains(&Slot(0)));
+        });
+        let text = verdict.to_string();
+        assert!(
+            text.contains(
+                "    scoped out: node 3, slots 0..35, by .join(Slot(15), 3, Stores::Empty): a late \
+                 start that catches up by Chain Sync: the recovery allowance (10 slots) and K (10 \
+                 slots) after the join\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  milestone chain-synced(node 3): held, no State Sync anchor since its join at \
+                 slot 15\n"
+            ),
+            "{text}"
+        );
+    }
+
+    fn small_join(seed: u64, at: u64) -> Scenario {
+        plain()
+            .seed(seed)
+            .slots(at + 60)
+            .sync_profile(SyncProfile::Small)
+            .join(Slot(at), 3, Stores::Empty)
+    }
+
+    #[test]
+    fn a_late_start_at_the_chain_sync_margin_does_not_anchor() {
+        for seed in [7, 99] {
+            let verdict = verdict_of(&mut small_join(seed, 249));
+            assert_eq!(verdict.result, Final::Pass, "{verdict}");
+            assert_eq!(verdict.anchored[0].by, CatchUpBy::ChainSync, "{verdict}");
+            assert_eq!(verdict.anchored[0].anchor, None, "{verdict}");
+        }
+    }
+
+    #[test]
+    fn a_chain_sync_late_start_that_state_syncs_is_vacuous() {
+        let mut scenario = small_join(7, 311);
+        let (run, mut selection) = sequential_run(&mut scenario);
+        let verdict = judge(&run, &selection);
+        let anchor = verdict.anchored[0].anchor.expect("it state synced").slot;
+        selection.needs.scopes[0].until = Until::Slot(331);
+        let verdict = judge(&run, &selection);
+        assert_eq!(
+            vacuous(&verdict),
+            [format!(
+                "node 3 joined at slot 311: expected a Chain Sync catch-up, but it State Synced \
+                 at slot {anchor}"
+            )]
+        );
+        assert!(
+            verdict.to_string().contains(&format!(
+                "  milestone chain-synced(node 3): NOT held, it State Synced at slot {anchor} \
+                 (joined at slot 311)\n"
+            )),
+            "{verdict}"
+        );
+    }
+
+    #[test]
+    fn a_restart_that_state_syncs_keeps_what_it_emitted_before_the_outage_judged() {
+        let mut scenario = plain()
+            .slots(420)
+            .sync_profile(SyncProfile::Small)
+            .crash(Slot(20), 3, Loses::Memory)
+            .restart(Slot(360), 3, Persist::Kept);
+        let (run, selection) = sequential_run(&mut scenario);
+        let verdict = judge(&run, &selection);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        let anchors = run
+            .swarm
+            .with_node(&NodeId::dummy(3), |sim| sim.anchors().to_vec());
+        let (incarnation, anchor) = *anchors.last().expect("it state synced");
+        assert_eq!(incarnation, 1);
+        let end = verdict.floor.scopes[0].end_for(3);
+        assert_eq!(verdict.floor.scopes[0].anchors[&3].slot, anchor.0);
+        assert_eq!(end, (anchor.0 + 1).max(380));
+        assert_eq!(verdict.floor.nodes[&3].judged, [(0, 18), (end, 420)]);
+        let mut scenario = plain()
+            .slots(420)
+            .sync_profile(SyncProfile::Small)
+            .crash(Slot(20), 3, Loses::Memory)
+            .restart(Slot(360), 3, Persist::Kept);
+        let (run, mut selection) = sequential_run(&mut scenario);
+        selection.needs.scopes[0].until = Until::Slot(30);
+        let verdict = judge(&run, &selection);
+        assert_eq!(verdict.floor.scopes[0].end_for(3), anchor.0 + 1);
+        assert!(
+            verdict.to_string().contains(&format!(
+                "Persist::Kept): 2 slots in flight before the crash, then the recovery allowance \
+                 (10 slots) and K (10 slots) after the restart; extended to slot {} by its State \
+                 Sync anchor at slot {}, below which it emits nothing\n",
+                anchor.0 + 1,
+                anchor.0
+            )),
+            "{verdict}"
+        );
+        let anchoring = selection.needs.scopes[0].anchored_in.expect("anchored");
+        assert_eq!(anchoring.bound, 410);
+        selection.needs.scopes[0].anchored_in = Some(Anchoring {
+            bound: anchor.0,
+            ..anchoring
+        });
+        let verdict = judge(&run, &selection);
+        assert_eq!(verdict.floor.status, FloorStatus::Failed, "{verdict}");
+        assert!(
+            verdict.to_string().contains(&format!(
+                "; anchored at slot {0}, past the bound of slot {0}, so the anchor does not \
+                 extend the scope\n",
+                anchor.0
+            )),
+            "{verdict}"
+        );
+        selection.needs.scopes[0].anchored_in = None;
+        let verdict = judge(&run, &selection);
+        assert_eq!(verdict.floor.status, FloorStatus::Failed, "{verdict}");
+    }
+
+    #[test]
+    fn a_partition_that_state_syncs_its_node_is_extended_to_the_anchor() {
+        let mut scenario = plain()
+            .slots(480)
+            .sync_profile(SyncProfile::Small)
+            .sim_drop_during(Slot(20), Slot(340), [3], |_| {
+                let three = NodeId::dummy(3);
+                Box::new(move |link, _| link.from == three || link.to == three)
+            });
+        let (run, mut selection) = sequential_run(&mut scenario);
+        let verdict = judge(&run, &selection);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        let anchor = verdict.floor.scopes[0].anchors[&3];
+        assert_eq!(
+            selection.needs.scopes[0].anchored_in.map(|a| a.bound),
+            Some(390)
+        );
+        assert!(anchor.slot >= 340, "{verdict}");
+        selection.needs.scopes[0].until = Until::Slot(300);
+        let verdict = judge(&run, &selection);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert_eq!(
+            verdict.floor.nodes[&3].judged,
+            [(0, 18), (anchor.slot + 1, 480)]
+        );
+        assert!(
+            verdict.to_string().contains(&format!(
+                "(10 slots); extended to slot {} by its State Sync anchor at slot {}, below which \
+                 it emits nothing\n",
+                anchor.slot + 1,
+                anchor.slot
+            )),
+            "{verdict}"
+        );
+    }
+
+    #[test]
+    fn a_restart_over_a_lost_ledger_store_keeps_the_vote_persist() {
+        let mut scenario = plain().slots(60).crash(Slot(20), 3, Loses::Memory).restart(
+            Slot(24),
+            3,
+            Persist::LedgerLost,
+        );
+        let (run, selection) = sequential_run(&mut scenario);
+        let verdict = judge(&run, &selection);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert!(verdict.ops.iter().all(|op| op.activated), "{verdict}");
+        assert!(safety(&verdict, Safety::NoEquivocation).exempt.is_empty());
+        run.swarm.with_node(&NodeId::dummy(3), |sim| {
+            assert_eq!(sim.incarnation(), 1);
+            assert_eq!(sim.persist_era(), 0);
+            assert!(sim.executed().expect("executed").slot >= Slot(50));
+        });
+        let text = verdict.to_string();
+        assert!(
+            text.contains("  .restart(Slot(24), 3, Persist::LedgerLost): native\n"),
+            "{text}"
+        );
+    }
+
+    fn digest(scenario: Scenario) -> u64 {
+        run_digest(&sequential_run(&mut scenario.sim_sequential()).0.swarm)
+    }
+
+    #[test]
+    fn a_clock_offset_lowers_to_the_node_s_clock_and_scopes_nothing() {
+        let ahead = ClockDiff(150_000_000);
+        let typed = digest(plain().clock_offset(1, ahead));
+        let hatch =
+            digest(plain().sim_node(1, move |spec| spec.validator().with_clock_offset(ahead)));
+        assert_eq!(typed, hatch);
+        assert_ne!(typed, digest(plain()));
+        let verdict = verdict_of(&mut plain().clock_offset(1, ahead));
+        assert_eq!(verdict.floor.checked(), 4 * 40, "{verdict}");
+        assert_eq!(verdict.selection.needs.clock_tail, None);
+    }
+
+    #[test]
+    fn a_lagging_quorum_runs_past_the_end_and_keeps_the_tail_judged() {
+        for timing in [TimingPreset::Sim, TimingPreset::Wan { delta_ms: 400 }] {
+            for lag_ms in [160, 1_000, 3_000] {
+                let behind = ClockDiff(-lag_ms * 1_000_000);
+                let mut scenario = Scenario::new(Question::Protocol, 4)
+                    .seed(7)
+                    .slots(60)
+                    .scheme(Scheme::D33Secp)
+                    .timing(timing)
+                    .clock_offset(1, behind)
+                    .clock_offset(3, behind)
+                    .clock_offset(0, ClockDiff(1_000_000_000))
+                    .sim_probe(Slot(59), |swarm, _| {
+                        let last = swarm.with_node(&NodeId::dummy(0), |node| {
+                            node.blocks().keys().next_back().copied()
+                        });
+                        assert!(last < Some(Slot(59)), "{last:?}");
+                    });
+                let verdict = verdict_of(&mut scenario);
+                assert_eq!(
+                    verdict.result,
+                    Final::Pass,
+                    "{timing} {lag_ms}ms: {verdict}"
+                );
+                assert_eq!(verdict.floor.checked(), 4 * 60, "{verdict}");
+                let needs = &verdict.selection.needs;
+                let extension = Duration::from_millis(lag_ms as u64) + needs.delta() * 3;
+                assert_eq!(needs.run_end(), end_of(60) + extension);
+                let text = verdict.to_string();
+                assert!(!text.contains("scoped out"), "{text}");
+                assert!(
+                    text.contains(&format!(
+                        "  precondition: run end: 2 clocks run behind, more than f = 1, so \
+                         finality runs at the pace of the quorum's clocks, {:?} behind; the run \
+                         goes on {extension:?} past its usual end (that lag and 3 delta), so the \
+                         last slots finalize within it and stay judged\n",
+                        Duration::from_millis(lag_ms as u64)
+                    )),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    const FORGED: Slot = Slot(20);
+
+    fn finalized_bottom() -> WireMessage {
+        let message = CadenceWireMsg::Finalized {
+            slot: FORGED,
+            metablock: Lanes::new(4, |_| Entry::Excluded),
+        };
+        cadence_message(message).message
+    }
+
+    fn one_sender_each() -> impl Iterator<Item = Injection> {
+        (0..4).map(|to| Injection {
+            at: at_deadline(12),
+            to,
+            claimed: (to + 1) % 4,
+            message: finalized_bottom(),
+        })
+    }
+
+    #[test]
+    fn an_injection_lowers_to_swarm_inject_and_counts_what_it_delivered() {
+        let typed = digest(plain().inject(one_sender_each()));
+        let hatch = digest(plain().sim_at(Slot(11), |swarm, _| {
+            for injection in one_sender_each() {
+                let message = SimMessage::new(injection.message, WirePriority::High);
+                let (to, claimed) = (
+                    NodeId::dummy(injection.to),
+                    NodeId::dummy(injection.claimed),
+                );
+                swarm.inject(injection.at, &to, claimed, message);
+            }
+        }));
+        assert_eq!(typed, hatch);
+        assert_ne!(typed, digest(plain()));
+        let verdict = verdict_of(&mut plain().inject(one_sender_each()));
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert_eq!(
+            verdict.injected,
+            [Injected {
+                op: ".inject(..) at 1.4s".to_owned(),
+                messages: 4,
+                delivered: 4,
+            }]
+        );
+        for node in 0..4 {
+            assert_eq!(verdict.floor.nodes[&node].judged, [(0, 10), (22, 40)]);
+        }
+        let text = verdict.to_string();
+        assert!(
+            text.contains(
+                "  op .inject(..) at 1.4s: delivered 4 of 4 messages to a live recipient\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_injection_that_reaches_no_live_recipient_is_vacuous() {
+        let at_crash = Injection {
+            at: at_deadline(14),
+            to: 3,
+            claimed: 0,
+            message: finalized_bottom(),
+        };
+        let mut scenario = plain()
+            .crash(Slot(14), 3, Loses::Memory)
+            .restart(Slot(18), 3, Persist::Kept)
+            .inject([at_crash]);
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(
+            vacuous(&verdict),
+            [".inject(..) at 1.6s delivered nothing: every recipient was down"]
+        );
+        assert!(
+            verdict
+                .to_string()
+                .contains("op .inject(..) at 1.6s: delivered NOTHING of 1 messages"),
+            "{verdict}"
         );
     }
 }

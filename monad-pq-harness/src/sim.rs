@@ -28,7 +28,10 @@ mod wire;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -36,6 +39,7 @@ use monad_mcp_common::spec::ProposalHeader as _;
 use monad_mcp_node::da;
 use monad_pq_api::{
     CommitPath, Component, EpochHandle, Metablock, NodeId, Slot, SlotLifecycle, Timestamp,
+    WirePriority,
     ledger::ExecState,
     network::{WireInbound, WireOutbound},
     persist::PersistStore,
@@ -95,6 +99,12 @@ pub fn deadline_of_slot(slot: u64) -> Timestamp {
 
 pub fn at_deadline(slot: u64) -> Time {
     time_of(deadline_of_slot(slot))
+}
+
+pub(crate) fn slot_at(time: Time) -> u64 {
+    let since = time - at_deadline(0);
+    let interval = at_deadline(1) - at_deadline(0);
+    u64::try_from(since.0.max(0) / interval.0).expect("a slot")
 }
 
 // a run long enough for the slots below `slots` to finish everywhere
@@ -958,6 +968,30 @@ pub(crate) fn restart_lost_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Time) 
             node.wipe_stores();
             node.scheduled_restart(ctx)
         });
+}
+
+// counts deliveries that find `to` up
+pub(crate) fn inject_at(
+    swarm: &mut Swarm<SimNode>,
+    at: Time,
+    to: NodeId,
+    claimed: NodeId,
+    message: WireMessage,
+    delivered: Arc<AtomicU64>,
+) {
+    let handle = swarm.handle(&to).expect("a node");
+    let message = SimMessage::new(message, WirePriority::High);
+    swarm.sim().schedule(
+        handle,
+        at,
+        StepLabel::source("inject"),
+        move |node: &mut SimNode, ctx| {
+            if !node.down {
+                delivered.fetch_add(1, Ordering::Relaxed);
+            }
+            node.receive(claimed, message, ctx)
+        },
+    );
 }
 
 pub fn restart_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Time) {
