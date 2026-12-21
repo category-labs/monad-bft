@@ -127,7 +127,8 @@ jobs:
             -A clippy::doc-overindented-list-items
         run: |
           cargo clippy --all-targets --all-features -- $CLIPPY_FLAGS
-          cargo clippy -p monad-pq-node -p monad-mcp-node --all-targets -- $CLIPPY_FLAGS
+          cargo clippy -p monad-pq-node --lib --bins -- $CLIPPY_FLAGS
+          cargo clippy -p monad-mcp-node --all-targets -- $CLIPPY_FLAGS
 
       - name: Tune network buffers
         run: |

@@ -23,7 +23,7 @@ monad-pq-cadence = { path = "../monad-pq-cadence" }
 monad-pq-coda = { path = "../monad-pq-coda" }
 monad-pq-da = { path = "../monad-pq-da" }
 monad-pq-net = { path = "../monad-pq-net" }
-monad-pq-node = { path = "../monad-pq-node" }
+monad-pq-node = { path = "../monad-pq-node", features = ["harness_seams"] }
 monad-sim = { workspace = true }
 monad-sim-swarm = { workspace = true }
 
