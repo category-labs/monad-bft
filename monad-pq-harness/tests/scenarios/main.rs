@@ -19,6 +19,7 @@ mod catchup;
 mod coda;
 mod equivocation;
 mod fast;
+mod fragments;
 mod hatches;
 mod loss;
 mod partition;
