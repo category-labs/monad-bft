@@ -36,6 +36,10 @@ use monad_pq_api::{
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+#[cfg(feature = "harness_seams")]
+pub use self::reassembly::{
+    DEFAULT_TIMEOUT as REASSEMBLY_TIMEOUT, MAX_BYTES_PER_SENDER, MAX_IN_FLIGHT,
+};
 use self::reassembly::{DEFAULT_TIMEOUT, Reassembly};
 use crate::{
     network::node_ids,
@@ -110,6 +114,17 @@ impl Transport {
     pub fn with_msg_id_seed(mut self, seed: u64) -> Self {
         self.next_msg_id = seed;
         self
+    }
+
+    #[cfg(feature = "harness_seams")]
+    pub fn with_eviction_log(mut self) -> Self {
+        self.reassembly.log_evictions();
+        self
+    }
+
+    #[cfg(feature = "harness_seams")]
+    pub fn take_evicted(&mut self) -> Vec<(NodeId, u64)> {
+        self.reassembly.take_evicted()
     }
 
     // How long a partial message is held; a small multiple of the repeat

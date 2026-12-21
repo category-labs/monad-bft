@@ -21,13 +21,16 @@ use std::{
 };
 
 use monad_pq_api::da::Scheme;
+use monad_pq_net::transport::{MAX_BYTES_PER_SENDER, MAX_IN_FLIGHT};
 use serde::Serialize;
 
 use crate::{
     configgen::{SIM_SCHEME_ENV, needs_hollow, parse_scheme, scheme_name, scheme_spellings},
     needs::{CLOCK_TAIL_DELTAS, outages},
     offset::Offset,
-    scenario::{Loses, Needs, Op, Outcome, Persist, Question, WireAction},
+    scenario::{
+        FragmentAttack, InjectFragment, Loses, Needs, Op, Outcome, Persist, Question, WireAction,
+    },
     sim::{LATENCY, parallel_check_threads},
     text::{declared_byzantine, list, nodes},
 };
@@ -143,6 +146,18 @@ impl Backend {
         }
     }
 
+    fn fragment_label(self, kind: FragmentAttack) -> Label {
+        match (self, kind) {
+            (Self::Sim, FragmentAttack::SpamPartials) => Label::Unsupported(
+                "needs honest partials in flight; the sim delivers a message's frames at once \
+                 (in-process/UDP)",
+            ),
+            (Self::Sim, _) => Label::Native,
+            (Self::InProcess, _) => Label::Unsupported("lands with the in-process hub"),
+            (Self::Udp, _) => Label::Unsupported("lands with the mux forge path"),
+        }
+    }
+
     fn typed(self, needs: &Needs) -> Vec<NamedLabel> {
         let named = |op: &dyn fmt::Display, label| NamedLabel {
             op: op.to_string(),
@@ -173,6 +188,11 @@ impl Backend {
                 label: Label::Native,
                 detail: Some(format!("{}{checked}", inject.summary())),
             }
+        }));
+        labels.extend(needs.fragment_injects.iter().map(|inject| NamedLabel {
+            op: inject.to_string(),
+            label: self.fragment_label(inject.kind),
+            detail: Some(fragment_detail(inject)),
         }));
         labels.extend(needs.behaviors.iter().map(|node| NamedLabel {
             op: format!(".behavior({node}, ..)"),
@@ -503,10 +523,46 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
             ));
         }
     }
+    for inject in &needs.fragment_injects {
+        preconditions.push(format!(
+            "{inject} needs a fragmenting scheme: it acts only on messages node {} fragments, \
+             and under scheme {} the run reports it vacuous if no poisoned id took effect",
+            inject.claimed,
+            scheme_name(needs.scheme)
+        ));
+    }
     if backend == Backend::Sim {
         preconditions.push("persist logs in memory: the file format is not exercised".to_owned());
     }
     preconditions
+}
+
+fn fragment_detail(inject: &InjectFragment) -> String {
+    let forged = match inject.kind {
+        FragmentAttack::Conflicting => {
+            "a first fragment of the last seen count and kind, with other bytes".to_owned()
+        }
+        FragmentAttack::CountMismatch => {
+            "a first fragment of the last seen kind whose count disagrees".to_owned()
+        }
+        FragmentAttack::SpamPartials => format!(
+            "a partial message each, sized to fill the per-sender budget of {MAX_IN_FLIGHT} \
+             messages and {} KiB",
+            MAX_BYTES_PER_SENDER / 1024
+        ),
+    };
+    format!(
+        "attacker observes the claimed sender's fragment ids (a sequential counter visible on \
+         the path) and forges from an off-path host, an upper bound: zero observation lag, every \
+         outbound id seen, and the poison bypasses the network model; every {:?} it forges, \
+         under node {}, the next {} ids at {}: {forged}; node {} is the victim, not the forger: \
+         not counted toward f, and judged correct by the safety oracles",
+        inject.refresh,
+        inject.claimed,
+        inject.ahead,
+        nodes(&inject.to),
+        inject.claimed
+    )
 }
 
 fn clocks(behind: u64) -> String {
@@ -714,7 +770,8 @@ mod tests {
         oracle::{Safety, Until},
         runner::sequential_run,
         scenario::{
-            Injection, OpKind, Outcome, PersistLog, Scenario, Source, Stores, TimingPreset,
+            FragmentAttack, Injection, OpKind, Outcome, PersistLog, Scenario, Source, Stores,
+            TimingPreset,
         },
         sim::{Mute, cadence_message},
     };
@@ -2022,6 +2079,206 @@ mod tests {
         assert!(
             plain_header.contains("  model: no transport (whole messages"),
             "{plain_header}"
+        );
+    }
+
+    fn fragments(
+        scenario: Scenario,
+        claimed: u64,
+        to: impl IntoIterator<Item = u64>,
+        ahead: u64,
+        refresh_ms: u64,
+    ) -> Scenario {
+        let window = Offset::deadline(12)..Offset::deadline(20);
+        let refresh = std::time::Duration::from_millis(refresh_ms);
+        let kind = FragmentAttack::Conflicting;
+        scenario.inject_fragment(kind, claimed, to, window, ahead, refresh)
+    }
+
+    #[test]
+    fn a_fragment_inject_derives_the_sim_transport_and_labels_each_backend() {
+        let scenario = fragments(plain(4), 0, [1, 2], 7, 50);
+        let op = ".inject_fragment(FragmentAttack::Conflicting, 0, [1, 2], 1.4s..2.2s, 7, 50ms)";
+        let needs = scenario.needs().expect("needs");
+        assert_eq!(
+            needs.sim_transport.as_deref(),
+            Some(format!("{op} forges fragments, which only a transport reassembles").as_str())
+        );
+        let label = |backend: Backend| {
+            backend
+                .labels(&needs)
+                .into_iter()
+                .find(|named| named.op == op)
+                .expect("labelled")
+                .label
+        };
+        assert_eq!(label(Backend::Sim), Label::Native);
+        assert_eq!(
+            label(Backend::InProcess),
+            Label::Unsupported("lands with the in-process hub")
+        );
+        assert_eq!(
+            label(Backend::Udp),
+            Label::Unsupported("lands with the mux forge path")
+        );
+        let selection = plan(&scenario, Env::default()).expect("selected");
+        assert_eq!(selection.variant(), "sim (transport)");
+        let header = selection.to_string();
+        assert!(
+            header.contains(&format!(
+                "  {op}: native; attacker observes the claimed sender's fragment ids (a sequential \
+                 counter visible on the path)"
+            )),
+            "{header}"
+        );
+        assert!(
+            header.contains(&format!(
+                "  precondition: {op} needs a fragmenting scheme: it acts only on messages node 0 \
+                 fragments"
+            )),
+            "{header}"
+        );
+        let scopes: Vec<(Option<u64>, u64)> = needs
+            .scopes
+            .iter()
+            .map(|scope| (scope.nodes, scope.from))
+            .collect();
+        assert_eq!(scopes, [(Some(1), 12), (Some(2), 12)]);
+    }
+
+    #[test]
+    fn spam_partials_are_unsupported_on_the_sim() {
+        let window = Offset::deadline(12)..Offset::deadline(20);
+        let refresh = std::time::Duration::from_millis(50);
+        let spam =
+            plain(4).inject_fragment(FragmentAttack::SpamPartials, 0, [1], window, 7, refresh);
+        let refusal = plan(&spam, Env::default()).expect_err("refused");
+        assert!(
+            unmet(&refusal, Backend::Sim).contains(
+                &".inject_fragment(FragmentAttack::SpamPartials, 0, [1], 1.4s..2.2s, 7, 50ms) is \
+                  unsupported: needs honest partials in flight; the sim delivers a message's \
+                  frames at once (in-process/UDP)"
+                    .to_owned()
+            ),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn the_claimed_sender_of_forged_fragments_is_not_counted_toward_f() {
+        let at = Offset::deadline(12);
+        let forged = plan(
+            &fragments(plain(4).byzantine(1), 0, [2, 3], 7, 50),
+            Env::default(),
+        )
+        .expect("selected");
+        let header = forged.to_string();
+        assert!(!header.contains("exceeds f"), "{header}");
+        assert!(
+            header.contains("node 0 is the victim, not the forger: not counted toward f"),
+            "{header}"
+        );
+        let injected = plan(
+            &plain(4).byzantine(1).inject([injection(at, 2, 0)]),
+            Env::default(),
+        )
+        .expect("selected");
+        assert!(injected.to_string().contains("exceeds f"), "{injected}");
+    }
+
+    #[test]
+    fn a_byzantine_or_behaved_claimed_sender_is_refused() {
+        let op = ".inject_fragment(FragmentAttack::Conflicting, 0, [2], 1.4s..2.2s, 7, 50ms)";
+        assert_eq!(
+            refused(fragments(plain(4).byzantine(0), 0, [2], 7, 50)),
+            [format!(
+                "{op}: claimed sender 0 is declared .byzantine, and the attack forges as a \
+                 correct node that the safety oracles judge: claim a node that is neither"
+            )]
+        );
+        assert_eq!(
+            refused(fragments(plain(4).behavior(0, Mute::new), 0, [2], 7, 50)),
+            [format!(
+                "{op}: claimed sender 0 carries a .behavior, and the attack forges as a correct \
+                 node that the safety oracles judge: claim a node that is neither"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_fragment_inject_outside_the_transports_limits_is_refused() {
+        let op = |claimed: u64, to: &str, ahead: u64, refresh: &str| {
+            format!(
+                ".inject_fragment(FragmentAttack::Conflicting, {claimed}, [{to}], 1.4s..2.2s, \
+                 {ahead}, {refresh})"
+            )
+        };
+        let reasons = refused(fragments(
+            fragments(fragments(plain(4), 1, [1, 7], 8, 1_000), 4, [], 0, 0),
+            0,
+            [1],
+            7,
+            999,
+        ));
+        let (first, second) = (op(1, "1, 7", 8, "1s"), op(4, "", 0, "0ns"));
+        assert_eq!(
+            reasons,
+            [
+                format!("{first}: victim 7 is out of range, node ids are 0..4"),
+                format!(
+                    "{first}: node 1 is both the claimed sender and a victim, and a node never \
+                     reassembles its own messages"
+                ),
+                format!(
+                    "{first}: ahead must be 1..=7: the forged partials and one honest message in \
+                     flight then fit the 8 partial messages a victim holds per sender, so the \
+                     forgeries evict nothing honest and every kill is a contradiction"
+                ),
+                format!(
+                    "{first}: the refresh must be above zero and under the transport's \
+                     reassembly timeout of 1s, the plan's bound: the attacker re-reads the \
+                     sender's ids only at a refresh, and the sender may spend past the poisoned \
+                     ones in between"
+                ),
+                format!(
+                    "{second}: claimed sender 4 is out of range, node ids are 0..4: the attack \
+                     poisons a member's fragment ids"
+                ),
+                format!("{second}: name the victims"),
+                format!(
+                    "{second}: ahead must be 1..=7: the forged partials and one honest message in \
+                     flight then fit the 8 partial messages a victim holds per sender, so the \
+                     forgeries evict nothing honest and every kill is a contradiction"
+                ),
+                format!(
+                    "{second}: the refresh must be above zero and under the transport's \
+                     reassembly timeout of 1s, the plan's bound: the attacker re-reads the \
+                     sender's ids only at a refresh, and the sender may spend past the poisoned \
+                     ones in between"
+                ),
+            ]
+        );
+        let twice = refused(fragments(fragments(plain(4), 0, [1], 7, 50), 0, [2], 7, 50));
+        assert_eq!(
+            twice,
+            [format!(
+                "{}: node 0 is already the claimed sender of another .inject_fragment: give one \
+                 op per claimed sender, with all its victims",
+                op(0, "2", 7, "50ms")
+            )]
+        );
+        let late = Scenario::new(Question::Protocol, 4)
+            .seed(1)
+            .slots(25)
+            .scheme(Scheme::D33LeanSig);
+        let reasons = refused(fragments(late, 0, [1], 7, 50));
+        assert_eq!(
+            reasons,
+            [format!(
+                "{}: the recovery allowance (10 slots) after slot 20 runs to the end of the run \
+                 at slot 25, so the floor judges nothing after it: set .slots(31) or more",
+                op(0, "1", 7, "50ms")
+            )]
         );
     }
 

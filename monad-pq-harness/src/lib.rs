@@ -17,7 +17,7 @@
 
 mod behavior;
 pub mod configgen;
-pub mod mover;
+mod mover;
 mod needs;
 pub mod offset;
 pub mod oracle;
@@ -49,8 +49,8 @@ pub mod prelude {
         run_record::PathMix,
         scenario,
         scenario::{
-            Injection, Loses, Needs, OpKind, Outcome, Persist, PersistLog, Question, Scenario,
-            Source, Stores, TimingPreset, f,
+            FragmentAttack, Injection, Loses, Needs, OpKind, Outcome, Persist, PersistLog,
+            Question, Scenario, Source, Stores, TimingPreset, f,
         },
         select::Backend,
         sim::{

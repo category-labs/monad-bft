@@ -51,6 +51,8 @@ struct SenderState {
     // completed, killed and evicted ids, oldest first: their late fragments
     // do not start a message again
     dead: VecDeque<u64>,
+    #[cfg(feature = "harness_seams")]
+    evicted: Option<VecDeque<u64>>,
 }
 
 impl SenderState {
@@ -78,6 +80,13 @@ impl SenderState {
         };
         self.partials.remove(&oldest);
         self.bury(oldest);
+        #[cfg(feature = "harness_seams")]
+        if let Some(evicted) = &mut self.evicted {
+            if evicted.len() == MAX_DEAD {
+                evicted.pop_front();
+            }
+            evicted.push_back(oldest);
+        }
         true
     }
 
@@ -146,6 +155,8 @@ impl SenderState {
 pub(super) struct Reassembly {
     timeout: TimestampDelta,
     senders: BTreeMap<NodeId, SenderState>,
+    #[cfg(feature = "harness_seams")]
+    log_evictions: bool,
 }
 
 impl Reassembly {
@@ -153,7 +164,14 @@ impl Reassembly {
         Self {
             timeout,
             senders: BTreeMap::new(),
+            #[cfg(feature = "harness_seams")]
+            log_evictions: false,
         }
+    }
+
+    #[cfg(feature = "harness_seams")]
+    pub(super) fn log_evictions(&mut self) {
+        self.log_evictions = true;
     }
 
     // the messages in flight
@@ -185,6 +203,16 @@ impl Reassembly {
         }
     }
 
+    #[cfg(feature = "harness_seams")]
+    pub(super) fn take_evicted(&mut self) -> Vec<(NodeId, u64)> {
+        let mut evicted = Vec::new();
+        for (sender, state) in &mut self.senders {
+            let drained = state.evicted.iter_mut().flat_map(|log| log.drain(..));
+            evicted.extend(drained.map(|msg_id| (*sender, msg_id)));
+        }
+        evicted
+    }
+
     // the message the fragment completes, if it does
     pub(super) fn insert(
         &mut self,
@@ -196,7 +224,12 @@ impl Reassembly {
             tracing::debug!(?sender, reason, "bad fragment dropped");
             return None;
         }
-        self.senders.entry(sender).or_default().add(now, fragment)
+        let state = self.senders.entry(sender).or_default();
+        #[cfg(feature = "harness_seams")]
+        if self.log_evictions && state.evicted.is_none() {
+            state.evicted = Some(VecDeque::new());
+        }
+        state.add(now, fragment)
     }
 }
 
@@ -256,6 +289,39 @@ mod tests {
                 _ => panic!("a fragment"),
             })
             .collect()
+    }
+
+    #[cfg(feature = "harness_seams")]
+    fn evict_many(reassembly: &mut Reassembly, messages: u64) {
+        for msg_id in 0..messages {
+            let first = fragments(msg_id, &message(5000)).remove(0);
+            assert_eq!(reassembly.insert(at(0), node(1), first), None);
+        }
+    }
+
+    #[cfg(feature = "harness_seams")]
+    #[test]
+    fn the_eviction_log_is_opt_in_and_bounded() {
+        let mut silent = reassembly();
+        evict_many(&mut silent, 100);
+        assert_eq!(silent.take_evicted(), []);
+
+        let mut logged = reassembly();
+        logged.log_evictions();
+        evict_many(&mut logged, 100);
+        let evicted: Vec<u64> = logged
+            .take_evicted()
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        let oldest_kept = 100 - MAX_IN_FLIGHT as u64 - MAX_DEAD as u64;
+        assert_eq!(
+            evicted,
+            (oldest_kept..oldest_kept + MAX_DEAD as u64).collect::<Vec<_>>()
+        );
+        assert_eq!(logged.take_evicted(), []);
+        evict_many(&mut logged, 1);
+        assert_eq!(logged.take_evicted().len(), 1);
     }
 
     #[test]

@@ -215,7 +215,7 @@ fn finalized_from_non_validators() -> Scenario {
         for id in swarm.node_ids() {
             let traffic = swarm.with_node(&id, |node| node.traffic()["finalized"]);
             assert_eq!(
-                traffic.dropped_by_transport.messages,
+                traffic.dropped_by_receiving_transport.messages,
                 2 * validators,
                 "{id:?}"
             );

@@ -20,31 +20,34 @@ use std::{
 
 use bytes::Bytes;
 use monad_pq_api::{
-    EpochHandle, NodeId, Timestamp, TimestampDelta, network::WireInbound, transport::TransportInput,
+    EpochHandle, NodeId, Timestamp, network::WireInbound, transport::TransportInput,
 };
 use monad_pq_net::{
-    transport::Transport,
-    wire::{Fragment, Frame, WireMessage, decode_any_frame, frames_of},
+    transport::{REASSEMBLY_TIMEOUT, Transport},
+    wire::{
+        FRAGMENT_PAYLOAD_LEN, Fragment, Frame, MAX_MESSAGE_LEN, WireMessage, decode_any_frame,
+        frames_of,
+    },
 };
 use monad_pq_node::config::Config;
 use rapidhash::v3::rapidhash_v3;
 
-const PARTIAL_TIMEOUT: TimestampDelta = TimestampDelta::from_millis(1_000);
 const FINISHED_KEPT: usize = 32;
 const OPEN_PARTIALS_KEPT: usize = 64;
 const MSG_ID_DOMAIN: &[u8] = b"pq-harness msg-id";
+const FORGED_FILL: u8 = 0xab;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Datagram {
     pub from: SocketAddr,
     pub to: SocketAddr,
     pub bytes: Bytes,
-    pub origin: Origin,
+    pub(crate) origin: Origin,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
-    Honest { incarnation: u32, digest: u64 },
+    Honest { digest: u64 },
     Forged,
 }
 
@@ -64,6 +67,7 @@ pub enum Completion {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FragmentTrace {
     pub honest_fragments: u64,
+    pub honest_inner_kind: Option<u8>,
     pub honest_received: u64,
     pub forged_received: u64,
     pub completion: Option<Completion>,
@@ -77,6 +81,20 @@ impl FragmentTrace {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SentFragment {
+    pub msg_id: u64,
+    pub count: u16,
+    pub inner_kind: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartialShape {
+    pub inner_kind: u8,
+    pub count: u16,
+    pub sent: u16,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Incomplete {
     pub messages: u64,
@@ -88,6 +106,7 @@ type Receiver = (u64, u32);
 struct Endpoint {
     incarnation: u32,
     transport: Transport,
+    last_sent: Option<SentFragment>,
 }
 
 struct TraceEntry {
@@ -123,10 +142,10 @@ pub struct Mover {
     book: BTreeMap<SocketAddr, u64>,
     endpoints: BTreeMap<u64, Endpoint>,
     counters: BTreeMap<Receiver, Counters>,
-    last_msg_ids: BTreeMap<NodeId, (u32, u64)>,
     traces: BTreeMap<(Receiver, NodeId, u64), TraceEntry>,
     partials: BTreeMap<Receiver, BTreeMap<NodeId, SenderPartials>>,
     incomplete: BTreeMap<(Receiver, NodeId), Incomplete>,
+    evicted: BTreeMap<(Receiver, NodeId), BTreeSet<u64>>,
 }
 
 impl Mover {
@@ -148,20 +167,28 @@ impl Mover {
         let seed = config.node.seed.expect("a seeded config");
         let transport = Transport::new(node_id, config.peers(), epoch)
             .with_msg_id_seed(msg_id_seed(seed))
-            .with_reassembly_timeout(PARTIAL_TIMEOUT);
+            .with_reassembly_timeout(REASSEMBLY_TIMEOUT)
+            .with_eviction_log();
         self.down(u64::from(node_id));
         self.endpoints.insert(
             u64::from(node_id),
             Endpoint {
                 incarnation,
                 transport,
+                last_sent: None,
             },
         );
     }
 
     pub fn down(&mut self, node: u64) {
-        if let Some(endpoint) = self.endpoints.remove(&node) {
-            self.partials.remove(&(node, endpoint.incarnation));
+        let Some(endpoint) = self.endpoints.remove(&node) else {
+            return;
+        };
+        let receiver = (node, endpoint.incarnation);
+        for (sender, partials) in self.partials.remove(&receiver).unwrap_or_default() {
+            for partial in partials.open.into_values() {
+                self.close((receiver, sender), &partial);
+            }
         }
     }
 
@@ -175,15 +202,19 @@ impl Mover {
             TransportInput::Epoch(_) | TransportInput::Peers(_) => 0,
         };
         let sent = endpoint.transport.handle(input);
+        if let Some((_, fragment)) = sent.first().and_then(|(_, bytes)| fragment_of(bytes)) {
+            endpoint.last_sent = Some(SentFragment {
+                msg_id: fragment.msg_id,
+                count: fragment.count,
+                inner_kind: fragment.inner_kind,
+            });
+        }
         let incarnation = endpoint.incarnation;
         self.counters
             .entry((node, incarnation))
             .or_default()
             .frames_sent += sent.len() as u64;
-        let origin = Origin::Honest {
-            incarnation,
-            digest,
-        };
+        let origin = Origin::Honest { digest };
         sent.into_iter()
             .map(|(to, bytes)| Datagram {
                 from,
@@ -204,6 +235,17 @@ impl Mover {
         let inbound = endpoint
             .transport
             .receive(now, &datagram.bytes, datagram.from);
+        for (sender, msg_id) in endpoint.transport.take_evicted() {
+            let honest = self
+                .partials
+                .get(&receiver)
+                .and_then(|senders| senders.get(&sender))
+                .is_some_and(|partials| partials.open.contains_key(&msg_id));
+            if honest {
+                let key = (receiver, sender);
+                self.evicted.entry(key).or_default().insert(msg_id);
+            }
+        }
         self.counters.entry(receiver).or_default().frames_received += 1;
         self.expire_at(receiver, now);
         let Some((sender, fragment)) = fragment_of(&datagram.bytes) else {
@@ -221,15 +263,13 @@ impl Mover {
         } else if !forged {
             self.hold_open(receiver, sender, &fragment, now);
         }
-        if let Origin::Honest { incarnation, .. } = datagram.origin {
-            self.observe(sender, incarnation, msg_id);
-        }
         if let Some(entry) = self.traces.get_mut(&(receiver, sender, msg_id)) {
             match datagram.origin {
                 Origin::Forged => entry.trace.forged_received += 1,
                 Origin::Honest { digest, .. } => {
                     entry.trace.honest_received += 1;
                     entry.trace.honest_fragments = u64::from(fragment.count);
+                    entry.trace.honest_inner_kind = Some(fragment.inner_kind);
                     entry.honest_digest = Some(digest);
                 }
             }
@@ -272,6 +312,26 @@ impl Mover {
         Some(frames.into_iter().map(datagram).collect())
     }
 
+    pub fn forge_partial(
+        &mut self,
+        from: SocketAddr,
+        to: SocketAddr,
+        claimed: NodeId,
+        msg_id: u64,
+        shape: PartialShape,
+    ) -> Vec<Datagram> {
+        let len = (usize::from(shape.count) * FRAGMENT_PAYLOAD_LEN).min(MAX_MESSAGE_LEN);
+        let bytes = Bytes::from(vec![FORGED_FILL; len]);
+        let Some(message) = WireMessage::from_parts(shape.inner_kind, bytes) else {
+            return Vec::new();
+        };
+        let mut datagrams = self
+            .forge(from, to, claimed, msg_id, &message)
+            .unwrap_or_default();
+        datagrams.truncate(usize::from(shape.sent));
+        datagrams
+    }
+
     pub fn expire(&mut self, now: Timestamp) {
         let receivers: Vec<Receiver> = self.partials.keys().copied().collect();
         for receiver in receivers {
@@ -286,8 +346,8 @@ impl Mover {
             .unwrap_or_default()
     }
 
-    pub fn last_msg_id(&self, claimed: NodeId) -> Option<u64> {
-        self.last_msg_ids.get(&claimed).map(|(_, msg_id)| *msg_id)
+    pub fn last_sent(&self, node: u64) -> Option<SentFragment> {
+        self.endpoints.get(&node)?.last_sent
     }
 
     pub fn trace(
@@ -301,6 +361,11 @@ impl Mover {
         self.traces.get(&key).map(|entry| entry.trace)
     }
 
+    pub fn evicted(&self, receiver: u64, incarnation: u32, claimed: NodeId) -> BTreeSet<u64> {
+        let key = ((receiver, incarnation), claimed);
+        self.evicted.get(&key).cloned().unwrap_or_default()
+    }
+
     pub fn incomplete(&self, receiver: u64, incarnation: u32, claimed: NodeId) -> Incomplete {
         let key = ((receiver, incarnation), claimed);
         self.incomplete.get(&key).copied().unwrap_or_default()
@@ -309,17 +374,6 @@ impl Mover {
     fn receiver_at(&self, address: SocketAddr) -> Option<Receiver> {
         let node = self.node_of(address)?;
         Some((node, self.endpoints.get(&node)?.incarnation))
-    }
-
-    fn observe(&mut self, sender: NodeId, incarnation: u32, msg_id: u64) {
-        let seen = self
-            .last_msg_ids
-            .entry(sender)
-            .or_insert((incarnation, msg_id));
-        let newer = msg_id.wrapping_sub(seen.1) < 1 << 63;
-        if incarnation > seen.0 || (incarnation == seen.0 && newer) {
-            *seen = (incarnation, msg_id);
-        }
     }
 
     fn hold_open(
@@ -368,7 +422,7 @@ impl Mover {
                 .iter()
                 .filter(|(_, partial)| {
                     let age = now.duration_since(partial.first_seen);
-                    age.is_some_and(|age| age >= PARTIAL_TIMEOUT)
+                    age.is_some_and(|age| age >= REASSEMBLY_TIMEOUT)
                 })
                 .map(|(msg_id, _)| *msg_id)
                 .collect();
@@ -412,7 +466,7 @@ mod tests {
         network::AppMessage,
     };
     use monad_pq_cadence::CadenceWireMsg;
-    use monad_pq_net::wire::Wire;
+    use monad_pq_net::wire::{MAX_FRAGMENTS, SIGNED_HEADER, Wire};
 
     use super::*;
     use crate::configgen::{ConfigGen, node_seed, synthetic_address};
@@ -522,7 +576,8 @@ mod tests {
         }
 
         fn observed(&self, claimed: u64) -> Option<u64> {
-            self.mover(1).last_msg_id(NodeId::dummy(claimed))
+            let sent = self.mover(claimed).last_sent(claimed);
+            sent.map(|sent| sent.msg_id)
         }
 
         fn next_id(&self, claimed: u64) -> u64 {
@@ -617,7 +672,7 @@ mod tests {
         let first = net.send(0, 1, chain_sync(3000));
         net.deliver(&first);
         net.boot(0, 1);
-        assert_eq!(net.observed(0), a);
+        assert_eq!(net.observed(0), None);
         let second = net.send(0, 1, chain_sync(1500));
         net.deliver(&second);
         let id = net.observed(0);
@@ -665,6 +720,7 @@ mod tests {
         assert_eq!(net.observed(0), Some(next));
         let poisoned = FragmentTrace {
             honest_fragments: honest.len() as u64,
+            honest_inner_kind: Some(SIGNED_HEADER),
             honest_received: honest.len() as u64,
             forged_received: 1,
             completion: None,
@@ -710,6 +766,67 @@ mod tests {
     }
 
     #[test]
+    fn a_forged_partial_is_fragments_of_its_count_and_never_a_whole_message() {
+        let mut net = Net::new(SEED);
+        let (from, to) = (synthetic_address(3), synthetic_address(1));
+        let claimed = NodeId::dummy(0);
+        for (count, sent) in [(2, 1), (MAX_FRAGMENTS as u16, MAX_FRAGMENTS as u16 - 1)] {
+            let shape = PartialShape {
+                inner_kind: SIGNED_HEADER,
+                count,
+                sent,
+            };
+            let forged = net.mover_at(to).forge_partial(from, to, claimed, 9, shape);
+            assert_eq!(forged.len(), usize::from(sent));
+            for datagram in &forged {
+                let (_, fragment) = fragment_of(&datagram.bytes).expect("a fragment");
+                assert_eq!(
+                    (fragment.count, fragment.inner_kind),
+                    (count, SIGNED_HEADER)
+                );
+            }
+            assert!(net.deliver(&forged).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_forged_count_mismatch_on_the_next_id_kills_the_honest_message() {
+        let mut net = Net::new(SEED);
+        let header = net.signed_header(0);
+        net.send(0, 2, header.clone());
+        let sent = net.mover(0).last_sent(0).expect("spent");
+        let shape = PartialShape {
+            inner_kind: sent.inner_kind,
+            count: sent.count + 1,
+            sent: 1,
+        };
+        let (from, to) = (synthetic_address(3), synthetic_address(1));
+        let next = sent.msg_id + 1;
+        let forged = net
+            .mover_at(to)
+            .forge_partial(from, to, NodeId::dummy(0), next, shape);
+        assert!(net.deliver(&forged).is_empty());
+        let honest = net.send(0, 1, header);
+        assert!(net.deliver(&honest).is_empty());
+        assert!(net.trace(next).expect("forged").activated());
+    }
+
+    #[test]
+    fn a_victim_that_goes_down_closes_its_open_partials_as_incomplete() {
+        let mut net = Net::new(SEED);
+        let header = net.signed_header(0);
+        let honest = net.send(0, 1, header);
+        let (_, head) = honest.split_last().expect("fragments");
+        assert!(net.deliver(head).is_empty());
+        net.movers[1].down(1);
+        let closed = Incomplete {
+            messages: 1,
+            fully_received: 0,
+        };
+        assert_eq!(net.mover(1).incomplete(1, 0, NodeId::dummy(0)), closed);
+    }
+
+    #[test]
     fn spam_partials_that_evict_an_honest_message_are_counted() {
         let mut net = Net::new(SEED);
         let header = net.signed_header(0);
@@ -737,6 +854,10 @@ mod tests {
             fully_received: 1,
         };
         assert_eq!(net.mover(1).incomplete(1, 0, claimed), evicted);
+        assert_eq!(
+            net.mover(1).evicted(1, 0, claimed),
+            BTreeSet::from([next - 1])
+        );
     }
 
     #[test]
@@ -782,30 +903,30 @@ mod tests {
             fully_received: 0,
         };
         assert_eq!(net.mover(1).incomplete(1, 0, claimed), lost);
+        assert!(net.mover(1).evicted(1, 0, claimed).is_empty());
     }
 
     #[test]
-    fn the_observed_id_is_the_newest_of_the_highest_incarnation_seen() {
+    fn the_observed_id_is_the_last_one_the_sender_spent_in_its_incarnation() {
         let mut net = Net::new(SEED);
-        let older = net.send(0, 1, chain_sync(3000));
-        let newer = net.send(0, 1, chain_sync(3000));
-        net.deliver(&newer);
-        let newest = net.observed(0);
-        net.deliver(&older);
-        assert_eq!(net.observed(0), newest);
+        assert_eq!(net.observed(0), None);
+        net.send(0, 1, chain_sync(3000));
+        let first = net.observed(0).expect("spent");
+        net.send(0, 1, cadence());
+        assert_eq!(net.observed(0), Some(first));
+        net.send(0, 2, chain_sync(3000));
+        let header = net.signed_header(0);
+        let datagrams = net.send(0, 1, header);
+        assert_eq!(net.observed(0), Some(first + 2));
+        let sent = net.mover(0).last_sent(0).expect("spent");
+        assert_eq!(usize::from(sent.count), datagrams.len());
+        assert_eq!(sent.inner_kind, SIGNED_HEADER);
 
-        let in_flight = net.send(0, 1, chain_sync(3000));
         net.movers[0].down(0);
-        net.deliver(&in_flight);
-        let in_flight_id = net.observed(0);
-        assert_ne!(in_flight_id, newest);
-
+        assert_eq!(net.observed(0), None);
         net.boot(0, 1);
-        let reborn = net.send(0, 1, chain_sync(3000));
-        net.deliver(&reborn);
-        let reborn_id = Some(msg_id_seed(node_seed(SEED, 0, 1)));
-        assert_eq!(net.observed(0), reborn_id);
-        net.deliver(&older);
-        assert_eq!(net.observed(0), reborn_id);
+        assert_eq!(net.observed(0), None);
+        net.send(0, 1, chain_sync(3000));
+        assert_eq!(net.observed(0), Some(msg_id_seed(node_seed(SEED, 0, 1))));
     }
 }

@@ -22,7 +22,7 @@ monad-pq-cadence = { path = "../monad-pq-cadence" }
 # Coda's messages, to name and inspect them on the wire
 monad-pq-coda = { path = "../monad-pq-coda" }
 monad-pq-da = { path = "../monad-pq-da" }
-monad-pq-net = { path = "../monad-pq-net" }
+monad-pq-net = { path = "../monad-pq-net", features = ["harness_seams"] }
 monad-pq-node = { path = "../monad-pq-node", features = ["harness_seams"] }
 monad-sim = { workspace = true }
 monad-sim-swarm = { workspace = true }

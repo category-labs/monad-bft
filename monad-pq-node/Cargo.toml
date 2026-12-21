@@ -8,7 +8,7 @@ name = "monad-pq-node"
 path = "src/main.rs"
 
 [features]
-harness_seams = ["monad-mcp-node/harness_seams"]
+harness_seams = ["monad-mcp-node/harness_seams", "monad-pq-net/harness_seams"]
 
 [dependencies]
 alloy-rlp = { workspace = true }

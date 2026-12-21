@@ -522,7 +522,14 @@ pub fn measure(scenario: &Scenario, outcome: &Outcome, params: &Params) -> Recor
             sent: plus(sum.sent, t.sent),
             delivered: plus(sum.delivered, t.delivered),
             discarded: plus(sum.discarded, t.discarded),
-            dropped_by_transport: plus(sum.dropped_by_transport, t.dropped_by_transport),
+            dropped_by_sending_transport: plus(
+                sum.dropped_by_sending_transport,
+                t.dropped_by_sending_transport,
+            ),
+            dropped_by_receiving_transport: plus(
+                sum.dropped_by_receiving_transport,
+                t.dropped_by_receiving_transport,
+            ),
         });
     let traffic: serde_json::Map<String, Value> = by_kind
         .iter()

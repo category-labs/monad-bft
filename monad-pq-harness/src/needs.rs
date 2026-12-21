@@ -21,6 +21,7 @@ use std::{
 
 use monad_mcp_common::MAX_VALIDATORS;
 use monad_pq_api::{Slot, da::Scheme};
+use monad_pq_net::transport::{MAX_IN_FLIGHT, REASSEMBLY_TIMEOUT};
 use serde::Serialize;
 
 use crate::{
@@ -28,9 +29,9 @@ use crate::{
     offset::Offset,
     oracle::{CATCH_UP_K, IN_FLIGHT, Incarnations, RECOVERY_ALLOWANCE, Scope, Until},
     scenario::{
-        ClockOffset, Hatch, Inject, LinkLatency, Op, OpKind, Outcome, Persist, Question, Scenario,
-        Source, Step, Stores, TimingPreset, WireAction, WireScope, f, millis, serialize_scheme,
-        some_micros,
+        ClockOffset, Hatch, Inject, InjectFragment, LinkLatency, Op, OpKind, Outcome, Persist,
+        Question, Scenario, Source, Step, Stores, TimingPreset, WireAction, WireScope, f, millis,
+        serialize_scheme, some_micros,
     },
     select::{Backend, Refusal},
     sim::LATENCY,
@@ -205,6 +206,7 @@ impl Scenario {
         schedule.sort_by_key(|step| step.at);
         let injects = self.injects(&byzantine);
         reasons.extend(self.inject_errors(&injects, &schedule));
+        reasons.extend(self.fragment_errors());
         reasons.extend(self.schedule_errors(&schedule));
         let sync = match self.derive_sync(&schedule) {
             Ok(sync) => Some(sync),
@@ -217,7 +219,8 @@ impl Scenario {
             .as_ref()
             .map_or(SyncProfile::Default, |sync| sync.profile);
         let scopes = self.scopes(&schedule, profile, &injects, &behaved, &byzantine);
-        let sim_transport = transport_need(injects.iter().flatten(), self.nodes);
+        let sim_transport =
+            transport_need(injects.iter().flatten(), &self.fragment_injects, self.nodes);
         let clock_tail = self.clock_tail(&schedule, &byzantine);
         match (self.scheme, sync) {
             (Some(scheme), Some(sync)) if reasons.is_empty() => Ok(Needs {
@@ -238,6 +241,7 @@ impl Scenario {
                 clock_offsets: self.sorted_clock_offsets(),
                 clock_tail,
                 injects: injects.into_iter().flatten().collect(),
+                fragment_injects: self.fragment_injects.clone(),
                 sim_transport,
                 byzantine,
                 behaviors: behaved,
@@ -390,6 +394,86 @@ impl Scenario {
                      the signer .byzantine, or sign with another key",
                     nodes(&inject.signed_as_honest)
                 ));
+            }
+        }
+        errors
+    }
+
+    fn fragment_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let ids = format!("node ids are 0..{}", self.nodes);
+        let most = MAX_IN_FLIGHT as u64 - 1;
+        let timeout = REASSEMBLY_TIMEOUT.as_duration();
+        let mut claimed = BTreeSet::new();
+        for inject in &self.fragment_injects {
+            if !claimed.insert(inject.claimed) {
+                errors.push(format!(
+                    "{inject}: node {} is already the claimed sender of another \
+                     .inject_fragment: give one op per claimed sender, with all its victims",
+                    inject.claimed
+                ));
+            }
+            if inject.claimed >= self.nodes {
+                errors.push(format!(
+                    "{inject}: claimed sender {} is out of range, {ids}: the attack poisons a \
+                     member's fragment ids",
+                    inject.claimed
+                ));
+            }
+            let behaved = self
+                .behaviors
+                .iter()
+                .any(|(node, _)| *node == inject.claimed);
+            if behaved || self.byzantine.contains(&inject.claimed) {
+                let how = match behaved {
+                    true => "carries a .behavior",
+                    false => "is declared .byzantine",
+                };
+                errors.push(format!(
+                    "{inject}: claimed sender {} {how}, and the attack forges as a correct \
+                     node that the safety oracles judge: claim a node that is neither",
+                    inject.claimed
+                ));
+            }
+            if inject.to.is_empty() {
+                errors.push(format!("{inject}: name the victims"));
+            }
+            if let Some(to) = inject.to.iter().find(|to| **to >= self.nodes) {
+                errors.push(format!("{inject}: victim {to} is out of range, {ids}"));
+            }
+            if inject.to.contains(&inject.claimed) {
+                errors.push(format!(
+                    "{inject}: node {} is both the claimed sender and a victim, and a node never \
+                     reassembles its own messages",
+                    inject.claimed
+                ));
+            }
+            if inject.ahead == 0 || inject.ahead > most {
+                errors.push(format!(
+                    "{inject}: ahead must be 1..={most}: the forged partials and one honest \
+                     message in flight then fit the {MAX_IN_FLIGHT} partial messages a victim \
+                     holds per sender, so the forgeries evict nothing honest and every kill \
+                     is a contradiction"
+                ));
+            }
+            if inject.refresh.is_zero() || inject.refresh >= timeout {
+                errors.push(format!(
+                    "{inject}: the refresh must be above zero and under the transport's \
+                     reassembly timeout of {timeout:?}, the plan's bound: the attacker re-reads the \
+                     sender's ids only at a refresh, and the sender may spend past the poisoned \
+                     ones in between"
+                ));
+            }
+            if inject.from < Offset::ZERO {
+                errors.push(format!("{inject}: the window starts before genesis"));
+            }
+            if inject.from >= inject.until || inject.until.slot() >= self.slots {
+                errors.push(format!(
+                    "{inject}: the window must be non-empty and end before the run ends at slot {}",
+                    self.slots
+                ));
+            } else if let Some(short) = self.recovery_past_end(inject, inject.slots().1, 0) {
+                errors.push(short);
             }
         }
         errors
@@ -620,6 +704,20 @@ impl Scenario {
                  last"
             );
             let from = first.saturating_sub(IN_FLIGHT);
+            for node in &inject.to {
+                let end = until(last + RECOVERY_ALLOWANCE);
+                let scope = Scope::node(*node, from, end, inject.to_string(), why.clone());
+                scopes.push(scope.anchored_in(Incarnations::ALL, last + SYNC_ROOM));
+            }
+        }
+        for inject in &self.fragment_injects {
+            let (from, last) = inject.slots();
+            let why = format!(
+                "node {}'s fragments to it are poisoned through the window, then the recovery \
+                 allowance ({RECOVERY_ALLOWANCE} slots); judging extends it to the poison's \
+                 tail",
+                inject.claimed
+            );
             for node in &inject.to {
                 let end = until(last + RECOVERY_ALLOWANCE);
                 let scope = Scope::node(*node, from, end, inject.to_string(), why.clone());
@@ -934,15 +1032,22 @@ fn sync_labels(schedule: &[Step], profile: SyncProfile) -> Vec<String> {
     labels
 }
 
-fn transport_need<'a>(injects: impl Iterator<Item = &'a Inject>, nodes: u64) -> Option<String> {
-    injects
-        .filter_map(|inject| {
-            let claim = inject.sender_check(nodes)?;
-            Some(format!(
-                "{inject} claims {claim}, which a real transport's sender check drops"
-            ))
-        })
-        .next()
+fn transport_need<'a>(
+    injects: impl Iterator<Item = &'a Inject>,
+    fragments: &[InjectFragment],
+    nodes: u64,
+) -> Option<String> {
+    let mut claims = injects.filter_map(|inject| {
+        let claim = inject.sender_check(nodes)?;
+        Some(format!(
+            "{inject} claims {claim}, which a real transport's sender check drops"
+        ))
+    });
+    claims.next().or_else(|| {
+        fragments
+            .first()
+            .map(|inject| format!("{inject} forges fragments, which only a transport reassembles"))
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -966,6 +1071,7 @@ pub struct Needs {
     pub(crate) clock_offsets: Vec<ClockOffset>,
     pub(crate) clock_tail: Option<ClockTail>,
     pub(crate) injects: Vec<Inject>,
+    pub(crate) fragment_injects: Vec<InjectFragment>,
     pub(crate) sim_transport: Option<String>,
     pub(crate) byzantine: BTreeSet<u64>,
     pub(crate) behaviors: BTreeSet<u64>,

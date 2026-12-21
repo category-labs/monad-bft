@@ -19,14 +19,17 @@ use std::{
 };
 
 use monad_pq_api::{Metablock, Slot, chain_sync::BlockEntry};
+use monad_pq_net::transport::REASSEMBLY_TIMEOUT;
 use serde::Serialize;
 
 use crate::{
+    configgen::scheme_name,
     needs::{CatchUp, outages},
     offset::Offset,
-    run_record::{PathMix, RunRecord, RunRecords, all_excluded},
-    scenario::{Needs, Op, Outcome, Persist, Stores, WireAction},
+    run_record::{FragmentCount, PathMix, RunRecord, RunRecords, all_excluded},
+    scenario::{FragmentAttack, InjectFragment, Needs, Op, Outcome, Persist, Stores, WireAction},
     select::Selection,
+    sim::{AttackTicks, Poisoned},
     text::{declared_byzantine, list, nodes},
 };
 
@@ -314,6 +317,96 @@ pub(crate) struct Injected {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct FragmentReport {
+    pub op: String,
+    pub kind: FragmentAttack,
+    pub claimed: u64,
+    pub ticks: AttackTicks,
+    pub poisoned: Poisoned,
+    pub activated_at: BTreeMap<u64, u64>,
+    pub arrived: u64,
+    pub reassembled: u64,
+    pub tail_end: Option<u64>,
+    pub claimed_incarnation: u32,
+    pub victims: Vec<VictimSlots>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct VictimSlots {
+    pub node: u64,
+    pub slots: (u64, u64),
+    pub finalized: u64,
+}
+
+impl FragmentReport {
+    pub(crate) fn activated(&self) -> bool {
+        self.poisoned.activated > 0
+    }
+
+    fn unaffected(&self) -> Vec<u64> {
+        let victims = self.activated_at.iter();
+        victims
+            .filter(|(_, activated)| **activated == 0)
+            .map(|(victim, _)| *victim)
+            .collect()
+    }
+
+    fn of(inject: &InjectFragment, count: &FragmentCount, slots: u64) -> Self {
+        let ticks = count.ticks;
+        let window_end = inject.slots().1 + RECOVERY_ALLOWANCE;
+        let tail_end = ticks.target.map(|_| match ticks.spent_at {
+            Some(at) => {
+                let expired = at + REASSEMBLY_TIMEOUT.as_duration();
+                (expired.slot() + 1 + RECOVERY_ALLOWANCE).max(window_end)
+            }
+            None => slots.max(window_end),
+        });
+        Self {
+            op: inject.to_string(),
+            kind: inject.kind,
+            claimed: inject.claimed,
+            ticks,
+            poisoned: count.poisoned,
+            activated_at: count.activated_at.clone(),
+            arrived: count.arrived,
+            reassembled: count.reassembled,
+            tail_end,
+            claimed_incarnation: count.claimed_incarnation,
+            victims: Vec::new(),
+        }
+    }
+
+    fn tail_past_end(&self, slots: u64) -> Option<String> {
+        let end = self.tail_end?;
+        let (op, claimed) = (&self.op, self.claimed);
+        let restarted = self
+            .ticks
+            .target
+            .filter(|(incarnation, _)| *incarnation < self.claimed_incarnation);
+        match self.ticks.spent_at {
+            None if restarted.is_some() => Some(format!(
+                "{op}: node {claimed} restarted after its last poisoned id was observed, as \
+                 incarnation {}, so it never spent that id, which stays lethal at the victims: \
+                 their scope runs to the end of the run and the floor cannot judge them after \
+                 the window",
+                self.claimed_incarnation
+            )),
+            None => Some(format!(
+                "{op}: node {claimed} never spent its last poisoned id, which stays lethal at the \
+                 victims, so their scope runs to the end of the run and the floor cannot judge \
+                 them after the window"
+            )),
+            Some(at) if end >= slots => Some(format!(
+                "{op}: node {claimed} spent its last poisoned id at {at:?}, and the reassembly \
+                 timeout and the recovery allowance after it run the victims' scope to slot \
+                 {end}, past the run's end at slot {slots}"
+            )),
+            Some(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Anchored {
     pub node: u64,
     pub joined_at: u64,
@@ -400,6 +493,7 @@ pub(crate) enum Final {
     ExpectedViolationObserved { oracles: Vec<Safety> },
     Characterized,
     Vacuous { reasons: Vec<String> },
+    Inconclusive { reasons: Vec<String> },
 }
 
 impl Final {
@@ -429,6 +523,9 @@ impl fmt::Display for Final {
             }
             Self::Characterized => f.write_str("characterized"),
             Self::Vacuous { reasons } => write!(f, "vacuous: {}", reasons.join("; ")),
+            Self::Inconclusive { reasons } => {
+                write!(f, "inconclusive: {}", reasons.join("; "))
+            }
         }
     }
 }
@@ -440,6 +537,7 @@ pub(crate) struct Verdict {
     pub ops: Vec<Activation>,
     pub wire_rules: Vec<WireRule>,
     pub injected: Vec<Injected>,
+    pub fragments: Vec<FragmentReport>,
     pub anchored: Vec<Anchored>,
     pub floor: Floor,
     pub path_mix: BTreeMap<u64, PathMix>,
@@ -532,7 +630,7 @@ impl fmt::Display for Judged<'_> {
             };
             writeln!(
                 f,
-                "  safety {}: {state}; over {} {}{empty}, by origin (the sending sim node)",
+                "  safety {}: {state}; over {} {}{empty}, by origin (the sending node)",
                 report.oracle,
                 report.compared,
                 report.unit()
@@ -545,7 +643,7 @@ impl fmt::Display for Judged<'_> {
         writeln!(
             f,
             "  safety finalization: at most one per slot per node, held in step (a second, \
-             different one panics the run naming the node)"
+             different one panics the run recorder, naming the node)"
         )?;
         for op in &verdict.ops {
             let state = if op.activated {
@@ -580,6 +678,53 @@ impl fmt::Display for Judged<'_> {
                 "  op {}: delivered {delivered} of {} messages to a live recipient{accepted}",
                 injected.op, injected.messages
             )?;
+        }
+        for report in &verdict.fragments {
+            let (op, claimed, poisoned) = (&report.op, report.claimed, &report.poisoned);
+            let per_victim = list(
+                report
+                    .activated_at
+                    .iter()
+                    .map(|(victim, activated)| format!("node {victim}: {activated}")),
+            );
+            writeln!(
+                f,
+                "  op {op}: {} refresh ticks, {} with an observed id of node {claimed}; poisoned \
+                 {} ids at the victims with {} forged datagrams; activated {} ({}; \
+                 {per_victim}), {} other kills, {} reassembled honestly anyway, {} completed by a \
+                 forged fragment; after the final expiry {} messages of node {claimed} \
+                 incomplete, {} with every honest fragment received",
+                report.ticks.ticks,
+                report.ticks.observed,
+                poisoned.ids,
+                poisoned.datagrams,
+                poisoned.activated,
+                activation(report.kind),
+                poisoned.other_kills,
+                poisoned.honest_completions,
+                poisoned.forged_completions,
+                poisoned.incomplete,
+                poisoned.fully_received
+            )?;
+            let tail = match (report.tail_end, report.ticks.spent_at) {
+                (None, _) => "no id was poisoned".to_owned(),
+                (Some(end), Some(at)) => format!(
+                    "node {claimed} spent its last poisoned id at {at:?}, so the victims' scope \
+                     runs to slot {end}"
+                ),
+                (Some(_), None) => format!(
+                    "node {claimed} never spent its last poisoned id, so the victims' scope runs \
+                     to the end"
+                ),
+            };
+            let victims = report.victims.iter().map(|victim| {
+                let (from, to) = victim.slots;
+                format!(
+                    "node {} finalized {} of slots {from}..{to}",
+                    victim.node, victim.finalized
+                )
+            });
+            writeln!(f, "    poison tail: {tail}; victims: {}", list(victims))?;
         }
         for milestone in &verdict.anchored {
             let (node, joined_at) = (milestone.node, milestone.joined_at);
@@ -931,10 +1076,12 @@ fn floor(records: &RunRecords, needs: &Needs, scopes: Vec<Resolved>) -> Floor {
 }
 
 fn vacuity(
+    needs: &Needs,
     safety: &[SafetyReport],
     ops: &[Activation],
     wire_rules: &[WireRule],
     injected: &[Injected],
+    fragments: &[FragmentReport],
     anchored: &[Anchored],
 ) -> Vec<String> {
     let mut reasons = Vec::new();
@@ -956,6 +1103,42 @@ fn vacuity(
             "{} delivered nothing: every recipient was down",
             injected.op
         ));
+    }
+    for report in fragments.iter().filter(|report| report.activated()) {
+        let unaffected = report.unaffected();
+        if !unaffected.is_empty() {
+            reasons.push(format!(
+                "{} activated nothing at {}: those victims were unaffected",
+                report.op,
+                nodes(unaffected)
+            ));
+        }
+    }
+    for report in fragments.iter().filter(|report| !report.activated()) {
+        let (op, claimed) = (&report.op, report.claimed);
+        let ticks = report.ticks;
+        let scheme = scheme_name(needs.scheme);
+        reasons.push(match (ticks.observed, report.kind) {
+            (0, _) if ticks.down == ticks.ticks => format!(
+                "{op} poisoned nothing: node {claimed} was down at every refresh tick in the \
+                 window, so no id was observed"
+            ),
+            (0, _) if !scheme.ends_with("leansig") => format!(
+                "{op} poisoned nothing: node {claimed} sent no fragmented message in the window, \
+                 so no id was observed; under scheme {scheme} its messages fit one frame, and the \
+                 op's precondition, a fragmenting scheme, does not hold"
+            ),
+            (0, _) => format!(
+                "{op} poisoned nothing: node {claimed} sent no fragmented message in the window \
+                 (muted, silent or down at some ticks), so no id was observed"
+            ),
+            (_, kind) => format!(
+                "{op} activated nothing: no message of node {claimed} died as {} ({} other \
+                 kills)",
+                activation(kind),
+                report.poisoned.other_kills
+            ),
+        });
     }
     for milestone in anchored.iter().filter(|milestone| !milestone.held()) {
         let (node, joined_at, bound) = (milestone.node, milestone.joined_at, milestone.bound);
@@ -1033,16 +1216,53 @@ fn hints(needs: &Needs, safety: &[SafetyReport], expected: &BTreeSet<Safety>) ->
     hints
 }
 
-fn result(needs: &Needs, safety: &[SafetyReport], floor: &Floor, vacuous: Vec<String>) -> Final {
-    let expected = expected(needs.outcome);
-    let mut causes: Vec<String> = safety
+fn activation(kind: FragmentAttack) -> &'static str {
+    match kind {
+        FragmentAttack::Conflicting => {
+            "conflicting-fragment kills: the honest count and kind equalled the forged ones"
+        }
+        FragmentAttack::CountMismatch => {
+            "count-mismatch kills: the honest count differed from the forged one, the kind did \
+             not"
+        }
+        FragmentAttack::SpamPartials => "honest messages under an unpoisoned id evicted",
+    }
+}
+
+fn forged_completions(fragments: &[FragmentReport]) -> Vec<String> {
+    fragments
         .iter()
-        .filter(|report| report.fired() && !expected.contains(&report.oracle))
+        .filter(|report| report.poisoned.forged_completions > 0)
         .map(|report| {
-            let cited: Vec<String> = report.violations.iter().map(|v| v.to_string()).collect();
-            format!("{} violated: {}", report.oracle, cited.join(", "))
+            format!(
+                "{}: {} messages completed with a forged fragment at the victims: the forgery \
+                 reached a node whole, as an .inject under claimed sender {} does, which counts \
+                 that sender toward f",
+                report.op, report.poisoned.forged_completions, report.claimed
+            )
         })
-        .collect();
+        .collect()
+}
+
+fn result(
+    needs: &Needs,
+    safety: &[SafetyReport],
+    floor: &Floor,
+    forged: Vec<String>,
+    vacuous: Vec<String>,
+    inconclusive: Vec<String>,
+) -> Final {
+    let expected = expected(needs.outcome);
+    let mut causes: Vec<String> = forged;
+    causes.extend(
+        safety
+            .iter()
+            .filter(|report| report.fired() && !expected.contains(&report.oracle))
+            .map(|report| {
+                let cited: Vec<String> = report.violations.iter().map(|v| v.to_string()).collect();
+                format!("{} violated: {}", report.oracle, cited.join(", "))
+            }),
+    );
     if floor.status == FloorStatus::Failed {
         let nodes: Vec<String> = floor
             .missing()
@@ -1083,6 +1303,11 @@ fn result(needs: &Needs, safety: &[SafetyReport], floor: &Floor, vacuous: Vec<St
     }
     if !vacuous.is_empty() {
         return Final::Vacuous { reasons: vacuous };
+    }
+    if !inconclusive.is_empty() {
+        return Final::Inconclusive {
+            reasons: inconclusive,
+        };
     }
     match needs.outcome {
         Outcome::Assert if floor.status == FloorStatus::Skipped => {
@@ -1125,12 +1350,57 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
             accepted: count.accepted,
         })
         .collect();
-    let resolved = resolve(records, needs);
+    let mut resolved = resolve(records, needs);
+    let mut fragments: Vec<FragmentReport> = needs
+        .fragment_injects
+        .iter()
+        .zip(&records.fragments)
+        .map(|(inject, count)| FragmentReport::of(inject, count, needs.slots))
+        .collect();
+    for report in &mut fragments {
+        let scoped = needs.scopes.iter().zip(&mut resolved);
+        for (scope, resolved) in scoped.filter(|(scope, _)| scope.by == report.op) {
+            if let Some(end) = report.tail_end.map(|end| end.min(needs.slots)) {
+                resolved.end = resolved.end.max(end);
+                for anchor in resolved.anchors.values_mut() {
+                    anchor.end = anchor.end.map(|anchored| anchored.max(end));
+                }
+            }
+            for node in (0..needs.nodes).filter(|node| scope.covers(*node)) {
+                let slots = (scope.from, resolved.end_for(node));
+                let blocks = &records.node(node).blocks;
+                let finalized = (slots.0..slots.1)
+                    .filter(|slot| blocks.contains_key(&Slot(*slot)))
+                    .count() as u64;
+                report.victims.push(VictimSlots {
+                    node,
+                    slots,
+                    finalized,
+                });
+            }
+        }
+    }
     let anchored = anchored(needs, &resolved);
     let scope_mix = scope_mix(records, needs, &resolved);
     let floor = floor(records, needs, resolved);
-    let vacuous = vacuity(&safety, &ops, &wire_rules, &injected, &anchored);
-    let result = result(needs, &safety, &floor, vacuous);
+    let vacuous = vacuity(
+        needs,
+        &safety,
+        &ops,
+        &wire_rules,
+        &injected,
+        &fragments,
+        &anchored,
+    );
+    let forged = forged_completions(&fragments);
+    let inconclusive = match needs.outcome {
+        Outcome::Assert => fragments
+            .iter()
+            .filter_map(|report| report.tail_past_end(needs.slots))
+            .collect(),
+        Outcome::ExpectViolation(_) | Outcome::Characterize => Vec::new(),
+    };
+    let result = result(needs, &safety, &floor, forged, vacuous, inconclusive);
     let path_mix = (0..needs.nodes)
         .map(|node| (node, records.node(node).path_mix()))
         .collect();
@@ -1140,6 +1410,7 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         ops,
         wire_rules,
         injected,
+        fragments,
         anchored,
         floor,
         path_mix,

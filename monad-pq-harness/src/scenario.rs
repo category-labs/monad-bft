@@ -16,6 +16,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    ops::Range,
     sync::Arc,
     time::Duration,
 };
@@ -620,6 +621,67 @@ impl fmt::Display for Inject {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FragmentAttack {
+    Conflicting,
+    CountMismatch,
+    SpamPartials,
+}
+
+impl FragmentAttack {
+    pub(crate) fn kills_as(self, forged: (u16, u8), honest: (u64, Option<u8>)) -> bool {
+        let same_count = honest.0 == u64::from(forged.0);
+        let same_kind = honest.1 == Some(forged.1);
+        match self {
+            Self::Conflicting => same_count && same_kind,
+            Self::CountMismatch => !same_count && same_kind,
+            Self::SpamPartials => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct InjectFragment {
+    pub kind: FragmentAttack,
+    pub claimed: u64,
+    pub to: BTreeSet<u64>,
+    #[serde(rename = "from_ns")]
+    pub from: Offset,
+    #[serde(rename = "until_ns")]
+    pub until: Offset,
+    pub ahead: u64,
+    #[serde(serialize_with = "millis", rename = "refresh_ms")]
+    pub refresh: Duration,
+}
+
+impl InjectFragment {
+    pub(crate) fn ticks(&self) -> impl Iterator<Item = Offset> + '_ {
+        std::iter::successors(Some(self.from), |at| Some(*at + self.refresh))
+            .take_while(|at| *at < self.until)
+    }
+
+    pub(crate) fn slots(&self) -> (u64, u64) {
+        (self.from.slot(), self.until.slot())
+    }
+}
+
+impl fmt::Display for InjectFragment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            ".inject_fragment(FragmentAttack::{:?}, {}, [{}], {:?}..{:?}, {}, {:?})",
+            self.kind,
+            self.claimed,
+            list(&self.to),
+            self.from,
+            self.until,
+            self.ahead,
+            self.refresh
+        )
+    }
+}
+
 pub struct Scenario {
     pub(crate) question: Question,
     pub(crate) outcome: Outcome,
@@ -636,6 +698,7 @@ pub struct Scenario {
     pub(crate) jitter: Option<Duration>,
     pub(crate) clock_offsets: Vec<ClockOffset>,
     pub(crate) injections: Vec<Vec<Injection>>,
+    pub(crate) fragment_injects: Vec<InjectFragment>,
     pub(crate) byzantine: BTreeSet<u64>,
     pub(crate) behaviors: Vec<(u64, Behavior)>,
     pub(crate) node_configs: Vec<(u64, ConfigTweak)>,
@@ -663,6 +726,7 @@ impl Scenario {
             jitter: None,
             clock_offsets: Vec::new(),
             injections: Vec::new(),
+            fragment_injects: Vec::new(),
             byzantine: BTreeSet::new(),
             behaviors: Vec::new(),
             node_configs: Vec::new(),
@@ -742,6 +806,27 @@ impl Scenario {
 
     pub fn inject(mut self, injections: impl IntoIterator<Item = Injection>) -> Self {
         self.injections.push(injections.into_iter().collect());
+        self
+    }
+
+    pub fn inject_fragment(
+        mut self,
+        kind: FragmentAttack,
+        claimed: u64,
+        to: impl IntoIterator<Item = u64>,
+        window: Range<Offset>,
+        ahead: u64,
+        refresh: Duration,
+    ) -> Self {
+        self.fragment_injects.push(InjectFragment {
+            kind,
+            claimed,
+            to: to.into_iter().collect(),
+            from: window.start,
+            until: window.end,
+            ahead,
+            refresh,
+        });
         self
     }
 

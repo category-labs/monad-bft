@@ -28,13 +28,14 @@ use std::{
 };
 
 use monad_pq_api::NodeId;
-use monad_sim_swarm::{Network, Parallel, Swarm};
+use monad_pq_net::transport::REASSEMBLY_TIMEOUT;
+use monad_sim_swarm::{Network, Parallel, Swarm, Wiring};
 use serde::Serialize;
 
 use crate::{
     configgen::ConfigGen,
     oracle::{Verdict, judge},
-    run_record::{InjectCount, RunRecords},
+    run_record::{FragmentCount, InjectCount, RunRecords},
     scenario::{
         Needs, Op, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild, SimObserver,
         Stores, WireScope,
@@ -42,7 +43,7 @@ use crate::{
     select::{Backend, Env, Refusal, Selection, select},
     sim::{
         InjectCounters, LATENCY, NodeSpec, Observer, Scoped, ScopedDelay, ScopedDrop, SimMessage,
-        SimNode, at_deadline, clock_diff, crash_at, inject_at, jittered_over,
+        SimNode, at_deadline, clock_diff, crash_at, inject_at, inject_fragment_at, jittered_over,
         parallel_check_threads, restart_at, restart_lost_at, restart_without_ledger_at, run_digest,
         start_swarm, time_at,
     },
@@ -159,15 +160,20 @@ fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
     }
     if needs.sim_parallel_check {
         let digest = run_digest(&sequential.swarm);
+        let fragments = sequential.records.fragments.clone();
         drop(sequential);
         let parallel = Parallel::default().threads(parallel_check_threads());
-        let (parallel, ..) = run_swarm(&generator, &mut hatches, scenario, needs, Some(parallel));
+        let parallel = run_swarm(&generator, &mut hatches, scenario, needs, Some(parallel));
         assert_eq!(
-            run_digest(&parallel),
+            run_digest(&parallel.swarm),
             digest,
             "the parallel run differs from the sequential run: a hatch or the node is not \
              deterministic, or a hatch keeps state across the two runs: build per-run state \
              inside the closure"
+        );
+        assert_eq!(
+            parallel.fragments, fragments,
+            "the parallel run's fragment attack counts differ from the sequential run's"
         );
     }
     verdict
@@ -248,7 +254,7 @@ fn run_swarm(
     scenario: &Scenario,
     needs: &Needs,
     parallel: Option<Parallel<NodeId>>,
-) -> (Swarm<SimNode>, Vec<u64>, Vec<InjectCount>) {
+) -> SwarmRun {
     let sequential = parallel.is_none();
     let mut observers = if sequential {
         observers(hatches)
@@ -326,11 +332,12 @@ fn run_swarm(
             if unborn(id) { node.start_down() } else { node }
         })
         .collect();
-    let network = match &hatches.network {
+    let network = || match &hatches.network {
         Some(network) => network(&config),
         None => base_network(needs, LATENCY),
     };
-    let mut swarm = start_swarm(needs.seed, network, nodes, parallel);
+    let bounds = (!needs.fragment_injects.is_empty()).then(|| Wiring::new(needs.seed, network()));
+    let mut swarm = start_swarm(needs.seed, network(), nodes, parallel);
     for step in &needs.schedule {
         let id = NodeId::dummy(step.op.node());
         let at = at_deadline(step.at.0);
@@ -381,6 +388,22 @@ fn run_swarm(
             inject_at(&mut swarm, at, to, claimed, message, counters.clone());
         }
     }
+    for (op, inject) in needs.fragment_injects.iter().enumerate() {
+        let claimed = NodeId::dummy(inject.claimed);
+        let poison_delays: Vec<Duration> = inject
+            .to
+            .iter()
+            .map(|victim| {
+                let bound = bounds
+                    .as_ref()
+                    .map(|bounds| bounds.min_delay(&claimed, &NodeId::dummy(*victim)));
+                bound.map_or(LATENCY, |bound| bound.max(LATENCY))
+            })
+            .collect();
+        for at in inject.ticks() {
+            inject_fragment_at(&mut swarm, time_at(at), op, inject, &poison_delays);
+        }
+    }
     for (at, event) in timeline(hatches, needs, sequential) {
         swarm.run_until_time(at_deadline(at));
         match event {
@@ -389,7 +412,39 @@ fn run_swarm(
             Event::Probe(probe) => probe(&swarm, needs),
         }
     }
-    swarm.run_until_time(time_at(needs.run_end()));
+    let end = time_at(needs.run_end());
+    swarm.run_until_time(end);
+    let expiry = end + REASSEMBLY_TIMEOUT.as_duration();
+    let fragments = needs
+        .fragment_injects
+        .iter()
+        .enumerate()
+        .map(|(op, inject)| {
+            let claimed = NodeId::dummy(inject.claimed);
+            let (ticks, claimed_incarnation) = swarm.with_node(&claimed, |node| {
+                (node.attack_ticks_of(op), node.incarnation())
+            });
+            let mut count = FragmentCount {
+                ticks,
+                claimed_incarnation,
+                ..FragmentCount::default()
+            };
+            for victim in inject.to.iter().copied().map(NodeId::dummy) {
+                swarm.with_node_mut(&victim, |node| {
+                    node.expire_partials(expiry);
+                    let poisoned = node.poisoned_by(op);
+                    count
+                        .activated_at
+                        .insert(u64::from(victim), poisoned.activated);
+                    count.poisoned.add(&poisoned);
+                    let (arrived, reassembled) = node.arrivals_from(claimed);
+                    count.arrived += arrived;
+                    count.reassembled += reassembled;
+                });
+            }
+            count
+        })
+        .collect();
     let wire_counts = drops
         .iter()
         .map(|drop| &drop.count)
@@ -406,7 +461,19 @@ fn run_swarm(
                 .then(|| counters.accepted.load(Ordering::Relaxed)),
         })
         .collect();
-    (swarm, wire_counts, injected)
+    SwarmRun {
+        swarm,
+        wire_counts,
+        injected,
+        fragments,
+    }
+}
+
+struct SwarmRun {
+    swarm: Swarm<SimNode>,
+    wire_counts: Vec<u64>,
+    injected: Vec<InjectCount>,
+    fragments: Vec<FragmentCount>,
 }
 
 fn sequential_swarm(
@@ -415,7 +482,12 @@ fn sequential_swarm(
     scenario: &Scenario,
     needs: &Needs,
 ) -> SimRun {
-    let (swarm, wire_counts, injected) = run_swarm(generator, hatches, scenario, needs, None);
+    let SwarmRun {
+        swarm,
+        wire_counts,
+        injected,
+        fragments,
+    } = run_swarm(generator, hatches, scenario, needs, None);
     let nodes = (0..needs.nodes)
         .map(|node| swarm.with_node(&NodeId::dummy(node), SimNode::run_record))
         .collect();
@@ -425,6 +497,7 @@ fn sequential_swarm(
             nodes,
             wire_counts,
             injected,
+            fragments,
         },
     }
 }
@@ -463,7 +536,8 @@ mod tests {
     use crate::{
         configgen::{deadline_of_slot, node_seed},
         offset::Offset,
-        scenario::{Loses, Question},
+        oracle::Final,
+        scenario::{FragmentAttack, Loses, Outcome, Question},
         sim::{
             ConfigSource as _, DropRule, Mute, Sent, cadence_of, drop_any, factory, message_slot,
             reliable, wire_kind,
@@ -887,6 +961,225 @@ mod tests {
         let (_, scenario) = clean_run();
         let verdict = transported(&mut scenario.scheme(Scheme::D33Secp));
         assert_eq!(verdict.floor.checked(), 4 * 48);
+    }
+
+    fn header_attack_base(scheme: Scheme) -> Scenario {
+        Scenario::new(Question::Protocol, 4)
+            .seed(0xF4A6)
+            .slots(60)
+            .scheme(scheme)
+            .outcome(Outcome::Characterize)
+    }
+
+    fn header_attack(scheme: Scheme) -> Scenario {
+        header_attack_as(header_attack_base(scheme), FragmentAttack::Conflicting)
+    }
+
+    fn header_attack_as(scenario: Scenario, kind: FragmentAttack) -> Scenario {
+        scenario.inject_fragment(
+            kind,
+            0,
+            [1, 2, 3],
+            Offset::deadline(10)..Offset::deadline(30),
+            7,
+            Duration::from_millis(50),
+        )
+    }
+
+    #[test]
+    fn a_header_attack_activates_once_per_killed_header_and_reconciles() {
+        let verdict = verdict_of(&mut header_attack(Scheme::D33LeanSig));
+        assert_eq!(verdict.result, Final::Characterized, "{verdict}");
+        let report = &verdict.fragments[0];
+        assert_eq!((report.ticks.ticks, report.ticks.observed), (40, 40));
+        let poisoned = report.poisoned;
+        assert!(poisoned.activated > 0, "{verdict}");
+        assert_eq!((poisoned.other_kills, poisoned.forged_completions), (0, 0));
+        assert_eq!(poisoned.fully_received, poisoned.activated);
+        assert_eq!(report.arrived - report.reassembled, poisoned.activated);
+        let spent = report.ticks.spent_at.expect("spent");
+        assert!(spent > Offset::deadline(30), "{verdict}");
+        let tail_end = report.tail_end.expect("poisoned");
+        assert!(tail_end > 40, "{verdict}");
+        let ends: Vec<(u64, u64)> = report.victims.iter().map(|v| v.slots).collect();
+        assert_eq!(ends, [(10, tail_end); 3]);
+        assert!(report.victims.iter().all(|v| v.finalized == tail_end - 10));
+        let mismatched = verdict_of(&mut header_attack_as(
+            header_attack_base(Scheme::D33LeanSig),
+            FragmentAttack::CountMismatch,
+        ));
+        let report = &mismatched.fragments[0];
+        assert_eq!(
+            report.poisoned.activated, poisoned.activated,
+            "{mismatched}"
+        );
+        assert_eq!(report.poisoned.other_kills, 0);
+    }
+
+    #[test]
+    fn a_poison_tail_past_the_run_end_is_inconclusive_when_asserted() {
+        let short = header_attack_base(Scheme::D33LeanSig)
+            .slots(45)
+            .outcome(Outcome::Assert);
+        let verdict = verdict_of(&mut header_attack_as(short, FragmentAttack::Conflicting));
+        let Final::Inconclusive { reasons } = &verdict.result else {
+            panic!("not inconclusive: {verdict}");
+        };
+        assert_eq!(reasons.len(), 1, "{verdict}");
+        assert!(
+            reasons[0].contains(
+                "node 0 spent its last poisoned id at 4.03s, and the reassembly timeout and the \
+                 recovery allowance after it run the victims' scope to slot"
+            ),
+            "{verdict}"
+        );
+        assert!(!verdict.result.passed());
+    }
+
+    #[test]
+    fn a_victim_that_anchors_during_the_attack_is_scoped_through_the_tail() {
+        let (mut run, selection) = sequential_run(&mut header_attack(Scheme::D33LeanSig));
+        run.records.nodes[1].anchors.push((0, Slot(20)));
+        let verdict = judge(&run.records, &selection);
+        let report = &verdict.fragments[0];
+        let tail_end = report.tail_end.expect("poisoned");
+        assert!(tail_end > 40, "{verdict}");
+        let victim = report.victims.iter().find(|v| v.node == 1).expect("node 1");
+        assert_eq!(victim.slots, (10, tail_end), "{verdict}");
+        let judged = &verdict.floor.nodes[&1].judged;
+        assert!(
+            judged
+                .iter()
+                .all(|(from, to)| *to <= 10 || *from >= tail_end),
+            "{judged:?}"
+        );
+    }
+
+    #[test]
+    fn a_claimed_sender_restarted_before_spending_the_poison_is_named() {
+        let restarted = header_attack_base(Scheme::D33LeanSig)
+            .outcome(Outcome::Assert)
+            .crash(Slot(31), 0, Loses::Memory)
+            .restart(Slot(33), 0, Persist::Kept);
+        let verdict = verdict_of(&mut header_attack_as(
+            restarted,
+            FragmentAttack::Conflicting,
+        ));
+        assert_eq!(
+            verdict.result,
+            Final::Inconclusive {
+                reasons: vec![
+                    ".inject_fragment(FragmentAttack::Conflicting, 0, [1, 2, 3], 1.2s..3.2s, 7, \
+                     50ms): node 0 restarted after its last poisoned id was observed, as \
+                     incarnation 1, so it never spent that id, which stays lethal at the victims: \
+                     their scope runs to the end of the run and the floor cannot judge them after \
+                     the window"
+                        .to_owned()
+                ]
+            },
+            "{verdict}"
+        );
+    }
+
+    #[test]
+    fn a_claimed_sender_down_through_the_window_makes_the_attack_vacuous() {
+        let down = header_attack_base(Scheme::D33LeanSig).crash(Slot(5), 0, Loses::Memory);
+        let verdict = verdict_of(&mut header_attack_as(down, FragmentAttack::Conflicting));
+        assert_eq!(
+            verdict.result,
+            Final::Vacuous {
+                reasons: vec![
+                    ".inject_fragment(FragmentAttack::Conflicting, 0, [1, 2, 3], 1.2s..3.2s, 7, \
+                     50ms) poisoned nothing: node 0 was down at every refresh tick in the window, \
+                     so no id was observed"
+                        .to_owned()
+                ]
+            }
+        );
+    }
+
+    #[test]
+    fn a_muted_claimed_sender_under_leansig_does_not_blame_the_scheme() {
+        let muted =
+            header_attack_base(Scheme::D33LeanSig).sim_node(0, |spec| spec.wrap_router(Mute::new));
+        let verdict = verdict_of(&mut header_attack_as(muted, FragmentAttack::Conflicting));
+        assert_eq!(
+            verdict.result,
+            Final::Vacuous {
+                reasons: vec![
+                    ".inject_fragment(FragmentAttack::Conflicting, 0, [1, 2, 3], 1.2s..3.2s, 7, \
+                     50ms) poisoned nothing: node 0 sent no fragmented message in the window \
+                     (muted, silent or down at some ticks), so no id was observed"
+                        .to_owned()
+                ]
+            },
+            "{verdict}"
+        );
+    }
+
+    #[test]
+    fn a_victim_down_through_the_window_is_named_unaffected() {
+        let down = header_attack_base(Scheme::D33LeanSig)
+            .crash(Slot(8), 3, Loses::Memory)
+            .restart(Slot(34), 3, Persist::Kept);
+        let verdict = verdict_of(&mut header_attack_as(down, FragmentAttack::Conflicting));
+        let report = &verdict.fragments[0];
+        assert!(
+            report.activated_at[&1] > 0 && report.activated_at[&2] > 0,
+            "{verdict}"
+        );
+        assert_eq!(report.activated_at[&3], 0, "{verdict}");
+        assert_eq!(
+            verdict.result,
+            Final::Vacuous {
+                reasons: vec![
+                    ".inject_fragment(FragmentAttack::Conflicting, 0, [1, 2, 3], 1.2s..3.2s, 7, \
+                     50ms) activated nothing at node 3: those victims were unaffected"
+                        .to_owned()
+                ]
+            },
+            "{verdict}"
+        );
+    }
+
+    #[test]
+    fn a_header_attack_under_secp_is_vacuous() {
+        let verdict = verdict_of(&mut header_attack(Scheme::D33Secp));
+        let report = &verdict.fragments[0];
+        assert_eq!((report.ticks.ticks, report.ticks.observed), (40, 0));
+        assert_eq!(report.poisoned, Default::default());
+        assert_eq!(
+            verdict.result,
+            Final::Vacuous {
+                reasons: vec![
+                    ".inject_fragment(FragmentAttack::Conflicting, 0, [1, 2, 3], 1.2s..3.2s, 7, \
+                     50ms) poisoned nothing: node 0 sent no fragmented message in the window, so \
+                     no id was observed; under scheme d33_secp its messages fit one frame, and \
+                     the op's precondition, a fragmenting scheme, does not hold"
+                        .to_owned()
+                ]
+            }
+        );
+    }
+
+    #[test]
+    fn without_the_attack_the_transport_loses_nothing_of_the_proposer() {
+        let lost = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&lost);
+        let mut scenario = header_attack_base(Scheme::D33LeanSig).sim_check(move |swarm, _| {
+            for victim in 1..4 {
+                let (arrived, reassembled) = swarm.with_node(&NodeId::dummy(victim), |node| {
+                    node.arrivals_from(NodeId::dummy(0))
+                });
+                record
+                    .lock()
+                    .expect("not poisoned")
+                    .push((arrived > 0, arrived - reassembled));
+            }
+        });
+        let verdict = transported(&mut scenario);
+        assert_eq!(verdict.result, Final::Characterized);
+        assert_eq!(*lost.lock().expect("not poisoned"), [(true, 0); 3]);
     }
 
     #[test]

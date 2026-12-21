@@ -19,7 +19,10 @@ use monad_pq_api::{CommitPath, Entry, Metablock, Slot, chain_sync::BlockEntry};
 use monad_pq_coda::View;
 use serde::Serialize;
 
-use crate::offset::Offset;
+use crate::{
+    offset::Offset,
+    sim::{AttackTicks, Poisoned},
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PathMix {
@@ -122,12 +125,23 @@ pub(crate) struct RunRecords {
     pub nodes: Vec<RunRecord>,
     pub wire_counts: Vec<u64>,
     pub injected: Vec<InjectCount>,
+    pub fragments: Vec<FragmentCount>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct InjectCount {
     pub delivered: u64,
     pub accepted: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FragmentCount {
+    pub ticks: AttackTicks,
+    pub claimed_incarnation: u32,
+    pub poisoned: Poisoned,
+    pub activated_at: BTreeMap<u64, u64>,
+    pub arrived: u64,
+    pub reassembled: u64,
 }
 
 impl RunRecords {
