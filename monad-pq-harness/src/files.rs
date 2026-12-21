@@ -45,9 +45,17 @@ impl RunDir {
         Self(dir)
     }
 
-    pub(crate) fn node(&self, node: u64) -> PathBuf {
-        self.0.path().join(format!("node-{node}"))
+    pub(crate) fn path(&self) -> &Path {
+        self.0.path()
     }
+
+    pub(crate) fn node(&self, node: u64) -> PathBuf {
+        node_dir(self.path(), node)
+    }
+}
+
+pub(crate) fn node_dir(root: &Path, node: u64) -> PathBuf {
+    root.join(format!("node-{node}"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

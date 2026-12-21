@@ -1,0 +1,603 @@
+// Copyright (C) 2025 Category Labs, Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+mod hub;
+mod tap;
+
+use std::{
+    convert::identity,
+    sync::{Arc, Mutex, PoisonError},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use monad_pq_net::transport::Link;
+use monad_pq_node::harness::{Clock, HarnessOptions, HarnessTransport, run_node_with};
+use tokio::sync::oneshot;
+
+use self::{
+    hub::{Hub, PortFault},
+    tap::{Observer, Tap},
+};
+use crate::{
+    configgen::{ConfigGen, SLOT_INTERVAL, synthetic_address},
+    files::RunDir,
+    mover::{Counters, Mover},
+    observe::{self, Panicked, RunLog},
+    offset::{Offset, WallClock},
+    oracle::{Verdict, judge},
+    recorder::Recorder,
+    run_record::{HubCounts, NodeFailure, RunRecords},
+    scenario::Scenario,
+    select::Selection,
+};
+
+const INBOUND_QUEUE: usize = 4096;
+const BOOT_MARGIN: Duration = Duration::from_millis(300);
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Faults {
+    lead: Option<Duration>,
+    boot_panic: Option<u64>,
+    router_panic: Option<(u64, Offset)>,
+    port_stop: Option<(u64, Offset)>,
+    port_panic: Option<(u64, Offset)>,
+}
+
+impl Faults {
+    fn at(fault: Option<(u64, Offset)>, node: u64) -> Option<Offset> {
+        fault
+            .filter(|(faulted, _)| *faulted == node)
+            .map(|(_, at)| at)
+    }
+
+    fn port(&self, node: u64, clock: &WallClock) -> PortFault {
+        let stop = Self::at(self.port_stop, node);
+        let panic = Self::at(self.port_panic, node);
+        PortFault {
+            at: stop.or(panic).map(|at| {
+                clock
+                    .instant_of(at)
+                    .expect("a port fault after the run starts")
+            }),
+            panics: panic.is_some(),
+        }
+    }
+}
+
+struct NodeEnd {
+    failures: Vec<NodeFailure>,
+    booted: Option<Offset>,
+    frames: Counters,
+    cpu: Duration,
+}
+
+impl NodeEnd {
+    fn failed(failure: NodeFailure) -> Self {
+        Self {
+            failures: vec![failure],
+            booted: None,
+            frames: Counters::default(),
+            cpu: Duration::ZERO,
+        }
+    }
+}
+
+enum Joined {
+    Ended(NodeEnd),
+    Panicked,
+    Stuck,
+}
+
+struct NodeRun {
+    node: u64,
+    generator: ConfigGen,
+    hub: Arc<Hub>,
+    run: Arc<RunLog>,
+    recorder: Arc<Mutex<Recorder>>,
+    clock: WallClock,
+    end: Instant,
+    panic_at: Option<Offset>,
+    boot_panics: bool,
+    port_fault: PortFault,
+}
+
+struct Unattached {
+    hub: Arc<Hub>,
+    node: u64,
+}
+
+impl Drop for Unattached {
+    fn drop(&mut self) {
+        self.hub.close(self.node);
+    }
+}
+
+pub(crate) fn run(scenario: &Scenario, selection: &Selection) -> Verdict {
+    run_with(scenario, selection, &Faults::default())
+}
+
+fn run_with(scenario: &Scenario, selection: &Selection, faults: &Faults) -> Verdict {
+    assert!(
+        observe::install(),
+        "the in-process backend needs the harness's tracing layer as the global subscriber"
+    );
+    observe::install_panic_hook();
+    let needs = &selection.needs;
+    print!("{selection}");
+    let started = Instant::now();
+    let dir = RunDir::new();
+    let proposing = needs.timing.timing().propose_before_deadline.as_duration();
+    let lead = faults.lead.unwrap_or(proposing + BOOT_MARGIN);
+    let clock = WallClock::genesis_after(Clock::start(), lead);
+    let generator = scenario
+        .config_gen(needs)
+        .synthetic_addresses()
+        .persist_under(dir.path())
+        .genesis_deadline(clock.genesis_deadline());
+    for node in 0..needs.nodes {
+        assert_eq!(
+            generator.node(node).node.cadence.slot_interval,
+            SLOT_INTERVAL,
+            "run offsets assume the preset's slot interval"
+        );
+    }
+    let run = Arc::new(
+        RunLog::register(needs.nodes, None).unwrap_or_else(|error| panic!("the run log: {error}")),
+    );
+    let end = clock
+        .instant_of(needs.run_end())
+        .expect("the run ends after its genesis lead");
+    let addresses: Vec<_> = (0..needs.nodes).map(synthetic_address).collect();
+    let hub = Hub::new(&addresses, INBOUND_QUEUE, end);
+    let recorders: Vec<Arc<Mutex<Recorder>>> = (0..needs.nodes).map(|_| Arc::default()).collect();
+    let threads: Vec<_> = (0..)
+        .zip(&recorders)
+        .map(|(node, recorder)| {
+            let run = NodeRun {
+                node,
+                generator: generator.clone(),
+                hub: Arc::clone(&hub),
+                run: Arc::clone(&run),
+                recorder: Arc::clone(recorder),
+                clock,
+                end,
+                panic_at: Faults::at(faults.router_panic, node),
+                boot_panics: faults.boot_panic == Some(node),
+                port_fault: faults.port(node, &clock),
+            };
+            thread::Builder::new()
+                .name(format!("node-{node}"))
+                .spawn(move || node_thread(run))
+                .unwrap_or_else(|error| panic!("node {node}'s thread: {error}"))
+        })
+        .collect();
+    let joined = join_by(threads, end + STOP_GRACE);
+    let mut panics = run.take_panics();
+    let proposals_open = Offset::deadline(0) - proposing;
+    let mut settled = Vec::new();
+    let mut nodes = Vec::new();
+    for ((node, recorder), joined) in (0..).zip(&recorders).zip(joined) {
+        let mut recorder =
+            std::mem::take(&mut *recorder.lock().unwrap_or_else(PoisonError::into_inner));
+        drain_blocks(&run, node, &mut recorder);
+        let (node_panics, rest) = panics
+            .into_iter()
+            .partition(|panicked| panicked.node == node);
+        panics = rest;
+        let (end, down) = settle(&mut recorder, joined, node_panics, proposals_open);
+        let counts = hub.counts(node);
+        hub_failures(&mut recorder, counts, down);
+        let mut record = recorder.run_record();
+        record.hub = Some(counts);
+        nodes.push(record);
+        settled.push((recorder, end));
+    }
+    let records = RunRecords {
+        nodes,
+        wire_counts: Vec::new(),
+        injected: Vec::new(),
+        fragments: Vec::new(),
+        txs_delivered: Vec::new(),
+        double_votes: Vec::new(),
+    };
+    let verdict = judge(&records, selection);
+    println!("{}", verdict.judged());
+    print_host(&settled, proposing, started.elapsed());
+    verdict
+}
+
+fn join_by(threads: Vec<JoinHandle<NodeEnd>>, deadline: Instant) -> Vec<Joined> {
+    while Instant::now() < deadline && threads.iter().any(|thread| !thread.is_finished()) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    threads
+        .into_iter()
+        .map(|thread| match thread.is_finished() {
+            true => thread.join().map_or(Joined::Panicked, Joined::Ended),
+            false => Joined::Stuck,
+        })
+        .collect()
+}
+
+fn drain_blocks(run: &RunLog, node: u64, recorder: &mut Recorder) {
+    for block in run.take_blocks(node) {
+        recorder.block(block.entry, block.path, block.at);
+    }
+    if let Some(unpaired) = run.unpaired(node) {
+        recorder.failed(NodeFailure::Host(format!(
+            "slot {} {:?} never paired with its other half",
+            unpaired.slot.0, unpaired.half
+        )));
+    }
+    for error in run.pairing_errors(node) {
+        recorder.failed(NodeFailure::Host(format!(
+            "block halves mispaired: {error:?}"
+        )));
+    }
+}
+
+fn settle(
+    recorder: &mut Recorder,
+    joined: Joined,
+    panics: Vec<Panicked>,
+    proposals_open: Offset,
+) -> (Option<NodeEnd>, bool) {
+    let panicked = !panics.is_empty();
+    for panicked in panics {
+        recorder.failed(panicked.into());
+    }
+    match joined {
+        Joined::Ended(end) => {
+            if let Some(booted) = end.booted.filter(|booted| *booted > proposals_open) {
+                recorder.failed(NodeFailure::Host(format!(
+                    "booted at {booted:?}, after slot 0's proposals opened at \
+                     {proposals_open:?}: the genesis lead is too short"
+                )));
+            }
+            if !panicked {
+                for failure in &end.failures {
+                    recorder.failed(failure.clone());
+                }
+            }
+            let down = panicked || !end.failures.is_empty();
+            (Some(end), down)
+        }
+        Joined::Panicked => {
+            if !panicked {
+                recorder.failed(NodeFailure::Host("its node thread panicked".to_owned()));
+            }
+            (None, true)
+        }
+        Joined::Stuck => {
+            recorder.failed(NodeFailure::Host(format!(
+                "its node thread did not stop within {STOP_GRACE:?} of the run's end"
+            )));
+            (None, true)
+        }
+    }
+}
+
+fn hub_failures(recorder: &mut Recorder, counts: HubCounts, down: bool) {
+    if counts.queue_full > 0 && !down {
+        recorder.failed(NodeFailure::Host(format!(
+            "its inbound hub queue was full for {} datagrams, a loss the scenario did not ask for",
+            counts.queue_full
+        )));
+    }
+    if counts.unaddressed > 0 {
+        recorder.failed(NodeFailure::Host(format!(
+            "it sent {} datagrams to addresses the hub does not know",
+            counts.unaddressed
+        )));
+    }
+    if counts.to_down_before_end > 0 && !down {
+        recorder.failed(NodeFailure::Host(format!(
+            "{} datagrams reached it while its hub port was down before the run's end",
+            counts.to_down_before_end
+        )));
+    }
+}
+
+fn node_thread(run: NodeRun) -> NodeEnd {
+    let _run = run.run.span().entered();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|error| panic!("node {}'s runtime: {error}", run.node));
+    let node = run.node;
+    let mut end = runtime.block_on(live(run));
+    end.cpu = observe::node_cpu().remove(&node).unwrap_or_default();
+    end
+}
+
+async fn live(run: NodeRun) -> NodeEnd {
+    let NodeRun {
+        node,
+        generator,
+        hub,
+        run,
+        recorder,
+        clock,
+        end,
+        panic_at,
+        boot_panics,
+        port_fault,
+    } = run;
+    let _unattached = Unattached {
+        hub: Arc::clone(&hub),
+        node,
+    };
+    let config = generator.node(node);
+    let epoch = match config.node.epoch_manager() {
+        Ok(manager) => manager.genesis(),
+        Err(error) => {
+            return NodeEnd::failed(NodeFailure::Host(format!("boot failed: {error:?}")));
+        }
+    };
+    let observer = Observer {
+        node,
+        incarnation: 0,
+        run,
+        recorder,
+        clock,
+        epoch,
+        panic_at,
+    };
+    let (links, mut linked) = oneshot::channel();
+    let transport = HarnessTransport::Link(Box::new(move |epoch| {
+        assert!(!boot_panics, "a test fault in node {node}'s boot");
+        let (handle, link) = Link::pair();
+        assert!(
+            links.send((link, epoch)).is_ok(),
+            "the node thread holds the other end"
+        );
+        handle
+    }));
+    let options = HarnessOptions {
+        wrap_router: |inner| Tap::new(inner, observer),
+        transport,
+        wrap_stores: identity,
+        clock: clock.node_clock(),
+    };
+    let harnessed = match run_node_with(config, options).await {
+        Ok(harnessed) => harnessed,
+        Err(error) => {
+            return NodeEnd::failed(NodeFailure::Host(format!("boot failed: {error}")));
+        }
+    };
+    let booted = clock.now();
+    let (link, epoch) = linked
+        .try_recv()
+        .expect("the node takes its transport at boot");
+    let mut mover = Mover::default();
+    mover.boot(&generator.node(node), 0, epoch);
+    let port = tokio::spawn(hub.attach(node, mover, link, port_fault).run());
+    let mut failures = Vec::new();
+    tokio::select! {
+        () = harnessed.node => failures.push(NodeFailure::EndedEarly),
+        () = tokio::time::sleep_until(end.into()) => {}
+    }
+    let frames = match port.await {
+        Ok(mover) => mover.counters(node, 0),
+        Err(error) => {
+            failures.push(NodeFailure::Host(format!("its hub port failed: {error}")));
+            Counters::default()
+        }
+    };
+    if harnessed.writer_crash.join().is_err() {
+        failures.push(NodeFailure::Host("its ledger writer panicked".to_owned()));
+    }
+    NodeEnd {
+        failures,
+        booted: Some(booted),
+        frames,
+        cpu: Duration::ZERO,
+    }
+}
+
+fn print_host(settled: &[(Recorder, Option<NodeEnd>)], proposing: Duration, wall: Duration) {
+    let mut finality: Vec<i128> = settled
+        .iter()
+        .flat_map(|(recorder, _)| recorder.commits().iter())
+        .map(|(slot, (.., at))| at.as_nanos() - (Offset::deadline(slot.0) - proposing).as_nanos())
+        .collect();
+    finality.sort_unstable();
+    let percentile = |p: usize| {
+        let at = finality.get(finality.len().saturating_sub(1) * p / 100);
+        at.map_or("-".to_owned(), |nanos| {
+            format!("{:?}", Offset::from_nanos(*nanos))
+        })
+    };
+    println!(
+        "  in-process host: wall {wall:?}, commit after its slot's proposals open: p50 {} p99 {}",
+        percentile(50),
+        percentile(99)
+    );
+    for (node, (recorder, end)) in settled.iter().enumerate() {
+        let Some(end) = end else {
+            println!("  node {node}: its thread did not end normally");
+            continue;
+        };
+        let first_block_at = recorder
+            .blocks()
+            .keys()
+            .next()
+            .and_then(|slot| recorder.block_time(*slot));
+        let delay = end
+            .booted
+            .zip(first_block_at)
+            .map(|(booted, at)| Offset::from_nanos(at.as_nanos() - booted.as_nanos()));
+        println!(
+            "  node {node}: booted at {:?}, first block {:?} after boot, cpu {:?}, frames sent {} \
+             received {}",
+            end.booted, delay, end.cpu, end.frames.frames_sent, end.frames.frames_received
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use monad_pq_api::{
+        Entry, Lanes, Slot,
+        chain_sync::{BlockEntry, ChainHash},
+        da::Scheme,
+    };
+
+    use super::*;
+    use crate::{
+        oracle::Final,
+        scenario::Question,
+        select::{Env, select},
+    };
+
+    fn faulted(faults: &Faults) -> Vec<String> {
+        causes(&faulted_verdict(faults))
+    }
+
+    fn causes(verdict: &Verdict) -> Vec<String> {
+        match &verdict.result {
+            Final::Fail { causes } => causes.clone(),
+            result => panic!("not a failure: {result}"),
+        }
+    }
+
+    fn faulted_verdict(faults: &Faults) -> Verdict {
+        let scenario = Scenario::new(Question::Runtime, 4)
+            .seed(0x7E57)
+            .slots(8)
+            .scheme(Scheme::D33Secp);
+        let needs = scenario.needs().expect("needs");
+        let selection = select(needs, Env::default()).expect("in-process");
+        run_with(&scenario, &selection, faults)
+    }
+
+    fn of_node(causes: &[String], node: u64) -> Vec<String> {
+        let prefix = format!("node {node} failed: ");
+        let of_node = causes
+            .iter()
+            .filter_map(|cause| cause.strip_prefix(&prefix));
+        of_node.map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_genesis_lead_shorter_than_the_proposal_lead_fails_every_node() {
+        let causes = faulted(&Faults {
+            lead: Some(Duration::ZERO),
+            ..Faults::default()
+        });
+        for node in 0..4 {
+            let failures = of_node(&causes, node);
+            assert!(
+                failures
+                    .iter()
+                    .any(|failure| failure.ends_with("the genesis lead is too short")),
+                "{causes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_node_whose_future_returns_early_ended_early_and_nothing_else() {
+        let causes = faulted(&Faults {
+            port_stop: Some((1, Offset::deadline(4))),
+            ..Faults::default()
+        });
+        assert_eq!(
+            of_node(&causes, 1),
+            ["its node future returned before the run stopped it"],
+            "{causes:?}"
+        );
+        assert!(of_node(&causes, 0).is_empty(), "{causes:?}");
+    }
+
+    #[test]
+    fn a_panic_before_the_port_attaches_is_one_cause() {
+        let verdict = faulted_verdict(&Faults {
+            boot_panic: Some(1),
+            ..Faults::default()
+        });
+        let causes = causes(&verdict);
+        let counts = verdict.hub[&1];
+        assert!(counts.to_down_before_end > 0, "{counts}");
+        assert_eq!(counts.queue_full, 0, "{counts}");
+        assert_eq!(
+            of_node(&causes, 1),
+            ["panicked on thread node-1: a test fault in node 1's boot"],
+            "{causes:?}"
+        );
+    }
+
+    #[test]
+    fn a_router_panic_on_the_node_thread_is_one_cause() {
+        let causes = faulted(&Faults {
+            router_panic: Some((2, Offset::deadline(4))),
+            ..Faults::default()
+        });
+        assert_eq!(
+            of_node(&causes, 2),
+            ["panicked on thread node-2: a test fault in node 2's router"],
+            "{causes:?}"
+        );
+    }
+
+    #[test]
+    fn a_hub_port_panic_is_one_cause() {
+        let causes = faulted(&Faults {
+            port_panic: Some((3, Offset::deadline(4))),
+            ..Faults::default()
+        });
+        assert_eq!(
+            of_node(&causes, 3),
+            ["panicked on thread node-3: a test fault in node 3's hub port"],
+            "{causes:?}"
+        );
+    }
+
+    fn entry(slot: u64) -> BlockEntry {
+        BlockEntry {
+            slot: Slot(slot),
+            entries: Lanes::new(4, |_| Entry::Excluded),
+            proposals: Lanes::new(4, |_| None),
+            chain_hash: ChainHash([0; 32]),
+        }
+    }
+
+    #[test]
+    fn unpaired_and_mispaired_block_halves_are_host_failures() {
+        let run = RunLog::register(1, None).expect("in memory");
+        run.block_entry(0, entry(1), Offset::ZERO);
+        run.block_entry(0, entry(2), Offset::ZERO);
+        let mut recorder = Recorder::default();
+        drain_blocks(&run, 0, &mut recorder);
+        let failures: Vec<String> = recorder
+            .run_record()
+            .failures
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert_eq!(
+            failures[0],
+            "host: slot 2 Entry never paired with its other half"
+        );
+        assert!(
+            failures[1].starts_with("host: block halves mispaired"),
+            "{failures:?}"
+        );
+        assert!(recorder.blocks().is_empty());
+    }
+}

@@ -18,6 +18,7 @@
 mod behavior;
 pub mod configgen;
 mod files;
+mod inprocess;
 mod mover;
 mod needs;
 pub mod observe;

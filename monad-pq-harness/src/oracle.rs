@@ -28,7 +28,9 @@ use crate::{
     files::Tear,
     needs::{CatchUp, outages},
     offset::Offset,
-    run_record::{FragmentCount, PathMix, RunRecord, RunRecords, all_excluded},
+    run_record::{
+        FragmentCount, HubCounts, NodeFailure, PathMix, RunRecord, RunRecords, all_excluded,
+    },
     scenario::{
         FragmentAttack, InjectFragment, Needs, Op, Outcome, Persist, Stores, Txs, WireAction,
     },
@@ -603,6 +605,8 @@ pub(crate) struct Verdict {
     pub scope_mix: Vec<ScopeMix>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub byzantine_failures: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub hub: BTreeMap<u64, HubCounts>,
     pub result: Final,
 }
 
@@ -903,6 +907,9 @@ impl fmt::Display for Judged<'_> {
         }
         for (node, mix) in &verdict.path_mix {
             writeln!(f, "  path mix node {node}: {mix}")?;
+        }
+        for (node, counts) in &verdict.hub {
+            writeln!(f, "  hub node {node}: {counts}")?;
         }
         for scoped in &verdict.scope_mix {
             let (from, to) = scoped.slots;
@@ -1579,6 +1586,7 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         }
     }
     let mut unconditional = node_failures(records, correct(needs));
+    unconditional.extend(host_failures(records, needs.byzantine.iter().copied()));
     unconditional.extend(forged_completions(&fragments));
     let inconclusive = match needs.outcome {
         Outcome::Assert => fragments
@@ -1612,8 +1620,21 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         path_mix,
         scope_mix,
         byzantine_failures: node_failures(records, needs.byzantine.iter().copied()),
+        hub: (0..needs.nodes)
+            .filter_map(|node| Some((node, records.node(node).hub?)))
+            .collect(),
         result,
     }
+}
+
+fn host_failures(records: &RunRecords, nodes: impl Iterator<Item = u64>) -> Vec<String> {
+    nodes
+        .flat_map(|node| {
+            let failures = records.node(node).failures.iter();
+            let host = failures.filter(|failure| matches!(failure, NodeFailure::Host(_)));
+            host.map(move |failure| format!("node {node} failed: {failure}"))
+        })
+        .collect()
 }
 
 fn node_failures(records: &RunRecords, nodes: impl Iterator<Item = u64>) -> Vec<String> {
@@ -1974,6 +1995,33 @@ mod tests {
             causes(&verdict),
             ["node 1 failed: panicked on thread node-1: boom"],
             "{verdict}"
+        );
+    }
+
+    #[test]
+    fn a_host_failure_fails_the_verdict_even_on_a_byzantine_node() {
+        let (mut run, selection) = sequential_run(&mut plain().byzantine(2));
+        let host = NodeFailure::Host("lost datagrams".to_owned());
+        run.records.nodes[2].failures.push(host);
+        run.records.nodes[2].failures.push(NodeFailure::EndedEarly);
+        let counts = HubCounts {
+            queue_full: 3,
+            ..HubCounts::default()
+        };
+        run.records.nodes[2].hub = Some(counts);
+        let verdict = judge(&run.records, &selection);
+        assert_eq!(
+            causes(&verdict),
+            ["node 2 failed: host: lost datagrams"],
+            "{verdict}"
+        );
+        let text = verdict.to_string();
+        assert!(
+            text.contains(
+                "  hub node 2: queue_full 3, to a down node 0 before the run's end and 0 after, \
+                 unaddressed 0\n"
+            ),
+            "{text}"
         );
     }
 

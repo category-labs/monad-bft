@@ -118,6 +118,10 @@ impl Recorder {
         sent.entry(bytes.to_vec()).or_default().insert(incarnation);
     }
 
+    pub(crate) fn failed(&mut self, failure: NodeFailure) {
+        self.failures.push(failure);
+    }
+
     pub fn crashed(&mut self) {
         self.crashes += 1;
     }
@@ -272,6 +276,7 @@ impl Recorder {
             crashes: self.crashes,
             restarts: self.restarts,
             failures: self.failures.clone(),
+            hub: None,
         }
     }
 }

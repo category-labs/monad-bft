@@ -116,6 +116,8 @@ pub(crate) enum NodeFailure {
     OutOfOrder { slot: Slot, after: Slot },
     CommittedTwiceDifferently(Slot),
     Panicked { thread: String, message: String },
+    EndedEarly,
+    Host(String),
 }
 
 impl fmt::Display for NodeFailure {
@@ -137,7 +139,27 @@ impl fmt::Display for NodeFailure {
             Self::Panicked { thread, message } => {
                 write!(f, "panicked on thread {thread}: {message}")
             }
+            Self::EndedEarly => f.write_str("its node future returned before the run stopped it"),
+            Self::Host(why) => write!(f, "host: {why}"),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct HubCounts {
+    pub queue_full: u64,
+    pub to_down_before_end: u64,
+    pub to_down_after_end: u64,
+    pub unaddressed: u64,
+}
+
+impl fmt::Display for HubCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "queue_full {}, to a down node {} before the run's end and {} after, unaddressed {}",
+            self.queue_full, self.to_down_before_end, self.to_down_after_end, self.unaddressed
+        )
     }
 }
 
@@ -155,6 +177,7 @@ pub(crate) struct RunRecord {
     pub crashes: u32,
     pub restarts: u32,
     pub failures: Vec<NodeFailure>,
+    pub hub: Option<HubCounts>,
 }
 
 impl RunRecord {

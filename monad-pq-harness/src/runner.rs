@@ -36,6 +36,7 @@ use crate::{
     behavior::DoubleVote,
     configgen::ConfigGen,
     files::RunDir,
+    inprocess,
     oracle::{Verdict, judge},
     run_record::{FragmentCount, InjectCount, RunRecords},
     scenario::{
@@ -94,7 +95,8 @@ pub fn run(mut scenario: Scenario) {
     );
     let verdict = match selection.backend {
         Backend::Sim => run_sim(&mut scenario, &selection),
-        other => panic!("{test}: the {other} backend is not built"),
+        Backend::InProcess => inprocess::run(&scenario, &selection),
+        Backend::Udp => panic!("{test}: the udp backend is not built"),
     };
     assert!(verdict.result.passed(), "{test}: {}", verdict.result);
 }

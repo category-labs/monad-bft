@@ -17,7 +17,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     net::{Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -30,6 +30,8 @@ use monad_pq_api::{NodeId, Timestamp, TimestampDelta, da::Scheme};
 use monad_pq_node::config::{Config, DEFAULT_SCHEME, PqSection};
 use rapidhash::v3::rapidhash_v3;
 use serde::Serialize;
+
+use crate::files::node_dir;
 
 pub const SIM_SCHEME_ENV: &str = "PQ_SIM_SCHEME";
 
@@ -119,6 +121,7 @@ impl SyncProfile {
 enum Storage {
     Memory,
     RunDir(PathBuf),
+    NodeDirs(PathBuf),
 }
 
 pub(crate) type ConfigTweak = Arc<dyn Fn(&mut Config) + Send + Sync>;
@@ -188,6 +191,16 @@ impl ConfigGen {
         }
     }
 
+    pub(crate) fn persist_under(mut self, run_dir: &Path) -> Self {
+        self.storage = Storage::NodeDirs(run_dir.to_path_buf());
+        self
+    }
+
+    pub(crate) fn genesis_deadline(mut self, at: Timestamp) -> Self {
+        self.genesis_deadline = at;
+        self
+    }
+
     pub fn synthetic_addresses(mut self) -> Self {
         self.addresses = Some((0..self.validators).map(synthetic_address).collect());
         self
@@ -253,6 +266,10 @@ impl ConfigGen {
                 dir.join(format!("ledger-{id}")),
                 Some(dir.join(format!("persist-{id}"))),
             ),
+            Storage::NodeDirs(dir) => {
+                let node_dir = node_dir(dir, id);
+                (node_dir.join("ledger"), Some(node_dir))
+            }
         };
         let ephemeral = persist_dir.is_none();
         let timing = self.timing;
@@ -450,6 +467,17 @@ mod tests {
         assert_eq!(config.pq.persist_dir, Some(PathBuf::from("/run/persist-1")));
         assert_eq!(config.repeater().interval, TimestampDelta::from_millis(100));
         assert_eq!(generator.node(3).node.proposal.source, SourceKind::Random);
+    }
+
+    #[test]
+    fn persist_under_gives_each_node_a_dir_with_its_ledger_inside() {
+        let config = ConfigGen::sim(4, 7)
+            .persist_under(Path::new("/run"))
+            .node(2);
+        config.validate().expect("valid");
+        assert_eq!(config.pq.persist_dir, Some(PathBuf::from("/run/node-2")));
+        assert_eq!(config.node.ledger.dir, PathBuf::from("/run/node-2/ledger"));
+        assert!(!config.pq.ephemeral);
     }
 
     #[test]

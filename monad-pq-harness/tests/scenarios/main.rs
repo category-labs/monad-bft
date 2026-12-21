@@ -22,6 +22,7 @@ mod equivocation;
 mod fast;
 mod fragments;
 mod hatches;
+mod inprocess;
 mod loss;
 mod partition;
 mod persist;

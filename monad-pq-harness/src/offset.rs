@@ -16,10 +16,11 @@
 use std::{
     fmt,
     ops::{Add, Sub},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use monad_pq_api::Timestamp;
+use monad_pq_node::harness::Clock;
 use serde::Serialize;
 
 use crate::configgen::{GENESIS_DEADLINE, SLOT_INTERVAL, deadline_of_slot};
@@ -96,6 +97,48 @@ impl Sub<Duration> for Offset {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct WallClock {
+    clock: Clock,
+    origin: Timestamp,
+}
+
+impl WallClock {
+    pub(crate) fn genesis_after(clock: Clock, lead: Duration) -> Self {
+        let genesis = clock.now().as_nanos() + lead.as_nanos();
+        Self {
+            clock,
+            origin: Timestamp::from_nanos(genesis - GENESIS_DEADLINE.as_nanos()),
+        }
+    }
+
+    pub(crate) fn node_clock(&self) -> Clock {
+        self.clock
+    }
+
+    pub(crate) fn genesis_deadline(&self) -> Timestamp {
+        Timestamp::from_nanos(self.origin.as_nanos() + GENESIS_DEADLINE.as_nanos())
+    }
+
+    fn offset_of(&self, at: Timestamp) -> Offset {
+        let nanos = |at: Timestamp| i128::try_from(at.as_nanos()).expect("an offset fits");
+        Offset(nanos(at) - nanos(self.origin))
+    }
+
+    pub(crate) fn now(&self) -> Offset {
+        self.offset_of(self.clock.now())
+    }
+
+    pub(crate) fn instant_of(&self, offset: Offset) -> Option<Instant> {
+        if offset < self.now() {
+            return None;
+        }
+        let since_origin = u128::try_from(offset.0).ok()?;
+        let at = Timestamp::from_nanos(self.origin.as_nanos() + since_origin);
+        Some(self.clock.instant_of(at))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +157,24 @@ mod tests {
     fn a_negative_offset_prints_with_a_sign() {
         assert_eq!(format!("{:?}", Offset::from_millis(-150)), "-150ms");
         assert_eq!(format!("{:?}", Offset::from_millis(1_400)), "1.4s");
+    }
+
+    #[test]
+    fn wall_time_maps_to_offsets_from_timestamp_zero_of_the_run() {
+        let lead = Duration::from_millis(700);
+        let clock = WallClock::genesis_after(Clock::start(), lead);
+        let now = clock.now();
+        assert!(now >= Offset::deadline(0) - lead);
+        assert!(now < Offset::deadline(0) - lead + Duration::from_millis(50));
+        let until_genesis = clock
+            .genesis_deadline()
+            .duration_since(clock.node_clock().now());
+        let until_genesis = until_genesis.expect("genesis is ahead").as_duration();
+        assert!(until_genesis <= lead);
+        assert!(until_genesis > lead - Duration::from_millis(50));
+        let deadline = clock.instant_of(Offset::deadline(0)).expect("ahead");
+        let left = deadline.duration_since(Instant::now());
+        assert!(left <= lead && left > lead - Duration::from_millis(50));
+        assert_eq!(clock.instant_of(Offset::from_millis(-600)), None);
     }
 }

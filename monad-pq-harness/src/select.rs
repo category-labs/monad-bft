@@ -36,6 +36,12 @@ use crate::{
     text::{declared_byzantine, list, nodes},
 };
 
+const MAX_IN_PROCESS_NODES: u64 = 32;
+const IN_PROCESS_LIFECYCLE: &str = "in-process crash, restart and join are not lowered yet";
+const IN_PROCESS_INJECTION: &str = "in-process injection and client txs are not lowered yet";
+const IN_PROCESS_BEHAVIOR: &str = "in-process behaviors and double votes are not lowered yet";
+const NOT_BUILT: &str = "not built yet";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Backend {
@@ -56,7 +62,7 @@ impl Backend {
     const CHEAPEST_FIRST: [Self; 3] = [Self::Sim, Self::InProcess, Self::Udp];
 
     fn built(self) -> bool {
-        self == Self::Sim
+        self != Self::Udp
     }
 
     fn serves(self, question: Question) -> bool {
@@ -130,6 +136,13 @@ impl Backend {
         }
     }
 
+    fn schedule_label(self, op: &Op, storage: Storage) -> Label {
+        match self {
+            Self::InProcess => Label::Unsupported(IN_PROCESS_LIFECYCLE),
+            Self::Sim | Self::Udp => self.op_label(op, storage),
+        }
+    }
+
     fn op_detail(self, op: &Op) -> Option<String> {
         match (self, op) {
             (
@@ -159,7 +172,7 @@ impl Backend {
         match self {
             Self::Sim => Label::Native,
             Self::InProcess | Self::Udp => {
-                Label::Unsupported("the link template's lowering here lands in build step 4")
+                Label::Unsupported("the link template is not lowered on this backend yet")
             }
         }
     }
@@ -180,7 +193,9 @@ impl Backend {
                  (in-process/UDP)",
             ),
             (Self::Sim, _) => Label::Native,
-            (Self::InProcess, _) => Label::Unsupported("lands with the in-process hub"),
+            (Self::InProcess, _) => {
+                Label::Unsupported("the in-process fragment attack is not lowered yet")
+            }
             (Self::Udp, _) => Label::Unsupported("lands with the mux forge path"),
         }
     }
@@ -188,8 +203,22 @@ impl Backend {
     fn tx_label(self) -> Label {
         match self {
             Self::Sim => Label::Native,
-            Self::InProcess => Label::Unsupported("lands with the in-process hub"),
+            Self::InProcess => Label::Unsupported(IN_PROCESS_INJECTION),
             Self::Udp => Label::Unsupported("lands with the UDP mux"),
+        }
+    }
+
+    fn inject_label(self) -> Label {
+        match self {
+            Self::InProcess => Label::Unsupported(IN_PROCESS_INJECTION),
+            Self::Sim | Self::Udp => Label::Native,
+        }
+    }
+
+    fn behavior_label(self) -> Label {
+        match self {
+            Self::InProcess => Label::Unsupported(IN_PROCESS_BEHAVIOR),
+            Self::Sim | Self::Udp => Label::Native,
         }
     }
 
@@ -220,7 +249,7 @@ impl Backend {
             };
             NamedLabel {
                 op: inject.to_string(),
-                label: Label::Native,
+                label: self.inject_label(),
                 detail: Some(format!("{}{checked}", inject.summary())),
             }
         }));
@@ -242,7 +271,7 @@ impl Backend {
         }));
         labels.extend(needs.behaviors.iter().map(|node| NamedLabel {
             op: format!(".behavior({node}, ..)"),
-            label: Label::Native,
+            label: self.behavior_label(),
             detail: Some(format!(
                 "node {node} is byzantine: counted toward f, scoped for the whole run, out of the \
                  clock quorum and left out of the safety oracles; what its router does is not \
@@ -251,7 +280,7 @@ impl Backend {
         }));
         labels.extend(needs.double_votes.iter().map(|op| NamedLabel {
             op: op.to_string(),
-            label: Label::Native,
+            label: self.behavior_label(),
             detail: Some(format!(
                 "node {node} sends a second, different Cadence vote (entries flipped), signed \
                  with its own key, for the first slot at or after {from} it votes in, once per \
@@ -282,7 +311,7 @@ impl Backend {
     fn labels(self, needs: &Needs) -> Vec<NamedLabel> {
         let ops = needs.schedule.iter().map(|step| NamedLabel {
             op: step.to_string(),
-            label: self.op_label(&step.op, needs.storage),
+            label: self.schedule_label(&step.op, needs.storage),
             detail: self.op_detail(&step.op),
         });
         ops.chain(self.typed(needs)).collect()
@@ -297,7 +326,15 @@ impl Backend {
             unmet.push(format!("does not serve a {} question", needs.question));
         }
         if !self.built() {
-            unmet.push("not built yet (build step 3)".to_owned());
+            unmet.push(NOT_BUILT.to_owned());
+        }
+        if self == Self::InProcess && needs.nodes > MAX_IN_PROCESS_NODES {
+            unmet.push(format!(
+                "n = {} is above the provisional in-process ceiling of {MAX_IN_PROCESS_NODES}, \
+                 unmeasured: set from the stock node's tmpfs numbers (timing-faithful to about \
+                 n = 40) until this backend is measured",
+                needs.nodes
+            ));
         }
         if self == Self::Udp && is_hollow(needs.scheme) {
             unmet.push(format!(
@@ -306,7 +343,7 @@ impl Backend {
             ));
         }
         for step in &needs.schedule {
-            match self.op_label(&step.op, needs.storage) {
+            match self.schedule_label(&step.op, needs.storage) {
                 Label::Native => {}
                 Label::Emulated(_) if needs.allow_emulated.contains(&step.op.kind()) => {}
                 Label::Emulated(why) => unmet.push(format!(
@@ -614,7 +651,29 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
                 env::temp_dir().display()
             ));
         }
+        (Backend::InProcess, _) => preconditions.push(format!(
+            "persist logs and the ledger in files under {}, a dir per run and node, whatever \
+             the storage op says",
+            env::temp_dir().display()
+        )),
         _ => {}
+    }
+    if backend == Backend::InProcess {
+        preconditions.push(
+            "executor: one current-thread tokio runtime per node, on its own thread, which \
+             the node shares with its hub port; production runs the node on main's runtime"
+                .to_owned(),
+        );
+        preconditions.push(
+            "timing is faithful only while the run has the host to itself, not beside parallel \
+             tests"
+                .to_owned(),
+        );
+        preconditions.push(if cfg!(debug_assertions) {
+            "build: debug assertions on, so timing is not faithful".to_owned()
+        } else {
+            "build: debug assertions off".to_owned()
+        });
     }
     preconditions
 }
@@ -834,9 +893,13 @@ pub(crate) fn select(needs: Needs, env: Env) -> Result<Selection, Refusal> {
     };
     let hint = (!Backend::Sim.serves(needs.question) && Backend::Sim.unmet(&protocol).is_empty())
         .then(|| {
+            let article = match needs.question {
+                Question::Operations => "an",
+                Question::Protocol | Question::Runtime => "a",
+            };
             format!(
-                "refused by the question alone: no op in this scenario needs a {} backend; state \
-                 the attack's op, or ask a protocol question for the sim",
+                "refused by the question alone: no op in this scenario needs {article} {} \
+                 backend; state the attack's op, or ask a protocol question for the sim",
                 needs.question
             )
         });
@@ -995,7 +1058,12 @@ mod tests {
         let refusal = plan(&scenario, Env::default()).expect_err("refused");
         assert!(unmet(&refusal, Backend::Sim)[0].contains("no ledger writer queue"));
         let in_process = unmet(&refusal, Backend::InProcess);
-        assert!(in_process.iter().any(|why| why.contains("allow_emulated")));
+        assert_eq!(in_process.len(), 2);
+        assert!(
+            in_process
+                .iter()
+                .all(|why| why.ends_with(IN_PROCESS_LIFECYCLE))
+        );
         let torn = Persist::Torn {
             logs: vec![PersistLog::Ledger],
         };
@@ -1026,7 +1094,7 @@ mod tests {
     }
 
     #[test]
-    fn allowing_emulation_leaves_only_the_missing_backend() {
+    fn allowing_emulation_does_not_admit_ops_the_in_process_backend_has_not_lowered() {
         let scenario = plain(4)
             .crash(Slot(10), 1, Loses::QueuedWrites)
             .restart(Slot(20), 1, Persist::Kept)
@@ -1034,8 +1102,16 @@ mod tests {
         let refusal = plan(&scenario, Env::default()).expect_err("refused");
         assert_eq!(
             unmet(&refusal, Backend::InProcess),
-            ["not built yet (build step 3)"]
+            [
+                format!(
+                    ".crash(Slot(10), 1, Loses::QueuedWrites) is unsupported: {IN_PROCESS_LIFECYCLE}"
+                ),
+                format!(
+                    ".restart(Slot(20), 1, Persist::Kept) is unsupported: {IN_PROCESS_LIFECYCLE}"
+                ),
+            ]
         );
+        assert_eq!(unmet(&refusal, Backend::Udp), [NOT_BUILT]);
     }
 
     #[test]
@@ -1043,15 +1119,52 @@ mod tests {
         let scenario = Scenario::new(Question::Runtime, 4)
             .slots(10)
             .scheme(Scheme::D33LeanSig);
-        let refusal = plan(&scenario, Env::default()).expect_err("refused");
+        let selection = plan(&scenario, Env::default()).expect("in-process");
+        assert_eq!(selection.backend, Backend::InProcess);
+        assert_eq!(
+            selection.reason,
+            "the cheapest backend for a runtime question on which every op runs"
+        );
+        let header = selection.to_string();
+        assert!(
+            header.contains("precondition: executor: one current-thread"),
+            "{header}"
+        );
+        assert!(
+            header.contains("precondition: build: debug assertions"),
+            "{header}"
+        );
+        let pinned = plan(&plain(4).pin(Backend::InProcess), Env::default()).expect("pinned");
+        assert_eq!(pinned.backend, Backend::InProcess);
+        let refusal = plan(
+            &plain(4).pin(Backend::InProcess).sim_check(|_, _| {}),
+            Env::default(),
+        )
+        .expect_err("refused");
         assert_eq!(
             unmet(&refusal, Backend::Sim),
-            ["does not serve a runtime question"]
+            ["the scenario is pinned to in-process"]
         );
         let refusal = plan(&plain(4).pin(Backend::Udp), Env::default()).expect_err("refused");
         assert!(unmet(&refusal, Backend::Sim)[0].contains("pinned to udp"));
         let selection = plan(&plain(4).pin(Backend::Sim), Env::default()).expect("pinned");
         assert_eq!(selection.reason, "pinned by the scenario");
+    }
+
+    #[test]
+    fn n_past_the_provisional_in_process_ceiling_is_refused_there() {
+        let runtime = |nodes| {
+            Scenario::new(Question::Runtime, nodes)
+                .slots(10)
+                .scheme(Scheme::D33LeanSig)
+        };
+        let selection = plan(&runtime(MAX_IN_PROCESS_NODES), Env::default()).expect("in-process");
+        assert_eq!(selection.backend, Backend::InProcess);
+        let refusal =
+            plan(&runtime(MAX_IN_PROCESS_NODES + 1), Env::default()).expect_err("refused");
+        let unmet = unmet(&refusal, Backend::InProcess);
+        assert_eq!(unmet.len(), 1, "{refusal}");
+        assert!(unmet[0].contains("provisional in-process ceiling of 32, unmeasured"));
     }
 
     #[test]
@@ -1574,7 +1687,7 @@ mod tests {
         assert_eq!(label(Backend::Sim), Label::Native);
         assert_eq!(
             label(Backend::InProcess),
-            Label::Unsupported("lands with the in-process hub")
+            Label::Unsupported(IN_PROCESS_INJECTION)
         );
         assert_eq!(
             label(Backend::Udp),
@@ -1640,15 +1753,15 @@ mod tests {
 
     #[test]
     fn a_question_alone_that_refuses_says_so() {
-        let runtime = Scenario::new(Question::Runtime, 4)
+        let operations = Scenario::new(Question::Operations, 4)
             .slots(10)
             .scheme(Scheme::D33LeanSig);
-        let hint = "refused by the question alone: no op in this scenario needs a runtime \
+        let hint = "refused by the question alone: no op in this scenario needs an operations \
                     backend; state the attack's op, or ask a protocol question for the sim";
-        let refusal = plan(&runtime, Env::default()).expect_err("refused");
+        let refusal = plan(&operations, Env::default()).expect_err("refused");
         assert!(refusal.to_string().contains(hint), "{refusal}");
         let refusal = plan(
-            &runtime
+            &operations
                 .crash(Slot(5), 1, Loses::QueuedWrites)
                 .restart(Slot(8), 1, Persist::Kept),
             Env::default(),
@@ -1733,7 +1846,7 @@ mod tests {
         assert!(
             unmet(&refusal, Backend::InProcess)
                 .iter()
-                .any(|why| why.contains("lands in build step 4")),
+                .any(|why| why.contains("the link template is not lowered on this backend yet")),
             "{refusal}"
         );
         let reasons = refused(
@@ -1955,9 +2068,9 @@ mod tests {
             plan(&plain(4).jitter(jitter).pin(Backend::Udp), Env::default()).expect_err("refused");
         assert!(
             unmet(&refusal, Backend::Udp).contains(
-                &".jitter(1ms) is unsupported: the link template's lowering here lands \
-                            in build step 4"
-                    .to_owned()
+                &".jitter(1ms) is unsupported: the link template is not lowered on this backend \
+                  yet"
+                .to_owned()
             ),
             "{refusal}"
         );
@@ -2279,7 +2392,7 @@ mod tests {
         assert_eq!(label(Backend::Sim), Label::Native);
         assert_eq!(
             label(Backend::InProcess),
-            Label::Unsupported("lands with the in-process hub")
+            Label::Unsupported("the in-process fragment attack is not lowered yet")
         );
         assert_eq!(
             label(Backend::Udp),
@@ -2655,13 +2768,17 @@ mod tests {
             .crash(Slot(30), 3, Loses::Memory)
             .restart(Slot(40), 3, Persist::LedgerLost);
         let refusal = plan(&runtime, Env::default()).expect_err("not lowered yet");
-        for backend in [Backend::InProcess, Backend::Udp] {
+        let restart = ".restart(Slot(40), 3, Persist::LedgerLost) is unsupported";
+        let unsupported = [
+            (Backend::InProcess, IN_PROCESS_LIFECYCLE),
+            (
+                Backend::Udp,
+                "a lost ledger store lands with the in-process backend",
+            ),
+        ];
+        for (backend, why) in unsupported {
             assert!(
-                unmet(&refusal, backend).contains(
-                    &".restart(Slot(40), 3, Persist::LedgerLost) is unsupported: a lost ledger \
-                      store lands with the in-process backend"
-                        .to_owned()
-                ),
+                unmet(&refusal, backend).contains(&format!("{restart}: {why}")),
                 "{refusal}"
             );
         }
@@ -2680,9 +2797,14 @@ mod tests {
             .map(|scope| (scope.by.as_str(), scope.why.as_str()))
             .collect();
         assert_eq!(scopes, [(".behavior(1, ..)", "it carries a behavior")]);
-        for backend in [Backend::InProcess, Backend::Udp] {
-            assert_eq!(backend.unmet(needs), ["not built yet (build step 3)"]);
-        }
+        assert_eq!(
+            Backend::InProcess.unmet(needs),
+            [format!(
+                ".behavior(1, ..) is unsupported: {}",
+                IN_PROCESS_BEHAVIOR
+            )]
+        );
+        assert_eq!(Backend::Udp.unmet(needs), [NOT_BUILT]);
         let header = selection.to_string();
         assert!(
             header.contains(".behavior(1, ..): native; node 1 is byzantine"),
@@ -2799,9 +2921,14 @@ mod tests {
         let needs = &selection.needs;
         assert!(needs.byzantine.is_empty());
         assert!(needs.scopes.is_empty());
-        for backend in [Backend::InProcess, Backend::Udp] {
-            assert_eq!(backend.unmet(needs), ["not built yet (build step 3)"]);
-        }
+        assert_eq!(
+            Backend::InProcess.unmet(needs),
+            [format!(
+                ".double_vote(1, Slot(10)) is unsupported: {}",
+                IN_PROCESS_BEHAVIOR
+            )]
+        );
+        assert_eq!(Backend::Udp.unmet(needs), [NOT_BUILT]);
         let header = selection.to_string();
         assert!(
             header.contains(
