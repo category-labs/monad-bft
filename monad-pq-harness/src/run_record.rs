@@ -15,6 +15,7 @@
 
 use std::{collections::BTreeMap, fmt, ops::Range};
 
+use monad_mcp_ledger::Hash;
 use monad_pq_api::{CommitPath, Entry, Metablock, Slot, chain_sync::BlockEntry};
 use monad_pq_coda::View;
 use serde::Serialize;
@@ -117,6 +118,7 @@ pub(crate) struct RunRecord {
     pub anchors: Vec<(u32, Slot)>,
     pub own_vote_keys: u64,
     pub equivocations: Vec<Equivocated>,
+    pub txs: Vec<(Slot, Hash)>,
     pub torn_tails: Vec<TornTail>,
     pub tears: Vec<TornLog>,
     pub crashes: u32,
@@ -144,6 +146,7 @@ pub(crate) struct RunRecords {
     pub wire_counts: Vec<u64>,
     pub injected: Vec<InjectCount>,
     pub fragments: Vec<FragmentCount>,
+    pub txs_delivered: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_rlp::Decodable as _;
+use monad_mcp_ledger::{Hash, decode_sealed_batch};
 use monad_pq_api::{CommitPath, Metablock, NodeId, Slot};
 use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_coda::{CodaMessage, View};
@@ -175,6 +176,18 @@ impl Recorder {
         self.block_times.get(&slot).copied()
     }
 
+    pub fn committed_txs(&self) -> Vec<(Slot, Hash)> {
+        let mut txs = Vec::new();
+        for (slot, record) in &self.blocks {
+            for bytes in record.entry.proposals.iter().flatten() {
+                if let Ok((_, batch)) = decode_sealed_batch(bytes) {
+                    txs.extend(batch.iter().map(|tx| (*slot, tx.hash())));
+                }
+            }
+        }
+        txs
+    }
+
     pub fn reemitted(&self) -> u64 {
         self.reemitted
     }
@@ -271,6 +284,7 @@ impl Recorder {
             anchors: self.anchors.clone(),
             own_vote_keys: self.own_votes.len() as u64,
             equivocations: equivocations.collect(),
+            txs: self.committed_txs(),
             torn_tails: self.torn_tails.clone(),
             tears: self.tears.clone(),
             crashes: self.crashes,

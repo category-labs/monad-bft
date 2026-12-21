@@ -17,6 +17,7 @@ tempfile = { workspace = true }
 tracing = { workspace = true }
 
 monad-mcp-common = { workspace = true }
+monad-mcp-ledger = { workspace = true }
 monad-mcp-node = { path = "../monad-mcp-node", features = ["enable_stub"] }
 monad-pq-api = { path = "../monad-pq-api" }
 monad-pq-cadence = { path = "../monad-pq-cadence" }

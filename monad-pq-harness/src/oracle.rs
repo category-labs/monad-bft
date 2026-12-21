@@ -18,6 +18,7 @@ use std::{
     fmt,
 };
 
+use monad_mcp_ledger::Hash;
 use monad_pq_api::{Metablock, Slot, chain_sync::BlockEntry};
 use monad_pq_net::transport::REASSEMBLY_TIMEOUT;
 use serde::Serialize;
@@ -28,7 +29,9 @@ use crate::{
     needs::{CatchUp, outages},
     offset::Offset,
     run_record::{FragmentCount, PathMix, RunRecord, RunRecords, all_excluded},
-    scenario::{FragmentAttack, InjectFragment, Needs, Op, Outcome, Persist, Stores, WireAction},
+    scenario::{
+        FragmentAttack, InjectFragment, Needs, Op, Outcome, Persist, Stores, Txs, WireAction,
+    },
     select::Selection,
     sim::{AttackTicks, Poisoned},
     text::{declared_byzantine, list, nodes},
@@ -320,6 +323,58 @@ pub(crate) struct Injected {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct TxReport {
+    pub op: String,
+    pub sent: u64,
+    pub delivered: u64,
+    pub counted: BTreeSet<u64>,
+    pub everywhere: u64,
+    pub anywhere: u64,
+}
+
+impl TxReport {
+    fn of(op: usize, txs: &Txs, delivered: u64, records: &RunRecords, needs: &Needs) -> Self {
+        let down: BTreeSet<u64> = outages(&needs.schedule)
+            .into_iter()
+            .filter(|outage| outage.restart.is_none())
+            .map(|outage| outage.node)
+            .collect();
+        let counted: BTreeSet<u64> = (0..needs.nodes)
+            .filter(|node| !down.contains(node))
+            .collect();
+        let committed: Vec<BTreeMap<Hash, Slot>> = records
+            .nodes
+            .iter()
+            .map(|record| {
+                let txs = record.txs.iter().rev();
+                txs.map(|(slot, hash)| (*hash, *slot)).collect()
+            })
+            .collect();
+        let (mut everywhere, mut anywhere) = (0, 0);
+        for hash in txs.hashes(op) {
+            let Some(slot) = committed.iter().filter_map(|node| node.get(&hash)).min() else {
+                continue;
+            };
+            anywhere += 1;
+            let held = |node: &u64| {
+                let anchored = records.node(*node).anchors.last();
+                committed[*node as usize].contains_key(&hash)
+                    || anchored.is_some_and(|(_, anchor)| slot <= anchor)
+            };
+            everywhere += u64::from(counted.iter().all(held));
+        }
+        Self {
+            op: txs.to_string(),
+            sent: txs.count,
+            delivered,
+            counted,
+            everywhere,
+            anywhere,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct FragmentReport {
     pub op: String,
     pub kind: FragmentAttack,
@@ -541,6 +596,7 @@ pub(crate) struct Verdict {
     pub wire_rules: Vec<WireRule>,
     pub injected: Vec<Injected>,
     pub fragments: Vec<FragmentReport>,
+    pub txs: Vec<TxReport>,
     pub anchored: Vec<Anchored>,
     pub floor: Floor,
     pub path_mix: BTreeMap<u64, PathMix>,
@@ -731,6 +787,21 @@ impl fmt::Display for Judged<'_> {
                 )
             });
             writeln!(f, "    poison tail: {tail}; victims: {}", list(victims))?;
+        }
+        for report in &verdict.txs {
+            writeln!(
+                f,
+                "  op {}: delivered {} of {} txs to a live target; {} of {} committed at every \
+                 node up at the run's end ({}; a tx at or below a node's latest State Sync anchor \
+                 counts as held there), {} at least once anywhere; reported, not judged",
+                report.op,
+                report.delivered,
+                report.sent,
+                report.everywhere,
+                report.sent,
+                nodes(&report.counted),
+                report.anywhere
+            )?;
         }
         for milestone in &verdict.anchored {
             let (node, joined_at) = (milestone.node, milestone.joined_at);
@@ -1380,6 +1451,15 @@ fn result(
     }
 }
 
+fn filled<'a, T>(counts: &'a [T], ops: usize, field: &str) -> &'a [T] {
+    let recorded = counts.len();
+    assert_eq!(
+        recorded, ops,
+        "the host recorded {recorded} {field} for {ops} ops"
+    );
+    counts
+}
+
 pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
     let needs = &selection.needs;
     let safety = vec![agreement(records, needs), equivocation(records, needs)];
@@ -1387,7 +1467,11 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
     let wire_rules: Vec<WireRule> = needs
         .wire_rules
         .iter()
-        .zip(&records.wire_counts)
+        .zip(filled(
+            &records.wire_counts,
+            needs.wire_rules.len(),
+            "wire_counts",
+        ))
         .map(|(scope, count)| WireRule {
             rule: scope.to_string(),
             action: scope.action,
@@ -1397,7 +1481,7 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
     let injected: Vec<Injected> = needs
         .injects
         .iter()
-        .zip(&records.injected)
+        .zip(filled(&records.injected, needs.injects.len(), "injected"))
         .map(|(inject, count)| Injected {
             op: inject.to_string(),
             messages: inject.messages(),
@@ -1405,11 +1489,26 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
             accepted: count.accepted,
         })
         .collect();
+    let txs: Vec<TxReport> = needs
+        .txs
+        .iter()
+        .enumerate()
+        .zip(filled(
+            &records.txs_delivered,
+            needs.txs.len(),
+            "txs_delivered",
+        ))
+        .map(|((op, txs), delivered)| TxReport::of(op, txs, *delivered, records, needs))
+        .collect();
     let mut resolved = resolve(records, needs);
     let mut fragments: Vec<FragmentReport> = needs
         .fragment_injects
         .iter()
-        .zip(&records.fragments)
+        .zip(filled(
+            &records.fragments,
+            needs.fragment_injects.len(),
+            "fragments",
+        ))
         .map(|(inject, count)| FragmentReport::of(inject, count, needs.slots))
         .collect();
     for report in &mut fragments {
@@ -1438,7 +1537,7 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
     let anchored = anchored(needs, &resolved);
     let scope_mix = scope_mix(records, needs, &resolved);
     let floor = floor(records, needs, resolved);
-    let vacuous = vacuity(
+    let mut vacuous = vacuity(
         needs,
         &safety,
         &ops,
@@ -1447,6 +1546,12 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         &fragments,
         &anchored,
     );
+    for txs in txs.iter().filter(|txs| txs.delivered == 0) {
+        vacuous.push(format!(
+            "{} delivered nothing: every target was down",
+            txs.op
+        ));
+    }
     let forged = forged_completions(&fragments);
     let inconclusive = match needs.outcome {
         Outcome::Assert => fragments
@@ -1466,6 +1571,7 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         wire_rules,
         injected,
         fragments,
+        txs,
         anchored,
         floor,
         path_mix,
@@ -2023,6 +2129,52 @@ mod tests {
                 "node 3 joined at slot 320 and never anchored: the anchored milestone was not reached"
             ]
         );
+    }
+
+    #[test]
+    fn txs_count_the_nodes_up_at_the_end_from_their_anchor() {
+        let mut scenario = plain()
+            .slots(370)
+            .source(Source::Mempool)
+            .txs(0..3, Offset::deadline(10)..Offset::deadline(30), 12)
+            .join(Slot(320), 3, Stores::Empty)
+            .crash(Slot(350), 2, Loses::Memory);
+        let verdict = verdict_of(&mut scenario);
+        assert!(verdict.anchored[0].anchor.is_some());
+        let [report] = &verdict.txs[..] else {
+            panic!("{:?}", verdict.txs);
+        };
+        assert_eq!(report.counted, BTreeSet::from([0, 1, 3]));
+        assert!(report.anywhere > 0);
+        assert_eq!(report.everywhere, report.anywhere);
+    }
+
+    #[test]
+    fn txs_to_a_target_down_across_the_window_are_vacuous() {
+        let mut scenario = plain()
+            .source(Source::Mempool)
+            .sim_at(Slot(8), |swarm, _| {
+                crash_at(swarm, NodeId::dummy(3), at_deadline(9));
+                restart_at(swarm, NodeId::dummy(3), at_deadline(32));
+            })
+            .txs([3], Offset::deadline(10)..Offset::deadline(30), 10);
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(
+            vacuous(&verdict),
+            [".txs([3], 1.2s..3.2s, 10) delivered nothing: every target was down"]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the host recorded 0 txs_delivered for 1 ops")]
+    fn a_host_that_under_fills_a_count_panics() {
+        let mut scenario =
+            plain()
+                .source(Source::Mempool)
+                .txs([0], Offset::deadline(10)..Offset::deadline(30), 4);
+        let (mut run, selection) = sequential_run(&mut scenario);
+        run.records.txs_delivered.clear();
+        judge(&run.records, &selection);
     }
 
     fn everything(_: &Config) -> DropRule {

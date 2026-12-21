@@ -185,6 +185,14 @@ impl Backend {
         }
     }
 
+    fn tx_label(self) -> Label {
+        match self {
+            Self::Sim => Label::Native,
+            Self::InProcess => Label::Unsupported("lands with the in-process hub"),
+            Self::Udp => Label::Unsupported("lands with the UDP mux"),
+        }
+    }
+
     fn typed(self, needs: &Needs) -> Vec<NamedLabel> {
         let named = |op: &dyn fmt::Display, label| NamedLabel {
             op: op.to_string(),
@@ -220,6 +228,17 @@ impl Backend {
             op: inject.to_string(),
             label: self.fragment_label(inject.kind),
             detail: Some(fragment_detail(inject)),
+        }));
+        labels.extend(needs.txs.iter().map(|txs| NamedLabel {
+            op: txs.to_string(),
+            label: self.tx_label(),
+            detail: Some(format!(
+                "{} client txs as Tx messages to {} in turn, evenly over the window, each \
+                 claiming its recipient's own id (the rpc's self-send case); committed txs are reported, not \
+                 judged",
+                txs.count,
+                nodes(&txs.to)
+            )),
         }));
         labels.extend(needs.behaviors.iter().map(|node| NamedLabel {
             op: format!(".behavior({node}, ..)"),
@@ -558,6 +577,20 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
             scheme_name(needs.scheme)
         ));
     }
+    let lanes = || {
+        let generator = needs.config_gen();
+        let lanes = (0..needs.nodes).map(|node| generator.node(node).node.proposal.num_lanes);
+        lanes.max().unwrap_or_default() as u64
+    };
+    if !needs.txs.is_empty() && needs.nodes > lanes() {
+        preconditions.push(format!(
+            "txs: n = {} is above the {} lanes, so a node with no lane soon forwards a tx to an \
+             upcoming lane holder (F-prop-forward): forwarded txs cross sim links, so link and \
+             drop rules apply to them, and a re-forward can commit a tx twice",
+            needs.nodes,
+            lanes()
+        ));
+    }
     match (backend, needs.storage) {
         (Backend::Sim, Storage::Memory) => preconditions
             .push("persist logs in memory: the file format is not exercised".to_owned()),
@@ -796,9 +829,11 @@ pub(crate) fn select(needs: Needs, env: Env) -> Result<Selection, Refusal> {
 mod tests {
     use std::os::unix::ffi::OsStringExt as _;
 
+    use monad_mcp_node::config::SourceKind;
     use monad_pq_api::{Entry, Lanes, NodeId, Slot};
     use monad_pq_cadence::CadenceWireMsg;
     use monad_pq_net::wire::WireMessage;
+    use monad_pq_node::config::Config;
 
     use super::*;
     use crate::{
@@ -1497,6 +1532,61 @@ mod tests {
     fn a_node_source_past_n_is_refused() {
         let reasons = refused(plain(4).node_source(4, Source::Mempool));
         assert_eq!(reasons, [".node_source(4, ..): node ids are 0..4"]);
+    }
+
+    #[test]
+    fn txs_need_mempool_targets_and_label_each_backend() {
+        let window = Offset::deadline(10)..Offset::deadline(20);
+        let reasons = refused(plain(4).node_source(1, Source::Mempool).txs(
+            [1, 2],
+            window.clone(),
+            8,
+        ));
+        assert_eq!(
+            reasons,
+            [
+                ".txs([1, 2], 1.2s..2.2s, 8): target 2's proposal source is Source::Random, and only a \
+              mempool takes a client tx: set .source(Source::Mempool) or .node_source(2, \
+              Source::Mempool)"
+            ]
+        );
+        let scenario = plain(6).source(Source::Mempool).txs([0], window, 8);
+        let needs = scenario.needs().expect("needs");
+        let label = |backend: Backend| backend.labels(&needs)[0].label;
+        assert_eq!(label(Backend::Sim), Label::Native);
+        assert_eq!(
+            label(Backend::InProcess),
+            Label::Unsupported("lands with the in-process hub")
+        );
+        assert_eq!(
+            label(Backend::Udp),
+            Label::Unsupported("lands with the UDP mux")
+        );
+        let selection = plan(&scenario, Env::default()).expect("selected");
+        assert!(
+            selection
+                .preconditions
+                .iter()
+                .any(|line| line.starts_with("txs: n = 6 is above the 5 lanes")),
+            "{selection}"
+        );
+    }
+
+    #[test]
+    fn txs_read_a_configured_target_s_source_from_its_node_config() {
+        let window = Offset::deadline(10)..Offset::deadline(20);
+        let mempool = |config: &mut Config| config.node.proposal.source = SourceKind::Mempool;
+        let scenario = plain(4).node_config(1, mempool).txs([1], window.clone(), 8);
+        assert!(scenario.needs().is_ok());
+        let reasons = refused(plain(4).node_config(2, |_| {}).txs([2], window, 8));
+        assert_eq!(
+            reasons,
+            [
+                ".txs([2], 1.2s..2.2s, 8): target 2's proposal source is Source::Random, and only a \
+              mempool takes a client tx: set .source(Source::Mempool) or set it in node 2's \
+              .node_config"
+            ]
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_rlp::Decodable as _;
+use monad_mcp_ledger::Hash;
 use monad_pq_api::{CommitPath, Entry, Metablock, NodeId, Slot, ledger::ExecState};
 use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_coda::View;
@@ -290,6 +291,10 @@ impl SimNode {
             }
         }
         votes
+    }
+
+    pub fn committed_txs(&self) -> Vec<(Slot, Hash)> {
+        self.recorder.committed_txs()
     }
 
     pub(crate) fn run_record(&self) -> RunRecord {

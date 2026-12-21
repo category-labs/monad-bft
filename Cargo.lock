@@ -6186,6 +6186,7 @@ dependencies = [
  "alloy-rlp",
  "bytes",
  "monad-mcp-common",
+ "monad-mcp-ledger",
  "monad-mcp-node",
  "monad-pq-api",
  "monad-pq-cadence",

@@ -16,12 +16,16 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    sync::Arc,
     time::Duration,
 };
 
 use monad_mcp_common::MAX_VALIDATORS;
+use monad_mcp_ledger::Hash;
+use monad_mcp_node::config::SourceKind;
 use monad_pq_api::{Slot, da::Scheme};
 use monad_pq_net::transport::{MAX_IN_FLIGHT, REASSEMBLY_TIMEOUT};
+use monad_pq_node::config::DEFAULT_SCHEME;
 use serde::Serialize;
 
 use crate::{
@@ -30,8 +34,8 @@ use crate::{
     oracle::{CATCH_UP_K, IN_FLIGHT, Incarnations, RECOVERY_ALLOWANCE, Scope, Until},
     scenario::{
         ClockOffset, Hatch, Inject, InjectFragment, LinkLatency, Op, OpKind, Outcome, Persist,
-        Question, Scenario, Source, Step, Storage, Stores, TimingPreset, WireAction, WireScope, f,
-        millis, serialize_scheme, some_micros,
+        Question, Scenario, Source, Step, Storage, Stores, TimingPreset, Txs, WireAction,
+        WireScope, f, millis, serialize_scheme, some_micros,
     },
     select::{Backend, Refusal},
     sim::LATENCY,
@@ -207,6 +211,7 @@ impl Scenario {
         let injects = self.injects(&byzantine);
         reasons.extend(self.inject_errors(&injects, &schedule));
         reasons.extend(self.fragment_errors());
+        reasons.extend(self.tx_errors());
         reasons.extend(self.schedule_errors(&schedule));
         let sync = match self.derive_sync(&schedule) {
             Ok(sync) => Some(sync),
@@ -242,6 +247,7 @@ impl Scenario {
                 clock_tail,
                 injects: injects.into_iter().flatten().collect(),
                 fragment_injects: self.fragment_injects.clone(),
+                txs: self.txs.clone(),
                 sim_transport,
                 byzantine,
                 behaviors: behaved,
@@ -478,6 +484,70 @@ impl Scenario {
             }
         }
         errors
+    }
+
+    fn tx_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for txs in &self.txs {
+            if txs.count == 0 {
+                errors.push(format!("{txs}: sends no tx"));
+            }
+            if txs.to.is_empty() {
+                errors.push(format!("{txs}: name the target nodes"));
+            }
+            for to in &txs.to {
+                if *to >= self.nodes {
+                    errors.push(format!(
+                        "{txs}: target {to} is out of range, node ids are 0..{}",
+                        self.nodes
+                    ));
+                    continue;
+                }
+                let (source, fix) = match self.configured_source(*to) {
+                    Some(source) => (source, format!("set it in node {to}'s .node_config")),
+                    None => (
+                        self.node_sources
+                            .get(to)
+                            .copied()
+                            .unwrap_or(self.source)
+                            .kind(),
+                        format!(".node_source({to}, Source::Mempool)"),
+                    ),
+                };
+                if source != SourceKind::Mempool {
+                    errors.push(format!(
+                        "{txs}: target {to}'s proposal source is Source::{source:?}, and only a \
+                         mempool takes a client tx: set .source(Source::Mempool) or {fix}"
+                    ));
+                }
+            }
+            if txs.from < Offset::ZERO {
+                errors.push(format!("{txs}: the window starts before genesis"));
+            }
+            if txs.from >= txs.until || txs.until.slot() >= self.slots {
+                errors.push(format!(
+                    "{txs}: the window must be non-empty and end before the run ends at slot {}",
+                    self.slots
+                ));
+            }
+        }
+        errors
+    }
+
+    fn configured_source(&self, node: u64) -> Option<SourceKind> {
+        let mut tweaks = self
+            .node_configs
+            .iter()
+            .filter(|(configured, _)| *configured == node)
+            .peekable();
+        tweaks.peek()?;
+        let scheme = self.scheme.unwrap_or(DEFAULT_SCHEME);
+        let generator =
+            ConfigGen::sim_with(self.nodes, self.seed, scheme).source(self.source.kind());
+        let generator = tweaks.fold(generator, |generator, (_, tweak)| {
+            generator.node_config(node, Arc::clone(tweak))
+        });
+        Some(generator.node(node).node.proposal.source)
     }
 
     fn sorted_links(&self) -> Vec<LinkLatency> {
@@ -1073,6 +1143,7 @@ pub struct Needs {
     pub(crate) clock_tail: Option<ClockTail>,
     pub(crate) injects: Vec<Inject>,
     pub(crate) fragment_injects: Vec<InjectFragment>,
+    pub(crate) txs: Vec<Txs>,
     pub(crate) sim_transport: Option<String>,
     pub(crate) byzantine: BTreeSet<u64>,
     pub(crate) behaviors: BTreeSet<u64>,
@@ -1105,6 +1176,11 @@ impl Needs {
 
     pub fn slots(&self) -> u64 {
         self.slots
+    }
+
+    pub fn injected_txs(&self) -> Vec<Hash> {
+        let ops = self.txs.iter().enumerate();
+        ops.flat_map(|(op, txs)| txs.hashes(op)).collect()
     }
 
     pub fn f(&self) -> u64 {
