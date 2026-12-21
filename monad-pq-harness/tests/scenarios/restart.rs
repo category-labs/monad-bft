@@ -20,7 +20,10 @@
 //! and view: the wire records of all its incarnations are compared.
 
 use monad_pq_coda::CodaMessage;
-use monad_pq_harness::{prelude::*, sim::timestamp_of};
+use monad_pq_harness::{
+    prelude::*,
+    sim::{Mute, timestamp_of},
+};
 
 const VALIDATORS: u64 = 4;
 const SLOTS: u64 = 60;
@@ -217,7 +220,7 @@ const DOWN: (u64, u64) = (20, 50);
 fn restart_beside_f_silent() -> Scenario {
     let mut scenario = base(SILENT_VALIDATORS, SILENT_SLOTS);
     for id in 6..SILENT_VALIDATORS {
-        scenario = scenario.byzantine(id).sim_node(id, NodeSpec::mute);
+        scenario = scenario.behavior(id, Mute::new);
     }
     scenario
         .crash(Slot(DOWN.0), 0, Loses::Memory)

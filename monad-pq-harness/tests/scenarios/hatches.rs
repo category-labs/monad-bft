@@ -125,24 +125,19 @@ scenario! {
     }
 
     fn an_equivocator_stacks_under_another_behaviour_on_one_node() {
-        let split = Equivocations::default();
-        let seen = Arc::clone(&split);
+        let seen = Equivocations::default();
+        let half_b = vec![NodeId::dummy(2), NodeId::dummy(3)];
+        let split = Equivocation::new(half_b, |slot| SPLIT.contains(&slot), Arc::clone(&seen));
         let counts = Arc::new(Counts::default());
         let read = Arc::clone(&counts);
         Scenario::new(Question::Protocol, 4)
             .seed(SEED)
             .slots(40)
             .scheme(Scheme::D33LeanSig)
-            .byzantine(0)
-            .sim_node(0, move |spec| {
-                let half_b = vec![NodeId::dummy(2), NodeId::dummy(3)];
-                let split = Equivocation::new(half_b, |slot| SPLIT.contains(&slot), split.clone());
-                let counts = Arc::clone(&counts);
-                spec.wrap_router(move |inner, config, epoch| Relay {
-                    inner: split.wrap(inner, config, epoch),
-                    peers: (1..4).map(NodeId::dummy).collect(),
-                    counts: Arc::clone(&counts),
-                })
+            .behavior(0, move |inner, config, epoch| Relay {
+                inner: split.wrap(inner, config, epoch),
+                peers: (1..4).map(NodeId::dummy).collect(),
+                counts: Arc::clone(&counts),
             })
             .sim_check(move |swarm, _| {
                 let split = seen.lock().expect("not poisoned");
