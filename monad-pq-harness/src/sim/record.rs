@@ -23,8 +23,11 @@ use monad_pq_net::wire::WireMessage;
 use monad_pq_node::ledger_sink::LedgerRecord;
 use monad_sim::Time;
 
-use super::{SimNode, VoteKey, message_slot, offset_of};
-use crate::run_record::{Equivocated, RunRecord, all_excluded};
+use super::{SimNode, VoteKey, message_slot, time_at};
+use crate::{
+    offset::Offset,
+    run_record::{RunRecord, all_excluded},
+};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Traffic {
@@ -79,8 +82,8 @@ impl SimNode {
         self.incarnation
     }
 
-    pub fn commits(&self) -> &BTreeMap<Slot, (Metablock, CommitPath, Time)> {
-        &self.commits
+    pub fn commits(&self) -> &BTreeMap<Slot, (Metablock, CommitPath, Offset)> {
+        self.recorder.commits()
     }
 
     pub fn speculated(&self) -> &BTreeMap<Slot, Metablock> {
@@ -88,12 +91,12 @@ impl SimNode {
     }
 
     pub fn blocks(&self) -> &BTreeMap<Slot, LedgerRecord> {
-        &self.blocks
+        self.recorder.blocks()
     }
 
     // the BlockEntries emitted again, identical, after a restart
     pub fn reemitted(&self) -> u64 {
-        self.reemitted
+        self.recorder.reemitted()
     }
 
     // the Ledger's state at the last crash, and the first state the last
@@ -121,7 +124,7 @@ impl SimNode {
     }
 
     pub fn anchors(&self) -> &[(u32, Slot)] {
-        &self.anchored
+        self.recorder.anchors()
     }
 
     // sends dropped because their recipients did not resolve
@@ -150,31 +153,16 @@ impl SimNode {
     // every key under which this node sent two different votes, over all
     // its incarnations
     pub fn equivocations(&self) -> Vec<VoteKey> {
-        self.own_votes
-            .iter()
-            .filter(|(_, sent)| sent.len() > 1)
-            .map(|(key, _)| *key)
-            .collect()
-    }
-
-    pub fn equivocations_within_persist(&self) -> Vec<VoteKey> {
-        self.own_votes
-            .iter()
-            .filter(|(_, sent)| {
-                let mut eras = BTreeSet::new();
-                sent.values().flatten().any(|era| !eras.insert(*era))
-            })
-            .map(|(key, _)| *key)
-            .collect()
+        self.recorder.equivocations()
     }
 
     pub fn own_votes(&self) -> &BTreeMap<VoteKey, BTreeMap<Vec<u8>, BTreeSet<u32>>> {
-        &self.own_votes
+        self.recorder.own_votes()
     }
 
     // the highest Coda view this node sent a message of, if any
     pub fn max_coda_view(&self) -> Option<View> {
-        self.own_votes
+        self.own_votes()
             .keys()
             .filter(|(_, kind, _)| kind.starts_with("coda"))
             .map(|(_, _, view)| *view)
@@ -188,7 +176,7 @@ impl SimNode {
 
     // the slots Cadence committed here on `path`
     pub fn committed_on(&self, path: CommitPath) -> Vec<Slot> {
-        self.commits
+        self.commits()
             .iter()
             .filter(|(_, (_, on, _))| *on == path)
             .map(|(slot, _)| *slot)
@@ -197,7 +185,7 @@ impl SimNode {
 
     // the slots whose block the ledger records with `path`
     pub fn blocks_on(&self, path: CommitPath) -> Vec<Slot> {
-        self.blocks
+        self.blocks()
             .iter()
             .filter(|(_, record)| record.path == path)
             .map(|(slot, _)| *slot)
@@ -205,29 +193,19 @@ impl SimNode {
     }
 
     pub fn commit_time(&self, slot: Slot) -> Option<Time> {
-        self.commits.get(&slot).map(|(.., at)| *at)
+        self.commits().get(&slot).map(|(.., at)| time_at(*at))
     }
 
     pub fn block_time(&self, slot: Slot) -> Option<Time> {
-        self.block_times.get(&slot).copied()
+        self.recorder.block_time(slot).map(time_at)
     }
 
     pub fn decided(&self) -> Vec<(Slot, Time, CommitPath)> {
-        let mut decided: Vec<(Slot, Time, CommitPath)> = self
-            .commits
-            .iter()
-            .map(|(slot, (_, path, at))| (*slot, *at, *path))
-            .collect();
-        decided.extend(
-            self.blocks
-                .iter()
-                .filter(|(slot, record)| {
-                    record.path == CommitPath::ChainSync && !self.commits.contains_key(slot)
-                })
-                .map(|(slot, _)| (*slot, self.block_times[slot], CommitPath::ChainSync)),
-        );
-        decided.sort_by_key(|(slot, ..)| *slot);
-        decided
+        self.recorder
+            .decided()
+            .into_iter()
+            .map(|(slot, at, path)| (slot, time_at(at), path))
+            .collect()
     }
 
     pub fn last_committed_by(&self, time: Time) -> Option<Slot> {
@@ -253,11 +231,11 @@ impl SimNode {
 
     pub fn empty_blocks(&self) -> u64 {
         let empty = |record: &&LedgerRecord| all_excluded(&record.entry.entries);
-        self.blocks.values().filter(empty).count() as u64
+        self.blocks().values().filter(empty).count() as u64
     }
 
     pub fn excluded_in_blocks(&self) -> u64 {
-        let blocks = self.blocks.values();
+        let blocks = self.blocks().values();
         blocks.map(|record| excluded(&record.entry.entries)).sum()
     }
 
@@ -273,13 +251,13 @@ impl SimNode {
 
     pub fn sent_votes(&self) -> Vec<SentVote> {
         let mut votes = Vec::new();
-        for (key, sent) in &self.own_votes {
-            for (bytes, eras) in sent {
+        for (key, sent) in self.own_votes() {
+            for (bytes, incarnations) in sent {
                 let message = CadenceWireMsg::decode(&mut &bytes[..]).expect("a sent vote decodes");
                 votes.push(SentVote {
                     key: *key,
                     message,
-                    eras: eras.clone(),
+                    eras: self.recorder.eras_of(incarnations),
                 });
             }
         }
@@ -287,43 +265,11 @@ impl SimNode {
     }
 
     pub(crate) fn run_record(&self) -> RunRecord {
-        let within: BTreeSet<VoteKey> = self.equivocations_within_persist().into_iter().collect();
-        let equivocations = self.equivocations().into_iter().map(|key| {
-            let (slot, kind, view) = key;
-            Equivocated {
-                slot,
-                kind,
-                view,
-                sent: self.own_votes[&key].len(),
-                within_persist: within.contains(&key),
-            }
-        });
-        RunRecord {
-            blocks: self
-                .blocks
-                .iter()
-                .map(|(slot, record)| (*slot, record.entry.clone()))
-                .collect(),
-            commits: self
-                .commits
-                .iter()
-                .map(|(slot, (metablock, ..))| (*slot, metablock.clone()))
-                .collect(),
-            decided: self
-                .decided()
-                .into_iter()
-                .map(|(_, at, path)| (offset_of(at), path))
-                .collect(),
-            anchors: self.anchored.clone(),
-            own_vote_keys: self.own_votes.len() as u64,
-            equivocations: equivocations.collect(),
-            crashes: self.scheduled_crashes,
-            restarts: self.scheduled_restarts,
-        }
+        self.recorder.run_record()
     }
 
     pub fn persist_era(&self) -> u32 {
-        self.persist_era
+        self.recorder.persist_era()
     }
 
     pub fn sent(&self, kind: &str) -> u64 {

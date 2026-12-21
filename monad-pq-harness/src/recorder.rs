@@ -1,0 +1,418 @@
+// Copyright (C) 2025 Category Labs, Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use alloy_rlp::Decodable as _;
+use monad_pq_api::{CommitPath, Metablock, NodeId, Slot};
+use monad_pq_cadence::CadenceWireMsg;
+use monad_pq_coda::{CodaMessage, View};
+use monad_pq_net::wire::WireMessage;
+use monad_pq_node::ledger_sink::LedgerRecord;
+
+use crate::{
+    offset::Offset,
+    run_record::{Equivocated, RunRecord},
+};
+
+// A vote a validator may send once: (slot, kind, Coda view or 0). Sending
+// two different ones under one key is equivocation.
+pub type VoteKey = (Slot, &'static str, View);
+
+// the Cadence message of a wire message, if it is one
+pub fn cadence_of(message: &WireMessage) -> Option<CadenceWireMsg> {
+    match message {
+        WireMessage::Cadence(bytes) => CadenceWireMsg::decode(&mut &bytes[..]).ok(),
+        _ => None,
+    }
+}
+
+pub(crate) fn vote_key(message: &WireMessage) -> Option<VoteKey> {
+    let key = match cadence_of(message)? {
+        CadenceWireMsg::Vote { slot, .. } => (slot, "vote", 0),
+        CadenceWireMsg::PathVote { slot, .. } => (slot, "path-vote", 0),
+        CadenceWireMsg::Finalized { slot, .. } => (slot, "finalized", 0),
+        CadenceWireMsg::Coda { slot, message } => match message {
+            CodaMessage::Prepare { view, .. } => (slot, "coda-prepare", view),
+            CodaMessage::Vote1 { view, .. } => (slot, "coda-vote1", view),
+            CodaMessage::Vote2 { view, .. } => (slot, "coda-vote2", view),
+            // a validator may echo several values per lane and view
+            CodaMessage::Echo { .. } => return None,
+        },
+    };
+    Some(key)
+}
+
+pub struct Recorder {
+    id: NodeId,
+    commits: BTreeMap<Slot, (Metablock, CommitPath, Offset)>,
+    blocks: BTreeMap<Slot, LedgerRecord>,
+    block_times: BTreeMap<Slot, Offset>,
+    reemitted: u64,
+    anchors: Vec<(u32, Slot)>,
+    // every distinct own vote sent, with the incarnations it was sent in
+    own_votes: BTreeMap<VoteKey, BTreeMap<Vec<u8>, BTreeSet<u32>>>,
+    lost_persist_at: Vec<u32>,
+    crashes: u32,
+    restarts: u32,
+}
+
+impl Recorder {
+    pub fn new(id: NodeId) -> Self {
+        Self {
+            id,
+            commits: BTreeMap::new(),
+            blocks: BTreeMap::new(),
+            block_times: BTreeMap::new(),
+            reemitted: 0,
+            anchors: Vec::new(),
+            own_votes: BTreeMap::new(),
+            lost_persist_at: Vec::new(),
+            crashes: 0,
+            restarts: 0,
+        }
+    }
+
+    pub fn block(&mut self, record: LedgerRecord, at: Offset) {
+        let slot = record.entry.slot;
+        if let Some(previous) = self.blocks.get(&slot) {
+            // Chain Sync re-emits its retained entries on recovery
+            assert_eq!(
+                previous.entry, record.entry,
+                "node {:?} emitted {slot:?} differently",
+                self.id
+            );
+            self.reemitted += 1;
+            return;
+        }
+        if let Some((last, _)) = self.blocks.last_key_value() {
+            assert!(
+                *last < slot,
+                "node {:?} emitted {slot:?} after {last:?}",
+                self.id
+            );
+        }
+        self.blocks.insert(slot, record);
+        self.block_times.insert(slot, at);
+    }
+
+    pub fn commit(&mut self, slot: Slot, metablock: Metablock, path: CommitPath, at: Offset) {
+        if let Some((previous, ..)) = self.commits.get(&slot) {
+            assert_eq!(
+                previous, &metablock,
+                "node {:?} committed {slot:?} twice, differently",
+                self.id
+            );
+            return;
+        }
+        self.commits.insert(slot, (metablock, path, at));
+    }
+
+    pub fn anchor(&mut self, incarnation: u32, slot: Slot) {
+        self.anchors.push((incarnation, slot));
+    }
+
+    pub fn vote_sent(&mut self, key: VoteKey, incarnation: u32, bytes: &[u8]) {
+        let sent = self.own_votes.entry(key).or_default();
+        sent.entry(bytes.to_vec()).or_default().insert(incarnation);
+    }
+
+    pub fn crashed(&mut self) {
+        self.crashes += 1;
+    }
+
+    pub fn restarted(&mut self) {
+        self.restarts += 1;
+    }
+
+    pub fn persist_lost(&mut self, from_incarnation: u32) {
+        self.lost_persist_at.push(from_incarnation);
+    }
+
+    pub fn commits(&self) -> &BTreeMap<Slot, (Metablock, CommitPath, Offset)> {
+        &self.commits
+    }
+
+    pub fn blocks(&self) -> &BTreeMap<Slot, LedgerRecord> {
+        &self.blocks
+    }
+
+    pub fn block_time(&self, slot: Slot) -> Option<Offset> {
+        self.block_times.get(&slot).copied()
+    }
+
+    pub fn reemitted(&self) -> u64 {
+        self.reemitted
+    }
+
+    pub fn anchors(&self) -> &[(u32, Slot)] {
+        &self.anchors
+    }
+
+    pub fn own_votes(&self) -> &BTreeMap<VoteKey, BTreeMap<Vec<u8>, BTreeSet<u32>>> {
+        &self.own_votes
+    }
+
+    pub fn persist_era(&self) -> u32 {
+        self.lost_persist_at.len() as u32
+    }
+
+    fn era_of(&self, incarnation: u32) -> u32 {
+        let lost = self.lost_persist_at.iter();
+        lost.filter(|from| **from <= incarnation).count() as u32
+    }
+
+    pub fn equivocations(&self) -> Vec<VoteKey> {
+        self.own_votes
+            .iter()
+            .filter(|(_, sent)| sent.len() > 1)
+            .map(|(key, _)| *key)
+            .collect()
+    }
+
+    fn equivocations_within_persist(&self) -> Vec<VoteKey> {
+        self.own_votes
+            .iter()
+            .filter(|(_, sent)| {
+                let mut eras = BTreeSet::new();
+                sent.values()
+                    .flat_map(|incarnations| self.eras_of(incarnations))
+                    .any(|era| !eras.insert(era))
+            })
+            .map(|(key, _)| *key)
+            .collect()
+    }
+
+    pub fn eras_of(&self, incarnations: &BTreeSet<u32>) -> BTreeSet<u32> {
+        let eras = incarnations.iter();
+        eras.map(|incarnation| self.era_of(*incarnation)).collect()
+    }
+
+    pub fn decided(&self) -> Vec<(Slot, Offset, CommitPath)> {
+        let mut decided: Vec<(Slot, Offset, CommitPath)> = self
+            .commits
+            .iter()
+            .map(|(slot, (_, path, at))| (*slot, *at, *path))
+            .collect();
+        decided.extend(
+            self.blocks
+                .iter()
+                .filter(|(slot, record)| {
+                    record.path == CommitPath::ChainSync && !self.commits.contains_key(slot)
+                })
+                .map(|(slot, _)| (*slot, self.block_times[slot], CommitPath::ChainSync)),
+        );
+        decided.sort_by_key(|(slot, ..)| *slot);
+        decided
+    }
+
+    pub(crate) fn run_record(&self) -> RunRecord {
+        let within: BTreeSet<VoteKey> = self.equivocations_within_persist().into_iter().collect();
+        let equivocations = self.equivocations().into_iter().map(|key| {
+            let (slot, kind, view) = key;
+            Equivocated {
+                slot,
+                kind,
+                view,
+                sent: self.own_votes[&key].len(),
+                within_persist: within.contains(&key),
+            }
+        });
+        RunRecord {
+            blocks: self
+                .blocks
+                .iter()
+                .map(|(slot, record)| (*slot, record.entry.clone()))
+                .collect(),
+            commits: self
+                .commits
+                .iter()
+                .map(|(slot, (metablock, ..))| (*slot, metablock.clone()))
+                .collect(),
+            decided: self
+                .decided()
+                .into_iter()
+                .map(|(_, at, path)| (at, path))
+                .collect(),
+            anchors: self.anchors.clone(),
+            own_vote_keys: self.own_votes.len() as u64,
+            equivocations: equivocations.collect(),
+            crashes: self.crashes,
+            restarts: self.restarts,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use monad_pq_api::{
+        Entry, Lanes, Timestamp,
+        chain_sync::{BlockEntry, ChainHash},
+    };
+
+    use super::*;
+
+    const VOTE: VoteKey = (Slot(3), "vote", 0);
+
+    fn recorder() -> Recorder {
+        Recorder::new(NodeId::dummy(0))
+    }
+
+    fn excluded() -> Metablock {
+        Lanes::new(4, |_| Entry::Excluded)
+    }
+
+    fn ledger_record(slot: u64, path: CommitPath) -> LedgerRecord {
+        LedgerRecord {
+            entry: BlockEntry {
+                slot: Slot(slot),
+                entries: excluded(),
+                proposals: Lanes::new(4, |_| None),
+                chain_hash: ChainHash([0; 32]),
+            },
+            deadline: Timestamp::from_nanos(0),
+            finalized_at: Timestamp::from_nanos(0),
+            path,
+            fast_block_at: None,
+            proposers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn two_votes_in_one_era_equivocate_within_persist() {
+        let mut recorder = recorder();
+        recorder.vote_sent(VOTE, 0, b"a");
+        recorder.vote_sent(VOTE, 1, b"a");
+        recorder.vote_sent(VOTE, 1, b"b");
+        assert_eq!(
+            recorder.own_votes()[&VOTE][&b"a"[..]],
+            BTreeSet::from([0, 1])
+        );
+        let record = recorder.run_record();
+        assert_eq!(record.own_vote_keys, 1);
+        let [equivocated] = &record.equivocations[..] else {
+            panic!("{:?}", record.equivocations);
+        };
+        assert_eq!((equivocated.slot, equivocated.kind), (VOTE.0, VOTE.1));
+        assert_eq!(equivocated.sent, 2);
+        assert!(equivocated.within_persist);
+    }
+
+    #[test]
+    fn a_revote_after_a_lost_persist_is_exempt_unless_an_era_repeats() {
+        let mut recorder = recorder();
+        recorder.vote_sent(VOTE, 0, b"a");
+        recorder.persist_lost(1);
+        recorder.vote_sent(VOTE, 1, b"b");
+        assert_eq!(recorder.persist_era(), 1);
+        let record = recorder.run_record();
+        let [equivocated] = &record.equivocations[..] else {
+            panic!("{:?}", record.equivocations);
+        };
+        assert!(!equivocated.within_persist);
+
+        recorder.vote_sent(VOTE, 1, b"a");
+        let record = recorder.run_record();
+        assert!(record.equivocations[0].within_persist);
+    }
+
+    #[test]
+    fn a_vote_reported_after_the_persist_was_lost_keeps_its_era() {
+        let mut recorder = recorder();
+        recorder.vote_sent(VOTE, 0, b"a");
+        recorder.persist_lost(1);
+        recorder.vote_sent(VOTE, 1, b"b");
+        recorder.vote_sent(VOTE, 0, b"c");
+        let record = recorder.run_record();
+        assert_eq!(record.equivocations[0].sent, 3);
+        assert!(record.equivocations[0].within_persist);
+    }
+
+    #[test]
+    fn a_chain_sync_block_without_a_commit_is_decided_at_its_block_time() {
+        let mut recorder = recorder();
+        let committed_at = Offset::from_millis(5);
+        recorder.commit(Slot(1), excluded(), CommitPath::Fast, committed_at);
+        recorder.block(ledger_record(1, CommitPath::Fast), Offset::from_millis(6));
+        recorder.block(
+            ledger_record(2, CommitPath::ChainSync),
+            Offset::from_millis(9),
+        );
+        let record = recorder.run_record();
+        assert_eq!(
+            record.decided,
+            [
+                (committed_at, CommitPath::Fast),
+                (Offset::from_millis(9), CommitPath::ChainSync)
+            ]
+        );
+        assert_eq!(record.commits.len(), 1);
+        assert_eq!(record.blocks.len(), 2);
+    }
+
+    #[test]
+    fn a_chain_sync_block_on_a_committed_slot_is_decided_by_its_commit() {
+        let mut recorder = recorder();
+        let committed_at = Offset::from_millis(5);
+        recorder.commit(Slot(1), excluded(), CommitPath::Coda, committed_at);
+        recorder.block(
+            ledger_record(1, CommitPath::ChainSync),
+            Offset::from_millis(6),
+        );
+        assert_eq!(
+            recorder.run_record().decided,
+            [(committed_at, CommitPath::Coda)]
+        );
+    }
+
+    #[test]
+    fn the_first_commit_of_a_slot_wins() {
+        let mut recorder = recorder();
+        let committed_at = Offset::from_millis(5);
+        recorder.commit(Slot(1), excluded(), CommitPath::Fast, committed_at);
+        recorder.commit(
+            Slot(1),
+            excluded(),
+            CommitPath::Coda,
+            Offset::from_millis(8),
+        );
+        assert_eq!(
+            recorder.commits()[&Slot(1)],
+            (excluded(), CommitPath::Fast, committed_at)
+        );
+    }
+
+    #[test]
+    fn an_identical_re_emission_is_counted_and_keeps_the_first_time() {
+        let mut recorder = recorder();
+        recorder.block(ledger_record(1, CommitPath::Fast), Offset::from_millis(6));
+        recorder.block(ledger_record(1, CommitPath::Fast), Offset::from_millis(9));
+        assert_eq!(recorder.reemitted(), 1);
+        assert_eq!(recorder.blocks().len(), 1);
+        assert_eq!(recorder.block_time(Slot(1)), Some(Offset::from_millis(6)));
+    }
+
+    #[test]
+    fn anchors_keep_the_incarnation_that_took_them() {
+        let mut recorder = recorder();
+        recorder.anchor(0, Slot(4));
+        recorder.crashed();
+        recorder.restarted();
+        recorder.anchor(1, Slot(9));
+        let record = recorder.run_record();
+        assert_eq!(record.anchors, [(0, Slot(4)), (1, Slot(9))]);
+        assert_eq!((record.crashes, record.restarts), (1, 1));
+    }
+}

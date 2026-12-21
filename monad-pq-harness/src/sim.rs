@@ -38,8 +38,7 @@ use std::{
 use monad_mcp_common::spec::ProposalHeader as _;
 use monad_mcp_node::da;
 use monad_pq_api::{
-    CommitPath, Component, EpochHandle, Metablock, NodeId, Slot, SlotLifecycle, Timestamp,
-    WirePriority,
+    Component, EpochHandle, Metablock, NodeId, Slot, SlotLifecycle, Timestamp, WirePriority,
     ledger::ExecState,
     network::{WireInbound, WireOutbound},
     persist::PersistStore,
@@ -50,7 +49,6 @@ use monad_pq_net::{network::node_ids, wire::WireMessage};
 use monad_pq_node::{
     Node, NodeOutput, NodeStores,
     config::Config,
-    ledger_sink::LedgerRecord,
     router::{Effect, NodeRouter, Observation, Routed, Router, Sink},
 };
 use monad_sim::{CancelToken, ClockDiff, Ctx, Handle, StepLabel, Time};
@@ -58,7 +56,6 @@ use monad_sim_swarm::{Link, Net, Network, Parallel, SimClient, Swarm};
 use rapidhash::v3::{DEFAULT_RAPID_SECRETS, RapidStreamHasherV3, rapidhash_v3};
 
 pub(crate) use self::network::{Scoped, ScopedDelay, ScopedDrop, jittered_over};
-use self::wire::vote_key;
 pub use self::{
     check::{
         assert_blocks_agree, assert_blocks_agree_from, assert_commits_agree, assert_committed_on,
@@ -70,14 +67,16 @@ pub use self::{
     },
     record::{KindTraffic, Sent, SentVote, Traffic},
     wire::{
-        SimMessage, VoteKey, cadence_message, cadence_of, cadence_slot, chain_sync_message,
-        coda_of, da_scope, inbound_cadence, message_slot, ml_dsa_44_surcharge, outbound_cadence,
-        send_cadence, sim_wire_size, wire_kind,
+        SimMessage, cadence_message, cadence_slot, chain_sync_message, coda_of, da_scope,
+        inbound_cadence, message_slot, ml_dsa_44_surcharge, outbound_cadence, send_cadence,
+        sim_wire_size, wire_kind,
     },
 };
+pub use crate::recorder::{VoteKey, cadence_of};
 use crate::{
     configgen::{ConfigGen, ConfigTweak, deadline_of_slot},
     offset::Offset,
+    recorder::{Recorder, vote_key},
 };
 
 pub const LATENCY: Duration = Duration::from_millis(10);
@@ -339,15 +338,9 @@ pub struct SimNode {
     // the table of a slot names the recipients of a wire message
     epoch_handle: EpochHandle,
 
-    // per slot, the first Commit of each incarnation must agree
-    commits: BTreeMap<Slot, (Metablock, CommitPath, Time)>,
-    block_times: BTreeMap<Slot, Time>,
+    recorder: Recorder,
     sends: Option<Vec<Sent>>,
     speculated: BTreeMap<Slot, Metablock>,
-    // the BlockEntries, in emission order (a restart may emit a slot again)
-    blocks: BTreeMap<Slot, LedgerRecord>,
-    // BlockEntries emitted again, the same: Chain Sync's recovered log
-    reemitted: u64,
     agreed_cap: Slot,
     exec_cap: Slot,
     // the Ledger's latest Executed, the one at the last crash, and the first
@@ -372,12 +365,6 @@ pub struct SimNode {
     // hashes every message delivered to this node, with its time
     delivery_hasher: RapidStreamHasherV3<'static>,
     traffic: BTreeMap<&'static str, KindTraffic>,
-    // every distinct own vote sent, with the persist eras it was sent in
-    own_votes: BTreeMap<VoteKey, BTreeMap<Vec<u8>, BTreeSet<u32>>>,
-    persist_era: u32,
-    scheduled_crashes: u32,
-    scheduled_restarts: u32,
-    anchored: Vec<(u32, Slot)>,
     anchors_taken: usize,
     // Cadence messages sent again to the same recipient (the repeater)
     sent_cadence: BTreeSet<u64>,
@@ -409,12 +396,9 @@ impl SimNode {
             node: Some(node),
             stores: None,
             epoch_handle,
-            commits: BTreeMap::new(),
-            block_times: BTreeMap::new(),
+            recorder: Recorder::new(id),
             sends: None,
             speculated: BTreeMap::new(),
-            blocks: BTreeMap::new(),
-            reemitted: 0,
             executed: None,
             executed_at_crash: None,
             executed_at_boot: None,
@@ -428,11 +412,6 @@ impl SimNode {
             exec_cap: Slot::FIRST,
             delivery_hasher: RapidStreamHasherV3::new(&DEFAULT_RAPID_SECRETS),
             traffic: BTreeMap::new(),
-            own_votes: BTreeMap::new(),
-            persist_era: 0,
-            scheduled_crashes: 0,
-            scheduled_restarts: 0,
-            anchored: Vec::new(),
             anchors_taken: 0,
             sent_cadence: BTreeSet::new(),
             resent: 0,
@@ -517,7 +496,7 @@ impl SimNode {
         self.take_anchors();
         self.down = true;
         self.executed_at_crash = self.executed;
-        self.last_block_at_crash = self.blocks.keys().next_back().copied();
+        self.last_block_at_crash = self.recorder.blocks().keys().next_back().copied();
         if let Some((_, token)) = self.due_alarm.take() {
             token.cancel();
         }
@@ -553,7 +532,7 @@ impl SimNode {
 
     fn scheduled_restart(&mut self, ctx: &mut Ctx) {
         if self.down {
-            self.scheduled_restarts += 1;
+            self.recorder.restarted();
         }
         self.restart(ctx)
     }
@@ -570,7 +549,7 @@ impl SimNode {
     pub(crate) fn wipe_stores(&mut self) {
         assert!(self.down, "wipe stores only while down");
         self.stores = Some(NodeStores::in_memory());
-        self.persist_era += 1;
+        self.recorder.persist_lost(self.incarnation + 1);
     }
 
     fn take_anchors(&mut self) {
@@ -578,8 +557,9 @@ impl SimNode {
             return;
         };
         let anchors = &node.anchors()[self.anchors_taken..];
-        self.anchored
-            .extend(anchors.iter().map(|slot| (self.incarnation, *slot)));
+        for slot in anchors {
+            self.recorder.anchor(self.incarnation, *slot);
+        }
         self.anchors_taken += anchors.len();
     }
 
@@ -611,7 +591,7 @@ impl SimNode {
                 // the sim network routes by node id; no whitelist
                 NodeOutput::Peers(_) => {}
                 NodeOutput::Epoch(epoch_handle) => self.epoch_handle = epoch_handle,
-                NodeOutput::Block(record) => self.record_block(record, ctx.now()),
+                NodeOutput::Block(record) => self.recorder.block(record, offset_of(ctx.now())),
                 NodeOutput::Observed(observation) => self.observe(observation, ctx.now()),
             }
             // the rest of this step's outputs are lost with the node
@@ -643,41 +623,10 @@ impl SimNode {
         self
     }
 
-    fn record_block(&mut self, record: LedgerRecord, now: Time) {
-        let slot = record.entry.slot;
-        if let Some(previous) = self.blocks.get(&slot) {
-            // Chain Sync re-emits its retained entries on recovery
-            assert_eq!(
-                previous.entry, record.entry,
-                "node {:?} emitted {slot:?} differently",
-                self.id
-            );
-            self.reemitted += 1;
-            return;
-        }
-        if let Some((last, _)) = self.blocks.last_key_value() {
-            assert!(
-                *last < slot,
-                "node {:?} emitted {slot:?} after {last:?}",
-                self.id
-            );
-        }
-        self.blocks.insert(slot, record);
-        self.block_times.insert(slot, now);
-    }
-
     fn observe(&mut self, observation: Observation, now: Time) {
         match observation {
             Observation::Commit(slot, metablock, path) => {
-                if let Some((previous, ..)) = self.commits.get(&slot) {
-                    assert_eq!(
-                        previous, &metablock,
-                        "node {:?} committed {slot:?} twice, differently",
-                        self.id
-                    );
-                    return;
-                }
-                self.commits.insert(slot, (metablock, path, now));
+                self.recorder.commit(slot, metablock, path, offset_of(now));
             }
             Observation::SpeculativeCommit(slot, metablock) => {
                 self.speculated.entry(slot).or_insert(metablock);
@@ -692,7 +641,8 @@ impl SimNode {
                 self.executed = Some(state);
                 if self.executed_at_boot.is_none() {
                     self.executed_at_boot = Some(state);
-                    self.last_block_at_boot_state = self.blocks.keys().next_back().copied();
+                    self.last_block_at_boot_state =
+                        self.recorder.blocks().keys().next_back().copied();
                 }
             }
             Observation::Lifecycle(_) | Observation::BlockEntry(_) => {}
@@ -713,9 +663,8 @@ impl SimNode {
             sent.add(&message.message);
         }
         if let Some(key) = vote_key(&message.message) {
-            let bytes = message.message.payload().to_vec();
-            let eras = self.own_votes.entry(key).or_default().entry(bytes);
-            eras.or_default().insert(self.persist_era);
+            let bytes = message.message.payload();
+            self.recorder.vote_sent(key, self.incarnation, bytes);
         }
         let mut deliveries = Vec::with_capacity(to.len());
         for node in to {
@@ -824,7 +773,7 @@ impl SimNode {
                 let Some(slot) = cadence_of(&message.message).map(|m| cadence_slot(&m)) else {
                     return;
                 };
-                if first && message.resend && !self.commits.contains_key(&slot) {
+                if first && message.resend && !self.recorder.commits().contains_key(&slot) {
                     self.carried.insert(slot);
                 }
             }
@@ -922,7 +871,7 @@ pub fn crash_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Time) {
         .sim()
         .schedule(handle, at, "crash", |node: &mut SimNode, _| {
             if !node.down {
-                node.scheduled_crashes += 1;
+                node.recorder.crashed();
             }
             node.crash()
         });

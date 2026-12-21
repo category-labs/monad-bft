@@ -20,6 +20,7 @@ pub mod configgen;
 mod needs;
 pub mod offset;
 pub mod oracle;
+mod recorder;
 pub mod run_record;
 pub mod runner;
 pub mod scenario;

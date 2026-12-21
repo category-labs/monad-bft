@@ -24,17 +24,11 @@ use monad_pq_api::{
     state_sync::StateSyncMessage,
 };
 use monad_pq_cadence::CadenceWireMsg;
-use monad_pq_coda::{CodaMessage, View};
+use monad_pq_coda::CodaMessage;
 use monad_pq_net::wire::WireMessage;
 use monad_pq_node::router::{Effect, Routed, Sink};
 
-// the Cadence message of a wire message, if it is one
-pub fn cadence_of(message: &WireMessage) -> Option<CadenceWireMsg> {
-    match message {
-        WireMessage::Cadence(bytes) => CadenceWireMsg::decode(&mut &bytes[..]).ok(),
-        _ => None,
-    }
-}
+use crate::recorder::cadence_of;
 
 pub fn cadence_slot(message: &CadenceWireMsg) -> Slot {
     match message {
@@ -88,26 +82,6 @@ pub fn coda_of(message: &WireMessage) -> Option<(Slot, CodaMessage)> {
         CadenceWireMsg::Coda { slot, message } => Some((slot, message)),
         _ => None,
     }
-}
-
-// A vote a validator may send once: (slot, kind, Coda view or 0). Sending
-// two different ones under one key is equivocation.
-pub type VoteKey = (Slot, &'static str, View);
-
-pub(super) fn vote_key(message: &WireMessage) -> Option<VoteKey> {
-    let key = match cadence_of(message)? {
-        CadenceWireMsg::Vote { slot, .. } => (slot, "vote", 0),
-        CadenceWireMsg::PathVote { slot, .. } => (slot, "path-vote", 0),
-        CadenceWireMsg::Finalized { slot, .. } => (slot, "finalized", 0),
-        CadenceWireMsg::Coda { slot, message } => match message {
-            CodaMessage::Prepare { view, .. } => (slot, "coda-prepare", view),
-            CodaMessage::Vote1 { view, .. } => (slot, "coda-vote1", view),
-            CodaMessage::Vote2 { view, .. } => (slot, "coda-vote2", view),
-            // a validator may echo several values per lane and view
-            CodaMessage::Echo { .. } => return None,
-        },
-    };
-    Some(key)
 }
 
 // a name per message kind, for meters and drop rules

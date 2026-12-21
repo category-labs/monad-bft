@@ -37,7 +37,7 @@ pub fn run_digest(swarm: &Swarm<SimNode>) -> u64 {
     for id in swarm.node_ids() {
         swarm.with_node(&id, |node| {
             hasher.write(&u64::from(id).to_le_bytes());
-            for (slot, record) in &node.blocks {
+            for (slot, record) in node.blocks() {
                 hasher.write(&slot.0.to_le_bytes());
                 hasher.write(&record.entry.chain_hash.0);
                 for entry in record.entry.entries.iter() {
@@ -60,7 +60,7 @@ pub fn run_digest(swarm: &Swarm<SimNode>) -> u64 {
                     hasher.write(&proposer.to_le_bytes());
                 }
             }
-            for (slot, (_, path, _)) in &node.commits {
+            for (slot, (_, path, _)) in node.commits() {
                 hasher.write(&slot.0.to_le_bytes());
                 hasher.write(&[path_code(*path)]);
             }
@@ -96,7 +96,7 @@ pub fn assert_blocks_agree_from(
             assert_eq!(node.unroutable, 0, "node {id:?} dropped unroutable sends");
             for slot in (first(id).0..horizon.0).map(Slot) {
                 let record = node
-                    .blocks
+                    .blocks()
                     .get(&slot)
                     .unwrap_or_else(|| panic!("node {id:?} has no block for {slot:?}"));
                 let first = seen.entry(slot).or_insert_with(|| record.entry.clone());
@@ -113,7 +113,7 @@ pub fn assert_emitted_blocks_agree(swarm: &Swarm<SimNode>) {
     let mut seen: BTreeMap<Slot, (NodeId, BlockEntry)> = BTreeMap::new();
     for id in swarm.node_ids() {
         swarm.with_node(&id, |node| {
-            for (slot, record) in &node.blocks {
+            for (slot, record) in node.blocks() {
                 let (first, agreed) = seen.entry(*slot).or_insert((id, record.entry.clone()));
                 assert_eq!(
                     agreed, &record.entry,
@@ -129,7 +129,7 @@ pub fn assert_committed_on(swarm: &Swarm<SimNode>, horizon: Slot, path: CommitPa
     for id in swarm.node_ids() {
         swarm.with_node(&id, |node| {
             for slot in (0..horizon.0).map(Slot) {
-                let committed = node.commits.get(&slot).map(|(_, path, _)| *path);
+                let committed = node.commits().get(&slot).map(|(_, path, _)| *path);
                 assert_eq!(committed, Some(path), "node {id:?} at {slot:?}");
             }
         });
@@ -142,7 +142,7 @@ pub fn assert_commits_agree(swarm: &Swarm<SimNode>) {
     let mut seen: BTreeMap<Slot, (NodeId, Metablock)> = BTreeMap::new();
     for id in swarm.node_ids() {
         swarm.with_node(&id, |node| {
-            for (slot, (metablock, ..)) in &node.commits {
+            for (slot, (metablock, ..)) in node.commits() {
                 let (first, agreed) = seen.entry(*slot).or_insert((id, metablock.clone()));
                 assert_eq!(agreed, metablock, "{id:?} and {first:?} committed {slot:?}");
             }
@@ -187,10 +187,10 @@ pub fn describe(swarm: &Swarm<SimNode>) -> String {
             lines.push(format!(
                 "{id:?}: commits {} ({}) blocks {} last {:?} cap {:?} coda-view {:?} resent {} \
                  incarnation {}",
-                node.commits.len(),
+                node.commits().len(),
                 paths.join(" "),
-                node.blocks.len(),
-                node.blocks.keys().next_back(),
+                node.blocks().len(),
+                node.blocks().keys().next_back(),
                 node.agreed_cap,
                 node.max_coda_view(),
                 node.resent,
