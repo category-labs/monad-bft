@@ -42,8 +42,8 @@ use crate::{
     select::{Backend, Env, Refusal, Selection, select},
     sim::{
         LATENCY, NodeSpec, Observer, Scoped, ScopedDelay, ScopedDrop, SimMessage, SimNode,
-        at_deadline, crash_at, inject_at, jittered_over, parallel_check_threads, restart_at,
-        restart_lost_at, restart_without_ledger_at, run_digest, start_swarm,
+        at_deadline, clock_diff, crash_at, inject_at, jittered_over, parallel_check_threads,
+        restart_at, restart_lost_at, restart_without_ledger_at, run_digest, start_swarm, time_at,
     },
 };
 
@@ -301,7 +301,7 @@ fn run_swarm(
                 .with_wire_rules(Arc::clone(&drops), Arc::clone(&delays))
                 .log_sends();
             let node = match needs.clock_offsets.iter().find(|offset| offset.node == id) {
-                Some(offset) => node.with_clock_offset(offset.offset),
+                Some(offset) => node.with_clock_offset(clock_diff(offset.offset)),
                 None => node,
             };
             let node = match observers.remove(&id) {
@@ -362,7 +362,8 @@ fn run_swarm(
             );
             let message = injection.message.clone();
             let delivered = Arc::clone(delivered);
-            inject_at(&mut swarm, injection.at, to, claimed, message, delivered);
+            let at = time_at(injection.at);
+            inject_at(&mut swarm, at, to, claimed, message, delivered);
         }
     }
     for (at, event) in timeline(hatches, needs, sequential) {
@@ -373,7 +374,7 @@ fn run_swarm(
             Event::Probe(probe) => probe(&swarm, needs),
         }
     }
-    swarm.run_until_time(needs.run_end());
+    swarm.run_until_time(time_at(needs.run_end()));
     let wire_counts = drops
         .iter()
         .map(|drop| &drop.count)
@@ -439,12 +440,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        configgen::node_seed,
-        run_record::deadline,
+        configgen::{deadline_of_slot, node_seed},
+        offset::Offset,
         scenario::{Loses, Question},
         sim::{
-            ConfigSource as _, DropRule, Mute, Sent, cadence_of, deadline_of_slot, drop_any,
-            factory, message_slot, reliable, wire_kind,
+            ConfigSource as _, DropRule, Mute, Sent, cadence_of, drop_any, factory, message_slot,
+            reliable, wire_kind,
         },
     };
 
@@ -755,14 +756,12 @@ mod tests {
             assert_eq!(node.last_committed_by(Time(0)), None);
         });
         let record = run.records.node(0);
-        let all = record.path_mix_between(Duration::ZERO..deadline(40));
+        let all = record.path_mix_between(Offset::ZERO..Offset::deadline(40));
         assert_eq!(all, record.path_mix());
-        let half = record.path_mix_between(deadline(0)..deadline(15));
+        let half = record.path_mix_between(Offset::deadline(0)..Offset::deadline(15));
         assert!(half.total() > 10 && half.total() < all.total(), "{half}");
         assert_eq!(
-            record
-                .path_mix_between(Duration::ZERO..Duration::ZERO)
-                .total(),
+            record.path_mix_between(Offset::ZERO..Offset::ZERO).total(),
             0
         );
     }

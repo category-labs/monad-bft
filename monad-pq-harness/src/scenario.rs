@@ -25,16 +25,16 @@ use monad_pq_api::{NodeId, Slot, Timestamp, TimestampDelta, da::Scheme};
 use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_net::wire::WireMessage;
 use monad_pq_node::{config::Config, router::Effect};
-use monad_sim::{ClockDiff, Time};
 use monad_sim_swarm::{Network, Swarm};
 use serde::{Serialize, Serializer};
 
 pub use crate::needs::Needs;
 use crate::{
     configgen::{SyncProfile, Timing, scheme_name},
+    offset::Offset,
     oracle::Safety,
     select::Backend,
-    sim::{DelayRule, DropRule, NodeSpec, SimMessage, SimNode, cadence_of, slot_at, wire_kind},
+    sim::{DelayRule, DropRule, NodeSpec, SimMessage, SimNode, cadence_of, wire_kind},
     text::{list, nodes},
 };
 
@@ -84,10 +84,6 @@ pub(crate) fn some_micros<S: Serializer>(
         Some(delay) => serializer.serialize_u128(delay.as_micros()),
         None => serializer.serialize_none(),
     }
-}
-
-pub(crate) fn nanos<S: Serializer>(offset: &ClockDiff, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_i128(offset.0)
 }
 
 pub fn f(nodes: u64) -> u64 {
@@ -466,8 +462,8 @@ impl fmt::Display for LinkLatency {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ClockOffset {
     pub node: u64,
-    #[serde(serialize_with = "nanos", rename = "offset_ns")]
-    pub offset: ClockDiff,
+    #[serde(rename = "offset_ns")]
+    pub offset: Offset,
 }
 
 impl fmt::Display for ClockOffset {
@@ -478,7 +474,7 @@ impl fmt::Display for ClockOffset {
 
 #[derive(Clone, Debug)]
 pub struct Injection {
-    pub at: Time,
+    pub at: Offset,
     pub to: u64,
     pub claimed: u64,
     pub message: WireMessage,
@@ -514,10 +510,10 @@ impl Injection {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Inject {
-    #[serde(serialize_with = "nanos", rename = "first_ns")]
-    pub first: ClockDiff,
-    #[serde(serialize_with = "nanos", rename = "last_ns")]
-    pub last: ClockDiff,
+    #[serde(rename = "first_ns")]
+    pub first: Offset,
+    #[serde(rename = "last_ns")]
+    pub last: Offset,
     pub kinds: BTreeMap<&'static str, u64>,
     pub to: BTreeSet<u64>,
     pub claimed: BTreeSet<u64>,
@@ -533,8 +529,8 @@ impl Inject {
         nodes: u64,
         byzantine: &BTreeSet<u64>,
     ) -> Option<Self> {
-        let first = injections.iter().map(|injection| injection.at).min()? - Time(0);
-        let last = injections.iter().map(|injection| injection.at).max()? - Time(0);
+        let first = injections.iter().map(|injection| injection.at).min()?;
+        let last = injections.iter().map(|injection| injection.at).max()?;
         let mut kinds: BTreeMap<&'static str, u64> = BTreeMap::new();
         for injection in injections {
             *kinds.entry(wire_kind(&injection.message)).or_default() += 1;
@@ -581,7 +577,7 @@ impl Inject {
     }
 
     pub(crate) fn slots(&self) -> (u64, u64) {
-        (slot_at(Time(0) + self.first), slot_at(Time(0) + self.last))
+        (self.first.slot(), self.last.slot())
     }
 
     pub(crate) fn summary(&self) -> String {
@@ -720,7 +716,7 @@ impl Scenario {
         self
     }
 
-    pub fn clock_offset(mut self, node: u64, offset: ClockDiff) -> Self {
+    pub fn clock_offset(mut self, node: u64, offset: Offset) -> Self {
         self.clock_offsets.push(ClockOffset { node, offset });
         self
     }

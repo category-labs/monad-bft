@@ -43,7 +43,7 @@ use monad_pq_coda::{CodaMessage, CodaMetablock, CodaValue};
 use monad_pq_harness::{
     configgen::ConfigGen,
     prelude::*,
-    sim::{cadence_message, chain_sync_message},
+    sim::{cadence_message, chain_sync_message, time_at},
 };
 
 const SEED: u64 = 0x5900F;
@@ -62,8 +62,8 @@ const FORGE_SLOT: Slot = Slot(11);
 // the slots the forged Coda messages arrive in
 const CODA_FORGED: Range<u64> = 5..25;
 
-fn forge_time() -> Time {
-    at_deadline(SLOT.0) - LEAD
+fn forge_time() -> Offset {
+    Offset::deadline(SLOT.0) - LEAD
 }
 
 fn cadence(message: CadenceWireMsg) -> WireMessage {
@@ -100,7 +100,7 @@ fn base(validators: u64) -> Scenario {
         .scheme(Scheme::D33LeanSig)
 }
 
-fn injection(at: Time, to: u64, claimed: u64, message: &WireMessage) -> Injection {
+fn injection(at: Offset, to: u64, claimed: u64, message: &WireMessage) -> Injection {
     Injection {
         at,
         to,
@@ -134,7 +134,7 @@ fn untouched(name: String, scenario: Scenario) -> Scenario {
 fn forge_from_validators(
     validators: u64,
     senders: u64,
-    at: Time,
+    at: Offset,
     message: &WireMessage,
 ) -> Vec<Injection> {
     let mut injections = Vec::new();
@@ -211,7 +211,7 @@ fn finalized_from_non_validators() -> Scenario {
         for to in 0..validators {
             for stranger in validators..3 * validators {
                 let (to, from) = (NodeId::dummy(to), NodeId::dummy(stranger));
-                swarm.inject(forge_time(), &to, from, message.clone());
+                swarm.inject(time_at(forge_time()), &to, from, message.clone());
             }
         }
     });
@@ -246,7 +246,7 @@ fn coda_from_f_senders() -> Scenario {
     let mut injections = Vec::new();
     for slot in CODA_FORGED {
         for step in 0..40 {
-            let at = at_deadline(slot) + Duration::from_millis(20 * step);
+            let at = Offset::deadline(slot) + Duration::from_millis(20 * step);
             for to in (0..validators).filter(|to| *to != claimed) {
                 for message in &forged {
                     let message = message.clone();

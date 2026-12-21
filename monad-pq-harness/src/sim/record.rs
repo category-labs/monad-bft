@@ -13,10 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_rlp::Decodable as _;
 use monad_pq_api::{CommitPath, Entry, Metablock, NodeId, Slot, ledger::ExecState};
@@ -26,7 +23,7 @@ use monad_pq_net::wire::WireMessage;
 use monad_pq_node::ledger_sink::LedgerRecord;
 use monad_sim::Time;
 
-use super::{SimNode, VoteKey, message_slot};
+use super::{SimNode, VoteKey, message_slot, offset_of};
 use crate::run_record::{Equivocated, RunRecord, all_excluded};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -315,7 +312,7 @@ impl SimNode {
             decided: self
                 .decided()
                 .into_iter()
-                .map(|(_, at, path)| (since_sim_start(at), path))
+                .map(|(_, at, path)| (offset_of(at), path))
                 .collect(),
             anchors: self.anchored.clone(),
             own_vote_keys: self.own_votes.len() as u64,
@@ -351,8 +348,4 @@ impl SimNode {
 fn excluded(metablock: &Metablock) -> u64 {
     let excluded = metablock.iter().filter(|entry| **entry == Entry::Excluded);
     excluded.count() as u64
-}
-
-fn since_sim_start(time: Time) -> Duration {
-    Duration::from_nanos(u64::try_from(time.0).expect("a time after genesis"))
 }

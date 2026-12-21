@@ -72,7 +72,7 @@ impl Wan {
             .zip(0..validators)
             .filter(|(offset, _)| *offset != ClockDiff(0))
             .fold(scenario, |scenario, (offset, id)| {
-                scenario.clock_offset(id, offset)
+                scenario.clock_offset(id, offset.into())
             });
         (live..validators).fold(scenario, |scenario, id| {
             scenario.sim_node(id, |spec| spec.validator().start_down())

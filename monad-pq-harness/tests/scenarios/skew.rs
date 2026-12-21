@@ -39,7 +39,6 @@
 //!   live, but include next to no proposal.
 
 use monad_pq_harness::prelude::*;
-use monad_sim::ClockDiff;
 
 const SEED: u64 = 0x5CE3;
 const SLOTS: u64 = 80;
@@ -62,8 +61,7 @@ fn skewed(offsets_ms: Vec<i64>) -> Scenario {
         .zip(0..validators)
         .filter(|(ms, _)| *ms != 0)
         .fold(scenario, |scenario, (ms, id)| {
-            let offset = ClockDiff(i128::from(ms) * 1_000_000);
-            scenario.clock_offset(id, offset)
+            scenario.clock_offset(id, Offset::from_millis(ms))
         })
 }
 

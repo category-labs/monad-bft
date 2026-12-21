@@ -13,13 +13,13 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{collections::BTreeMap, fmt, ops::Range, time::Duration};
+use std::{collections::BTreeMap, fmt, ops::Range};
 
-use monad_pq_api::{CommitPath, Entry, Metablock, Slot, Timestamp, chain_sync::BlockEntry};
+use monad_pq_api::{CommitPath, Entry, Metablock, Slot, chain_sync::BlockEntry};
 use monad_pq_coda::View;
 use serde::Serialize;
 
-use crate::configgen::{GENESIS_DEADLINE, SLOT_INTERVAL};
+use crate::offset::Offset;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PathMix {
@@ -81,17 +81,6 @@ pub(crate) fn all_excluded(metablock: &Metablock) -> bool {
     metablock.iter().all(|entry| *entry == Entry::Excluded)
 }
 
-pub fn deadline_of_slot(slot: u64) -> Timestamp {
-    GENESIS_DEADLINE
-        .checked_add_deltas(SLOT_INTERVAL, slot)
-        .expect("in range")
-}
-
-pub(crate) fn deadline(slot: u64) -> Duration {
-    let deadline = deadline_of_slot(slot).as_nanos();
-    Duration::from_nanos(u64::try_from(deadline).expect("a deadline fits"))
-}
-
 #[derive(Debug)]
 pub(crate) struct Equivocated {
     pub slot: Slot,
@@ -105,7 +94,7 @@ pub(crate) struct Equivocated {
 pub(crate) struct RunRecord {
     pub blocks: BTreeMap<Slot, BlockEntry>,
     pub commits: BTreeMap<Slot, Metablock>,
-    pub decided: Vec<(Duration, CommitPath)>,
+    pub decided: Vec<(Offset, CommitPath)>,
     pub anchors: Vec<(u32, Slot)>,
     pub own_vote_keys: u64,
     pub equivocations: Vec<Equivocated>,
@@ -118,7 +107,7 @@ impl RunRecord {
         PathMix::of(self.decided.iter().map(|(_, path)| *path))
     }
 
-    pub(crate) fn path_mix_between(&self, window: Range<Duration>) -> PathMix {
+    pub(crate) fn path_mix_between(&self, window: Range<Offset>) -> PathMix {
         let decided = self.decided.iter();
         PathMix::of(
             decided

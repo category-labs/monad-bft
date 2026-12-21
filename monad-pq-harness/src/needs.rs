@@ -21,11 +21,11 @@ use std::{
 
 use monad_mcp_common::MAX_VALIDATORS;
 use monad_pq_api::{Slot, da::Scheme};
-use monad_sim::{ClockDiff, Time};
 use serde::Serialize;
 
 use crate::{
     configgen::{ConfigGen, SyncProfile, schemes},
+    offset::Offset,
     oracle::{CATCH_UP_K, IN_FLIGHT, Incarnations, RECOVERY_ALLOWANCE, Scope, Until},
     scenario::{
         ClockOffset, Hatch, Inject, LinkLatency, Op, OpKind, Outcome, Persist, Question, Scenario,
@@ -33,7 +33,7 @@ use crate::{
         some_micros,
     },
     select::{Backend, Refusal},
-    sim::{LATENCY, at_deadline, end_of},
+    sim::LATENCY,
     text::nodes,
 };
 
@@ -259,7 +259,7 @@ impl Scenario {
                     offset.node
                 ));
             }
-            if offset.offset.0 == 0 {
+            if offset.offset == Offset::ZERO {
                 errors.push(format!("{offset}: a zero offset changes nothing"));
             }
         }
@@ -282,25 +282,24 @@ impl Scenario {
             .chain(self.sim.nodes.iter().map(|(node, _)| *node))
             .chain(withheld)
             .collect();
-        let mut lags: Vec<u128> = (0..self.nodes)
+        let mut lags: Vec<Duration> = (0..self.nodes)
             .filter(|node| !silent.contains(node))
             .map(|node| {
                 self.clock_offsets
                     .iter()
-                    .find(|offset| offset.node == node && offset.offset.0 < 0)
-                    .map_or(0, |offset| offset.offset.0.unsigned_abs())
+                    .find(|offset| offset.node == node && offset.offset < Offset::ZERO)
+                    .map_or(Duration::ZERO, |offset| offset.offset.magnitude())
             })
             .collect();
         lags.sort_unstable();
         let quorum = (self.nodes - f(self.nodes)) as usize;
         let lag = *lags.get(quorum.checked_sub(1)?)?;
-        if lag == 0 {
+        if lag.is_zero() {
             return None;
         }
-        let lag = Duration::from_nanos_u128(lag);
         let delta = self.timing.timing().delta.as_duration();
         Some(ClockTail {
-            behind: lags.iter().filter(|lag| **lag > 0).count() as u64,
+            behind: lags.iter().filter(|lag| !lag.is_zero()).count() as u64,
             silent,
             lag,
             extension: lag + delta * CLOCK_TAIL_DELTAS,
@@ -322,7 +321,7 @@ impl Scenario {
                     .push(".inject(..) injects nothing: give it at least one Injection".to_owned());
                 continue;
             };
-            let mut down: BTreeMap<u64, (Time, String)> = BTreeMap::new();
+            let mut down: BTreeMap<u64, (Offset, String)> = BTreeMap::new();
             for injection in injections {
                 if let Some(why) = down_at(schedule, injection.to, injection.at) {
                     down.entry(injection.to).or_insert((injection.at, why));
@@ -332,7 +331,7 @@ impl Scenario {
                 errors.push(format!(
                     "{inject}: recipient {to} is down at {:?} ({why}), and a down node takes \
                      no message: inject while it is up",
-                    at - Time(0)
+                    at
                 ));
             }
             if let Some(to) = inject.to.iter().find(|to| **to >= self.nodes) {
@@ -341,10 +340,10 @@ impl Scenario {
                     self.nodes
                 ));
             }
-            if inject.first < ClockDiff(0) {
+            if inject.first < Offset::ZERO {
                 errors.push(format!(
                     "{inject}: an injection at {:?} comes before genesis",
-                    Time(0) + inject.first
+                    inject.first
                 ));
             }
             if let Some(short) = self.recovery_past_end(inject, inject.slots().1, 0) {
@@ -793,17 +792,17 @@ fn incarnations(schedule: &[Step], start: &Step) -> Incarnations {
     Incarnations { from, to }
 }
 
-fn down_at(schedule: &[Step], node: u64, at: Time) -> Option<String> {
-    let mut changes: Vec<(Time, Option<String>)> = Vec::new();
+fn down_at(schedule: &[Step], node: u64, at: Offset) -> Option<String> {
+    let mut changes: Vec<(Offset, Option<String>)> = Vec::new();
     for step in schedule.iter().filter(|step| step.op.node() == node) {
-        let when = at_deadline(step.at.0);
+        let when = Offset::deadline(step.at.0);
         match step.op {
             Op::Crash { .. } => changes.push((when, Some(format!("it crashed at {:?}", step.at)))),
             Op::Restart { .. } => changes.push((when, None)),
             Op::Join { stores, .. } => {
                 let frozen = match stores {
-                    Stores::Empty => Time(0),
-                    Stores::Stale { frozen_at } => at_deadline(frozen_at.0),
+                    Stores::Empty => Offset::ZERO,
+                    Stores::Stale { frozen_at } => Offset::deadline(frozen_at.0),
                 };
                 changes.push((frozen, Some(format!("it joins at {:?}", step.at))));
                 changes.push((when, None));
@@ -954,8 +953,8 @@ impl Needs {
         self.timing.timing().slot_interval.as_duration()
     }
 
-    pub fn run_end(&self) -> Time {
-        let end = end_of(self.slots);
+    pub fn run_end(&self) -> Offset {
+        let end = Offset::end_of(self.slots);
         self.clock_tail
             .as_ref()
             .map_or(end, |tail| end + tail.extension)

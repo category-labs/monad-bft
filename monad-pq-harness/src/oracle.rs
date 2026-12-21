@@ -23,7 +23,8 @@ use serde::Serialize;
 
 use crate::{
     needs::{CatchUp, outages},
-    run_record::{PathMix, RunRecord, RunRecords, all_excluded, deadline},
+    offset::Offset,
+    run_record::{PathMix, RunRecord, RunRecords, all_excluded},
     scenario::{Needs, Op, Outcome, Persist, Stores, WireAction},
     select::Selection,
     text::{list, nodes},
@@ -1149,7 +1150,7 @@ fn scope_mix(records: &RunRecords, needs: &Needs, resolved: &[Resolved]) -> Vec<
         if scope.from >= end || (scope.from == 0 && end >= needs.slots) {
             continue;
         }
-        let window = deadline(scope.from)..deadline(end);
+        let window = Offset::deadline(scope.from)..Offset::deadline(end);
         let nodes = covered
             .into_iter()
             .map(|node| (node, records.node(node).path_mix_between(window.clone())))
@@ -1182,7 +1183,6 @@ mod tests {
         config::Config,
         router::{Effect, NodeRouter, Observation, Routed, Router, Sink},
     };
-    use monad_sim::ClockDiff;
 
     use super::*;
     use crate::{
@@ -1191,8 +1191,8 @@ mod tests {
         scenario::{Injection, Loses, Persist, Question, Scenario, TimingPreset},
         sim::{
             DropRule, NodeSpec, SimMessage, SimNode, at_deadline, cadence_message, cadence_of,
-            crash_at, drop_any, end_of, relayed_chunks, reliable, restart_at, run_digest,
-            silent_proposers, wire_kind,
+            clock_diff, crash_at, drop_any, relayed_chunks, reliable, restart_at, run_digest,
+            silent_proposers, time_at, wire_kind,
         },
     };
 
@@ -2189,10 +2189,11 @@ mod tests {
 
     #[test]
     fn a_clock_offset_lowers_to_the_node_s_clock_and_scopes_nothing() {
-        let ahead = ClockDiff(150_000_000);
+        let ahead = Offset::from_millis(150);
         let typed = digest(plain().clock_offset(1, ahead));
-        let hatch =
-            digest(plain().sim_node(1, move |spec| spec.validator().with_clock_offset(ahead)));
+        let hatch = digest(plain().sim_node(1, move |spec| {
+            spec.validator().with_clock_offset(clock_diff(ahead))
+        }));
         assert_eq!(typed, hatch);
         assert_ne!(typed, digest(plain()));
         let verdict = verdict_of(&mut plain().clock_offset(1, ahead));
@@ -2204,7 +2205,7 @@ mod tests {
     fn a_lagging_quorum_runs_past_the_end_and_keeps_the_tail_judged() {
         for timing in [TimingPreset::Sim, TimingPreset::Wan { delta_ms: 400 }] {
             for lag_ms in [160, 1_000, 3_000] {
-                let behind = ClockDiff(-lag_ms * 1_000_000);
+                let behind = Offset::from_millis(-lag_ms);
                 let mut scenario = Scenario::new(Question::Protocol, 4)
                     .seed(7)
                     .slots(60)
@@ -2212,7 +2213,7 @@ mod tests {
                     .timing(timing)
                     .clock_offset(1, behind)
                     .clock_offset(3, behind)
-                    .clock_offset(0, ClockDiff(1_000_000_000))
+                    .clock_offset(0, Offset::from_millis(1_000))
                     .sim_probe(Slot(59), |swarm, _| {
                         let last = swarm.with_node(&NodeId::dummy(0), |node| {
                             node.blocks().keys().next_back().copied()
@@ -2228,7 +2229,7 @@ mod tests {
                 assert_eq!(verdict.floor.checked(), 4 * 60, "{verdict}");
                 let needs = &verdict.selection.needs;
                 let extension = Duration::from_millis(lag_ms as u64) + needs.delta() * 3;
-                assert_eq!(needs.run_end(), end_of(60) + extension);
+                assert_eq!(needs.run_end(), Offset::end_of(60) + extension);
                 let text = verdict.to_string();
                 assert!(!text.contains("scoped out"), "{text}");
                 assert!(
@@ -2252,12 +2253,15 @@ mod tests {
             .seed(7)
             .slots(60)
             .scheme(Scheme::D33LeanSig)
-            .clock_offset(3, ClockDiff(-3_000_000_000))
+            .clock_offset(3, Offset::from_millis(-3_000))
             .crash(Slot(5), 0, Loses::Memory);
         let verdict = verdict_of(&mut scenario);
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
         let needs = &verdict.selection.needs;
-        assert_eq!(needs.run_end(), end_of(60) + lag + needs.delta() * 3);
+        assert_eq!(
+            needs.run_end(),
+            Offset::end_of(60) + lag + needs.delta() * 3
+        );
         assert_eq!(verdict.floor.nodes[&3].checked(), 60, "{verdict}");
         let text = verdict.to_string();
         assert!(
@@ -2273,7 +2277,7 @@ mod tests {
             .seed(7)
             .slots(60)
             .scheme(Scheme::D33LeanSig)
-            .clock_offset(3, ClockDiff(-3_000_000_000))
+            .clock_offset(3, Offset::from_millis(-3_000))
             .crash(Slot(5), 0, Loses::Memory)
             .restart(Slot(20), 0, Persist::Kept);
         assert_eq!(restarted.needs().expect("needs").clock_tail, None);
@@ -2286,7 +2290,7 @@ mod tests {
                 .seed(7)
                 .slots(60)
                 .scheme(Scheme::D33LeanSig)
-                .clock_offset(3, ClockDiff(-3_000_000_000))
+                .clock_offset(3, Offset::from_millis(-3_000))
         };
         let mut scenario = lagging().byzantine(0).sim_node(0, NodeSpec::mute);
         let verdict = verdict_of(&mut scenario);
@@ -2294,7 +2298,7 @@ mod tests {
         let needs = &verdict.selection.needs;
         assert_eq!(
             needs.run_end(),
-            end_of(60) + Duration::from_secs(3) + needs.delta() * 3
+            Offset::end_of(60) + Duration::from_secs(3) + needs.delta() * 3
         );
         let text = verdict.to_string();
         assert!(
@@ -2327,7 +2331,7 @@ mod tests {
 
     fn one_sender_each() -> impl Iterator<Item = Injection> {
         (0..4).map(|to| Injection {
-            at: at_deadline(12),
+            at: Offset::deadline(12),
             to,
             claimed: (to + 1) % 4,
             message: finalized_bottom(),
@@ -2344,7 +2348,7 @@ mod tests {
                     NodeId::dummy(injection.to),
                     NodeId::dummy(injection.claimed),
                 );
-                swarm.inject(injection.at, &to, claimed, message);
+                swarm.inject(time_at(injection.at), &to, claimed, message);
             }
         }));
         assert_eq!(typed, hatch);
@@ -2374,7 +2378,7 @@ mod tests {
     #[test]
     fn an_injection_that_reaches_no_live_recipient_is_vacuous() {
         let at_crash = Injection {
-            at: at_deadline(14),
+            at: Offset::deadline(14),
             to: 3,
             claimed: 0,
             message: finalized_bottom(),

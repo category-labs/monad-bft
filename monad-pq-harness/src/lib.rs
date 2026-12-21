@@ -17,6 +17,7 @@
 
 pub mod configgen;
 mod needs;
+pub mod offset;
 pub mod oracle;
 pub mod run_record;
 pub mod runner;
@@ -40,6 +41,7 @@ pub mod prelude {
 
     pub use crate::{
         configgen::SyncProfile,
+        offset::Offset,
         oracle::Safety,
         run_record::PathMix,
         scenario,

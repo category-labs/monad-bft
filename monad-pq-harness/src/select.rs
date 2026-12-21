@@ -18,7 +18,6 @@ use std::{
     env,
     ffi::OsString,
     fmt,
-    time::Duration,
 };
 
 use monad_pq_api::da::Scheme;
@@ -27,6 +26,7 @@ use serde::Serialize;
 use crate::{
     configgen::{SIM_SCHEME_ENV, needs_hollow, parse_scheme, scheme_name, scheme_spellings},
     needs::{CLOCK_TAIL_DELTAS, outages},
+    offset::Offset,
     scenario::{Inject, Loses, Needs, Op, Outcome, Persist, Question, WireAction},
     sim::{LATENCY, parallel_check_threads},
     text::{list, nodes},
@@ -418,8 +418,8 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
     }
     if !needs.clock_offsets.is_empty() {
         let offsets = needs.clock_offsets.iter().map(|offset| {
-            let by = Duration::from_nanos_u128(offset.offset.0.unsigned_abs());
-            let way = if offset.offset.0 < 0 {
+            let by = offset.offset.magnitude();
+            let way = if offset.offset < Offset::ZERO {
                 "behind"
             } else {
                 "ahead"
@@ -658,7 +658,6 @@ mod tests {
     use monad_pq_api::{Entry, Lanes, NodeId, Slot};
     use monad_pq_cadence::CadenceWireMsg;
     use monad_pq_net::wire::WireMessage;
-    use monad_sim::{ClockDiff, Time};
 
     use super::*;
     use crate::{
@@ -669,7 +668,7 @@ mod tests {
         scenario::{
             Injection, OpKind, Outcome, PersistLog, Scenario, Source, Stores, TimingPreset,
         },
-        sim::{at_deadline, cadence_message},
+        sim::cadence_message,
     };
 
     fn plan(scenario: &Scenario, env: Env) -> Result<Selection, Refusal> {
@@ -1737,8 +1736,8 @@ mod tests {
         );
     }
 
-    fn offset_ms(ms: i128) -> ClockDiff {
-        ClockDiff(ms * 1_000_000)
+    fn offset_ms(ms: i64) -> Offset {
+        Offset::from_millis(ms)
     }
 
     #[test]
@@ -1783,8 +1782,8 @@ mod tests {
             Some(ClockTail {
                 behind: 2,
                 silent: BTreeSet::new(),
-                lag: Duration::from_secs(1),
-                extension: Duration::from_millis(2_200),
+                lag: std::time::Duration::from_secs(1),
+                extension: std::time::Duration::from_millis(2_200),
             })
         );
         let runtime = Scenario::new(Question::Runtime, 4)
@@ -1815,7 +1814,7 @@ mod tests {
                 .clock_offset(4, offset_ms(1))
                 .clock_offset(1, offset_ms(1))
                 .clock_offset(1, offset_ms(2))
-                .clock_offset(3, ClockDiff(0)),
+                .clock_offset(3, Offset::ZERO),
         );
         assert_eq!(
             reasons,
@@ -1827,7 +1826,7 @@ mod tests {
         );
     }
 
-    fn injection(at: Time, to: u64, claimed: u64) -> Injection {
+    fn injection(at: Offset, to: u64, claimed: u64) -> Injection {
         let message = CadenceWireMsg::Finalized {
             slot: Slot(20),
             metablock: Lanes::new(4, |_| Entry::Excluded),
@@ -1842,7 +1841,7 @@ mod tests {
 
     #[test]
     fn an_injection_is_native_on_the_sim_and_scopes_its_recipients_for_its_window() {
-        let at = at_deadline(12);
+        let at = Offset::deadline(12);
         let scenario = plain(4).inject((0..4).map(|to| injection(at, to, (to + 1) % 4)));
         let selection = plan(&scenario, Env::default()).expect("selected");
         let header = selection.to_string();
@@ -1880,7 +1879,7 @@ mod tests {
         )
         .expect("selected");
         assert!(!one.to_string().contains("exceeds f"), "{one}");
-        let spread = plain(4).inject([injection(at_deadline(5), 1, 0), injection(at, 2, 0)]);
+        let spread = plain(4).inject([injection(Offset::deadline(5), 1, 0), injection(at, 2, 0)]);
         let needs = spread.needs().expect("needs");
         assert_eq!(
             needs.injects[0].to_string(),
@@ -1897,7 +1896,7 @@ mod tests {
 
     #[test]
     fn an_injection_a_real_transport_would_drop_is_unsupported_on_the_sim() {
-        let at = at_deadline(12);
+        let at = Offset::deadline(12);
         for claimed in [2, 9] {
             let refusal = plan(
                 &plain(4).inject([injection(at, 2, claimed)]),
@@ -1935,7 +1934,7 @@ mod tests {
     fn an_injection_signed_as_a_correct_validator_is_refused_only_when_asserted() {
         let signed = |claimed: u64, signer: u64| Injection {
             message: vote(signer),
-            ..injection(at_deadline(12), 2, claimed)
+            ..injection(Offset::deadline(12), 2, claimed)
         };
         let reasons = refused(plain(4).inject([signed(1, 1)]));
         assert_eq!(
@@ -2004,7 +2003,7 @@ mod tests {
     #[test]
     fn an_injected_signed_header_counts_as_signed_only_by_its_signer() {
         let header = signed_header(1);
-        let at = at_deadline(12);
+        let at = Offset::deadline(12);
         let reasons = refused(plain(4).inject([Injection {
             message: header.clone(),
             ..injection(at, 2, 1)
@@ -2029,16 +2028,16 @@ mod tests {
         let reasons = refused(
             plain(4)
                 .inject([])
-                .inject([injection(at_deadline(12), 4, 0)])
-                .inject([injection(Time(-1), 1, 0)])
-                .inject([injection(at_deadline(95), 1, 0)]),
+                .inject([injection(Offset::deadline(12), 4, 0)])
+                .inject([injection(Offset::from_nanos(-1), 1, 0)])
+                .inject([injection(Offset::deadline(95), 1, 0)]),
         );
         assert_eq!(
             reasons,
             [
                 ".inject(..) injects nothing: give it at least one Injection",
                 ".inject(..) at 1.4s: recipient 4 is out of range, node ids are 0..4",
-                ".inject(..) at -1ns: an injection at Time(-1ns) comes before genesis",
+                ".inject(..) at -1ns: an injection at -1ns comes before genesis",
                 ".inject(..) at 9.7s: the recovery allowance (10 slots) after slot 95 runs to the \
                  end of the run at slot 100, so the floor judges nothing after it: set \
                  .slots(106) or more",
@@ -2060,8 +2059,11 @@ mod tests {
                     },
                 )
                 .join(Slot(50), 1, Stores::Empty)
-                .inject([injection(at_deadline(14), 3, 0)])
-                .inject([injection(Time(0), 1, 0), injection(at_deadline(35), 2, 0)]),
+                .inject([injection(Offset::deadline(14), 3, 0)])
+                .inject([
+                    injection(Offset::ZERO, 1, 0),
+                    injection(Offset::deadline(35), 2, 0),
+                ]),
         );
         assert_eq!(
             reasons,
@@ -2085,12 +2087,12 @@ mod tests {
                 },
             )
             .inject([
-                injection(at_deadline(13), 3, 0),
-                injection(at_deadline(18), 3, 0),
+                injection(Offset::deadline(13), 3, 0),
+                injection(Offset::deadline(18), 3, 0),
             ])
             .inject([
-                injection(at_deadline(29), 2, 0),
-                injection(at_deadline(40), 2, 0),
+                injection(Offset::deadline(29), 2, 0),
+                injection(Offset::deadline(40), 2, 0),
             ]);
         assert!(up.needs().is_ok());
     }

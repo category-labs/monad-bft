@@ -75,8 +75,10 @@ pub use self::{
         send_cadence, sim_wire_size, wire_kind,
     },
 };
-use crate::configgen::{ConfigGen, SLOT_INTERVAL};
-pub use crate::run_record::deadline_of_slot;
+use crate::{
+    configgen::{ConfigGen, deadline_of_slot},
+    offset::Offset,
+};
 
 pub const LATENCY: Duration = Duration::from_millis(10);
 
@@ -92,16 +94,27 @@ pub fn at_deadline(slot: u64) -> Time {
     time_of(deadline_of_slot(slot))
 }
 
-pub(crate) fn slot_at(time: Time) -> u64 {
-    let since = time - at_deadline(0);
-    let interval = at_deadline(1) - at_deadline(0);
-    u64::try_from(since.0.max(0) / interval.0).expect("a slot")
-}
-
 // a run long enough for the slots below `slots` to finish everywhere
 pub fn end_of(slots: u64) -> Time {
-    let margin = SLOT_INTERVAL.checked_mul(10).expect("in range");
-    time_of(deadline_of_slot(slots) + margin)
+    time_at(Offset::end_of(slots))
+}
+
+pub fn time_at(offset: Offset) -> Time {
+    Time(offset.as_nanos())
+}
+
+pub fn clock_diff(offset: Offset) -> ClockDiff {
+    ClockDiff(offset.as_nanos())
+}
+
+pub(crate) fn offset_of(time: Time) -> Offset {
+    Offset::from_nanos(time.0)
+}
+
+impl From<ClockDiff> for Offset {
+    fn from(diff: ClockDiff) -> Self {
+        Self::from_nanos(diff.0)
+    }
 }
 
 pub type SimOutput = NodeOutput<WireMessage>;

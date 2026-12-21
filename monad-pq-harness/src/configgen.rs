@@ -29,6 +29,13 @@ pub const SIM_SCHEME_ENV: &str = "PQ_SIM_SCHEME";
 
 pub(crate) const SLOT_INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
 pub const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(200);
+
+pub fn deadline_of_slot(slot: u64) -> Timestamp {
+    GENESIS_DEADLINE
+        .checked_add_deltas(SLOT_INTERVAL, slot)
+        .expect("in range")
+}
+
 // small proposals keep the runs fast; d33 chunks them as any other
 pub(crate) const MAX_PROPOSAL_LEN: usize = 4 << 10;
 
