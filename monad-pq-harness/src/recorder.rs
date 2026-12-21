@@ -17,16 +17,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_rlp::Decodable as _;
 use monad_mcp_ledger::{Hash, decode_sealed_batch};
-use monad_pq_api::{CommitPath, Metablock, NodeId, Slot};
+use monad_pq_api::{CommitPath, Metablock, Slot, chain_sync::BlockEntry};
 use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_coda::{CodaMessage, View};
 use monad_pq_net::wire::WireMessage;
-use monad_pq_node::ledger_sink::LedgerRecord;
 
 use crate::{
     files::Tear,
     offset::Offset,
-    run_record::{Equivocated, RunRecord, TornLog, TornTail},
+    run_record::{Equivocated, NodeFailure, RunRecord, TornLog, TornTail},
     scenario::PersistLog,
 };
 
@@ -58,10 +57,10 @@ pub(crate) fn vote_key(message: &WireMessage) -> Option<VoteKey> {
     Some(key)
 }
 
+#[derive(Default)]
 pub struct Recorder {
-    id: NodeId,
     commits: BTreeMap<Slot, (Metablock, CommitPath, Offset)>,
-    blocks: BTreeMap<Slot, LedgerRecord>,
+    blocks: BTreeMap<Slot, (BlockEntry, CommitPath)>,
     block_times: BTreeMap<Slot, Offset>,
     reemitted: u64,
     anchors: Vec<(u32, Slot)>,
@@ -72,56 +71,39 @@ pub struct Recorder {
     tears: Vec<TornLog>,
     crashes: u32,
     restarts: u32,
+    failures: Vec<NodeFailure>,
 }
 
 impl Recorder {
-    pub fn new(id: NodeId) -> Self {
-        Self {
-            id,
-            commits: BTreeMap::new(),
-            blocks: BTreeMap::new(),
-            block_times: BTreeMap::new(),
-            reemitted: 0,
-            anchors: Vec::new(),
-            own_votes: BTreeMap::new(),
-            lost_persist_at: Vec::new(),
-            torn_tails: Vec::new(),
-            tears: Vec::new(),
-            crashes: 0,
-            restarts: 0,
-        }
-    }
-
-    pub fn block(&mut self, record: LedgerRecord, at: Offset) {
-        let slot = record.entry.slot;
-        if let Some(previous) = self.blocks.get(&slot) {
+    pub fn block(&mut self, entry: BlockEntry, path: CommitPath, at: Offset) -> bool {
+        let slot = entry.slot;
+        if let Some((previous, _)) = self.blocks.get(&slot) {
             // Chain Sync re-emits its retained entries on recovery
-            assert_eq!(
-                previous.entry, record.entry,
-                "node {:?} emitted {slot:?} differently",
-                self.id
-            );
-            self.reemitted += 1;
-            return;
+            if *previous == entry {
+                self.reemitted += 1;
+            } else {
+                self.failures.push(NodeFailure::ReemittedDifferently(slot));
+            }
+            return false;
         }
-        if let Some((last, _)) = self.blocks.last_key_value() {
-            assert!(
-                *last < slot,
-                "node {:?} emitted {slot:?} after {last:?}",
-                self.id
-            );
+        if let Some((&last, _)) = self.blocks.last_key_value()
+            && last > slot
+        {
+            self.failures
+                .push(NodeFailure::OutOfOrder { slot, after: last });
+            return false;
         }
-        self.blocks.insert(slot, record);
+        self.blocks.insert(slot, (entry, path));
         self.block_times.insert(slot, at);
+        true
     }
 
     pub fn commit(&mut self, slot: Slot, metablock: Metablock, path: CommitPath, at: Offset) {
         if let Some((previous, ..)) = self.commits.get(&slot) {
-            assert_eq!(
-                previous, &metablock,
-                "node {:?} committed {slot:?} twice, differently",
-                self.id
-            );
+            if *previous != metablock {
+                self.failures
+                    .push(NodeFailure::CommittedTwiceDifferently(slot));
+            }
             return;
         }
         self.commits.insert(slot, (metablock, path, at));
@@ -168,7 +150,7 @@ impl Recorder {
         &self.commits
     }
 
-    pub fn blocks(&self) -> &BTreeMap<Slot, LedgerRecord> {
+    pub fn blocks(&self) -> &BTreeMap<Slot, (BlockEntry, CommitPath)> {
         &self.blocks
     }
 
@@ -178,8 +160,8 @@ impl Recorder {
 
     pub fn committed_txs(&self) -> Vec<(Slot, Hash)> {
         let mut txs = Vec::new();
-        for (slot, record) in &self.blocks {
-            for bytes in record.entry.proposals.iter().flatten() {
+        for (slot, (entry, _)) in &self.blocks {
+            for bytes in entry.proposals.iter().flatten() {
                 if let Ok((_, batch)) = decode_sealed_batch(bytes) {
                     txs.extend(batch.iter().map(|tx| (*slot, tx.hash())));
                 }
@@ -244,8 +226,8 @@ impl Recorder {
         decided.extend(
             self.blocks
                 .iter()
-                .filter(|(slot, record)| {
-                    record.path == CommitPath::ChainSync && !self.commits.contains_key(slot)
+                .filter(|(slot, (_, path))| {
+                    *path == CommitPath::ChainSync && !self.commits.contains_key(slot)
                 })
                 .map(|(slot, _)| (*slot, self.block_times[slot], CommitPath::ChainSync)),
         );
@@ -269,7 +251,7 @@ impl Recorder {
             blocks: self
                 .blocks
                 .iter()
-                .map(|(slot, record)| (*slot, record.entry.clone()))
+                .map(|(slot, (entry, _))| (*slot, entry.clone()))
                 .collect(),
             commits: self
                 .commits
@@ -289,43 +271,40 @@ impl Recorder {
             tears: self.tears.clone(),
             crashes: self.crashes,
             restarts: self.restarts,
+            failures: self.failures.clone(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use monad_pq_api::{
-        Entry, Lanes, Timestamp,
-        chain_sync::{BlockEntry, ChainHash},
-    };
+    use monad_pq_api::{Entry, Lanes, chain_sync::ChainHash};
 
     use super::*;
 
     const VOTE: VoteKey = (Slot(3), "vote", 0);
 
     fn recorder() -> Recorder {
-        Recorder::new(NodeId::dummy(0))
+        Recorder::default()
     }
 
     fn excluded() -> Metablock {
         Lanes::new(4, |_| Entry::Excluded)
     }
 
-    fn ledger_record(slot: u64, path: CommitPath) -> LedgerRecord {
-        LedgerRecord {
-            entry: BlockEntry {
-                slot: Slot(slot),
-                entries: excluded(),
-                proposals: Lanes::new(4, |_| None),
-                chain_hash: ChainHash([0; 32]),
-            },
-            deadline: Timestamp::from_nanos(0),
-            finalized_at: Timestamp::from_nanos(0),
-            path,
-            fast_block_at: None,
-            proposers: Vec::new(),
+    fn entry(slot: u64) -> BlockEntry {
+        BlockEntry {
+            slot: Slot(slot),
+            entries: excluded(),
+            proposals: Lanes::new(4, |_| None),
+            chain_hash: ChainHash([0; 32]),
         }
+    }
+
+    fn other(slot: u64) -> BlockEntry {
+        let mut entry = entry(slot);
+        entry.chain_hash.0[0] ^= 1;
+        entry
     }
 
     #[test]
@@ -383,11 +362,8 @@ mod tests {
         let mut recorder = recorder();
         let committed_at = Offset::from_millis(5);
         recorder.commit(Slot(1), excluded(), CommitPath::Fast, committed_at);
-        recorder.block(ledger_record(1, CommitPath::Fast), Offset::from_millis(6));
-        recorder.block(
-            ledger_record(2, CommitPath::ChainSync),
-            Offset::from_millis(9),
-        );
+        recorder.block(entry(1), CommitPath::Fast, Offset::from_millis(6));
+        recorder.block(entry(2), CommitPath::ChainSync, Offset::from_millis(9));
         let record = recorder.run_record();
         assert_eq!(
             record.decided,
@@ -405,10 +381,7 @@ mod tests {
         let mut recorder = recorder();
         let committed_at = Offset::from_millis(5);
         recorder.commit(Slot(1), excluded(), CommitPath::Coda, committed_at);
-        recorder.block(
-            ledger_record(1, CommitPath::ChainSync),
-            Offset::from_millis(6),
-        );
+        recorder.block(entry(1), CommitPath::ChainSync, Offset::from_millis(6));
         assert_eq!(
             recorder.run_record().decided,
             [(committed_at, CommitPath::Coda)]
@@ -435,11 +408,58 @@ mod tests {
     #[test]
     fn an_identical_re_emission_is_counted_and_keeps_the_first_time() {
         let mut recorder = recorder();
-        recorder.block(ledger_record(1, CommitPath::Fast), Offset::from_millis(6));
-        recorder.block(ledger_record(1, CommitPath::Fast), Offset::from_millis(9));
+        recorder.block(entry(1), CommitPath::Fast, Offset::from_millis(6));
+        recorder.block(entry(1), CommitPath::Fast, Offset::from_millis(9));
         assert_eq!(recorder.reemitted(), 1);
         assert_eq!(recorder.blocks().len(), 1);
         assert_eq!(recorder.block_time(Slot(1)), Some(Offset::from_millis(6)));
+        assert!(recorder.run_record().failures.is_empty());
+    }
+
+    #[test]
+    fn a_different_re_emission_is_a_failure_and_keeps_the_first_block() {
+        let mut recorder = recorder();
+        assert!(recorder.block(entry(1), CommitPath::Fast, Offset::from_millis(6)));
+        assert!(!recorder.block(other(1), CommitPath::Fast, Offset::from_millis(9)));
+        assert_eq!(recorder.reemitted(), 0);
+        assert_eq!(recorder.blocks()[&Slot(1)].0, entry(1));
+        assert_eq!(
+            recorder.run_record().failures,
+            [NodeFailure::ReemittedDifferently(Slot(1))]
+        );
+    }
+
+    #[test]
+    fn an_out_of_order_block_is_a_failure_and_is_not_recorded() {
+        let mut recorder = recorder();
+        recorder.block(entry(5), CommitPath::Fast, Offset::from_millis(6));
+        assert!(!recorder.block(entry(3), CommitPath::Fast, Offset::from_millis(9)));
+        assert_eq!(recorder.blocks().len(), 1);
+        assert_eq!(recorder.block_time(Slot(3)), None);
+        assert_eq!(
+            recorder.run_record().failures,
+            [NodeFailure::OutOfOrder {
+                slot: Slot(3),
+                after: Slot(5)
+            }]
+        );
+    }
+
+    #[test]
+    fn a_second_different_commit_is_a_failure_and_the_first_stays() {
+        let mut recorder = recorder();
+        let committed_at = Offset::from_millis(5);
+        recorder.commit(Slot(1), excluded(), CommitPath::Fast, committed_at);
+        let different = excluded().map(crate::behavior::other);
+        recorder.commit(Slot(1), different, CommitPath::Coda, Offset::from_millis(8));
+        assert_eq!(
+            recorder.commits()[&Slot(1)],
+            (excluded(), CommitPath::Fast, committed_at)
+        );
+        assert_eq!(
+            recorder.run_record().failures,
+            [NodeFailure::CommittedTwiceDifferently(Slot(1))]
+        );
     }
 
     #[test]

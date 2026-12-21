@@ -56,6 +56,7 @@ use monad_pq_net::{
 use monad_pq_node::{
     Node, NodeOutput, NodeStores,
     config::Config,
+    ledger_sink::LedgerRecord,
     router::{Effect, NodeRouter, Observation, Routed, Router, Sink},
 };
 use monad_sim::{CancelToken, ClockDiff, Ctx, Handle, StepLabel, Time};
@@ -400,6 +401,7 @@ pub struct SimNode {
     epoch_handle: EpochHandle,
 
     recorder: Recorder,
+    ledger: BTreeMap<Slot, LedgerRecord>,
     sends: Option<Vec<Sent>>,
     speculated: BTreeMap<Slot, Metablock>,
     agreed_cap: Slot,
@@ -464,7 +466,8 @@ impl SimNode {
             stores: None,
             store_dir: None,
             epoch_handle,
-            recorder: Recorder::new(id),
+            recorder: Recorder::default(),
+            ledger: BTreeMap::new(),
             sends: None,
             speculated: BTreeMap::new(),
             executed: None,
@@ -753,7 +756,12 @@ impl SimNode {
                     self.feed_transport(TransportInput::Epoch(epoch_handle.clone()));
                     self.epoch_handle = epoch_handle;
                 }
-                NodeOutput::Block(record) => self.recorder.block(record, offset_of(ctx.now())),
+                NodeOutput::Block(record) => {
+                    let at = offset_of(ctx.now());
+                    if self.recorder.block(record.entry.clone(), record.path, at) {
+                        self.ledger.insert(record.entry.slot, record);
+                    }
+                }
                 NodeOutput::Observed(observation) => self.observe(observation, ctx.now()),
             }
             // the rest of this step's outputs are lost with the node

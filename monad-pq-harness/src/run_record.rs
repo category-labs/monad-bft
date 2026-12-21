@@ -110,6 +110,33 @@ pub(crate) struct TornLog {
     pub tear: Tear,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeFailure {
+    ReemittedDifferently(Slot),
+    OutOfOrder { slot: Slot, after: Slot },
+    CommittedTwiceDifferently(Slot),
+}
+
+impl fmt::Display for NodeFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReemittedDifferently(slot) => {
+                write!(f, "slot {} re-emitted differently", slot.0)
+            }
+            Self::OutOfOrder { slot, after } => {
+                write!(
+                    f,
+                    "slot {} emitted out of order, after slot {}",
+                    slot.0, after.0
+                )
+            }
+            Self::CommittedTwiceDifferently(slot) => {
+                write!(f, "slot {} committed twice differently", slot.0)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct RunRecord {
     pub blocks: BTreeMap<Slot, BlockEntry>,
@@ -123,6 +150,7 @@ pub(crate) struct RunRecord {
     pub tears: Vec<TornLog>,
     pub crashes: u32,
     pub restarts: u32,
+    pub failures: Vec<NodeFailure>,
 }
 
 impl RunRecord {

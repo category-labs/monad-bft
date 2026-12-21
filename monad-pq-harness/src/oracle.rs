@@ -601,6 +601,8 @@ pub(crate) struct Verdict {
     pub floor: Floor,
     pub path_mix: BTreeMap<u64, PathMix>,
     pub scope_mix: Vec<ScopeMix>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub byzantine_failures: Vec<String>,
     pub result: Final,
 }
 
@@ -670,6 +672,9 @@ impl fmt::Display for Judged<'_> {
                 list(&needs.byzantine)
             )?;
         }
+        for failure in &verdict.byzantine_failures {
+            writeln!(f, "    {failure}")?;
+        }
         let expected = expected(needs.outcome);
         for report in &verdict.safety {
             let state = match (report.fired(), report.exempt.len()) {
@@ -702,7 +707,7 @@ impl fmt::Display for Judged<'_> {
         writeln!(
             f,
             "  safety finalization: at most one per slot per node, held in step (a second, \
-             different one panics the run recorder, naming the node)"
+             different one is a node failure)"
         )?;
         for op in &verdict.ops {
             let state = if op.activated {
@@ -1374,13 +1379,13 @@ fn result(
     needs: &Needs,
     safety: &[SafetyReport],
     floor: &Floor,
-    forged: Vec<String>,
+    unconditional: Vec<String>,
     vacuous: Vec<String>,
     inconclusive: Vec<String>,
     unseen: Vec<String>,
 ) -> Final {
     let expected = expected(needs.outcome);
-    let mut causes: Vec<String> = forged;
+    let mut causes: Vec<String> = unconditional;
     causes.extend(
         safety
             .iter()
@@ -1573,7 +1578,8 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
             ));
         }
     }
-    let forged = forged_completions(&fragments);
+    let mut unconditional = node_failures(records, correct(needs));
+    unconditional.extend(forged_completions(&fragments));
     let inconclusive = match needs.outcome {
         Outcome::Assert => fragments
             .iter()
@@ -1585,7 +1591,7 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         needs,
         &safety,
         &floor,
-        forged,
+        unconditional,
         vacuous,
         inconclusive,
         unseen,
@@ -1605,8 +1611,18 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         floor,
         path_mix,
         scope_mix,
+        byzantine_failures: node_failures(records, needs.byzantine.iter().copied()),
         result,
     }
+}
+
+fn node_failures(records: &RunRecords, nodes: impl Iterator<Item = u64>) -> Vec<String> {
+    nodes
+        .flat_map(|node| {
+            let failures = records.node(node).failures.iter();
+            failures.map(move |failure| format!("node {node} failed: {failure}"))
+        })
+        .collect()
 }
 
 fn scope_mix(records: &RunRecords, needs: &Needs, resolved: &[Resolved]) -> Vec<ScopeMix> {
@@ -1702,6 +1718,32 @@ mod tests {
     impl<W> Router<W> for Rewrite {
         fn route(&mut self, now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Routed<W>>) {
             self.inner.route(now, effect, &mut Rewriting(sink));
+        }
+    }
+
+    struct Recommit {
+        inner: NodeRouter,
+    }
+
+    struct Recommitting<'a, S>(&'a mut S);
+
+    impl<W, S: Sink<Routed<W>>> Sink<Routed<W>> for Recommitting<'_, S> {
+        fn send(&mut self, routed: Routed<W>) {
+            if let Routed::Observer(Observation::Commit(slot, metablock, path)) = &routed
+                && *slot == AT
+            {
+                let again = Observation::Commit(*slot, metablock.clone().map(other), *path);
+                self.0.send(routed);
+                self.0.send(Routed::Observer(again));
+                return;
+            }
+            self.0.send(routed);
+        }
+    }
+
+    impl<W> Router<W> for Recommit {
+        fn route(&mut self, now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Routed<W>>) {
+            self.inner.route(now, effect, &mut Recommitting(sink));
         }
     }
 
@@ -1885,6 +1927,35 @@ mod tests {
             assert_eq!(violation.origins, [vec![0, 1, 3], vec![2]]);
         }
         assert_eq!(causes(&verdict).len(), 1, "{verdict}");
+    }
+
+    #[test]
+    fn a_node_that_commits_a_slot_twice_differently_fails_in_every_mode() {
+        let recommit = |scenario: Scenario| {
+            scenario.sim_node(2, |spec| spec.wrap_router(|inner, _, _| Recommit { inner }))
+        };
+        let expected = [format!(
+            "node 2 failed: slot {} committed twice differently",
+            AT.0
+        )];
+        let verdict = verdict_of(&mut recommit(plain()));
+        assert_eq!(causes(&verdict), expected, "{verdict}");
+        let verdict = verdict_of(&mut recommit(plain().outcome(Outcome::Characterize)));
+        assert_eq!(causes(&verdict), expected, "{verdict}");
+        let verdict = verdict_of(&mut recommit(
+            plain().outcome(Outcome::ExpectViolation(None)),
+        ));
+        assert_eq!(causes(&verdict)[0], expected[0], "{verdict}");
+        let verdict = verdict_of(&mut recommit(plain().byzantine(2)));
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        let text = verdict.to_string();
+        assert!(
+            text.contains(&format!(
+                "  byzantine (left out of the safety oracles): 2\n    {}\n",
+                expected[0]
+            )),
+            "{text}"
+        );
     }
 
     fn lost() -> Scenario {

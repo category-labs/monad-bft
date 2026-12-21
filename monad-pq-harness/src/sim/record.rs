@@ -120,7 +120,7 @@ impl SimNode {
     }
 
     pub fn blocks(&self) -> &BTreeMap<Slot, LedgerRecord> {
-        self.recorder.blocks()
+        &self.ledger
     }
 
     // the BlockEntries emitted again, identical, after a restart
