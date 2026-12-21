@@ -200,6 +200,24 @@ pub enum PersistLog {
     Ledger,
 }
 
+impl PersistLog {
+    pub(crate) fn file_name(self) -> &'static str {
+        match self {
+            Self::Cadence => "cadence.log",
+            Self::ChainSync => "chain_sync.log",
+            Self::Ledger => "ledger.log",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Storage {
+    #[default]
+    Memory,
+    File,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Persist {
@@ -704,6 +722,7 @@ pub struct Scenario {
     pub(crate) node_configs: Vec<(u64, ConfigTweak)>,
     pub(crate) allow_emulated: BTreeSet<OpKind>,
     pub(crate) pin: Option<Backend>,
+    pub(crate) storage: Storage,
     pub(crate) sim_sequential: bool,
     pub(crate) sim: SimHatches,
 }
@@ -732,6 +751,7 @@ impl Scenario {
             node_configs: Vec::new(),
             allow_emulated: BTreeSet::new(),
             pin: None,
+            storage: Storage::default(),
             sim_sequential: false,
             sim: SimHatches::default(),
         }
@@ -968,6 +988,11 @@ impl Scenario {
 
     pub fn sim_check(mut self, check: impl FnOnce(&Swarm<SimNode>, &Needs) + 'static) -> Self {
         self.sim.checks.push(Box::new(check));
+        self
+    }
+
+    pub fn storage(mut self, storage: Storage) -> Self {
+        self.storage = storage;
         self
     }
 

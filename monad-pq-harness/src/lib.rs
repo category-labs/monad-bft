@@ -17,6 +17,7 @@
 
 mod behavior;
 pub mod configgen;
+mod files;
 mod mover;
 mod needs;
 pub mod offset;
@@ -50,7 +51,7 @@ pub mod prelude {
         scenario,
         scenario::{
             FragmentAttack, Injection, Loses, Needs, OpKind, Outcome, Persist, PersistLog,
-            Question, Scenario, Source, Stores, TimingPreset, f,
+            Question, Scenario, Source, Storage, Stores, TimingPreset, f,
         },
         select::Backend,
         sim::{

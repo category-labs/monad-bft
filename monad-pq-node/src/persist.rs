@@ -94,6 +94,8 @@ pub struct FileStore<K, V> {
     // this log's marker nonce, new at every compaction
     nonce: Nonce,
     dirty: bool,
+    #[cfg(feature = "harness_seams")]
+    torn_tail: u64,
     _codec: PhantomData<fn() -> (K, V)>,
 }
 
@@ -120,6 +122,8 @@ where
         };
         let mut store = PersistStore::default();
         let mut at = 0;
+        #[cfg(feature = "harness_seams")]
+        let mut torn_tail = 0;
         // a compacted log, synced and renamed in whole, opens with its marker
         let mut nonce = [0; NONCE];
         if !bytes.is_empty() {
@@ -147,6 +151,10 @@ where
                 Err(what) => {
                     let dropped = bytes.len() - at;
                     tracing::warn!(path = %path.display(), at, dropped, what, "persist log torn tail dropped");
+                    #[cfg(feature = "harness_seams")]
+                    {
+                        torn_tail = dropped as u64;
+                    }
                     break;
                 }
             }
@@ -162,10 +170,17 @@ where
             compact_min: COMPACT_MIN_BYTES,
             nonce,
             dirty: false,
+            #[cfg(feature = "harness_seams")]
+            torn_tail,
             _codec: PhantomData,
         };
         file_store.compact()?;
         Ok(file_store)
+    }
+
+    #[cfg(feature = "harness_seams")]
+    pub fn torn_tail(&self) -> u64 {
+        self.torn_tail
     }
 
     // the live entries alone, swapped in atomically, then appended to

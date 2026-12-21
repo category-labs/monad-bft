@@ -82,8 +82,31 @@ scenario! {
         .sim_check(|swarm, _| assert!(revoted_at(swarm, VOTED)))
     }
 
+    fn iii9_negative_control_persist_kept_on_file_stores_never_revotes() {
+        iii9(Persist::Kept, Outcome::Assert).storage(Storage::File)
+    }
+
+    fn iii9_positive_control_persist_lost_on_file_stores_revotes_the_open_slot() {
+        open_at_restart(iii9(
+            Persist::Lost,
+            Outcome::ExpectViolation(Some(Safety::LostPersistRevote)),
+        ))
+        .storage(Storage::File)
+        .sim_check(|swarm, _| assert!(revoted_at(swarm, VOTED)))
+    }
+
+    fn iii9_torn_cadence_log_drops_the_torn_tail_and_keeps_safety() {
+        iii9(
+            Persist::Torn {
+                logs: vec![PersistLog::Cadence],
+            },
+            Outcome::Assert,
+        )
+        .storage(Storage::File)
+    }
+
     #[should_panic(expected = "refused")]
-    fn iii9_torn_cadence_log_is_refused_on_the_sim() {
+    fn iii9_torn_cadence_log_is_refused_on_memory_stores() {
         iii9(
             Persist::Torn {
                 logs: vec![PersistLog::Cadence],

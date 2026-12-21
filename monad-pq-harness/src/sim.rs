@@ -24,11 +24,13 @@ mod check;
 pub mod equivocator;
 mod network;
 mod record;
+mod stores;
 mod wire;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -84,10 +86,11 @@ pub(crate) use self::{
 pub use crate::recorder::{VoteKey, cadence_of};
 use crate::{
     configgen::{ConfigGen, ConfigTweak, deadline_of_slot},
+    files,
     mover::{Completion, Counters, Datagram, Mover, PartialShape, SentFragment},
     offset::Offset,
     recorder::{Recorder, vote_key},
-    scenario::{FragmentAttack, InjectFragment},
+    scenario::{FragmentAttack, InjectFragment, PersistLog},
 };
 
 pub const LATENCY: Duration = Duration::from_millis(10);
@@ -392,6 +395,7 @@ pub struct SimNode {
     // None while down after a crash; its stores are kept in `stores`
     node: Option<Box<dyn Validator>>,
     stores: Option<NodeStores>,
+    store_dir: Option<PathBuf>,
     // the table of a slot names the recipients of a wire message
     epoch_handle: EpochHandle,
 
@@ -458,6 +462,7 @@ impl SimNode {
             factory,
             node: Some(node),
             stores: None,
+            store_dir: None,
             epoch_handle,
             recorder: Recorder::new(id),
             sends: None,
@@ -552,6 +557,16 @@ impl SimNode {
         self.spec.is_some()
     }
 
+    pub(crate) fn with_file_stores(mut self, dir: PathBuf) -> Self {
+        assert_eq!(self.incarnation, 0, "file stores from the first boot");
+        self.store_dir = Some(dir);
+        let stores = self.boot_stores();
+        let node = self.build(stores);
+        self.epoch_handle = node.epoch_handle().clone();
+        self.node = Some(node);
+        self
+    }
+
     pub(crate) fn with_transport(mut self) -> Self {
         self.mover = Some(Mover::default());
         self
@@ -604,7 +619,10 @@ impl SimNode {
             token.cancel();
         }
         if let Some(node) = self.node.take() {
-            self.stores = Some(node.into_stores());
+            let stores = node.into_stores();
+            if self.store_dir.is_none() {
+                self.stores = Some(stores);
+            }
         }
         if let Some(mover) = &mut self.mover {
             mover.down(u64::from(self.id));
@@ -615,16 +633,9 @@ impl SimNode {
     // late start). What the harness recorded of earlier incarnations stays.
     pub fn restart(&mut self, ctx: &mut Ctx) {
         self.take_anchors();
-        if let Some(node) = self.node.take() {
-            self.stores = Some(node.into_stores());
-        }
-        let stores = self.stores.take().unwrap_or_else(NodeStores::in_memory);
         self.incarnation += 1;
-        let node = (self.factory)(stores, self.incarnation);
-        let node = match &self.observer {
-            Some(observer) => node.observed(Arc::clone(observer)),
-            None => node,
-        };
+        let stores = self.boot_stores();
+        let node = self.build(stores);
         self.anchors_taken = 0;
         self.epoch_handle = node.epoch_handle().clone();
         self.node = Some(node);
@@ -634,6 +645,31 @@ impl SimNode {
             token.cancel();
         }
         self.init(ctx);
+    }
+
+    fn boot_stores(&mut self) -> NodeStores {
+        let kept = match self.node.take() {
+            Some(node) => Some(node.into_stores()),
+            None => self.stores.take(),
+        };
+        let Some(dir) = &self.store_dir else {
+            return kept.unwrap_or_else(NodeStores::in_memory);
+        };
+        drop(kept);
+        let mut torn_tails = Vec::new();
+        let stores = stores::open(dir, &mut torn_tails);
+        for (log, dropped) in torn_tails {
+            self.recorder.torn_tail(self.incarnation, log, dropped);
+        }
+        stores
+    }
+
+    fn build(&mut self, stores: NodeStores) -> Box<dyn Validator> {
+        let node = (self.factory)(stores, self.incarnation);
+        match &self.observer {
+            Some(observer) => node.observed(Arc::clone(observer)),
+            None => node,
+        }
     }
 
     fn scheduled_restart(&mut self, ctx: &mut Ctx) {
@@ -646,7 +682,9 @@ impl SimNode {
     // while down: the next boot finds an empty Ledger store, the others kept
     pub(crate) fn wipe_ledger_store(&mut self) {
         assert!(self.down, "wipe a store only while down");
-        if let Some(stores) = &mut self.stores {
+        if let Some(dir) = &self.store_dir {
+            files::remove(dir, &[PersistLog::Ledger]);
+        } else if let Some(stores) = &mut self.stores {
             stores.ledger = Box::new(PersistStore::default());
         }
     }
@@ -654,8 +692,24 @@ impl SimNode {
     // the next boot finds every store empty, its persist lost
     pub(crate) fn wipe_stores(&mut self) {
         assert!(self.down, "wipe stores only while down");
-        self.stores = Some(NodeStores::in_memory());
+        match &self.store_dir {
+            Some(dir) => files::remove(dir, &files::LOGS),
+            None => self.stores = Some(NodeStores::in_memory()),
+        }
         self.recorder.persist_lost(self.incarnation + 1);
+    }
+
+    pub(crate) fn tear_logs(&mut self, logs: &[PersistLog]) {
+        assert!(self.down, "tear a log only while down");
+        let dir = self
+            .store_dir
+            .as_ref()
+            .expect("a torn restart needs .storage(Storage::File)");
+        for log in logs {
+            if let Some(tear) = files::tear(dir, *log) {
+                self.recorder.tore(self.incarnation + 1, *log, tear);
+            }
+        }
     }
 
     fn take_anchors(&mut self) {
@@ -1222,6 +1276,21 @@ pub fn restart_without_ledger_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Tim
         .sim()
         .schedule(handle, at, "restart", |node: &mut SimNode, ctx| {
             node.wipe_ledger_store();
+            node.scheduled_restart(ctx)
+        });
+}
+
+pub(crate) fn restart_torn_at(
+    swarm: &mut Swarm<SimNode>,
+    id: NodeId,
+    at: Time,
+    logs: Vec<PersistLog>,
+) {
+    let handle = swarm.handle(&id).expect("a node");
+    swarm
+        .sim()
+        .schedule(handle, at, "restart", move |node: &mut SimNode, ctx| {
+            node.tear_logs(&logs);
             node.scheduled_restart(ctx)
         });
 }

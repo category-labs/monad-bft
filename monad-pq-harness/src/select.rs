@@ -29,7 +29,8 @@ use crate::{
     needs::{CLOCK_TAIL_DELTAS, outages},
     offset::Offset,
     scenario::{
-        FragmentAttack, InjectFragment, Loses, Needs, Op, Outcome, Persist, Question, WireAction,
+        FragmentAttack, InjectFragment, Loses, Needs, Op, Outcome, Persist, Question, Storage,
+        WireAction,
     },
     sim::{LATENCY, parallel_check_threads},
     text::{declared_byzantine, list, nodes},
@@ -77,7 +78,7 @@ impl Backend {
         }
     }
 
-    fn op_label(self, op: &Op) -> Label {
+    fn op_label(self, op: &Op, storage: Storage) -> Label {
         match (self, op) {
             (
                 _,
@@ -113,18 +114,44 @@ impl Backend {
                     persist: Persist::Torn { .. },
                     ..
                 },
-            ) => Label::Unsupported("the sim's stores are in memory, with no log tail to tear"),
+            ) if storage == Storage::Memory => Label::Unsupported(
+                "the sim's stores are in memory, with no log tail to tear: run it on \
+                 .storage(Storage::File)",
+            ),
             (
                 Self::InProcess | Self::Udp,
                 Op::Restart {
                     persist: Persist::LedgerLost,
                     ..
                 },
-            ) => Label::Unsupported(
-                "the plan describes no lowering of a lost ledger store on this backend yet",
-            ),
+            ) => Label::Unsupported("a lost ledger store lands with the in-process backend"),
             (_, Op::Restart { .. }) => Label::Native,
             (_, Op::Join { .. }) => Label::Native,
+        }
+    }
+
+    fn op_detail(self, op: &Op) -> Option<String> {
+        match (self, op) {
+            (
+                _,
+                Op::Restart {
+                    persist: Persist::LedgerLost,
+                    ..
+                },
+            ) => Some("only the Ledger persist log is lost; [ledger].dir is kept".to_owned()),
+            (
+                Self::Sim,
+                Op::Restart {
+                    persist: Persist::Torn { .. },
+                    ..
+                },
+            ) => Some(
+                "synthesized: each named log is cut inside its first record after the last sync \
+                 marker, or, with no unsynced record, a partial record is appended; it takes \
+                 effect when the node drops it as a torn tail at boot"
+                    .to_owned(),
+            ),
+            _ => None,
         }
     }
 
@@ -224,8 +251,8 @@ impl Backend {
     fn labels(self, needs: &Needs) -> Vec<NamedLabel> {
         let ops = needs.schedule.iter().map(|step| NamedLabel {
             op: step.to_string(),
-            label: self.op_label(&step.op),
-            detail: None,
+            label: self.op_label(&step.op, needs.storage),
+            detail: self.op_detail(&step.op),
         });
         ops.chain(self.typed(needs)).collect()
     }
@@ -248,7 +275,7 @@ impl Backend {
             ));
         }
         for step in &needs.schedule {
-            match self.op_label(&step.op) {
+            match self.op_label(&step.op, needs.storage) {
                 Label::Native => {}
                 Label::Emulated(_) if needs.allow_emulated.contains(&step.op.kind()) => {}
                 Label::Emulated(why) => unmet.push(format!(
@@ -531,8 +558,18 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
             scheme_name(needs.scheme)
         ));
     }
-    if backend == Backend::Sim {
-        preconditions.push("persist logs in memory: the file format is not exercised".to_owned());
+    match (backend, needs.storage) {
+        (Backend::Sim, Storage::Memory) => preconditions
+            .push("persist logs in memory: the file format is not exercised".to_owned()),
+        (Backend::Sim, Storage::File) => {
+            preconditions.push(format!(
+                "persist logs in files under {}, a dir per run and node: every \
+                 restart reopens them from disk, so the file format, torn-tail recovery and \
+                 compaction run; fsync cost is not modelled",
+                env::temp_dir().display()
+            ));
+        }
+        _ => {}
     }
     preconditions
 }
@@ -914,6 +951,25 @@ mod tests {
             .restart(Slot(20), 1, torn);
         let refusal = plan(&scenario, Env::default()).expect_err("refused");
         assert!(unmet(&refusal, Backend::Sim)[0].contains("in memory"));
+        let selection =
+            plan(&scenario.storage(Storage::File), Env::default()).expect("file stores");
+        assert_eq!(selection.backend, Backend::Sim);
+        assert_eq!(selection.labels[1].label, Label::Native);
+        let files = "persist logs in files under";
+        assert!(
+            selection
+                .preconditions
+                .iter()
+                .any(|line| line.starts_with(files)),
+            "{selection}"
+        );
+        assert!(
+            !selection
+                .preconditions
+                .iter()
+                .any(|line| line.contains("in memory")),
+            "{selection}"
+        );
     }
 
     #[test]
@@ -2490,12 +2546,12 @@ mod tests {
             .scheme(Scheme::D33LeanSig)
             .crash(Slot(30), 3, Loses::Memory)
             .restart(Slot(40), 3, Persist::LedgerLost);
-        let refusal = plan(&runtime, Env::default()).expect_err("no lowering described");
+        let refusal = plan(&runtime, Env::default()).expect_err("not lowered yet");
         for backend in [Backend::InProcess, Backend::Udp] {
             assert!(
                 unmet(&refusal, backend).contains(
-                    &".restart(Slot(40), 3, Persist::LedgerLost) is unsupported: the plan \
-                      describes no lowering of a lost ledger store on this backend yet"
+                    &".restart(Slot(40), 3, Persist::LedgerLost) is unsupported: a lost ledger \
+                      store lands with the in-process backend"
                         .to_owned()
                 ),
                 "{refusal}"

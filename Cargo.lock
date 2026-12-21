@@ -6199,6 +6199,7 @@ dependencies = [
  "rapidhash",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
 ]
 

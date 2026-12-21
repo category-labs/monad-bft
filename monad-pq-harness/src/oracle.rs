@@ -24,6 +24,7 @@ use serde::Serialize;
 
 use crate::{
     configgen::scheme_name,
+    files::Tear,
     needs::{CatchUp, outages},
     offset::Offset,
     run_record::{FragmentCount, PathMix, RunRecord, RunRecords, all_excluded},
@@ -298,6 +299,8 @@ impl SafetyReport {
 pub(crate) struct Activation {
     pub step: String,
     pub activated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torn: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -651,7 +654,10 @@ impl fmt::Display for Judged<'_> {
             } else {
                 "NOT activated"
             };
-            writeln!(f, "  op {}: {state}", op.step)?;
+            match &op.torn {
+                Some(torn) => writeln!(f, "  op {}: {state}; {torn}", op.step)?,
+                None => writeln!(f, "  op {}: {state}", op.step)?,
+            }
         }
         for rule in &verdict.wire_rules {
             let past = rule.action.past();
@@ -973,6 +979,8 @@ fn activations(records: &RunRecords, needs: &Needs) -> Vec<Activation> {
             *count += 1;
             *count
         };
+        let next_up = ups.get(&node).copied().unwrap_or(0) + 1;
+        let torn = torn_tails_of(&step.op, record, next_up);
         let activated = match &step.op {
             Op::Crash { .. } => crashes >= bump(&mut downs),
             Op::Restart { .. } | Op::Join { .. } => {
@@ -984,15 +992,62 @@ fn activations(records: &RunRecords, needs: &Needs) -> Vec<Activation> {
                     }
                 );
                 let crashed = !stale || crashes >= bump(&mut downs);
-                crashed && restarts >= bump(&mut ups)
+                crashed
+                    && restarts >= bump(&mut ups)
+                    && torn.as_ref().is_none_or(|(dropped, _)| *dropped)
             }
         };
         activations.push(Activation {
             step: step.to_string(),
             activated,
+            torn: torn.map(|(_, described)| described),
         });
     }
     activations
+}
+
+fn torn_tails_of(op: &Op, record: &RunRecord, incarnation: u32) -> Option<(bool, String)> {
+    let Op::Restart {
+        persist: Persist::Torn { logs },
+        ..
+    } = op
+    else {
+        return None;
+    };
+    let mut all_dropped = true;
+    let described = logs
+        .iter()
+        .map(|log| {
+            let tear = record
+                .tears
+                .iter()
+                .find(|torn| torn.incarnation == incarnation && torn.log == *log)
+                .map(|torn| torn.tear);
+            let dropped: u64 = record
+                .torn_tails
+                .iter()
+                .filter(|tail| tail.incarnation == incarnation && tail.log == *log)
+                .map(|tail| tail.dropped)
+                .sum();
+            all_dropped &= dropped > 0;
+            let tear = match tear {
+                Some(Tear::Unsynced { records }) => {
+                    format!("{records} unsynced records cut mid-record (unsynced writes lost)")
+                }
+                Some(Tear::Appended) => {
+                    "no unsynced records, a partial record appended (garbage tail only)".to_owned()
+                }
+                None => "nothing torn".to_owned(),
+            };
+            let boot = match dropped {
+                0 => "kept no torn tail at boot".to_owned(),
+                dropped => format!("dropped a {dropped}-byte torn tail at boot"),
+            };
+            format!("{}: {tear}, {boot}", log.file_name())
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some((all_dropped, described))
 }
 
 fn anchored(needs: &Needs, resolved: &[Resolved]) -> Vec<Anchored> {
@@ -1470,7 +1525,10 @@ mod tests {
     use crate::{
         configgen::SyncProfile,
         runner::{SimRun, sequential_run, verdict_of},
-        scenario::{Injection, Loses, Persist, Question, Scenario, Source, TimingPreset},
+        scenario::{
+            Injection, Loses, Persist, PersistLog, Question, Scenario, Source, Storage,
+            TimingPreset,
+        },
         sim::{
             DropRule, Mute, NodeSpec, SimMessage, SimNode, at_deadline, cadence_message,
             cadence_of, clock_diff, crash_at, drop_any, relayed_chunks, reliable, restart_at,
@@ -2460,8 +2518,63 @@ mod tests {
         });
         let text = verdict.to_string();
         assert!(
-            text.contains("  .restart(Slot(24), 3, Persist::LedgerLost): native\n"),
+            text.contains("  .restart(Slot(24), 3, Persist::LedgerLost): native; only the Ledger"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn a_lost_ledger_log_on_file_stores_keeps_the_vote_persist() {
+        let mut scenario = plain()
+            .slots(60)
+            .storage(Storage::File)
+            .crash(Slot(20), 3, Loses::Memory)
+            .restart(Slot(24), 3, Persist::LedgerLost);
+        let (run, selection) = sequential_run(&mut scenario);
+        let verdict = judge(&run.records, &selection);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert!(verdict.ops.iter().all(|op| op.activated), "{verdict}");
+        assert!(safety(&verdict, Safety::NoEquivocation).exempt.is_empty());
+        run.swarm.with_node(&NodeId::dummy(3), |sim| {
+            assert_eq!(sim.persist_era(), 0);
+            assert!(sim.executed().expect("executed").slot >= Slot(50));
+        });
+    }
+
+    #[test]
+    fn a_torn_restart_whose_tail_was_not_dropped_is_vacuous() {
+        let torn = Persist::Torn {
+            logs: vec![PersistLog::Cadence, PersistLog::Ledger],
+        };
+        let mut scenario = plain()
+            .slots(60)
+            .storage(Storage::File)
+            .crash(Slot(20), 3, Loses::Memory)
+            .restart(Slot(24), 3, torn);
+        let (mut run, selection) = sequential_run(&mut scenario);
+        let verdict = judge(&run.records, &selection);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        let tails = &mut run.records.nodes[3].torn_tails;
+        assert_eq!(tails.len(), 2, "{tails:?}");
+        tails.retain(|tail| tail.log == PersistLog::Cadence);
+        let verdict = judge(&run.records, &selection);
+        assert_eq!(
+            vacuous(&verdict),
+            [
+                ".restart(Slot(24), 3, Persist::Torn { logs: vec![PersistLog::Cadence, \
+              PersistLog::Ledger] }) never took effect"
+            ],
+            "{verdict}"
+        );
+        let text = verdict.to_string();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("  op .restart"))
+            .expect("the torn restart's line");
+        assert!(
+            line.contains("torn tail at boot; ledger.log: ")
+                && line.ends_with(", kept no torn tail at boot"),
+            "{verdict}"
         );
     }
 

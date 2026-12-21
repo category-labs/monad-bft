@@ -34,18 +34,19 @@ use serde::Serialize;
 
 use crate::{
     configgen::ConfigGen,
+    files::RunDir,
     oracle::{Verdict, judge},
     run_record::{FragmentCount, InjectCount, RunRecords},
     scenario::{
         Needs, Op, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild, SimObserver,
-        Stores, WireScope,
+        Storage, Stores, WireScope,
     },
     select::{Backend, Env, Refusal, Selection, select},
     sim::{
         InjectCounters, LATENCY, NodeSpec, Observer, Scoped, ScopedDelay, ScopedDrop, SimMessage,
         SimNode, at_deadline, clock_diff, crash_at, inject_at, inject_fragment_at, jittered_over,
-        parallel_check_threads, restart_at, restart_lost_at, restart_without_ledger_at, run_digest,
-        start_swarm, time_at,
+        parallel_check_threads, restart_at, restart_lost_at, restart_torn_at,
+        restart_without_ledger_at, run_digest, start_swarm, time_at,
     },
 };
 
@@ -124,6 +125,7 @@ pub(crate) fn sequential_run(scenario: &mut Scenario) -> (SimRun, Selection) {
 pub(crate) struct SimRun {
     pub swarm: Swarm<SimNode>,
     pub records: RunRecords,
+    _store_dir: Option<RunDir>,
 }
 
 enum Event<'a> {
@@ -277,6 +279,7 @@ fn run_swarm(
         .iter()
         .map(|(id, build)| (*id, build))
         .collect();
+    let store_dir = (needs.storage == Storage::File).then(RunDir::new);
     let unborn = |id: u64| {
         needs
             .schedule
@@ -321,6 +324,10 @@ fn run_swarm(
                 }
                 None => node,
             };
+            let node = match &store_dir {
+                Some(dir) => node.with_file_stores(dir.node(id)),
+                None => node,
+            };
             let node = match needs.clock_offsets.iter().find(|offset| offset.node == id) {
                 Some(offset) => node.with_clock_offset(clock_diff(offset.offset)),
                 None => node,
@@ -356,9 +363,9 @@ fn run_swarm(
                 ..
             } => restart_without_ledger_at(&mut swarm, id, at),
             Op::Restart {
-                persist: Persist::Torn { .. },
+                persist: Persist::Torn { logs },
                 ..
-            } => panic!("{step} was selected for the sim, which cannot tear a log"),
+            } => restart_torn_at(&mut swarm, id, at, logs.clone()),
             Op::Join {
                 stores: Stores::Empty,
                 ..
@@ -466,6 +473,7 @@ fn run_swarm(
         wire_counts,
         injected,
         fragments,
+        store_dir,
     }
 }
 
@@ -474,6 +482,7 @@ struct SwarmRun {
     wire_counts: Vec<u64>,
     injected: Vec<InjectCount>,
     fragments: Vec<FragmentCount>,
+    store_dir: Option<RunDir>,
 }
 
 fn sequential_swarm(
@@ -487,6 +496,7 @@ fn sequential_swarm(
         wire_counts,
         injected,
         fragments,
+        store_dir,
     } = run_swarm(generator, hatches, scenario, needs, None);
     let nodes = (0..needs.nodes)
         .map(|node| swarm.with_node(&NodeId::dummy(node), SimNode::run_record))
@@ -499,6 +509,7 @@ fn sequential_swarm(
             injected,
             fragments,
         },
+        _store_dir: store_dir,
     }
 }
 

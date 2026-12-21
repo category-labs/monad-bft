@@ -20,7 +20,9 @@ use monad_pq_coda::View;
 use serde::Serialize;
 
 use crate::{
+    files::Tear,
     offset::Offset,
+    scenario::PersistLog,
     sim::{AttackTicks, Poisoned},
 };
 
@@ -93,6 +95,20 @@ pub(crate) struct Equivocated {
     pub within_persist: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TornTail {
+    pub incarnation: u32,
+    pub log: PersistLog,
+    pub dropped: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TornLog {
+    pub incarnation: u32,
+    pub log: PersistLog,
+    pub tear: Tear,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct RunRecord {
     pub blocks: BTreeMap<Slot, BlockEntry>,
@@ -101,6 +117,8 @@ pub(crate) struct RunRecord {
     pub anchors: Vec<(u32, Slot)>,
     pub own_vote_keys: u64,
     pub equivocations: Vec<Equivocated>,
+    pub torn_tails: Vec<TornTail>,
+    pub tears: Vec<TornLog>,
     pub crashes: u32,
     pub restarts: u32,
 }

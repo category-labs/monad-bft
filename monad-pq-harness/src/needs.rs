@@ -30,8 +30,8 @@ use crate::{
     oracle::{CATCH_UP_K, IN_FLIGHT, Incarnations, RECOVERY_ALLOWANCE, Scope, Until},
     scenario::{
         ClockOffset, Hatch, Inject, InjectFragment, LinkLatency, Op, OpKind, Outcome, Persist,
-        Question, Scenario, Source, Step, Stores, TimingPreset, WireAction, WireScope, f, millis,
-        serialize_scheme, some_micros,
+        Question, Scenario, Source, Step, Storage, Stores, TimingPreset, WireAction, WireScope, f,
+        millis, serialize_scheme, some_micros,
     },
     select::{Backend, Refusal},
     sim::LATENCY,
@@ -250,6 +250,7 @@ impl Scenario {
                 scopes,
                 allow_emulated: self.allow_emulated.clone(),
                 pin: self.pin,
+                storage: self.storage,
                 sim_hatches: self.sim.names(),
                 sim_parallel_check: !self.sim_sequential,
             }),
@@ -1080,6 +1081,7 @@ pub struct Needs {
     pub(crate) scopes: Vec<Scope>,
     pub(crate) allow_emulated: BTreeSet<OpKind>,
     pub(crate) pin: Option<Backend>,
+    pub(crate) storage: Storage,
     pub(crate) sim_hatches: Vec<Hatch>,
     pub(crate) sim_parallel_check: bool,
 }

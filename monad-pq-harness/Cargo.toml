@@ -13,6 +13,7 @@ bytes = { workspace = true }
 rapidhash = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 tracing = { workspace = true }
 
 monad-mcp-common = { workspace = true }

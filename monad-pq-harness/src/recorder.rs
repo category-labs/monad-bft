@@ -23,8 +23,10 @@ use monad_pq_net::wire::WireMessage;
 use monad_pq_node::ledger_sink::LedgerRecord;
 
 use crate::{
+    files::Tear,
     offset::Offset,
-    run_record::{Equivocated, RunRecord},
+    run_record::{Equivocated, RunRecord, TornLog, TornTail},
+    scenario::PersistLog,
 };
 
 // A vote a validator may send once: (slot, kind, Coda view or 0). Sending
@@ -65,6 +67,8 @@ pub struct Recorder {
     // every distinct own vote sent, with the incarnations it was sent in
     own_votes: BTreeMap<VoteKey, BTreeMap<Vec<u8>, BTreeSet<u32>>>,
     lost_persist_at: Vec<u32>,
+    torn_tails: Vec<TornTail>,
+    tears: Vec<TornLog>,
     crashes: u32,
     restarts: u32,
 }
@@ -80,6 +84,8 @@ impl Recorder {
             anchors: Vec::new(),
             own_votes: BTreeMap::new(),
             lost_persist_at: Vec::new(),
+            torn_tails: Vec::new(),
+            tears: Vec::new(),
             crashes: 0,
             restarts: 0,
         }
@@ -139,6 +145,22 @@ impl Recorder {
 
     pub fn persist_lost(&mut self, from_incarnation: u32) {
         self.lost_persist_at.push(from_incarnation);
+    }
+
+    pub(crate) fn torn_tail(&mut self, incarnation: u32, log: PersistLog, dropped: u64) {
+        self.torn_tails.push(TornTail {
+            incarnation,
+            log,
+            dropped,
+        });
+    }
+
+    pub(crate) fn tore(&mut self, incarnation: u32, log: PersistLog, tear: Tear) {
+        self.tears.push(TornLog {
+            incarnation,
+            log,
+            tear,
+        });
     }
 
     pub fn commits(&self) -> &BTreeMap<Slot, (Metablock, CommitPath, Offset)> {
@@ -249,6 +271,8 @@ impl Recorder {
             anchors: self.anchors.clone(),
             own_vote_keys: self.own_votes.len() as u64,
             equivocations: equivocations.collect(),
+            torn_tails: self.torn_tails.clone(),
+            tears: self.tears.clone(),
             crashes: self.crashes,
             restarts: self.restarts,
         }
