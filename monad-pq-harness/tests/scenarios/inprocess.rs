@@ -54,4 +54,23 @@ scenario! {
     fn a_late_validator_catches_up_by_chain_sync_in_process() {
         late_validator().pin(Backend::InProcess)
     }
+
+    fn iii9_unheld_persist_kept_never_revotes_in_process() {
+        iii9_unheld(Persist::Kept, Outcome::Assert).pin(Backend::InProcess)
+    }
+
+    fn iii9_unheld_torn_cadence_log_drops_the_torn_tail_in_process() {
+        iii9_unheld(
+            Persist::Torn {
+                logs: vec![PersistLog::Cadence],
+            },
+            Outcome::Assert,
+        )
+        .storage(Storage::File)
+        .pin(Backend::InProcess)
+    }
+
+    fn iii9_unheld_ledger_lost_restart_recovers_in_process() {
+        iii9_unheld(Persist::LedgerLost, Outcome::Assert).pin(Backend::InProcess)
+    }
 }

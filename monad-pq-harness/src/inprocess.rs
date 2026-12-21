@@ -18,7 +18,8 @@ mod tap;
 
 use std::{
     convert::identity,
-    path::PathBuf,
+    ffi::OsStr,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -46,12 +47,12 @@ use crate::{
     files::{self, RunDir},
     mover::{Counters, Mover},
     needs::Needs,
-    observe::{self, Panicked, RunLog},
+    observe::{self, Observed, Panicked, RunLog},
     offset::{Offset, WallClock},
     oracle::{Verdict, judge},
     recorder::Recorder,
     run_record::{HubCounts, NodeFailure, RunRecords},
-    scenario::{Change, Persist, Scenario},
+    scenario::{Change, Persist, PersistLog, Scenario},
     select::Selection,
 };
 
@@ -101,11 +102,6 @@ impl Lifecycle {
         for step in needs.schedule.iter().filter(|step| step.op.node() == node) {
             life.unborn |= step.starts_down();
             for (slot, change) in step.changes() {
-                if let Change::Restart(persist @ (Persist::LedgerLost | Persist::Torn { .. })) =
-                    &change
-                {
-                    panic!("{step}: a {persist} restart is not lowered in-process");
-                }
                 life.changes.push((Offset::deadline(slot.0), change));
             }
         }
@@ -426,6 +422,24 @@ impl NodeRun {
         self.recorder.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn torn_tails(&self, incarnation: u32) {
+        for observed in self.run.take_observed(self.node) {
+            let Observed::TornTail { file, dropped } = observed else {
+                continue;
+            };
+            let name = Path::new(&file).file_name();
+            match files::LOGS
+                .into_iter()
+                .find(|log| name == Some(OsStr::new(log.file_name())))
+            {
+                Some(log) => self.recorder().torn_tail(incarnation, log, dropped),
+                None => self.recorder().failed(NodeFailure::Host(format!(
+                    "a torn tail of {file}, which is no persist log the harness knows"
+                ))),
+            }
+        }
+    }
+
     async fn incarnate(&self, incarnation: u32, mut mover: Mover) -> Result<Up, NodeFailure> {
         let node = self.node;
         let _unattached = Unattached {
@@ -504,9 +518,20 @@ async fn live(mut run: NodeRun) -> NodeEnd {
                 break;
             };
             tokio::time::sleep_until(run.instant(at).into()).await;
-            if persist == Persist::Lost {
-                files::remove(&run.dir, &files::LOGS);
-                run.recorder().persist_lost(incarnation + 1);
+            match persist {
+                Persist::Kept => {}
+                Persist::Lost => {
+                    files::remove(&run.dir, &files::LOGS);
+                    run.recorder().persist_lost(incarnation + 1);
+                }
+                Persist::LedgerLost => files::remove(&run.dir, &[PersistLog::Ledger]),
+                Persist::Torn { logs } => {
+                    for log in logs {
+                        if let Some(tear) = files::tear(&run.dir, log) {
+                            run.recorder().tore(incarnation + 1, log, tear);
+                        }
+                    }
+                }
             }
             run.recorder().restarted();
             incarnation += 1;
@@ -519,6 +544,7 @@ async fn live(mut run: NodeRun) -> NodeEnd {
             }
         };
         end.boots.push((incarnation, up.booted));
+        run.torn_tails(incarnation);
         let Up {
             node: mut future,
             writer_crash,

@@ -37,7 +37,6 @@ use crate::{
 };
 
 const MAX_IN_PROCESS_NODES: u64 = 32;
-const IN_PROCESS_LIFECYCLE: &str = "in-process torn and ledger-lost restarts are not lowered yet";
 const IN_PROCESS_INJECTION: &str = "in-process injection and client txs are not lowered yet";
 const NOT_BUILT: &str = "not built yet";
 
@@ -124,13 +123,6 @@ impl Backend {
                  .storage(Storage::File)",
             ),
             (
-                Self::InProcess,
-                Op::Restart {
-                    persist: Persist::LedgerLost | Persist::Torn { .. },
-                    ..
-                },
-            ) => Label::Unsupported(IN_PROCESS_LIFECYCLE),
-            (
                 Self::Udp,
                 Op::Restart {
                     persist: Persist::LedgerLost,
@@ -174,7 +166,7 @@ impl Backend {
                     .to_owned(),
             ),
             (
-                Self::Sim,
+                Self::Sim | Self::InProcess,
                 Op::Restart {
                     persist: Persist::Torn { .. },
                     ..
@@ -1078,14 +1070,19 @@ mod tests {
                  finishes the block in hand); allow it with .allow_emulated(OpKind::Crash)"
             ]
         );
+    }
+
+    #[test]
+    fn a_torn_restart_on_memory_stores_runs_in_process_and_on_the_sim_only_over_files() {
         let torn = Persist::Torn {
             logs: vec![PersistLog::Ledger],
         };
         let scenario = plain(4)
             .crash(Slot(10), 1, Loses::Memory)
             .restart(Slot(20), 1, torn);
-        let refusal = plan(&scenario, Env::default()).expect_err("refused");
-        assert!(unmet(&refusal, Backend::Sim)[0].contains("in memory"));
+        let in_process = plan(&scenario, Env::default()).expect("in-process");
+        assert_eq!(in_process.backend, Backend::InProcess);
+        assert!(Backend::Sim.unmet(&in_process.needs)[0].contains("in memory"));
         let selection =
             plan(&scenario.storage(Storage::File), Env::default()).expect("file stores");
         assert_eq!(selection.backend, Backend::Sim);
@@ -1108,7 +1105,7 @@ mod tests {
     }
 
     #[test]
-    fn allowing_emulation_admits_a_queued_writes_crash_in_process_but_not_a_torn_restart() {
+    fn allowing_emulation_admits_a_queued_writes_crash_in_process_with_a_torn_restart() {
         let scenario = plain(4)
             .crash(Slot(10), 1, Loses::QueuedWrites)
             .restart(Slot(20), 1, Persist::Kept)
@@ -1127,15 +1124,17 @@ mod tests {
             .crash(Slot(10), 1, Loses::QueuedWrites)
             .restart(Slot(20), 1, torn)
             .allow_emulated(OpKind::Crash);
-        let refusal = plan(&scenario, Env::default()).expect_err("refused");
-        assert_eq!(
-            unmet(&refusal, Backend::InProcess),
-            [format!(
-                ".restart(Slot(20), 1, Persist::Torn {{ logs: vec![PersistLog::Cadence] }}) is unsupported: \
-                 {IN_PROCESS_LIFECYCLE}"
-            )]
+        let selection = plan(&scenario, Env::default()).expect("in-process");
+        assert_eq!(selection.backend, Backend::InProcess);
+        assert_eq!(selection.labels[1].label, Label::Native);
+        assert!(
+            selection.labels[1]
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.starts_with("synthesized")),
+            "{selection}"
         );
-        assert_eq!(unmet(&refusal, Backend::Udp), [NOT_BUILT]);
+        assert_eq!(Backend::Udp.unmet(&selection.needs), [NOT_BUILT]);
     }
 
     #[test]
@@ -2791,21 +2790,18 @@ mod tests {
             .scheme(Scheme::D33LeanSig)
             .crash(Slot(30), 3, Loses::Memory)
             .restart(Slot(40), 3, Persist::LedgerLost);
-        let refusal = plan(&runtime, Env::default()).expect_err("not lowered yet");
-        let restart = ".restart(Slot(40), 3, Persist::LedgerLost) is unsupported";
-        let unsupported = [
-            (Backend::InProcess, IN_PROCESS_LIFECYCLE),
-            (
-                Backend::Udp,
-                "a lost ledger store is not lowered on UDP yet",
-            ),
-        ];
-        for (backend, why) in unsupported {
-            assert!(
-                unmet(&refusal, backend).contains(&format!("{restart}: {why}")),
-                "{refusal}"
-            );
-        }
+        let in_process = plan(&runtime, Env::default()).expect("in-process");
+        assert_eq!(in_process.backend, Backend::InProcess);
+        assert_eq!(in_process.labels[1].label, Label::Native);
+        assert_eq!(
+            Backend::Udp.unmet(&in_process.needs),
+            [
+                NOT_BUILT.to_owned(),
+                ".restart(Slot(40), 3, Persist::LedgerLost) is unsupported: a lost ledger store \
+                 is not lowered on UDP yet"
+                    .to_owned()
+            ]
+        );
         let value = serde_json::to_value(&selection.needs.schedule[1]).expect("serializes");
         assert_eq!(value["op"]["persist"], "ledger_lost");
     }
