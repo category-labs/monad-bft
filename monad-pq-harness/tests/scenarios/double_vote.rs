@@ -17,13 +17,17 @@
 
 use monad_pq_harness::prelude::*;
 
+pub(crate) fn double_voter() -> Scenario {
+    Scenario::new(Question::Protocol, 4)
+        .seed(0xD0B1)
+        .slots(40)
+        .scheme(Scheme::D33Secp)
+        .double_vote(1, Slot(10))
+        .outcome(Outcome::ExpectViolation(Some(Safety::NoEquivocation)))
+}
+
 scenario! {
     fn a_double_voter_fires_no_equivocation() {
-        Scenario::new(Question::Protocol, 4)
-            .seed(0xD0B1)
-            .slots(40)
-            .scheme(Scheme::D33Secp)
-            .double_vote(1, Slot(10))
-            .outcome(Outcome::ExpectViolation(Some(Safety::NoEquivocation)))
+        double_voter()
     }
 }

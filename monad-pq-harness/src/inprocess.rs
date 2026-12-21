@@ -18,13 +18,20 @@ mod tap;
 
 use std::{
     convert::identity,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use monad_pq_net::transport::Link;
-use monad_pq_node::harness::{Clock, HarnessOptions, HarnessTransport, run_node_with};
+use monad_pq_api::Timestamp;
+use monad_pq_net::{transport::Link, wire::WireMessage};
+use monad_pq_node::{
+    harness::{Clock, HarnessOptions, HarnessTransport, run_node_with},
+    router::{Effect, NodeRouter, Routed, Router, Sink},
+};
 use tokio::sync::oneshot;
 
 use self::{
@@ -32,6 +39,7 @@ use self::{
     tap::{Observer, Tap},
 };
 use crate::{
+    behavior::{Behavior, BehaviorRouter, DoubleVote},
     configgen::{ConfigGen, SLOT_INTERVAL, synthetic_address},
     files::RunDir,
     mover::{Counters, Mover},
@@ -113,6 +121,26 @@ struct NodeRun {
     panic_at: Option<Offset>,
     boot_panics: bool,
     port_fault: PortFault,
+    behavior: Option<Behavior>,
+}
+
+enum Lowered {
+    Correct(NodeRouter),
+    Behaved(BehaviorRouter),
+}
+
+impl Router<WireMessage> for Lowered {
+    fn route(
+        &mut self,
+        now: Timestamp,
+        effect: Effect<WireMessage>,
+        sink: &mut impl Sink<Routed<WireMessage>>,
+    ) {
+        match self {
+            Self::Correct(router) => router.route(now, effect, sink),
+            Self::Behaved(router) => router.route(now, effect, sink),
+        }
+    }
 }
 
 struct Unattached {
@@ -164,6 +192,25 @@ fn run_with(scenario: &Scenario, selection: &Selection, faults: &Faults) -> Verd
     let addresses: Vec<_> = (0..needs.nodes).map(synthetic_address).collect();
     let hub = Hub::new(&addresses, INBOUND_QUEUE, end);
     let recorders: Vec<Arc<Mutex<Recorder>>> = (0..needs.nodes).map(|_| Arc::default()).collect();
+    let double_votes: Vec<Arc<AtomicU64>> =
+        needs.double_votes.iter().map(|_| Arc::default()).collect();
+    let behavior = |node: u64| {
+        let behaved = scenario.behaviors.iter().find(|(id, _)| *id == node);
+        let double_vote = || {
+            let (op, fired) = needs
+                .double_votes
+                .iter()
+                .zip(&double_votes)
+                .find(|(op, _)| op.node == node)?;
+            let (from, fired) = (op.from, Arc::clone(fired));
+            Some(Behavior::new(move |inner, config, _| {
+                DoubleVote::new(inner, config, from, Arc::clone(&fired))
+            }))
+        };
+        behaved
+            .map(|(_, behavior)| behavior.clone())
+            .or_else(double_vote)
+    };
     let threads: Vec<_> = (0..)
         .zip(&recorders)
         .map(|(node, recorder)| {
@@ -178,6 +225,7 @@ fn run_with(scenario: &Scenario, selection: &Selection, faults: &Faults) -> Verd
                 panic_at: Faults::at(faults.router_panic, node),
                 boot_panics: faults.boot_panic == Some(node),
                 port_fault: faults.port(node, &clock),
+                behavior: behavior(node),
             };
             thread::Builder::new()
                 .name(format!("node-{node}"))
@@ -212,7 +260,10 @@ fn run_with(scenario: &Scenario, selection: &Selection, faults: &Faults) -> Verd
         injected: Vec::new(),
         fragments: Vec::new(),
         txs_delivered: Vec::new(),
-        double_votes: Vec::new(),
+        double_votes: double_votes
+            .iter()
+            .map(|fired| fired.load(Ordering::Relaxed))
+            .collect(),
     };
     let verdict = judge(&records, selection);
     println!("{}", verdict.judged());
@@ -336,6 +387,7 @@ async fn live(run: NodeRun) -> NodeEnd {
         panic_at,
         boot_panics,
         port_fault,
+        behavior,
     } = run;
     let _unattached = Unattached {
         hub: Arc::clone(&hub),
@@ -346,6 +398,13 @@ async fn live(run: NodeRun) -> NodeEnd {
         Ok(manager) => manager.genesis(),
         Err(error) => {
             return NodeEnd::failed(NodeFailure::Host(format!("boot failed: {error:?}")));
+        }
+    };
+    let lower = {
+        let (config, epoch) = (generator.node(node), epoch.clone());
+        move |inner| match behavior {
+            Some(behavior) => Lowered::Behaved(behavior.wrap(inner, &config, &epoch)),
+            None => Lowered::Correct(inner),
         }
     };
     let observer = Observer {
@@ -368,7 +427,7 @@ async fn live(run: NodeRun) -> NodeEnd {
         handle
     }));
     let options = HarnessOptions {
-        wrap_router: |inner| Tap::new(inner, observer),
+        wrap_router: |inner| Tap::new(lower(inner), observer),
         transport,
         wrap_stores: identity,
         clock: clock.node_clock(),

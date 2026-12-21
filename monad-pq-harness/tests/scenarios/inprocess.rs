@@ -13,7 +13,9 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use monad_pq_harness::prelude::*;
+use monad_pq_harness::{prelude::*, sim::Mute};
+
+use super::double_vote::double_voter;
 
 scenario! {
     fn a_clean_runtime_run_boots_in_process_and_passes_the_floor() {
@@ -22,5 +24,18 @@ scenario! {
             .slots(30)
             .scheme(Scheme::D33LeanSig)
             .pin(Backend::InProcess)
+    }
+
+    fn a_muted_node_is_byzantine_in_process_and_the_rest_pass_the_floor() {
+        Scenario::new(Question::Runtime, 4)
+            .seed(0x3B17)
+            .slots(30)
+            .scheme(Scheme::D33Secp)
+            .behavior(3, Mute::new)
+            .pin(Backend::InProcess)
+    }
+
+    fn a_double_voter_fires_no_equivocation_in_process() {
+        double_voter().pin(Backend::InProcess)
     }
 }

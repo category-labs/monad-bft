@@ -39,7 +39,6 @@ use crate::{
 const MAX_IN_PROCESS_NODES: u64 = 32;
 const IN_PROCESS_LIFECYCLE: &str = "in-process crash, restart and join are not lowered yet";
 const IN_PROCESS_INJECTION: &str = "in-process injection and client txs are not lowered yet";
-const IN_PROCESS_BEHAVIOR: &str = "in-process behaviors and double votes are not lowered yet";
 const NOT_BUILT: &str = "not built yet";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -215,13 +214,6 @@ impl Backend {
         }
     }
 
-    fn behavior_label(self) -> Label {
-        match self {
-            Self::InProcess => Label::Unsupported(IN_PROCESS_BEHAVIOR),
-            Self::Sim | Self::Udp => Label::Native,
-        }
-    }
-
     fn typed(self, needs: &Needs) -> Vec<NamedLabel> {
         let named = |op: &dyn fmt::Display, label| NamedLabel {
             op: op.to_string(),
@@ -271,7 +263,7 @@ impl Backend {
         }));
         labels.extend(needs.behaviors.iter().map(|node| NamedLabel {
             op: format!(".behavior({node}, ..)"),
-            label: self.behavior_label(),
+            label: Label::Native,
             detail: Some(format!(
                 "node {node} is byzantine: counted toward f, scoped for the whole run, out of the \
                  clock quorum and left out of the safety oracles; what its router does is not \
@@ -280,7 +272,7 @@ impl Backend {
         }));
         labels.extend(needs.double_votes.iter().map(|op| NamedLabel {
             op: op.to_string(),
-            label: self.behavior_label(),
+            label: Label::Native,
             detail: Some(format!(
                 "node {node} sends a second, different Cadence vote (entries flipped), signed \
                  with its own key, for the first slot at or after {from} it votes in, once per \
@@ -2797,13 +2789,7 @@ mod tests {
             .map(|scope| (scope.by.as_str(), scope.why.as_str()))
             .collect();
         assert_eq!(scopes, [(".behavior(1, ..)", "it carries a behavior")]);
-        assert_eq!(
-            Backend::InProcess.unmet(needs),
-            [format!(
-                ".behavior(1, ..) is unsupported: {}",
-                IN_PROCESS_BEHAVIOR
-            )]
-        );
+        assert!(Backend::InProcess.unmet(needs).is_empty());
         assert_eq!(Backend::Udp.unmet(needs), [NOT_BUILT]);
         let header = selection.to_string();
         assert!(
@@ -2921,13 +2907,7 @@ mod tests {
         let needs = &selection.needs;
         assert!(needs.byzantine.is_empty());
         assert!(needs.scopes.is_empty());
-        assert_eq!(
-            Backend::InProcess.unmet(needs),
-            [format!(
-                ".double_vote(1, Slot(10)) is unsupported: {}",
-                IN_PROCESS_BEHAVIOR
-            )]
-        );
+        assert!(Backend::InProcess.unmet(needs).is_empty());
         assert_eq!(Backend::Udp.unmet(needs), [NOT_BUILT]);
         let header = selection.to_string();
         assert!(
