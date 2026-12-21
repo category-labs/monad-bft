@@ -44,11 +44,7 @@ use monad_pq_api::{
     state_sync::StateSyncOutput,
     transport::TransportInput,
 };
-use monad_pq_net::{
-    network::node_ids,
-    transport::{MAX_BYTES_PER_SENDER, MAX_IN_FLIGHT},
-    wire::{FRAGMENT_PAYLOAD_LEN, MAX_FRAGMENTS, WireMessage},
-};
+use monad_pq_net::{network::node_ids, wire::WireMessage};
 use monad_pq_node::{
     Node, NodeOutput, NodeStores,
     config::Config,
@@ -58,8 +54,8 @@ use monad_pq_node::{
 use monad_sim::{CancelToken, ClockDiff, Ctx, Handle, StepLabel, Time};
 use monad_sim_swarm::{Link, Net, Network, Parallel, SimClient, Swarm};
 use rapidhash::v3::{DEFAULT_RAPID_SECRETS, RapidStreamHasherV3, rapidhash_v3};
-use serde::Serialize;
 
+pub(crate) use self::network::{Scoped, ScopedDelay, ScopedDrop, jittered_over};
 pub use self::{
     check::{
         assert_blocks_agree, assert_blocks_agree_from, assert_commits_agree, assert_committed_on,
@@ -76,19 +72,16 @@ pub use self::{
         sim_wire_size, wire_kind,
     },
 };
-pub(crate) use self::{
-    network::{Scoped, ScopedDelay, ScopedDrop, jittered_over},
-    record::Poisoned,
-};
 pub use crate::recorder::{VoteKey, cadence_of};
 use crate::{
     configgen::{ConfigGen, ConfigTweak, deadline_of_slot},
     files,
-    mover::{Completion, Counters, Datagram, FORGER, Mover, PartialShape, SentFragment},
+    fragment_attack::{AttackTicks, Attacker, Poison, Poisoned, Victim},
+    mover::{Counters, Datagram, Mover, SentFragment},
     offset::Offset,
     recorder::{Recorder, vote_key},
     run_record::InjectCounters,
-    scenario::{FragmentAttack, InjectFragment, PersistLog},
+    scenario::{InjectFragment, PersistLog},
 };
 
 pub const LATENCY: Duration = Duration::from_millis(10);
@@ -129,50 +122,6 @@ impl From<ClockDiff> for Offset {
 }
 
 pub type SimOutput = NodeOutput<WireMessage>;
-
-struct Poisoning {
-    attack: FragmentAttack,
-    claimed: NodeId,
-    ids: BTreeMap<(u32, u64), (u16, u8)>,
-    datagrams: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub(crate) struct AttackTicks {
-    pub ticks: u64,
-    pub down: u64,
-    pub observed: u64,
-    pub target: Option<(u32, u64)>,
-    pub spent_at: Option<Offset>,
-}
-
-fn partial_shape(attack: FragmentAttack, seen: SentFragment) -> PartialShape {
-    let inner_kind = seen.inner_kind;
-    match attack {
-        FragmentAttack::Conflicting => PartialShape {
-            inner_kind,
-            count: seen.count,
-            sent: 1,
-        },
-        FragmentAttack::CountMismatch => PartialShape {
-            inner_kind,
-            count: match usize::from(seen.count) < MAX_FRAGMENTS {
-                true => seen.count + 1,
-                false => seen.count - 1,
-            },
-            sent: 1,
-        },
-        FragmentAttack::SpamPartials => {
-            let share = MAX_BYTES_PER_SENDER / MAX_IN_FLIGHT / FRAGMENT_PAYLOAD_LEN;
-            let sent = u16::try_from(share.clamp(1, MAX_FRAGMENTS - 1)).expect("a fragment count");
-            PartialShape {
-                inner_kind,
-                count: sent + 1,
-                sent,
-            }
-        }
-    }
-}
 
 mod sealed {
     pub trait Sealed {}
@@ -439,8 +388,8 @@ pub struct SimNode {
     spec: Option<NodeSpec>,
     mover: Option<Mover>,
     forged_msg_id: u64,
-    attack_ticks: BTreeMap<usize, AttackTicks>,
-    poisoned: BTreeMap<usize, Poisoning>,
+    attacker: Attacker,
+    victim: Victim,
     arrivals: BTreeMap<NodeId, (u64, u64)>,
     // down: crashed, or not booted yet; it neither steps nor receives
     down: bool,
@@ -491,8 +440,8 @@ impl SimNode {
             spec: None,
             mover: None,
             forged_msg_id: 0,
-            attack_ticks: BTreeMap::new(),
-            poisoned: BTreeMap::new(),
+            attacker: Attacker::default(),
+            victim: Victim::new(u64::from(id)),
             arrivals: BTreeMap::new(),
             down: false,
             incarnation: 0,
@@ -843,8 +792,10 @@ impl SimNode {
     fn transmit(&mut self, outbound: WireOutbound<WireMessage>, ctx: &mut Ctx) {
         let net = self.net.expect("node not wired");
         let mut framed = self.framed(&outbound);
-        if !self.attack_ticks.is_empty() {
-            self.note_spent(offset_of(ctx.now()));
+        if let Some(mover) = &self.mover {
+            let now = offset_of(ctx.now());
+            let attacker = &mut self.attacker;
+            attacker.note_spent(mover, u64::from(self.id), self.incarnation, now);
         }
         let WireOutbound { to, message, qos } = outbound;
         let Some(to) = node_ids(&to, &self.epoch_handle) else {
@@ -1065,44 +1016,12 @@ impl SimNode {
     }
 
     fn attack_tick(&mut self, op: usize, ahead: u64) -> Option<SentFragment> {
-        let down = self.down;
-        let incarnation = self.incarnation;
-        let ticks = self.attack_ticks.entry(op).or_default();
-        ticks.ticks += 1;
-        ticks.down += u64::from(down);
-        let seen = self.mover.as_ref()?.last_sent(u64::from(self.id))?;
-        ticks.observed += 1;
-        ticks.target = Some((incarnation, seen.msg_id.wrapping_add(ahead)));
-        ticks.spent_at = None;
-        Some(seen)
+        let (mover, node) = (self.mover.as_ref(), u64::from(self.id));
+        let attacker = &mut self.attacker;
+        attacker.tick(op, ahead, mover, node, self.incarnation, self.down)
     }
 
-    fn note_spent(&mut self, now: Offset) {
-        let (Some(mover), incarnation) = (&self.mover, self.incarnation) else {
-            return;
-        };
-        let Some(last) = mover.last_sent(u64::from(self.id)) else {
-            return;
-        };
-        for ticks in self.attack_ticks.values_mut() {
-            let reached = ticks.target.is_some_and(|(of, target)| {
-                of == incarnation && last.msg_id.wrapping_sub(target) < 1 << 63
-            });
-            if reached && ticks.spent_at.is_none() {
-                ticks.spent_at = Some(now);
-            }
-        }
-    }
-
-    fn poison(
-        &mut self,
-        op: usize,
-        attack: FragmentAttack,
-        claimed: NodeId,
-        seen: SentFragment,
-        ahead: u64,
-        ctx: &mut Ctx,
-    ) {
+    fn poison(&mut self, poison: Poison, ctx: &mut Ctx) {
         let _span = self.span().entered();
         if self.down {
             return;
@@ -1111,28 +1030,7 @@ impl SimNode {
         let Some(mover) = &mut self.mover else {
             return;
         };
-        let me = mover.address_of(u64::from(self.id)).expect("booted");
-        let shape = partial_shape(attack, seen);
-        let poisoning = self.poisoned.entry(op).or_insert_with(|| Poisoning {
-            attack,
-            claimed,
-            ids: BTreeMap::new(),
-            datagrams: 0,
-        });
-        let mut completed = Vec::new();
-        for msg_id in (1..=ahead).map(|k| seen.msg_id.wrapping_add(k)) {
-            let datagrams = mover.forge_partial(FORGER, me, claimed, msg_id, shape);
-            poisoning.datagrams += datagrams.len() as u64;
-            poisoning
-                .ids
-                .entry((self.incarnation, msg_id))
-                .or_insert((shape.count, shape.inner_kind));
-            completed.extend(
-                datagrams
-                    .iter()
-                    .filter_map(|datagram| mover.receive(now, datagram)),
-            );
-        }
+        let completed = self.victim.poison(mover, self.incarnation, now, poison);
         for inbound in completed {
             let kind = wire_kind(&inbound.message);
             self.hand(inbound, kind, false, ctx);
@@ -1147,59 +1045,18 @@ impl SimNode {
     }
 
     pub(crate) fn attack_ticks_of(&self, op: usize) -> AttackTicks {
-        self.attack_ticks.get(&op).copied().unwrap_or_default()
+        self.attacker.ticks_of(op)
     }
 
-    pub(crate) fn poisoned_by(&self, op: usize) -> Poisoned {
-        self.poisoned
-            .get(&op)
-            .map_or_else(Poisoned::default, |poisoning| self.tally(poisoning))
+    pub(crate) fn poisoned_by(&mut self, op: usize) -> Poisoned {
+        let Some(mover) = &mut self.mover else {
+            return Poisoned::default();
+        };
+        self.victim.tally(mover, self.incarnation, op)
     }
 
     pub fn arrivals_from(&self, sender: NodeId) -> (u64, u64) {
         self.arrivals.get(&sender).copied().unwrap_or_default()
-    }
-
-    fn tally(&self, poisoning: &Poisoning) -> Poisoned {
-        let Some(mover) = &self.mover else {
-            return Poisoned::default();
-        };
-        let (node, claimed) = (u64::from(self.id), poisoning.claimed);
-        let mut tally = Poisoned {
-            ids: poisoning.ids.len() as u64,
-            datagrams: poisoning.datagrams,
-            ..Poisoned::default()
-        };
-        for ((incarnation, msg_id), forged) in &poisoning.ids {
-            let Some(trace) = mover.trace(node, *incarnation, claimed, *msg_id) else {
-                continue;
-            };
-            if trace.activated() {
-                let honest = (trace.honest_fragments, trace.honest_inner_kind);
-                match poisoning.attack.kills_as(*forged, honest) {
-                    true => tally.activated += 1,
-                    false => tally.other_kills += 1,
-                }
-            }
-            match trace.completion {
-                Some(Completion::Honest) => tally.honest_completions += 1,
-                Some(Completion::Forged) => tally.forged_completions += 1,
-                None => {}
-            }
-        }
-        for incarnation in 0..=self.incarnation {
-            let incomplete = mover.incomplete(node, incarnation, claimed);
-            tally.incomplete += incomplete.messages;
-            tally.fully_received += incomplete.fully_received;
-            if poisoning.attack == FragmentAttack::SpamPartials {
-                let evicted = mover.evicted(node, incarnation, claimed);
-                let evicted = evicted
-                    .iter()
-                    .filter(|msg_id| !poisoning.ids.contains_key(&(incarnation, **msg_id)));
-                tally.activated += evicted.count() as u64;
-            }
-        }
-        tally
     }
 
     fn span(&self) -> tracing::Span {
@@ -1355,7 +1212,14 @@ pub(crate) fn inject_fragment_at(
                     ctx.now() + delay,
                     StepLabel::source("forged-fragments"),
                     move |node: &mut SimNode, ctx| {
-                        node.poison(op, attack, claimed, seen, ahead, ctx)
+                        let poison = Poison {
+                            op,
+                            attack,
+                            claimed,
+                            seen,
+                            ahead,
+                        };
+                        node.poison(poison, ctx)
                     },
                 );
             }

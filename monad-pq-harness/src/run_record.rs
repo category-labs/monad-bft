@@ -27,10 +27,10 @@ use serde::Serialize;
 
 use crate::{
     files::Tear,
+    fragment_attack::{AttackTicks, Poisoned},
     offset::Offset,
     recorder::VoteKey,
     scenario::PersistLog,
-    sim::{AttackTicks, Poisoned},
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

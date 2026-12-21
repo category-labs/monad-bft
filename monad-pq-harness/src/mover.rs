@@ -118,7 +118,18 @@ struct Endpoint {
 struct TraceEntry {
     trace: FragmentTrace,
     honest_digest: Option<u64>,
+    touched: Option<Timestamp>,
+    watched: bool,
 }
+
+impl TraceEntry {
+    fn settled_by(&self, now: Timestamp) -> bool {
+        let age = self.touched.and_then(|touched| now.duration_since(touched));
+        self.trace.honest_fragments > 0 && age.is_some_and(|age| age >= REASSEMBLY_TIMEOUT)
+    }
+}
+
+type Settled = (u32, NodeId, u64, FragmentTrace);
 
 struct OpenPartial {
     first_seen: Timestamp,
@@ -149,6 +160,7 @@ pub struct Mover {
     endpoints: BTreeMap<u64, Endpoint>,
     counters: BTreeMap<Receiver, Counters>,
     traces: BTreeMap<(Receiver, NodeId, u64), TraceEntry>,
+    settled: BTreeMap<u64, Vec<Settled>>,
     partials: BTreeMap<Receiver, BTreeMap<NodeId, SenderPartials>>,
     incomplete: BTreeMap<(Receiver, NodeId), Incomplete>,
     evicted: BTreeMap<(Receiver, NodeId), BTreeSet<u64>>,
@@ -196,6 +208,7 @@ impl Mover {
                 self.close((receiver, sender), &partial);
             }
         }
+        self.settle(receiver, |_| true);
     }
 
     pub fn send(&mut self, node: u64, input: TransportInput<WireMessage>) -> Vec<Datagram> {
@@ -283,6 +296,7 @@ impl Mover {
         }
         self.counters.entry(receiver).or_default().frames_received += 1;
         self.expire_at(receiver, now);
+        self.settle(receiver, |entry| entry.settled_by(now));
         let Some((sender, fragment)) = fragment_of(&datagram.bytes) else {
             return inbound;
         };
@@ -299,6 +313,7 @@ impl Mover {
             self.hold_open(receiver, sender, &fragment, now);
         }
         if let Some(entry) = self.traces.get_mut(&(receiver, sender, msg_id)) {
+            entry.touched = Some(now);
             match datagram.origin {
                 Origin::Forged => entry.trace.forged_received += 1,
                 Origin::Honest { digest, .. } => {
@@ -336,6 +351,8 @@ impl Mover {
             self.traces.entry(key).or_insert(TraceEntry {
                 trace: FragmentTrace::default(),
                 honest_digest: None,
+                touched: None,
+                watched: false,
             });
         }
         let datagram = |bytes| Datagram {
@@ -364,14 +381,29 @@ impl Mover {
             .forge(from, to, claimed, msg_id, &message)
             .unwrap_or_default();
         datagrams.truncate(usize::from(shape.sent));
+        let key = self
+            .receiver_at(to)
+            .map(|receiver| (receiver, claimed, msg_id));
+        if let Some(entry) = key.and_then(|key| self.traces.get_mut(&key)) {
+            entry.watched = true;
+        }
         datagrams
     }
 
     pub fn expire(&mut self, now: Timestamp) {
-        let receivers: Vec<Receiver> = self.partials.keys().copied().collect();
+        let receivers: Vec<Receiver> = self
+            .endpoints
+            .iter()
+            .map(|(node, endpoint)| (*node, endpoint.incarnation))
+            .collect();
         for receiver in receivers {
             self.expire_at(receiver, now);
+            self.settle(receiver, |entry| entry.settled_by(now));
         }
+    }
+
+    pub(crate) fn take_settled(&mut self, node: u64) -> Vec<Settled> {
+        self.settled.remove(&node).unwrap_or_default()
     }
 
     pub fn counters(&self, node: u64, incarnation: u32) -> Counters {
@@ -409,6 +441,20 @@ impl Mover {
     fn receiver_at(&self, address: SocketAddr) -> Option<Receiver> {
         let node = self.node_of(address)?;
         Some((node, self.endpoints.get(&node)?.incarnation))
+    }
+
+    fn settle(&mut self, receiver: Receiver, settled: impl Fn(&TraceEntry) -> bool) {
+        let first = (receiver, NodeId::dummy(0), 0);
+        let last = (receiver, NodeId::dummy(u64::MAX), u64::MAX);
+        let traces = self
+            .traces
+            .extract_if(first..=last, |_, entry| settled(entry));
+        for (((node, incarnation), claimed, msg_id), entry) in traces {
+            if entry.watched {
+                let trace = (incarnation, claimed, msg_id, entry.trace);
+                self.settled.entry(node).or_default().push(trace);
+            }
+        }
     }
 
     fn hold_open(
@@ -868,6 +914,42 @@ mod tests {
         let honest = net.send(0, 1, header);
         assert!(net.deliver(&honest).is_empty());
         assert!(net.trace(next).expect("forged").activated());
+    }
+
+    #[test]
+    fn traces_settle_a_reassembly_timeout_after_their_honest_fragments() {
+        let mut net = Net::new(SEED);
+        let header = net.signed_header(0);
+        net.send(0, 2, header.clone());
+        let sent = net.mover(0).last_sent(0).expect("spent");
+        let shape = PartialShape {
+            inner_kind: sent.inner_kind,
+            count: sent.count + 1,
+            sent: 1,
+        };
+        let (from, to) = (synthetic_address(3), synthetic_address(1));
+        let next = sent.msg_id + 1;
+        let forged = net
+            .mover_at(to)
+            .forge_partial(from, to, NodeId::dummy(0), next, shape);
+        net.deliver(&forged);
+        net.forge(0, next + 1, &chain_sync(3000));
+        let honest = net.send(0, 1, header);
+        net.deliver(&honest);
+        net.expire(Timestamp::from_millis(999));
+        assert!(net.trace(next).is_some());
+        assert!(net.movers[1].take_settled(1).is_empty());
+        net.expire(Timestamp::from_millis(1_000));
+        assert_eq!(net.trace(next), None);
+        assert!(net.trace(next + 1).is_some());
+        let settled = net.movers[1].take_settled(1);
+        assert_eq!(settled.len(), 1);
+        let (incarnation, claimed, msg_id, trace) = settled[0];
+        assert_eq!((incarnation, claimed, msg_id), (0, NodeId::dummy(0), next));
+        assert!(trace.activated());
+        net.movers[1].down(1);
+        assert_eq!(net.trace(next + 1), None);
+        assert!(net.movers[1].take_settled(1).is_empty());
     }
 
     #[test]

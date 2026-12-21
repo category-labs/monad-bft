@@ -453,22 +453,13 @@ fn run_swarm(
             let (ticks, claimed_incarnation) = swarm.with_node(&claimed, |node| {
                 (node.attack_ticks_of(op), node.incarnation())
             });
-            let mut count = FragmentCount {
-                ticks,
-                claimed_incarnation,
-                ..FragmentCount::default()
-            };
+            let mut count = FragmentCount::new(ticks, claimed_incarnation);
             for victim in inject.to.iter().copied().map(NodeId::dummy) {
                 swarm.with_node_mut(&victim, |node| {
                     node.expire_partials(expiry);
                     let poisoned = node.poisoned_by(op);
-                    count
-                        .activated_at
-                        .insert(u64::from(victim), poisoned.activated);
-                    count.poisoned.add(&poisoned);
-                    let (arrived, reassembled) = node.arrivals_from(claimed);
-                    count.arrived += arrived;
-                    count.reassembled += reassembled;
+                    let arrivals = node.arrivals_from(claimed);
+                    count.add_victim(u64::from(victim), &poisoned, arrivals);
                 });
             }
             count

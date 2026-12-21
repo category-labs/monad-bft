@@ -23,7 +23,6 @@ use monad_pq_coda::View;
 use monad_pq_net::wire::WireMessage;
 use monad_pq_node::ledger_sink::LedgerRecord;
 use monad_sim::Time;
-use serde::Serialize;
 
 use super::{SimNode, VoteKey, message_slot, time_at};
 use crate::{
@@ -53,31 +52,6 @@ pub struct KindTraffic {
     pub discarded: Traffic,
     pub dropped_by_sending_transport: Traffic,
     pub dropped_by_receiving_transport: Traffic,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub(crate) struct Poisoned {
-    pub ids: u64,
-    pub datagrams: u64,
-    pub activated: u64,
-    pub other_kills: u64,
-    pub honest_completions: u64,
-    pub forged_completions: u64,
-    pub incomplete: u64,
-    pub fully_received: u64,
-}
-
-impl Poisoned {
-    pub(crate) fn add(&mut self, other: &Self) {
-        self.ids += other.ids;
-        self.datagrams += other.datagrams;
-        self.activated += other.activated;
-        self.other_kills += other.other_kills;
-        self.honest_completions += other.honest_completions;
-        self.forged_completions += other.forged_completions;
-        self.incomplete += other.incomplete;
-        self.fully_received += other.fully_received;
-    }
 }
 
 // `to`: handed to the network; `.sim_network` drop rules and link loss act after

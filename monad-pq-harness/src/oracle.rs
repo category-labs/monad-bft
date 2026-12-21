@@ -26,6 +26,7 @@ use serde::Serialize;
 use crate::{
     configgen::scheme_name,
     files::Tear,
+    fragment_attack::{AttackTicks, Poisoned},
     needs::{CatchUp, outages},
     offset::Offset,
     recorder::{VoteKey, era_of},
@@ -37,7 +38,6 @@ use crate::{
         FragmentAttack, InjectFragment, Needs, Op, Outcome, Persist, Stores, Txs, WireAction,
     },
     select::Selection,
-    sim::{AttackTicks, Poisoned},
     text::{declared_byzantine, list, nodes},
 };
 
