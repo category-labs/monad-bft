@@ -1671,6 +1671,7 @@ mod tests {
     use crate::{
         behavior::{DoubleVote, other},
         configgen::SyncProfile,
+        observe::{Observed, RunLog, observed_on},
         runner::{SimRun, sequential_run, verdict_of},
         scenario::{
             Injection, Loses, Persist, PersistLog, Question, Scenario, Source, Storage,
@@ -2618,6 +2619,38 @@ mod tests {
             assert_eq!(verdict.anchored[0].by, CatchUp::ChainSync, "{verdict}");
             assert_eq!(verdict.anchored[0].anchor, None, "{verdict}");
         }
+    }
+
+    #[test]
+    fn the_layer_sees_the_sim_s_anchors_and_finalized_paths() {
+        let log = RunLog::register(4, None).expect("in memory");
+        let (run, _) = observed_on(&log, || sequential_run(&mut small_join(7, 311)));
+        let observed = log.take_observed(3);
+        let anchored: Vec<Slot> = observed
+            .iter()
+            .filter_map(|observed| match observed {
+                Observed::Anchored { slot } => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        let mut finalized = BTreeMap::new();
+        for observed in &observed {
+            if let Observed::Finalized { slot, path } = observed {
+                finalized.entry(*slot).or_insert(*path);
+            }
+        }
+        run.swarm.with_node(&NodeId::dummy(3), |sim| {
+            let anchors: Vec<Slot> = sim.anchors().iter().map(|(_, slot)| *slot).collect();
+            assert!(!anchors.is_empty());
+            assert_eq!(anchored, anchors);
+            let blocks: BTreeMap<Slot, CommitPath> = sim
+                .blocks()
+                .iter()
+                .map(|(slot, record)| (*slot, record.path))
+                .collect();
+            assert!(!blocks.is_empty());
+            assert_eq!(finalized, blocks);
+        });
     }
 
     #[test]

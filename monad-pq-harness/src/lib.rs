@@ -20,6 +20,7 @@ pub mod configgen;
 mod files;
 mod mover;
 mod needs;
+pub mod observe;
 pub mod offset;
 pub mod oracle;
 mod recorder;

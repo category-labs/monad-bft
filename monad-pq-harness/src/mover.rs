@@ -469,7 +469,10 @@ mod tests {
     use monad_pq_net::wire::{MAX_FRAGMENTS, SIGNED_HEADER, Wire};
 
     use super::*;
-    use crate::configgen::{ConfigGen, node_seed, synthetic_address};
+    use crate::{
+        configgen::{ConfigGen, node_seed, synthetic_address},
+        observe::{self, Observed, RunLog},
+    };
 
     const SEED: u64 = 7;
     const NOW: Timestamp = Timestamp::from_millis(0);
@@ -733,6 +736,27 @@ mod tests {
             assert!(!overshot.activated());
         }
         assert_eq!(net.mover(1).counters(1, 0).fragmented_reassembled, 1);
+    }
+
+    #[test]
+    fn the_layer_sees_the_transport_drop_a_contradicted_message() {
+        let mut net = Net::new(SEED);
+        let header = net.signed_header(0);
+        let honest = net.send(0, 1, header.clone());
+        net.deliver(&honest);
+        let next = net.next_id(0);
+        let forged = net.forge(0, next, &chain_sync(5000)).remove(0);
+        let honest = net.send(0, 1, header);
+        let run = RunLog::register(4, None).expect("in memory");
+        observe::observed_on(&run, || {
+            let _node = tracing::info_span!("node", id = 1_u64).entered();
+            net.deliver(&[forged]);
+            assert!(net.deliver(&honest).is_empty());
+        });
+        assert_eq!(
+            run.take_observed(1),
+            [Observed::ContradictingFragment { msg_id: next }]
+        );
     }
 
     #[test]
