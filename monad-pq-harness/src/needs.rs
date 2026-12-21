@@ -217,6 +217,7 @@ impl Scenario {
             .as_ref()
             .map_or(SyncProfile::Default, |sync| sync.profile);
         let scopes = self.scopes(&schedule, profile, &injects, &behaved, &byzantine);
+        let sim_transport = transport_need(injects.iter().flatten(), self.nodes);
         let clock_tail = self.clock_tail(&schedule, &byzantine);
         match (self.scheme, sync) {
             (Some(scheme), Some(sync)) if reasons.is_empty() => Ok(Needs {
@@ -237,6 +238,7 @@ impl Scenario {
                 clock_offsets: self.sorted_clock_offsets(),
                 clock_tail,
                 injects: injects.into_iter().flatten().collect(),
+                sim_transport,
                 byzantine,
                 behaviors: behaved,
                 node_configs: configured,
@@ -932,6 +934,17 @@ fn sync_labels(schedule: &[Step], profile: SyncProfile) -> Vec<String> {
     labels
 }
 
+fn transport_need<'a>(injects: impl Iterator<Item = &'a Inject>, nodes: u64) -> Option<String> {
+    injects
+        .filter_map(|inject| {
+            let claim = inject.sender_check(nodes)?;
+            Some(format!(
+                "{inject} claims {claim}, which a real transport's sender check drops"
+            ))
+        })
+        .next()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Needs {
     pub(crate) question: Question,
@@ -953,6 +966,7 @@ pub struct Needs {
     pub(crate) clock_offsets: Vec<ClockOffset>,
     pub(crate) clock_tail: Option<ClockTail>,
     pub(crate) injects: Vec<Inject>,
+    pub(crate) sim_transport: Option<String>,
     pub(crate) byzantine: BTreeSet<u64>,
     pub(crate) behaviors: BTreeSet<u64>,
     pub(crate) node_configs: BTreeSet<u64>,
@@ -970,6 +984,10 @@ impl Needs {
             .timing(self.timing.timing())
             .source(self.source.kind())
             .sync_profile(self.sync.profile);
+        let generator = match self.sim_transport {
+            Some(_) => generator.synthetic_addresses(),
+            None => generator,
+        };
         self.node_sources
             .iter()
             .fold(generator, |generator, (node, source)| {

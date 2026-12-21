@@ -27,7 +27,7 @@ use crate::{
     configgen::{SIM_SCHEME_ENV, needs_hollow, parse_scheme, scheme_name, scheme_spellings},
     needs::{CLOCK_TAIL_DELTAS, outages},
     offset::Offset,
-    scenario::{Inject, Loses, Needs, Op, Outcome, Persist, Question, WireAction},
+    scenario::{Loses, Needs, Op, Outcome, Persist, Question, WireAction},
     sim::{LATENCY, parallel_check_threads},
     text::{declared_byzantine, list, nodes},
 };
@@ -143,17 +143,6 @@ impl Backend {
         }
     }
 
-    fn inject_label(self, inject: &Inject, nodes: u64) -> Label {
-        let foreign = inject.claimed.iter().any(|claimed| *claimed >= nodes);
-        match self {
-            Self::Sim if foreign || inject.own_id_claims > 0 => Label::Unsupported(
-                "the sim has no transport, so a message a real one drops (claiming the \
-                 recipient's own id, or a non-member's) would reach the node",
-            ),
-            Self::Sim | Self::InProcess | Self::Udp => Label::Native,
-        }
-    }
-
     fn typed(self, needs: &Needs) -> Vec<NamedLabel> {
         let named = |op: &dyn fmt::Display, label| NamedLabel {
             op: op.to_string(),
@@ -174,10 +163,16 @@ impl Backend {
                 .iter()
                 .map(|offset| named(offset, self.clock_label())),
         );
-        labels.extend(needs.injects.iter().map(|inject| NamedLabel {
-            op: inject.to_string(),
-            label: self.inject_label(inject, needs.nodes),
-            detail: Some(inject.summary()),
+        labels.extend(needs.injects.iter().map(|inject| {
+            let checked = match inject.sender_check(needs.nodes) {
+                Some(_) => "; the receiving transport's sender check decides what reaches the node",
+                None => "",
+            };
+            NamedLabel {
+                op: inject.to_string(),
+                label: Label::Native,
+                detail: Some(format!("{}{checked}", inject.summary())),
+            }
         }));
         labels.extend(needs.behaviors.iter().map(|node| NamedLabel {
             op: format!(".behavior({node}, ..)"),
@@ -349,11 +344,33 @@ pub(crate) struct Selection {
     pub needs: Needs,
 }
 
+impl Selection {
+    pub(crate) fn variant(&self) -> String {
+        match (self.backend, &self.needs.sim_transport) {
+            (Backend::Sim, Some(_)) => "sim (transport)".to_owned(),
+            (backend, _) => backend.to_string(),
+        }
+    }
+
+    fn model(&self) -> String {
+        match (self.backend, &self.needs.sim_transport) {
+            (Backend::Sim, Some(why)) => format!(
+                "the sans-IO transport per node: real frames, fragments, reassembly and sender \
+                 check; a .sim_drop, .sim_delay or link loss acts on a whole message before \
+                 framing, and every frame of a message arrives at once and in order (no partial \
+                 loss, reordering or reassembly timeout for honest traffic); compute cost not \
+                 modelled, virtual time (transport derived: {why})"
+            ),
+            (backend, _) => backend.model().to_owned(),
+        }
+    }
+}
+
 impl fmt::Display for Selection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "{}: {}", self.backend, self.reason)?;
+        writeln!(f, "{}: {}", self.variant(), self.reason)?;
         writeln!(f, "  seed {}, n = {}", self.needs.seed, self.needs.nodes)?;
-        writeln!(f, "  model: {}", self.backend.model())?;
+        writeln!(f, "  model: {}", self.model())?;
         for NamedLabel { op, label, detail } in &self.labels {
             match detail {
                 Some(detail) => writeln!(f, "  {op}: {label}; {detail}")?,
@@ -1926,30 +1943,86 @@ mod tests {
     }
 
     #[test]
-    fn an_injection_a_real_transport_would_drop_is_unsupported_on_the_sim() {
+    fn an_injection_a_real_transport_would_drop_derives_the_sim_transport() {
         let at = Offset::deadline(12);
-        for claimed in [2, 9] {
-            let refusal = plan(
-                &plain(4).inject([injection(at, 2, claimed)]),
-                Env::default(),
-            )
-            .expect_err("refused");
-            let sim = unmet(&refusal, Backend::Sim);
-            assert_eq!(
-                sim.last().map(String::as_str),
-                Some(
-                    ".inject(..) at 1.4s is unsupported: the sim has no transport, so a message a \
-                     real one drops (claiming the recipient's own id, or a non-member's) would \
-                     reach the node"
-                ),
-                "{refusal}"
-            );
-        }
+        let derived = |injections: Vec<Injection>| {
+            let needs = plain(4).inject(injections).needs().expect("needs");
+            needs.sim_transport
+        };
         let tx = Injection {
             message: WireMessage::Tx(Default::default()),
             ..injection(at, 2, 2)
         };
-        assert!(plan(&plain(4).inject([tx]), Env::default()).is_ok());
+        assert_eq!(derived(vec![injection(at, 2, 1)]), None);
+        assert_eq!(derived(vec![tx.clone()]), None);
+        assert_eq!(plain(4).needs().expect("needs").sim_transport, None);
+        assert_eq!(
+            derived(vec![injection(at, 2, 2)]).as_deref(),
+            Some(
+                ".inject(..) at 1.4s claims the recipient's own id, which a real transport's \
+                 sender check drops"
+            )
+        );
+        assert_eq!(
+            derived(vec![injection(at, 2, 2), injection(at, 1, 9)]).as_deref(),
+            Some(
+                ".inject(..) at 1.4s claims a non-member's id, which a real transport's sender \
+                 check drops"
+            )
+        );
+        let both = plain(4)
+            .inject([injection(at, 1, 0)])
+            .inject([tx, injection(Offset::deadline(14), 3, 3)])
+            .needs()
+            .expect("needs");
+        assert!(
+            both.sim_transport
+                .as_deref()
+                .is_some_and(|why| why.starts_with(".inject(..) from 1.4s to 1.6s claims the")),
+            "{:?}",
+            both.sim_transport
+        );
+        assert!(
+            both.config_gen().node(0).node.validators[1].address.port() > 0,
+            "the transport's configs carry synthetic addresses"
+        );
+
+        for claimed in [2, 9] {
+            let scenario = plain(4).inject([injection(at, 2, claimed)]);
+            let selection = plan(&scenario, Env::default()).expect("selected");
+            assert_eq!(selection.backend, Backend::Sim);
+            assert_eq!(selection.variant(), "sim (transport)");
+            assert_eq!(
+                selection.labels.last().map(|named| &named.label),
+                Some(&Label::Native)
+            );
+            let header = selection.to_string();
+            assert!(header.starts_with("sim (transport): "), "{header}");
+            assert!(
+                header.contains(
+                    "  model: the sans-IO transport per node: real frames, fragments, reassembly \
+                     and sender check; a .sim_drop, .sim_delay or link loss acts on a whole \
+                     message before framing, and every frame of a message arrives at once and in \
+                     order"
+                ),
+                "{header}"
+            );
+            assert!(
+                header.contains(
+                    "under claimed senders 2; the receiving transport's sender check decides what \
+                     reaches the node"
+                ) || claimed == 9,
+                "{header}"
+            );
+        }
+        let plain_header = plan(&plain(4), Env::default())
+            .expect("selected")
+            .to_string();
+        assert!(plain_header.starts_with("sim: "), "{plain_header}");
+        assert!(
+            plain_header.contains("  model: no transport (whole messages"),
+            "{plain_header}"
+        );
     }
 
     fn vote(signer: u64) -> WireMessage {

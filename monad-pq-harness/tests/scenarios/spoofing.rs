@@ -35,7 +35,7 @@
 use std::ops::Range;
 
 use monad_pq_api::{
-    Entry, Lane, Lanes, Metablock, WirePriority,
+    Entry, Lane, Lanes, Metablock,
     chain_sync::{ChainHash, ChainSyncMessage, ChainVote},
 };
 use monad_pq_cadence::PathEntry;
@@ -43,7 +43,7 @@ use monad_pq_coda::{CodaMessage, CodaMetablock, CodaValue};
 use monad_pq_harness::{
     configgen::ConfigGen,
     prelude::*,
-    sim::{cadence_message, chain_sync_message, time_at},
+    sim::{cadence_message, chain_sync_message},
 };
 
 const SEED: u64 = 0x5900F;
@@ -56,9 +56,6 @@ const SLOT: Slot = Slot(20);
 const LEAD: Duration = Duration::from_millis(800);
 // the forged chain votes name this cap, far past the run
 const FORGED_CAP: Slot = Slot(100_000);
-// the last deadline before the forge time, where the hatch that forges
-// non-member senders queues them
-const FORGE_SLOT: Slot = Slot(11);
 // the slots the forged Coda messages arrive in
 const CODA_FORGED: Range<u64> = 5..25;
 
@@ -202,20 +199,28 @@ fn chain_votes_from_f_senders(validators: u64) -> Scenario {
 }
 
 // a claimed sender outside the validator set has no seat, however many of
-// them there are. A hatch: `.inject` refuses a sender that is not a member
-// on the sim, whose transport has no member check to drop it
+// them there are: the receiving transport drops the frame
 fn finalized_from_non_validators() -> Scenario {
     let validators = 4;
-    let message = SimMessage::new(finalized_bottom(validators), WirePriority::High);
-    let scenario = base(validators).sim_at(FORGE_SLOT, move |swarm, _| {
-        for to in 0..validators {
-            for stranger in validators..3 * validators {
-                let (to, from) = (NodeId::dummy(to), NodeId::dummy(stranger));
-                swarm.inject(time_at(forge_time()), &to, from, message.clone());
-            }
-        }
+    let message = &finalized_bottom(validators);
+    let injections = (0..validators).flat_map(|to| {
+        (validators..3 * validators)
+            .map(move |stranger| injection(forge_time(), to, stranger, message))
     });
-    untouched("spoofing finalized strangers".to_owned(), scenario)
+    untouched(
+        "spoofing finalized strangers".to_owned(),
+        base(validators).inject(injections),
+    )
+    .sim_check(move |swarm, _| {
+        for id in swarm.node_ids() {
+            let traffic = swarm.with_node(&id, |node| node.traffic()["finalized"]);
+            assert_eq!(
+                traffic.dropped_by_transport.messages,
+                2 * validators,
+                "{id:?}"
+            );
+        }
+    })
 }
 
 // Coda is signature-free too. A slot goes to Coda here as in coda.rs:

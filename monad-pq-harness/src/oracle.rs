@@ -309,6 +309,8 @@ pub(crate) struct Injected {
     pub op: String,
     pub messages: u64,
     pub delivered: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -566,9 +568,16 @@ impl fmt::Display for Judged<'_> {
                 0 => "NOTHING".to_owned(),
                 count => count.to_string(),
             };
+            let accepted = match injected.accepted {
+                Some(0) if injected.delivered > 0 => {
+                    "; the transport dropped all of them".to_owned()
+                }
+                Some(accepted) => format!("; the transport handed {accepted} to the node"),
+                None => String::new(),
+            };
             writeln!(
                 f,
-                "  op {}: delivered {delivered} of {} messages to a live recipient",
+                "  op {}: delivered {delivered} of {} messages to a live recipient{accepted}",
                 injected.op, injected.messages
             )?;
         }
@@ -1109,10 +1118,11 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         .injects
         .iter()
         .zip(&records.injected)
-        .map(|(inject, delivered)| Injected {
+        .map(|(inject, count)| Injected {
             op: inject.to_string(),
             messages: inject.messages(),
-            delivered: *delivered,
+            delivered: count.delivered,
+            accepted: count.accepted,
         })
         .collect();
     let resolved = resolve(records, needs);
@@ -2390,6 +2400,7 @@ mod tests {
                 op: ".inject(..) at 1.4s".to_owned(),
                 messages: 4,
                 delivered: 4,
+                accepted: None,
             }]
         );
         for node in 0..4 {
@@ -2402,6 +2413,40 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_transport_run_counts_what_the_transport_handed_to_the_node() {
+        let stranger = Injection {
+            at: Offset::deadline(12),
+            to: 1,
+            claimed: 9,
+            message: finalized_bottom(),
+        };
+        let verdict = verdict_of(&mut plain().inject(one_sender_each()).inject([stranger]));
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        let injected = |messages, accepted| Injected {
+            op: ".inject(..) at 1.4s".to_owned(),
+            messages,
+            delivered: messages,
+            accepted: Some(accepted),
+        };
+        assert_eq!(verdict.injected, [injected(4, 4), injected(1, 0)]);
+        let text = verdict.to_string();
+        for line in [
+            "  op .inject(..) at 1.4s: delivered 4 of 4 messages to a live recipient; the \
+             transport handed 4 to the node\n",
+            "  op .inject(..) at 1.4s: delivered 1 of 1 messages to a live recipient; the \
+             transport dropped all of them\n",
+        ] {
+            assert!(text.contains(line), "{text}");
+        }
+        let json = serde_json::to_value(&verdict).expect("serializes");
+        assert_eq!(json["injected"][0]["accepted"], 4);
+        assert_eq!(json["injected"][1]["accepted"], 0);
+        let plain = serde_json::to_value(verdict_of(&mut plain().inject(one_sender_each())))
+            .expect("serializes");
+        assert!(plain["injected"][0].get("accepted").is_none(), "{plain}");
     }
 
     #[test]

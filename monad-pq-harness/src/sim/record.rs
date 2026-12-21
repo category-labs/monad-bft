@@ -49,6 +49,7 @@ pub struct KindTraffic {
     pub delivered: Traffic,
     // received while the node was down
     pub discarded: Traffic,
+    pub dropped_by_transport: Traffic,
 }
 
 // `to`: handed to the network; `.sim_network` drop rules and link loss act after

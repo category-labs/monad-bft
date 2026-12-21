@@ -581,6 +581,16 @@ impl Inject {
         self.kinds.values().sum()
     }
 
+    pub(crate) fn sender_check(&self, nodes: u64) -> Option<&'static str> {
+        if self.claimed.iter().any(|claimed| *claimed >= nodes) {
+            Some("a non-member's id")
+        } else if self.own_id_claims > 0 {
+            Some("the recipient's own id")
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn slots(&self) -> (u64, u64) {
         (self.first.slot(), self.last.slot())
     }

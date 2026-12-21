@@ -34,16 +34,17 @@ use serde::Serialize;
 use crate::{
     configgen::ConfigGen,
     oracle::{Verdict, judge},
-    run_record::RunRecords,
+    run_record::{InjectCount, RunRecords},
     scenario::{
         Needs, Op, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild, SimObserver,
         Stores, WireScope,
     },
     select::{Backend, Env, Refusal, Selection, select},
     sim::{
-        LATENCY, NodeSpec, Observer, Scoped, ScopedDelay, ScopedDrop, SimMessage, SimNode,
-        at_deadline, clock_diff, crash_at, inject_at, jittered_over, parallel_check_threads,
-        restart_at, restart_lost_at, restart_without_ledger_at, run_digest, start_swarm, time_at,
+        InjectCounters, LATENCY, NodeSpec, Observer, Scoped, ScopedDelay, ScopedDrop, SimMessage,
+        SimNode, at_deadline, clock_diff, crash_at, inject_at, jittered_over,
+        parallel_check_threads, restart_at, restart_lost_at, restart_without_ledger_at, run_digest,
+        start_swarm, time_at,
     },
 };
 
@@ -85,7 +86,8 @@ pub fn run(mut scenario: Scenario) {
     let selection = planned.unwrap_or_else(|refusal| refused(&test, &refusal));
     println!(
         "{test}: on {}, seed {}",
-        selection.backend, selection.needs.seed
+        selection.variant(),
+        selection.needs.seed
     );
     let verdict = match selection.backend {
         Backend::Sim => run_sim(&mut scenario, &selection),
@@ -246,7 +248,7 @@ fn run_swarm(
     scenario: &Scenario,
     needs: &Needs,
     parallel: Option<Parallel<NodeId>>,
-) -> (Swarm<SimNode>, Vec<u64>, Vec<u64>) {
+) -> (Swarm<SimNode>, Vec<u64>, Vec<InjectCount>) {
     let sequential = parallel.is_none();
     let mut observers = if sequential {
         observers(hatches)
@@ -301,6 +303,18 @@ fn run_swarm(
             let node = node
                 .with_wire_rules(Arc::clone(&drops), Arc::clone(&delays))
                 .log_sends();
+            let node = match &needs.sim_transport {
+                Some(_) => {
+                    assert!(
+                        node.specified(),
+                        ".sim_node({id}, ..) built a node without its NodeSpec, so the transport \
+                         this scenario needs has no config for it: build it with the NodeSpec's \
+                         validator, wrap_router or mute"
+                    );
+                    node.with_transport()
+                }
+                None => node,
+            };
             let node = match needs.clock_offsets.iter().find(|offset| offset.node == id) {
                 Some(offset) => node.with_clock_offset(clock_diff(offset.offset)),
                 None => node,
@@ -352,20 +366,19 @@ fn run_swarm(
         }
     }
     let injections = scenario.injections();
-    let injected: Vec<Arc<AtomicU64>> = injections
+    let injected: Vec<InjectCounters> = injections
         .iter()
-        .map(|_| Arc::new(AtomicU64::new(0)))
+        .map(|_| InjectCounters::default())
         .collect();
-    for (injections, delivered) in injections.iter().zip(&injected) {
+    for (injections, counters) in injections.iter().zip(&injected) {
         for injection in injections {
             let (to, claimed) = (
                 NodeId::dummy(injection.to),
                 NodeId::dummy(injection.claimed),
             );
             let message = injection.message.clone();
-            let delivered = Arc::clone(delivered);
             let at = time_at(injection.at);
-            inject_at(&mut swarm, at, to, claimed, message, delivered);
+            inject_at(&mut swarm, at, to, claimed, message, counters.clone());
         }
     }
     for (at, event) in timeline(hatches, needs, sequential) {
@@ -385,7 +398,13 @@ fn run_swarm(
         .collect();
     let injected = injected
         .iter()
-        .map(|delivered| delivered.load(Ordering::Relaxed))
+        .map(|counters| InjectCount {
+            delivered: counters.delivered.load(Ordering::Relaxed),
+            accepted: needs
+                .sim_transport
+                .is_some()
+                .then(|| counters.accepted.load(Ordering::Relaxed)),
+        })
         .collect();
     (swarm, wire_counts, injected)
 }
@@ -812,6 +831,62 @@ mod tests {
                 });
             });
         sim(&mut scenario);
+    }
+
+    fn with_transport(scenario: &Scenario) -> Selection {
+        let mut needs = scenario.needs().expect("needs");
+        needs.sim_transport = Some("a test runs it".to_owned());
+        select(needs, Env::default()).expect("selected")
+    }
+
+    fn transported(scenario: &mut Scenario) -> Verdict {
+        let selection = with_transport(scenario);
+        let verdict = run_sim(scenario, &selection);
+        assert!(verdict.result.passed(), "{verdict}");
+        verdict
+    }
+
+    fn clean_run() -> (Arc<AtomicU64>, Scenario) {
+        let (count, reassembled) = counter();
+        let scenario = Scenario::new(Question::Protocol, 4)
+            .seed(0xFA57)
+            .slots(48)
+            .sim_check(move |swarm, _| {
+                for id in swarm.node_ids() {
+                    let frames = swarm.with_node(&id, SimNode::frames);
+                    assert!(frames.frames_received > 0, "{id:?} {frames:?}");
+                    let delivered: u64 = swarm.with_node(&id, |node| {
+                        node.traffic().values().map(|t| t.delivered.messages).sum()
+                    });
+                    assert!(frames.frames_received >= delivered, "{id:?} {frames:?}");
+                    count.fetch_add(frames.fragmented_reassembled, Ordering::Relaxed);
+                }
+            });
+        (reassembled, scenario)
+    }
+
+    #[test]
+    fn a_clean_leansig_run_through_the_transport_reassembles_fragments() {
+        let (reassembled, scenario) = clean_run();
+        let verdict = transported(&mut scenario.scheme(Scheme::D33LeanSig));
+        assert!(verdict.selection.needs.sim_parallel_check);
+        assert_eq!(verdict.floor.checked(), 4 * 48);
+        assert!(reassembled.load(Ordering::Relaxed) > 0);
+        let text = verdict.to_string();
+        assert!(text.starts_with("sim (transport): "), "{text}");
+        let mut framed = clean_run().1.scheme(Scheme::D33LeanSig);
+        let needs = with_transport(&framed).needs;
+        let (generator, mut hatches) = sim_setup(&mut framed, &needs);
+        let framed = sequential_swarm(&generator, &mut hatches, &framed, &needs);
+        let (whole, _) = sequential_run(&mut clean_run().1.scheme(Scheme::D33LeanSig));
+        assert_eq!(run_digest(&framed.swarm), run_digest(&whole.swarm));
+    }
+
+    #[test]
+    fn a_clean_secp_run_through_the_transport_passes() {
+        let (_, scenario) = clean_run();
+        let verdict = transported(&mut scenario.scheme(Scheme::D33Secp));
+        assert_eq!(verdict.floor.checked(), 4 * 48);
     }
 
     #[test]

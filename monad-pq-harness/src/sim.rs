@@ -28,6 +28,7 @@ mod wire;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -75,11 +76,14 @@ pub use self::{
 pub use crate::recorder::{VoteKey, cadence_of};
 use crate::{
     configgen::{ConfigGen, ConfigTweak, deadline_of_slot},
+    mover::{Counters, Datagram, Mover},
     offset::Offset,
     recorder::{Recorder, vote_key},
 };
 
 pub const LATENCY: Duration = Duration::from_millis(10);
+
+const FORGER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9_000));
 
 pub fn time_of(at: Timestamp) -> Time {
     Time(i128::try_from(at.as_nanos()).expect("timestamp fits the sim clock"))
@@ -250,18 +254,18 @@ impl NodeSpec {
     }
 
     pub fn validator(self) -> SimNode {
-        SimNode::new(self.id(), factory(self))
+        SimNode::new(self.id(), factory(self.clone())).specified_by(self)
     }
 
     pub fn wrap_router<R: Router<WireMessage> + Send + 'static>(
         self,
         wrap: impl FnMut(NodeRouter, &Config, &EpochHandle) -> R + Send + 'static,
     ) -> SimNode {
-        SimNode::new(self.id(), wrapped_factory(self, wrap))
+        SimNode::new(self.id(), wrapped_factory(self.clone(), wrap)).specified_by(self)
     }
 
     pub fn mute(self) -> SimNode {
-        SimNode::new(self.id(), mute(self))
+        SimNode::new(self.id(), mute(self.clone())).specified_by(self)
     }
 }
 
@@ -378,6 +382,9 @@ pub struct SimNode {
     delays: Arc<[ScopedDelay]>,
     // the node's clock reads sim time + clock_offset
     clock_offset: ClockDiff,
+    spec: Option<NodeSpec>,
+    mover: Option<Mover>,
+    forged_msg_id: u64,
     // down: crashed, or not booted yet; it neither steps nor receives
     down: bool,
     incarnation: u32,
@@ -422,6 +429,9 @@ impl SimNode {
             drops: Arc::new([]),
             delays: Arc::new([]),
             clock_offset: ClockDiff(0),
+            spec: None,
+            mover: None,
+            forged_msg_id: 0,
             down: false,
             incarnation: 0,
             due_alarm: None,
@@ -474,6 +484,36 @@ impl SimNode {
         self
     }
 
+    fn specified_by(mut self, spec: NodeSpec) -> Self {
+        self.spec = Some(spec);
+        self
+    }
+
+    pub(crate) fn specified(&self) -> bool {
+        self.spec.is_some()
+    }
+
+    pub(crate) fn with_transport(mut self) -> Self {
+        self.mover = Some(Mover::default());
+        self
+    }
+
+    pub fn frames(&self) -> Counters {
+        let Some(mover) = &self.mover else {
+            return Counters::default();
+        };
+        let node = u64::from(self.id);
+        (0..=self.incarnation).fold(Counters::default(), |sum, incarnation| {
+            let counters = mover.counters(node, incarnation);
+            Counters {
+                frames_sent: sum.frames_sent + counters.frames_sent,
+                frames_received: sum.frames_received + counters.frames_received,
+                fragmented_reassembled: sum.fragmented_reassembled
+                    + counters.fragmented_reassembled,
+            }
+        })
+    }
+
     // down from time 0 until `restart`: a late start
     pub fn start_down(mut self) -> Self {
         self.down = true;
@@ -485,6 +525,10 @@ impl SimNode {
         let _span = self.span().entered();
         if self.down {
             return;
+        }
+        if let (Some(mover), Some(spec)) = (&mut self.mover, &self.spec) {
+            let config = spec.config_for(self.incarnation);
+            mover.boot(&config, self.incarnation, self.epoch_handle.clone());
         }
         let now = self.local_now(ctx);
         self.node_mut().recovered(now);
@@ -502,6 +546,9 @@ impl SimNode {
         }
         if let Some(node) = self.node.take() {
             self.stores = Some(node.into_stores());
+        }
+        if let Some(mover) = &mut self.mover {
+            mover.down(u64::from(self.id));
         }
     }
 
@@ -588,9 +635,11 @@ impl SimNode {
             }
             match output {
                 NodeOutput::Transport(outbound) => self.transmit(outbound, ctx),
-                // the sim network routes by node id; no whitelist
-                NodeOutput::Peers(_) => {}
-                NodeOutput::Epoch(epoch_handle) => self.epoch_handle = epoch_handle,
+                NodeOutput::Peers(peers) => self.feed_transport(TransportInput::Peers(peers)),
+                NodeOutput::Epoch(epoch_handle) => {
+                    self.feed_transport(TransportInput::Epoch(epoch_handle.clone()));
+                    self.epoch_handle = epoch_handle;
+                }
                 NodeOutput::Block(record) => self.recorder.block(record, offset_of(ctx.now())),
                 NodeOutput::Observed(observation) => self.observe(observation, ctx.now()),
             }
@@ -649,19 +698,40 @@ impl SimNode {
         }
     }
 
+    fn feed_transport(&mut self, input: TransportInput<WireMessage>) {
+        if let Some(mover) = &mut self.mover {
+            mover.send(u64::from(self.id), input);
+        }
+    }
+
+    fn framed(
+        &mut self,
+        outbound: &WireOutbound<WireMessage>,
+    ) -> Option<BTreeMap<NodeId, Vec<Datagram>>> {
+        let mover = self.mover.as_mut()?;
+        let input = TransportInput::ToWire(outbound.clone());
+        let mut framed: BTreeMap<NodeId, Vec<Datagram>> = BTreeMap::new();
+        for datagram in mover.send(u64::from(self.id), input) {
+            if let Some(node) = mover.node_of(datagram.to) {
+                framed
+                    .entry(NodeId::dummy(node))
+                    .or_default()
+                    .push(datagram);
+            }
+        }
+        Some(framed)
+    }
+
     // every message the node sends goes out through its network stack
     fn transmit(&mut self, outbound: WireOutbound<WireMessage>, ctx: &mut Ctx) {
         let net = self.net.expect("node not wired");
+        let mut framed = self.framed(&outbound);
         let WireOutbound { to, message, qos } = outbound;
         let Some(to) = node_ids(&to, &self.epoch_handle) else {
             self.unroutable += 1;
             return;
         };
         let message = SimMessage::new(message, qos);
-        let sent = &mut self.traffic.entry(message.kind).or_default().sent;
-        for _ in &to {
-            sent.add(&message.message);
-        }
         if let Some(key) = vote_key(&message.message) {
             let bytes = message.message.payload();
             self.recorder.vote_sent(key, self.incarnation, bytes);
@@ -669,6 +739,15 @@ impl SimNode {
         let mut deliveries = Vec::with_capacity(to.len());
         for node in to {
             let mut copy = message.clone();
+            let traffic = self.traffic.entry(message.kind).or_default();
+            if let Some(framed) = &mut framed {
+                let Some(frames) = framed.remove(&node) else {
+                    traffic.dropped_by_transport.add(&message.message);
+                    continue;
+                };
+                copy.frames = frames;
+            }
+            traffic.sent.add(&message.message);
             if let WireMessage::Cadence(bytes) = &message.message {
                 let mut key = u64::from(node).to_le_bytes().to_vec();
                 key.extend_from_slice(bytes);
@@ -764,16 +843,16 @@ impl SimNode {
         timestamp_of(local.max(Time(0)))
     }
 
-    fn record_received(&mut self, from: NodeId, message: &SimMessage) {
-        match &message.message {
+    fn record_received(&mut self, from: NodeId, message: &WireMessage, resend: bool) {
+        match message {
             WireMessage::Cadence(bytes) => {
                 let mut key = u64::from(from).to_le_bytes().to_vec();
                 key.extend_from_slice(bytes);
                 let first = self.received_cadence.insert(rapidhash_v3(&key));
-                let Some(slot) = cadence_of(&message.message).map(|m| cadence_slot(&m)) else {
+                let Some(slot) = cadence_of(message).map(|m| cadence_slot(&m)) else {
                     return;
                 };
-                if first && message.resend && !self.recorder.commits().contains_key(&slot) {
+                if first && resend && !self.recorder.commits().contains_key(&slot) {
                     self.carried.insert(slot);
                 }
             }
@@ -801,6 +880,63 @@ impl SimNode {
         hasher.write(bytes);
     }
 
+    fn deliver(&mut self, sender: NodeId, message: SimMessage, ctx: &mut Ctx) -> u64 {
+        let _span = self.span().entered();
+        if self.down {
+            let traffic = self.traffic.entry(message.kind).or_default();
+            traffic.discarded.add(&message.message);
+            return 0;
+        }
+        let now = self.local_now(ctx);
+        let SimMessage {
+            message,
+            kind,
+            resend,
+            frames,
+            ..
+        } = message;
+        let inbound = match &mut self.mover {
+            None => Some(WireInbound { sender, message }),
+            Some(mover) => {
+                let frames = match frames.is_empty() {
+                    false => frames,
+                    true => {
+                        let me = mover.address_of(u64::from(self.id)).expect("booted");
+                        let from = mover.address_of(u64::from(sender)).unwrap_or(FORGER);
+                        let msg_id = self.forged_msg_id;
+                        self.forged_msg_id += 1;
+                        let forged = mover.forge(from, me, sender, msg_id, &message);
+                        forged.unwrap_or_else(|| {
+                            panic!(
+                                "an injected {kind} of {} bytes is over the transport's largest \
+                                 message, so it cannot be framed: inject a smaller one",
+                                message.payload().len()
+                            )
+                        })
+                    }
+                };
+                let inbound = frames.iter().fold(None, |found, datagram| {
+                    mover.receive(now, datagram).or(found)
+                });
+                if inbound.is_none() {
+                    let traffic = self.traffic.entry(kind).or_default();
+                    traffic.dropped_by_transport.add(&message);
+                }
+                inbound
+            }
+        };
+        let Some(inbound) = inbound else {
+            return 0;
+        };
+        let traffic = self.traffic.entry(kind).or_default();
+        traffic.delivered.add(&inbound.message);
+        self.record_delivery(ctx.now(), inbound.sender, &inbound.message);
+        self.record_received(inbound.sender, &inbound.message, resend);
+        self.node_mut().handle(now, inbound);
+        self.process(ctx);
+        1
+    }
+
     fn span(&self) -> tracing::Span {
         tracing::info_span!("node", id = u64::from(self.id))
     }
@@ -816,22 +952,7 @@ impl SimClient for SimNode {
     }
 
     fn receive(&mut self, sender: NodeId, message: SimMessage, ctx: &mut Ctx) {
-        let _span = self.span().entered();
-        let traffic = self.traffic.entry(message.kind).or_default();
-        if self.down {
-            traffic.discarded.add(&message.message);
-            return;
-        }
-        traffic.delivered.add(&message.message);
-        self.record_delivery(ctx.now(), sender, &message.message);
-        self.record_received(sender, &message);
-        let inbound = WireInbound {
-            sender,
-            message: message.message,
-        };
-        let now = self.local_now(ctx);
-        self.node_mut().handle(now, inbound);
-        self.process(ctx);
+        self.deliver(sender, message, ctx);
     }
 }
 
@@ -898,14 +1019,20 @@ pub(crate) fn restart_lost_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Time) 
         });
 }
 
-// counts deliveries that find `to` up
+#[derive(Clone, Default)]
+pub(crate) struct InjectCounters {
+    pub delivered: Arc<AtomicU64>,
+    pub accepted: Arc<AtomicU64>,
+}
+
+// counts deliveries that find `to` up, and the messages handed to its node
 pub(crate) fn inject_at(
     swarm: &mut Swarm<SimNode>,
     at: Time,
     to: NodeId,
     claimed: NodeId,
     message: WireMessage,
-    delivered: Arc<AtomicU64>,
+    counters: InjectCounters,
 ) {
     let handle = swarm.handle(&to).expect("a node");
     let message = SimMessage::new(message, WirePriority::High);
@@ -915,9 +1042,10 @@ pub(crate) fn inject_at(
         StepLabel::source("inject"),
         move |node: &mut SimNode, ctx| {
             if !node.down {
-                delivered.fetch_add(1, Ordering::Relaxed);
+                counters.delivered.fetch_add(1, Ordering::Relaxed);
             }
-            node.receive(claimed, message, ctx)
+            let handed = node.deliver(claimed, message, ctx);
+            counters.accepted.fetch_add(handed, Ordering::Relaxed);
         },
     );
 }

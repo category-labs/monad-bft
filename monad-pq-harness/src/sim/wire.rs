@@ -28,7 +28,7 @@ use monad_pq_coda::CodaMessage;
 use monad_pq_net::wire::WireMessage;
 use monad_pq_node::router::{Effect, Routed, Sink};
 
-use crate::recorder::cadence_of;
+use crate::{mover::Datagram, recorder::cadence_of};
 
 pub fn cadence_slot(message: &CadenceWireMsg) -> Slot {
     match message {
@@ -127,6 +127,7 @@ pub struct SimMessage {
     pub kind: &'static str,
     // a Cadence message its sender already sent to this recipient (a repeat)
     pub resend: bool,
+    pub(crate) frames: Vec<Datagram>,
 }
 
 impl SimMessage {
@@ -137,6 +138,7 @@ impl SimMessage {
             priority,
             kind,
             resend: false,
+            frames: Vec::new(),
         }
     }
 }

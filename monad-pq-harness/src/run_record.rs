@@ -121,7 +121,13 @@ impl RunRecord {
 pub(crate) struct RunRecords {
     pub nodes: Vec<RunRecord>,
     pub wire_counts: Vec<u64>,
-    pub injected: Vec<u64>,
+    pub injected: Vec<InjectCount>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InjectCount {
+    pub delivered: u64,
+    pub accepted: Option<u64>,
 }
 
 impl RunRecords {
