@@ -15,7 +15,9 @@
 
 use alloy_rlp::{Decodable, Encodable};
 use k256::{
-    elliptic_curve::hash2curve::{ExpandMsgXmd, GroupDigest},
+    elliptic_curve::consts::U48,
+    hash2curve::{hash_to_scalar, ExpandMsgXmd},
+    sha2::Sha256,
     Secp256k1 as K256Secp256k1,
 };
 use monad_crypto::{
@@ -23,7 +25,6 @@ use monad_crypto::{
     signing_domain::SigningDomain,
 };
 use secp256k1::Secp256k1;
-use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// secp256k1 public key
@@ -130,9 +131,8 @@ impl KeyPair {
 
     pub fn from_ikm(ikm: &[u8]) -> Result<Self, Error> {
         let dst = b"monad-ecdsa-keygen";
-        let scalar =
-            <K256Secp256k1 as GroupDigest>::hash_to_scalar::<ExpandMsgXmd<Sha256>>(&[ikm], &[dst])
-                .map_err(|_| Error(secp256k1::Error::InvalidSecretKey))?;
+        let scalar = hash_to_scalar::<K256Secp256k1, ExpandMsgXmd<Sha256>, U48>(&[ikm], &[dst])
+            .map_err(|_| Error(secp256k1::Error::InvalidSecretKey))?;
         let mut scalar_bytes = scalar.to_bytes();
         let result = Self::from_bytes(scalar_bytes.as_mut_slice());
         scalar_bytes.zeroize();

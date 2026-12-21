@@ -1,4 +1,7 @@
 [advisories]
 # Unreachable DoS. Required by Actix, but all Actix servers use HTTP/1.1, not the vulnerable HTTP/2 path.
 # Expected to be resolved with next Actix major version bump: https://github.com/actix/actix-web/milestone/12
-ignore = ["RUSTSEC-2026-0258"]
+# crypto-bigint 0.5.5 timing side channels. Used by alloy and aws-sigv4, but neither signs with secret keys
+# here, and exploiting it would require local access to a machine with keys.
+# Expected to be resolved once alloy ships k256 0.14: https://github.com/alloy-rs/core/pull/1147
+ignore = ["RUSTSEC-2026-0258", "RUSTSEC-2026-0387"]

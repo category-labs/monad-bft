@@ -374,7 +374,6 @@ impl<PT: PubKey> Stream for StateSyncClient<PT> {
                     // from the perspective of the statesync thread. Any subsequent queued requests
                     // therefore must have been sequenced after this DoneSync is handled.
                     assert!(this.outbound_requests.is_empty());
-                    this.outbound_requests.clear_prefix_peers();
 
                     return Poll::Ready(Some(SyncRequest::DoneSync(target)));
                 }
