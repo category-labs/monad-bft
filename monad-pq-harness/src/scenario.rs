@@ -16,21 +16,26 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    sync::Arc,
     time::Duration,
 };
 
 use monad_mcp_common::spec::KeyPair as _;
 use monad_mcp_node::{common::ValidatorData, config::SourceKind, da};
-use monad_pq_api::{NodeId, Slot, Timestamp, TimestampDelta, da::Scheme};
+use monad_pq_api::{EpochHandle, NodeId, Slot, Timestamp, TimestampDelta, da::Scheme};
 use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_net::wire::WireMessage;
-use monad_pq_node::{config::Config, router::Effect};
+use monad_pq_node::{
+    config::Config,
+    router::{Effect, NodeRouter, Router},
+};
 use monad_sim_swarm::{Network, Swarm};
 use serde::{Serialize, Serializer};
 
 pub use crate::needs::Needs;
 use crate::{
-    configgen::{SyncProfile, Timing, scheme_name},
+    behavior::Behavior,
+    configgen::{ConfigGen, ConfigTweak, SyncProfile, Timing, scheme_name},
     offset::Offset,
     oracle::Safety,
     select::Backend,
@@ -622,6 +627,8 @@ pub struct Scenario {
     pub(crate) clock_offsets: Vec<ClockOffset>,
     pub(crate) injections: Vec<Vec<Injection>>,
     pub(crate) byzantine: BTreeSet<u64>,
+    pub(crate) behaviors: Vec<(u64, Behavior)>,
+    pub(crate) node_configs: Vec<(u64, ConfigTweak)>,
     pub(crate) allow_emulated: BTreeSet<OpKind>,
     pub(crate) pin: Option<Backend>,
     pub(crate) sim_sequential: bool,
@@ -647,6 +654,8 @@ impl Scenario {
             clock_offsets: Vec::new(),
             injections: Vec::new(),
             byzantine: BTreeSet::new(),
+            behaviors: Vec::new(),
+            node_configs: Vec::new(),
             allow_emulated: BTreeSet::new(),
             pin: None,
             sim_sequential: false,
@@ -728,6 +737,24 @@ impl Scenario {
 
     pub fn byzantine(mut self, node: u64) -> Self {
         self.byzantine.insert(node);
+        self
+    }
+
+    pub fn behavior<R: Router<WireMessage> + Send + 'static>(
+        mut self,
+        node: u64,
+        wrap: impl Fn(NodeRouter, &Config, &EpochHandle) -> R + Send + Sync + 'static,
+    ) -> Self {
+        self.behaviors.push((node, Behavior::new(wrap)));
+        self
+    }
+
+    pub fn node_config(
+        mut self,
+        node: u64,
+        tweak: impl Fn(&mut Config) + Send + Sync + 'static,
+    ) -> Self {
+        self.node_configs.push((node, Arc::new(tweak)));
         self
     }
 
@@ -857,6 +884,14 @@ impl Scenario {
     fn op(mut self, at: Slot, op: Op) -> Self {
         self.schedule.push(Step { at, op });
         self
+    }
+
+    pub(crate) fn config_gen(&self, needs: &Needs) -> ConfigGen {
+        self.node_configs
+            .iter()
+            .fold(needs.config_gen(), |generator, (node, tweak)| {
+                generator.node_config(*node, Arc::clone(tweak))
+            })
     }
 
     pub(crate) fn take_sim_hatches(&mut self) -> SimHatches {

@@ -27,3 +27,10 @@ pub(crate) fn nodes<T: fmt::Display>(ids: impl IntoIterator<Item = T>) -> String
         _ => format!("nodes {}", ids.join(", ")),
     }
 }
+
+pub(crate) fn declared_byzantine(are: &str, carry: &str, behaviors: bool) -> String {
+    match behaviors {
+        true => format!("{are} declared .byzantine or {carry} a .behavior"),
+        false => format!("{are} declared .byzantine"),
+    }
+}

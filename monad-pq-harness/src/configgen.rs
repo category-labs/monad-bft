@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{collections::BTreeMap, fmt, net::SocketAddr, path::PathBuf};
+use std::{collections::BTreeMap, fmt, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use monad_mcp_common::spec::KeyPair as _;
 use monad_mcp_node::config::{
@@ -115,6 +115,17 @@ enum Storage {
     RunDir(PathBuf),
 }
 
+pub(crate) type ConfigTweak = Arc<dyn Fn(&mut Config) + Send + Sync>;
+
+#[derive(Clone, Default)]
+struct NodeTweaks(BTreeMap<u64, Vec<ConfigTweak>>);
+
+impl fmt::Debug for NodeTweaks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ConfigGen {
     seed: u64,
@@ -128,6 +139,7 @@ pub struct ConfigGen {
     scheme: Scheme,
     sync: SyncProfile,
     storage: Storage,
+    tweaks: NodeTweaks,
 }
 
 impl ConfigGen {
@@ -144,6 +156,7 @@ impl ConfigGen {
             scheme,
             sync: SyncProfile::Default,
             storage: Storage::Memory,
+            tweaks: NodeTweaks::default(),
         }
     }
 
@@ -196,6 +209,11 @@ impl ConfigGen {
 
     pub fn sync_profile(mut self, sync: SyncProfile) -> Self {
         self.sync = sync;
+        self
+    }
+
+    pub(crate) fn node_config(mut self, id: u64, tweak: ConfigTweak) -> Self {
+        self.tweaks.0.entry(id).or_default().push(tweak);
         self
     }
 
@@ -268,7 +286,11 @@ impl ConfigGen {
             pq.chain_sync.max_catch_up = Some(300);
             pq.chain_sync.retention = Some(1_200);
         }
-        Config { node, pq }
+        let mut config = Config { node, pq };
+        for tweak in self.tweaks.0.get(&id).into_iter().flatten() {
+            tweak(&mut config);
+        }
+        config
     }
 }
 

@@ -76,7 +76,7 @@ pub use self::{
     },
 };
 use crate::{
-    configgen::{ConfigGen, deadline_of_slot},
+    configgen::{ConfigGen, ConfigTweak, deadline_of_slot},
     offset::Offset,
 };
 
@@ -225,8 +225,6 @@ impl<F: Fn() -> Config + Send + 'static> ConfigSource for F {
     }
 }
 
-type ConfigTweak = Arc<dyn Fn(&mut Config) + Send + Sync>;
-
 #[derive(Clone)]
 pub struct NodeSpec {
     generator: ConfigGen,
@@ -301,8 +299,14 @@ pub fn wrapped_factory<R: Router<WireMessage> + Send + 'static>(
 // A validator that receives and computes as a correct one, but none of its
 // messages reaches the wire: no votes, no Coda messages, no proposals, no
 // answers to pulls.
-pub(crate) struct Mute {
-    pub(crate) inner: NodeRouter,
+pub struct Mute<R = NodeRouter> {
+    inner: R,
+}
+
+impl<R> Mute<R> {
+    pub fn new(inner: R, _config: &Config, _epoch_handle: &EpochHandle) -> Self {
+        Self { inner }
+    }
 }
 
 struct NoWire<'a, S>(&'a mut S);
@@ -315,7 +319,7 @@ impl<W, S: Sink<Routed<W>>> Sink<Routed<W>> for NoWire<'_, S> {
     }
 }
 
-impl<W> Router<W> for Mute {
+impl<W, R: Router<W>> Router<W> for Mute<R> {
     fn route(&mut self, now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Routed<W>>) {
         self.inner.route(now, effect, &mut NoWire(sink));
     }
@@ -323,7 +327,7 @@ impl<W> Router<W> for Mute {
 
 // the factory of a mute validator of this config
 pub fn mute(config: impl ConfigSource) -> Factory {
-    wrapped_factory(config, |inner, _, _| Mute { inner })
+    wrapped_factory(config, Mute::new)
 }
 
 pub struct SimNode {

@@ -34,7 +34,7 @@ use crate::{
     },
     select::{Backend, Refusal},
     sim::LATENCY,
-    text::nodes,
+    text::{declared_byzantine, nodes},
 };
 
 const SYNC_MARGIN: u64 = 10;
@@ -85,11 +85,35 @@ impl Scenario {
         for node in self.byzantine.iter().filter(|node| **node >= self.nodes) {
             reasons.push(format!(".byzantine({node}): {ids}"));
         }
+        let mut behaved = BTreeSet::new();
+        for (node, _) in &self.behaviors {
+            if *node >= self.nodes {
+                reasons.push(format!(".behavior({node}, ..): {ids}"));
+            } else if !behaved.insert(*node) {
+                reasons.push(format!(
+                    ".behavior({node}, ..): a node takes one .behavior; stack its routers in one \
+                     closure"
+                ));
+            }
+        }
+        let configured: BTreeSet<u64> = self.node_configs.iter().map(|(node, _)| *node).collect();
+        for node in &configured {
+            if *node >= self.nodes {
+                reasons.push(format!(".node_config({node}, ..): {ids}"));
+            } else if self.node_sources.contains_key(node) {
+                reasons.push(format!(
+                    ".node_config({node}, ..) and .node_source({node}, ..): both write node \
+                     {node}'s proposal source; set it in the .node_config"
+                ));
+            }
+        }
         let f = f(self.nodes);
-        if self.byzantine.len() as u64 > f {
+        let byzantine: BTreeSet<u64> = self.byzantine.union(&behaved).copied().collect();
+        if byzantine.len() as u64 > f {
             reasons.push(format!(
-                "{} nodes are declared byzantine, and n = {} tolerates at most f = {f}",
-                self.byzantine.len(),
+                "{} nodes {}, and n = {} tolerates at most f = {f}",
+                byzantine.len(),
+                declared_byzantine("are", "carry", !behaved.is_empty()),
                 self.nodes
             ));
         }
@@ -109,6 +133,11 @@ impl Scenario {
                 reasons.push(format!(".sim_node({node}, ..): {ids}"));
             } else if !hatched.insert(*node) {
                 reasons.push(format!(".sim_node({node}, ..): a node takes one .sim_node"));
+            } else if behaved.contains(node) {
+                reasons.push(format!(
+                    ".sim_node({node}, ..) and .behavior({node}, ..): the .sim_node builds the \
+                     node, so wrap its router there"
+                ));
             }
         }
         for (at, _) in &self.sim.at {
@@ -174,7 +203,7 @@ impl Scenario {
         reasons.extend(self.clock_errors());
         let mut schedule = self.schedule.clone();
         schedule.sort_by_key(|step| step.at);
-        let injects = self.injects();
+        let injects = self.injects(&byzantine);
         reasons.extend(self.inject_errors(&injects, &schedule));
         reasons.extend(self.schedule_errors(&schedule));
         let sync = match self.derive_sync(&schedule) {
@@ -187,8 +216,8 @@ impl Scenario {
         let profile = sync
             .as_ref()
             .map_or(SyncProfile::Default, |sync| sync.profile);
-        let scopes = self.scopes(&schedule, profile, &injects);
-        let clock_tail = self.clock_tail(&schedule);
+        let scopes = self.scopes(&schedule, profile, &injects, &behaved, &byzantine);
+        let clock_tail = self.clock_tail(&schedule, &byzantine);
         match (self.scheme, sync) {
             (Some(scheme), Some(sync)) if reasons.is_empty() => Ok(Needs {
                 question: self.question,
@@ -208,7 +237,9 @@ impl Scenario {
                 clock_offsets: self.sorted_clock_offsets(),
                 clock_tail,
                 injects: injects.into_iter().flatten().collect(),
-                byzantine: self.byzantine.clone(),
+                byzantine,
+                behaviors: behaved,
+                node_configs: configured,
                 sim_nodes: self.sim.nodes.iter().map(|(node, _)| *node).collect(),
                 scopes,
                 allow_emulated: self.allow_emulated.clone(),
@@ -266,7 +297,7 @@ impl Scenario {
         errors
     }
 
-    fn clock_tail(&self, schedule: &[Step]) -> Option<ClockTail> {
+    fn clock_tail(&self, schedule: &[Step], byzantine: &BTreeSet<u64>) -> Option<ClockTail> {
         let down = outages(schedule)
             .into_iter()
             .filter(|outage| outage.restart.is_none())
@@ -278,7 +309,7 @@ impl Scenario {
             .filter(|(scope, _)| scope.window.is_none())
             .flat_map(|(scope, _)| scope.nodes.iter().copied());
         let silent: BTreeSet<u64> = down
-            .chain(self.byzantine.iter().copied())
+            .chain(byzantine.iter().copied())
             .chain(self.sim.nodes.iter().map(|(node, _)| *node))
             .chain(withheld)
             .collect();
@@ -306,10 +337,10 @@ impl Scenario {
         })
     }
 
-    fn injects(&self) -> Vec<Option<Inject>> {
+    fn injects(&self, byzantine: &BTreeSet<u64>) -> Vec<Option<Inject>> {
         self.injections
             .iter()
-            .map(|injections| Inject::of(injections, self.nodes, &self.byzantine))
+            .map(|injections| Inject::of(injections, self.nodes, byzantine))
             .collect()
     }
 
@@ -508,14 +539,21 @@ impl Scenario {
         schedule: &[Step],
         profile: SyncProfile,
         injects: &[Option<Inject>],
+        behaved: &BTreeSet<u64>,
+        byzantine: &BTreeSet<u64>,
     ) -> Vec<Scope> {
         let until = |end: u64| Until::Slot(end.min(self.slots));
-        let mut scopes: Vec<Scope> = self
-            .byzantine
+        let mut scopes: Vec<Scope> = byzantine
             .iter()
-            .map(|node| {
-                let by = format!(".byzantine({node})");
-                Scope::node(*node, 0, Until::End, by, "declared byzantine".to_owned())
+            .map(|&node| match behaved.contains(&node) {
+                true => {
+                    let by = format!(".behavior({node}, ..)");
+                    Scope::node(node, 0, Until::End, by, "it carries a behavior".to_owned())
+                }
+                false => {
+                    let by = format!(".byzantine({node})");
+                    Scope::node(node, 0, Until::End, by, "declared byzantine".to_owned())
+                }
             })
             .collect();
         let hatched: BTreeSet<u64> = self.sim.nodes.iter().map(|(node, _)| *node).collect();
@@ -916,6 +954,8 @@ pub struct Needs {
     pub(crate) clock_tail: Option<ClockTail>,
     pub(crate) injects: Vec<Inject>,
     pub(crate) byzantine: BTreeSet<u64>,
+    pub(crate) behaviors: BTreeSet<u64>,
+    pub(crate) node_configs: BTreeSet<u64>,
     pub(crate) sim_nodes: BTreeSet<u64>,
     pub(crate) scopes: Vec<Scope>,
     pub(crate) allow_emulated: BTreeSet<OpKind>,

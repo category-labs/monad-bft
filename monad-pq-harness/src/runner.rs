@@ -36,8 +36,8 @@ use crate::{
     oracle::{Verdict, judge},
     run_record::RunRecords,
     scenario::{
-        Injection, Needs, Op, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild,
-        SimObserver, Stores, WireScope,
+        Needs, Op, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild, SimObserver,
+        Stores, WireScope,
     },
     select::{Backend, Env, Refusal, Selection, select},
     sim::{
@@ -114,12 +114,7 @@ pub(crate) fn verdict_of(scenario: &mut Scenario) -> Verdict {
 pub(crate) fn sequential_run(scenario: &mut Scenario) -> (SimRun, Selection) {
     let selection = selected(scenario);
     let (generator, mut hatches) = sim_setup(scenario, &selection.needs);
-    let run = sequential_swarm(
-        &generator,
-        &mut hatches,
-        scenario.injections(),
-        &selection.needs,
-    );
+    let run = sequential_swarm(&generator, &mut hatches, scenario, &selection.needs);
     (run, selection)
 }
 
@@ -135,7 +130,7 @@ enum Event<'a> {
 }
 
 fn sim_setup(scenario: &mut Scenario, needs: &Needs) -> (ConfigGen, SimHatches) {
-    let generator = needs.config_gen();
+    let generator = scenario.config_gen(needs);
     let mut hatches = scenario.take_sim_hatches();
     hatches.at.sort_by_key(|(at, _)| *at);
     (generator, hatches)
@@ -145,8 +140,7 @@ fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
     let needs = &selection.needs;
     let (generator, mut hatches) = sim_setup(scenario, needs);
     print!("{selection}");
-    let injections = scenario.injections();
-    let sequential = sequential_swarm(&generator, &mut hatches, injections, needs);
+    let sequential = sequential_swarm(&generator, &mut hatches, scenario, needs);
     let verdict = judge(&sequential.records, selection);
     println!("{}", verdict.judged());
     let follow = match (hatches.checks.is_empty(), needs.sim_parallel_check) {
@@ -165,7 +159,7 @@ fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
         let digest = run_digest(&sequential.swarm);
         drop(sequential);
         let parallel = Parallel::default().threads(parallel_check_threads());
-        let (parallel, ..) = run_swarm(&generator, &mut hatches, injections, needs, Some(parallel));
+        let (parallel, ..) = run_swarm(&generator, &mut hatches, scenario, needs, Some(parallel));
         assert_eq!(
             run_digest(&parallel),
             digest,
@@ -249,7 +243,7 @@ fn timeline<'a>(
 fn run_swarm(
     generator: &ConfigGen,
     hatches: &mut SimHatches,
-    injections: &[Vec<Injection>],
+    scenario: &Scenario,
     needs: &Needs,
     parallel: Option<Parallel<NodeId>>,
 ) -> (Swarm<SimNode>, Vec<u64>, Vec<u64>) {
@@ -259,7 +253,7 @@ fn run_swarm(
     } else {
         BTreeMap::new()
     };
-    let config = generator.node(0);
+    let config = needs.config_gen().node(0);
     let drops: Arc<[ScopedDrop]> = hatches
         .drops
         .iter()
@@ -284,8 +278,9 @@ fn run_swarm(
     let nodes: Vec<SimNode> = (0..needs.nodes)
         .map(|id| {
             let spec = NodeSpec::new(generator.clone(), id);
-            let node = match builds.get(&id) {
-                Some(build) => {
+            let behavior = scenario.behaviors.iter().find(|(node, _)| *node == id);
+            let node = match (builds.get(&id), behavior) {
+                (Some(build), _) => {
                     let node = build(spec);
                     assert_eq!(
                         node.id(),
@@ -295,7 +290,13 @@ fn run_swarm(
                     );
                     node
                 }
-                None => spec.validator(),
+                (None, Some((_, behavior))) => {
+                    let behavior = behavior.clone();
+                    spec.wrap_router(move |inner, config, epoch_handle| {
+                        behavior.wrap(inner, config, epoch_handle)
+                    })
+                }
+                (None, None) => spec.validator(),
             };
             let node = node
                 .with_wire_rules(Arc::clone(&drops), Arc::clone(&delays))
@@ -350,6 +351,7 @@ fn run_swarm(
             }
         }
     }
+    let injections = scenario.injections();
     let injected: Vec<Arc<AtomicU64>> = injections
         .iter()
         .map(|_| Arc::new(AtomicU64::new(0)))
@@ -391,10 +393,10 @@ fn run_swarm(
 fn sequential_swarm(
     generator: &ConfigGen,
     hatches: &mut SimHatches,
-    injections: &[Vec<Injection>],
+    scenario: &Scenario,
     needs: &Needs,
 ) -> SimRun {
-    let (swarm, wire_counts, injected) = run_swarm(generator, hatches, injections, needs, None);
+    let (swarm, wire_counts, injected) = run_swarm(generator, hatches, scenario, needs, None);
     let nodes = (0..needs.nodes)
         .map(|node| swarm.with_node(&NodeId::dummy(node), SimNode::run_record))
         .collect();
@@ -607,7 +609,7 @@ mod tests {
     #[test]
     fn a_router_wrapped_mute_sends_nothing() {
         let mut scenario = short()
-            .sim_node(2, |spec| spec.wrap_router(|inner, _, _| Mute { inner }))
+            .sim_node(2, |spec| spec.wrap_router(Mute::new))
             .sim_check(|swarm, _| {
                 swarm.with_node(&NodeId::dummy(2), |node| {
                     let sent: u64 = node.traffic().values().map(|t| t.sent.messages).sum();

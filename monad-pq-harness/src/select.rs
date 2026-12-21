@@ -29,7 +29,7 @@ use crate::{
     offset::Offset,
     scenario::{Inject, Loses, Needs, Op, Outcome, Persist, Question, WireAction},
     sim::{LATENCY, parallel_check_threads},
-    text::{list, nodes},
+    text::{declared_byzantine, list, nodes},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -178,6 +178,30 @@ impl Backend {
             op: inject.to_string(),
             label: self.inject_label(inject, needs.nodes),
             detail: Some(inject.summary()),
+        }));
+        labels.extend(needs.behaviors.iter().map(|node| NamedLabel {
+            op: format!(".behavior({node}, ..)"),
+            label: Label::Native,
+            detail: Some(format!(
+                "node {node} is byzantine: counted toward f, scoped for the whole run, out of the \
+                 clock quorum and left out of the safety oracles; what its router does is not \
+                 checked by the harness"
+            )),
+        }));
+        labels.extend(needs.node_configs.iter().map(|node| {
+            let judged = match needs.byzantine.contains(node) {
+                true => "it is byzantine, so the safety oracles leave it out",
+                false => "the safety oracles still judge it as correct",
+            };
+            NamedLabel {
+                op: format!(".node_config({node}, ..)"),
+                label: Label::Native,
+                detail: Some(format!(
+                    "an opaque change to node {node}'s config, not checked by the harness and \
+                     not seen by its needs analysis; node {node} counts as a suspect toward f, it \
+                     scopes nothing, and {judged}"
+                )),
+            }
         }));
         labels
     }
@@ -515,6 +539,7 @@ fn counted_correct(needs: &Needs) -> Vec<String> {
         .chain(withholding)
         .chain(spoofed)
         .chain(lost)
+        .chain(needs.node_configs.iter().copied())
         .collect();
     let f = needs.f();
     if suspect.len() as u64 > f {
@@ -522,17 +547,23 @@ fn counted_correct(needs: &Needs) -> Vec<String> {
             1 => ("carries", "has", "is", "restarts"),
             _ => ("carry", "have", "are", "restart"),
         };
+        let configured = match needs.node_configs.is_empty() {
+            true => String::new(),
+            false => format!(" {carry} a .node_config,"),
+        };
         labels.push(format!(
             "{} {carry} a .sim_node, {have} sends a .sim_drop may withhold, {are} a claimed sender \
-             of an .inject, {restart} over lost persist, or {are} declared .byzantine: {} exceeds \
-             f = {f}, beyond the fault threshold the protocol tolerates if they misbehave",
+             of an .inject, {restart} over lost persist,{configured} or {}: {} exceeds f = {f}, \
+             beyond the fault threshold the protocol tolerates if they misbehave",
             nodes(&suspect),
+            declared_byzantine(are, carry, !needs.behaviors.is_empty()),
             suspect.len()
         ));
     }
     let behaved: BTreeSet<u64> = needs
         .sim_nodes
         .iter()
+        .chain(&needs.behaviors)
         .copied()
         .chain(
             needs
@@ -554,8 +585,8 @@ fn counted_correct(needs: &Needs) -> Vec<String> {
             _ => ("have", "them", "they run as correct validators"),
         };
         labels.push(format!(
-            "declared .byzantine with no behavior: {} {has} no .sim_node, no wire rule and no \
-             injection signed as {it}, so {runs} the safety oracles leave out",
+            "declared .byzantine with no behavior: {} {has} no .behavior, no .sim_node, no wire \
+             rule and no injection signed as {it}, so {runs} the safety oracles leave out",
             nodes(&idle)
         ));
     }
@@ -668,7 +699,7 @@ mod tests {
         scenario::{
             Injection, OpKind, Outcome, PersistLog, Scenario, Source, Stores, TimingPreset,
         },
-        sim::cadence_message,
+        sim::{Mute, cadence_message},
     };
 
     fn plan(scenario: &Scenario, env: Env) -> Result<Selection, Refusal> {
@@ -949,7 +980,7 @@ mod tests {
             reasons,
             [
                 ".byzantine(9): node ids are 0..4",
-                "3 nodes are declared byzantine, and n = 4 tolerates at most f = 1"
+                "3 nodes are declared .byzantine, and n = 4 tolerates at most f = 1"
             ]
         );
     }
@@ -1635,9 +1666,9 @@ mod tests {
         assert!(!header.contains("counted correct"), "{header}");
         assert!(
             header.contains(
-                "precondition: declared .byzantine with no behavior: node 1 has no .sim_node, no \
-                 wire rule and no injection signed as it, so it runs as a correct validator the \
-                 safety oracles leave out\n"
+                "precondition: declared .byzantine with no behavior: node 1 has no .behavior, no \
+                 .sim_node, no wire rule and no injection signed as it, so it runs as a correct \
+                 validator the safety oracles leave out\n"
             ),
             "{header}"
         );
@@ -2142,5 +2173,124 @@ mod tests {
         }
         let value = serde_json::to_value(&selection.needs.schedule[1]).expect("serializes");
         assert_eq!(value["op"]["persist"], "ledger_lost");
+    }
+
+    #[test]
+    fn a_behavior_is_a_native_byzantine_member() {
+        let selection = plan(&plain(4).behavior(1, Mute::new), Env::default()).expect("selected");
+        let needs = &selection.needs;
+        assert_eq!(needs.byzantine, BTreeSet::from([1]));
+        let scopes: Vec<(&str, &str)> = needs
+            .scopes
+            .iter()
+            .map(|scope| (scope.by.as_str(), scope.why.as_str()))
+            .collect();
+        assert_eq!(scopes, [(".behavior(1, ..)", "it carries a behavior")]);
+        for backend in [Backend::InProcess, Backend::Udp] {
+            assert_eq!(backend.unmet(needs), ["not built yet (build step 3)"]);
+        }
+        let header = selection.to_string();
+        assert!(
+            header.contains(".behavior(1, ..): native; node 1 is byzantine"),
+            "{header}"
+        );
+        assert!(!header.contains("no behavior"), "{header}");
+        let selection = plan(
+            &plain(4).byzantine(1).behavior(1, Mute::new),
+            Env::default(),
+        )
+        .expect("selected");
+        assert_eq!(selection.needs.scopes.len(), 1);
+        assert!(!selection.to_string().contains("no behavior"));
+        let selection = plan(
+            &plain(4)
+                .behavior(1, Mute::new)
+                .sim_drop([2], |_| Box::new(|_, _| false)),
+            Env::default(),
+        )
+        .expect("selected");
+        let header = selection.to_string();
+        assert!(
+            header.contains(
+                "restart over lost persist, or are declared .byzantine or carry a .behavior: 2 \
+                 exceeds f = 1"
+            ),
+            "{header}"
+        );
+    }
+
+    #[test]
+    fn a_node_config_is_native_scopes_nothing_and_is_a_suspect() {
+        let selection = plan(&plain(4).node_config(2, |_| {}), Env::default()).expect("selected");
+        assert!(selection.needs.scopes.is_empty());
+        assert!(selection.needs.byzantine.is_empty());
+        let header = selection.to_string();
+        assert!(
+            header.contains(
+                ".node_config(2, ..): native; an opaque change to node 2's config, not checked by \
+                 the harness"
+            ),
+            "{header}"
+        );
+        assert!(!header.contains("exceeds f"), "{header}");
+        let selection = plan(
+            &plain(4).node_config(1, |_| {}).node_config(2, |_| {}),
+            Env::default(),
+        )
+        .expect("selected");
+        let header = selection.to_string();
+        assert!(
+            header.contains(
+                "nodes 1, 2 carry a .sim_node, have sends a .sim_drop may withhold, are a claimed \
+                 sender of an .inject, restart over lost persist, carry a .node_config, or are \
+                 declared .byzantine: 2 exceeds f = 1"
+            ),
+            "{header}"
+        );
+        assert_eq!(
+            refused(
+                plain(4)
+                    .node_source(1, Source::Fixed)
+                    .node_config(1, |_| {})
+            ),
+            [
+                ".node_config(1, ..) and .node_source(1, ..): both write node 1's proposal source; \
+              set it in the .node_config"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_behavior_counts_toward_f_and_takes_its_node_alone() {
+        let mute = Mute::new;
+        assert_eq!(
+            refused(plain(4).byzantine(2).behavior(1, mute)),
+            [
+                "2 nodes are declared .byzantine or carry a .behavior, and n = 4 tolerates at most \
+              f = 1"
+            ]
+        );
+        assert_eq!(
+            refused(plain(4).behavior(1, mute).behavior(1, mute)),
+            [".behavior(1, ..): a node takes one .behavior; stack its routers in one closure"]
+        );
+        assert_eq!(
+            refused(
+                plain(4)
+                    .behavior(1, mute)
+                    .sim_node(1, |node| node.validator())
+            ),
+            [
+                ".sim_node(1, ..) and .behavior(1, ..): the .sim_node builds the node, so wrap its \
+              router there"
+            ]
+        );
+        assert_eq!(
+            refused(plain(4).behavior(4, mute).node_config(5, |_| {})),
+            [
+                ".behavior(4, ..): node ids are 0..4",
+                ".node_config(5, ..): node ids are 0..4"
+            ]
+        );
     }
 }

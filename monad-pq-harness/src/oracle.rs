@@ -27,7 +27,7 @@ use crate::{
     run_record::{PathMix, RunRecord, RunRecords, all_excluded},
     scenario::{Needs, Op, Outcome, Persist, Stores, WireAction},
     select::Selection,
-    text::{list, nodes},
+    text::{declared_byzantine, list, nodes},
 };
 
 pub(crate) const RECOVERY_ALLOWANCE: u64 = 10;
@@ -997,14 +997,14 @@ fn hints(needs: &Needs, safety: &[SafetyReport], expected: &BTreeSet<Safety>) ->
         .map(|outage| outage.node)
         .collect();
     if !needs.byzantine.is_empty() {
-        let (is, their) = match needs.byzantine.len() {
-            1 => ("is", "its"),
-            _ => ("are", "their"),
+        let (is, carries, their) = match needs.byzantine.len() {
+            1 => ("is", "carries", "its"),
+            _ => ("are", "carry", "their"),
         };
         hints.push(format!(
-            "{} {is} declared byzantine, and {their} votes and blocks are left out of the safety \
-             oracles",
-            nodes(&needs.byzantine)
+            "{} {}, and {their} votes and blocks are left out of the safety oracles",
+            nodes(&needs.byzantine),
+            declared_byzantine(is, carries, !needs.behaviors.is_empty())
         ));
     }
     if expected.contains(&Safety::LostPersistRevote) && lost.is_empty() {
@@ -1173,6 +1173,7 @@ mod tests {
 
     use alloy_rlp::Decodable as _;
     use monad_mcp_common::stub::KeyPair;
+    use monad_mcp_node::config::SourceKind;
     use monad_pq_api::{
         CommitPath, Entry, Lanes, NodeId, Outbound, ProposalId, Timestamp, WirePriority,
         cadence::CadenceOutput, da::Scheme,
@@ -1188,11 +1189,11 @@ mod tests {
     use crate::{
         configgen::SyncProfile,
         runner::{SimRun, sequential_run, verdict_of},
-        scenario::{Injection, Loses, Persist, Question, Scenario, TimingPreset},
+        scenario::{Injection, Loses, Persist, Question, Scenario, Source, TimingPreset},
         sim::{
-            DropRule, NodeSpec, SimMessage, SimNode, at_deadline, cadence_message, cadence_of,
-            clock_diff, crash_at, drop_any, relayed_chunks, reliable, restart_at, run_digest,
-            silent_proposers, time_at, wire_kind,
+            DropRule, Mute, NodeSpec, SimMessage, SimNode, at_deadline, cadence_message,
+            cadence_of, clock_diff, crash_at, drop_any, relayed_chunks, reliable, restart_at,
+            run_digest, silent_proposers, time_at, wire_kind,
         },
     };
 
@@ -1520,7 +1521,7 @@ mod tests {
         );
         let verdict = verdict_of(&mut lost().byzantine(2).outcome(revote));
         let cause = &causes(&verdict)[0];
-        assert!(cause.contains("node 2 is declared byzantine"), "{cause}");
+        assert!(cause.contains("node 2 is declared .byzantine"), "{cause}");
     }
 
     #[test]
@@ -2199,6 +2200,34 @@ mod tests {
         let verdict = verdict_of(&mut plain().clock_offset(1, ahead));
         assert_eq!(verdict.floor.checked(), 4 * 40, "{verdict}");
         assert_eq!(verdict.selection.needs.clock_tail, None);
+    }
+
+    #[test]
+    fn a_behavior_lowers_to_the_wrapped_router_and_judges_the_node_byzantine() {
+        let typed = digest(plain().behavior(1, Mute::new));
+        assert_eq!(typed, digest(plain().sim_node(1, NodeSpec::mute)));
+        assert_ne!(typed, digest(plain()));
+        let verdict = verdict_of(&mut plain().behavior(1, Mute::new));
+        let text = verdict.to_string();
+        assert!(
+            text.contains("byzantine (left out of the safety oracles): 1"),
+            "{text}"
+        );
+        assert!(!text.contains("activation not checked"), "{text}");
+        assert_eq!(verdict.floor.checked(), 3 * 40, "{verdict}");
+    }
+
+    #[test]
+    fn a_node_config_lowers_to_the_node_s_config_and_scopes_nothing() {
+        let typed = digest(plain().node_config(1, |config| {
+            config.node.proposal.source = SourceKind::Fixed;
+        }));
+        assert_eq!(typed, digest(plain().node_source(1, Source::Fixed)));
+        assert_ne!(typed, digest(plain()));
+        let verdict = verdict_of(&mut plain().node_config(1, |config| {
+            config.node.proposal.source = SourceKind::Fixed;
+        }));
+        assert_eq!(verdict.floor.checked(), 4 * 40, "{verdict}");
     }
 
     #[test]
