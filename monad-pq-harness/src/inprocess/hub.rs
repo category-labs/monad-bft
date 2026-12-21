@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::pending,
     net::SocketAddr,
     sync::{
@@ -24,14 +24,40 @@ use std::{
     time::Instant,
 };
 
-use monad_pq_api::{Timestamp, transport::TransportOutput};
-use monad_pq_net::transport::NodeLink;
+use monad_pq_api::{NodeId, Timestamp, transport::TransportOutput};
+use monad_pq_net::{transport::NodeLink, wire::WireMessage};
 use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
 
 use crate::{
     mover::{Datagram, Mover},
-    run_record::HubCounts,
+    run_record::{HubCounts, InjectCounters},
 };
+
+pub(crate) struct Due {
+    pub at: Instant,
+    pub claimed: u64,
+    pub message: WireMessage,
+    pub counters: InjectCounters,
+}
+
+#[derive(Default)]
+pub(crate) struct Injections {
+    due: VecDeque<Due>,
+    forged_msg_id: u64,
+}
+
+impl Injections {
+    pub(crate) fn new(due: VecDeque<Due>) -> Self {
+        Self {
+            due,
+            forged_msg_id: 0,
+        }
+    }
+
+    pub(crate) fn skip_before(&mut self, since: Instant) {
+        self.due.retain(|due| due.at >= since);
+    }
+}
 
 struct Inbound {
     queue: Mutex<Option<Sender<Datagram>>>,
@@ -99,6 +125,7 @@ impl Hub {
         mover: Mover,
         link: NodeLink,
         fault: PortFault,
+        injections: Arc<Mutex<Injections>>,
     ) -> Port {
         let inbound = self.inbound(node);
         let receiver = lock(&inbound.unattached)
@@ -115,6 +142,7 @@ impl Hub {
             queue,
             hub: Arc::clone(self),
             fault,
+            injections,
         }
     }
 
@@ -191,6 +219,7 @@ pub(crate) struct Port {
     queue: Sender<Datagram>,
     hub: Arc<Hub>,
     fault: PortFault,
+    injections: Arc<Mutex<Injections>>,
 }
 
 async fn until(at: Option<Instant>) {
@@ -201,8 +230,42 @@ async fn until(at: Option<Instant>) {
 }
 
 impl Port {
+    fn next_due(&self) -> Option<Instant> {
+        lock(&self.injections).due.front().map(|due| due.at)
+    }
+
+    fn inject(&mut self) {
+        let (due, msg_id) = {
+            let mut injections = lock(&self.injections);
+            let Some(due) = injections.due.pop_front() else {
+                return;
+            };
+            let msg_id = injections.forged_msg_id;
+            injections.forged_msg_id += 1;
+            (due, msg_id)
+        };
+        if self
+            .hub
+            .inbound(self.node)
+            .scheduled_down
+            .load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let claimed = NodeId::dummy(due.claimed);
+        let frames = self
+            .mover
+            .forge_to(self.node, claimed, msg_id, &due.message);
+        due.counters.delivered.fetch_add(1, Ordering::Relaxed);
+        if let Some(inbound) = self.mover.receive_all(self.hub.now(), &frames) {
+            due.counters.accepted.fetch_add(1, Ordering::Relaxed);
+            self.link.send(TransportOutput::FromWire(inbound));
+        }
+    }
+
     pub(crate) async fn run(mut self) -> Mover {
         loop {
+            let next_due = self.next_due();
             tokio::select! {
                 input = self.link.recv() => {
                     let Some(input) = input else {
@@ -217,6 +280,7 @@ impl Port {
                         self.link.send(TransportOutput::FromWire(inbound));
                     }
                 }
+                () = until(next_due) => self.inject(),
                 () = until(self.fault.at) => {
                     assert!(!self.fault.panics, "a test fault in node {}'s hub port", self.node);
                     break;
@@ -300,9 +364,13 @@ mod tests {
 
         fn port(&self, node: u64) -> (TransportHandle, Port) {
             let (handle, link) = Link::pair();
-            let port = self
-                .hub
-                .attach(node, self.mover(node), link, PortFault::default());
+            let port = self.hub.attach(
+                node,
+                self.mover(node),
+                link,
+                PortFault::default(),
+                Arc::default(),
+            );
             (handle, port)
         }
 
@@ -443,5 +511,38 @@ mod tests {
         assert_eq!(net.hub.counts(1), down);
         let (_handle, mut port) = net.port(1);
         assert!(port.receiver.try_recv().is_ok());
+    }
+
+    #[test]
+    fn injections_are_forged_through_the_target_s_mover_and_counted() {
+        let net = Net::later(4);
+        let at = Instant::now();
+        let (member, stranger) = (InjectCounters::default(), InjectCounters::default());
+        let due = |claimed, counters: &InjectCounters| Due {
+            at,
+            claimed,
+            message: cadence(),
+            counters: counters.clone(),
+        };
+        let injections = Injections::new([due(2, &member), due(9, &stranger)].into());
+        let (mut handle, link) = Link::pair();
+        let port = net.hub.attach(
+            1,
+            net.mover(1),
+            link,
+            PortFault::default(),
+            Arc::new(Mutex::new(injections)),
+        );
+        let thread = thread::spawn(move || runtime().block_on(port.run()));
+        assert_eq!(received(&mut handle), (NodeId::dummy(2), cadence()));
+        drop(handle);
+        thread.join().expect("the port ends with its link");
+        let count = |counters: &InjectCounters| {
+            (
+                counters.delivered.load(Ordering::Relaxed),
+                counters.accepted.load(Ordering::Relaxed),
+            )
+        };
+        assert_eq!((count(&member), count(&stranger)), ((1, 1), (1, 0)));
     }
 }

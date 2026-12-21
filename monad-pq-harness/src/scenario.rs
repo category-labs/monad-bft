@@ -38,8 +38,10 @@ pub use crate::needs::Needs;
 use crate::{
     behavior::Behavior,
     configgen::{ConfigGen, ConfigTweak, SyncProfile, Timing, scheme_name},
+    mover::frameable,
     offset::Offset,
     oracle::Safety,
+    run_record::RunView,
     select::Backend,
     sim::{DelayRule, DropRule, NodeSpec, SimMessage, SimNode, cadence_of, wire_kind},
     text::{list, nodes},
@@ -363,6 +365,7 @@ pub(crate) type SimNetwork = Box<dyn Fn(&Config) -> Network<NodeId, SimMessage>>
 pub(crate) type SimNodeBuild = Box<dyn Fn(NodeSpec) -> SimNode>;
 pub(crate) type SimAct = Box<dyn Fn(&mut Swarm<SimNode>, &Needs)>;
 pub(crate) type SimCheck = Box<dyn FnOnce(&Swarm<SimNode>, &Needs)>;
+pub(crate) type Check = Box<dyn FnOnce(&RunView<'_>, &Needs)>;
 pub(crate) type SimObserver = Box<dyn FnMut(Timestamp, &Effect<WireMessage>) + Send>;
 pub(crate) type SimDropBuild = Box<dyn Fn(&Config) -> DropRule>;
 pub(crate) type SimDelayBuild = Box<dyn Fn(&Config) -> DelayRule>;
@@ -580,6 +583,7 @@ pub(crate) struct Inject {
     pub spoofed: BTreeSet<u64>,
     pub signed_as: BTreeSet<u64>,
     pub signed_as_honest: BTreeSet<u64>,
+    pub oversized: u64,
 }
 
 impl Inject {
@@ -628,7 +632,15 @@ impl Inject {
                 .collect(),
             signed_as,
             signed_as_honest,
+            oversized: injections
+                .iter()
+                .filter(|injection| !frameable(&injection.message))
+                .count() as u64,
         })
+    }
+
+    pub(crate) fn frameable(&self) -> bool {
+        self.oversized == 0
     }
 
     pub fn messages(&self) -> u64 {
@@ -824,6 +836,7 @@ pub struct Scenario {
     pub(crate) storage: Storage,
     pub(crate) sim_sequential: bool,
     pub(crate) sim: SimHatches,
+    pub(crate) checks: Vec<Check>,
 }
 
 impl Scenario {
@@ -855,6 +868,7 @@ impl Scenario {
             storage: Storage::default(),
             sim_sequential: false,
             sim: SimHatches::default(),
+            checks: Vec::new(),
         }
     }
 
@@ -1112,6 +1126,11 @@ impl Scenario {
         self
     }
 
+    pub fn check(mut self, check: impl FnOnce(&RunView<'_>, &Needs) + 'static) -> Self {
+        self.checks.push(Box::new(check));
+        self
+    }
+
     pub fn storage(mut self, storage: Storage) -> Self {
         self.storage = storage;
         self
@@ -1133,6 +1152,10 @@ impl Scenario {
             .fold(needs.config_gen(), |generator, (node, tweak)| {
                 generator.node_config(*node, Arc::clone(tweak))
             })
+    }
+
+    pub(crate) fn take_checks(&mut self) -> Vec<Check> {
+        std::mem::take(&mut self.checks)
     }
 
     pub(crate) fn take_sim_hatches(&mut self) -> SimHatches {

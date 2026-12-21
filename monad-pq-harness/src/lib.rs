@@ -49,7 +49,7 @@ pub mod prelude {
         configgen::SyncProfile,
         offset::Offset,
         oracle::Safety,
-        run_record::PathMix,
+        run_record::{PathMix, RunView},
         scenario,
         scenario::{
             FragmentAttack, Injection, Loses, Needs, OpKind, Outcome, Persist, PersistLog,

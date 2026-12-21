@@ -13,7 +13,12 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{collections::BTreeMap, fmt, ops::Range};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    ops::Range,
+    sync::{Arc, atomic::AtomicU64},
+};
 
 use monad_mcp_ledger::Hash;
 use monad_pq_api::{CommitPath, Entry, Metablock, Slot, chain_sync::BlockEntry};
@@ -209,6 +214,38 @@ pub(crate) struct RunRecords {
     pub fragments: Vec<FragmentCount>,
     pub txs_delivered: Vec<u64>,
     pub double_votes: Vec<u64>,
+}
+
+pub struct RunView<'a> {
+    records: &'a RunRecords,
+}
+
+impl<'a> RunView<'a> {
+    pub(crate) fn new(records: &'a RunRecords) -> Self {
+        Self { records }
+    }
+
+    pub fn nodes(&self) -> u64 {
+        self.records.nodes.len() as u64
+    }
+
+    pub fn committed_txs(&self, node: u64) -> &'a [(Slot, Hash)] {
+        &self.records.node(node).txs
+    }
+
+    pub fn delivered(&self, op: usize) -> u64 {
+        self.records.injected[op].delivered
+    }
+
+    pub fn accepted(&self, op: usize) -> Option<u64> {
+        self.records.injected[op].accepted
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct InjectCounters {
+    pub delivered: Arc<AtomicU64>,
+    pub accepted: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -272,6 +272,7 @@ impl Scenario {
                 storage: self.storage,
                 sim_hatches: self.sim.names(),
                 sim_parallel_check: !self.sim_sequential,
+                checks: self.checks.len() as u64,
             }),
             _ => Err(Refusal::Scenario(reasons)),
         }
@@ -1228,6 +1229,7 @@ pub struct Needs {
     pub(crate) storage: Storage,
     pub(crate) sim_hatches: Vec<Hatch>,
     pub(crate) sim_parallel_check: bool,
+    pub(crate) checks: u64,
 }
 
 impl Needs {

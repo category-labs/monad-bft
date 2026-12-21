@@ -200,16 +200,22 @@ fn chain_votes_from_f_senders(validators: u64) -> Scenario {
 
 // a claimed sender outside the validator set has no seat, however many of
 // them there are: the receiving transport drops the frame
-fn finalized_from_non_validators() -> Scenario {
-    let validators = 4;
+pub(crate) fn finalized_forged_from_strangers(validators: u64) -> Scenario {
     let message = &finalized_bottom(validators);
     let injections = (0..validators).flat_map(|to| {
         (validators..3 * validators)
             .map(move |stranger| injection(forge_time(), to, stranger, message))
     });
+    base(validators)
+        .inject(injections)
+        .check(|run, _| assert_eq!(run.accepted(0), Some(0)))
+}
+
+fn finalized_from_non_validators() -> Scenario {
+    let validators = 4;
     untouched(
         "spoofing finalized strangers".to_owned(),
-        base(validators).inject(injections),
+        finalized_forged_from_strangers(validators),
     )
     .sim_check(move |swarm, _| {
         for id in swarm.node_ids() {

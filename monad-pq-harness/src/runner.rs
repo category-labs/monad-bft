@@ -38,15 +38,15 @@ use crate::{
     files::RunDir,
     inprocess,
     oracle::{Verdict, judge},
-    run_record::{FragmentCount, InjectCount, RunRecords},
+    run_record::{FragmentCount, InjectCount, InjectCounters, RunRecords, RunView},
     scenario::{
-        Change, Needs, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild, SimObserver,
-        Storage, WireScope,
+        Change, Check, Needs, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild,
+        SimObserver, Storage, WireScope,
     },
     select::{Backend, Env, Refusal, Selection, select},
     sim::{
-        InjectCounters, LATENCY, NodeSpec, Observer, Scoped, ScopedDelay, ScopedDrop, SimMessage,
-        SimNode, at_deadline, clock_diff, crash_at, inject_at, inject_fragment_at, jittered_over,
+        LATENCY, NodeSpec, Observer, Scoped, ScopedDelay, ScopedDrop, SimMessage, SimNode,
+        at_deadline, clock_diff, crash_at, inject_at, inject_fragment_at, jittered_over,
         parallel_check_threads, restart_at, restart_lost_at, restart_torn_at,
         restart_without_ledger_at, run_digest, start_swarm, time_at,
     },
@@ -95,10 +95,17 @@ pub fn run(mut scenario: Scenario) {
     );
     let verdict = match selection.backend {
         Backend::Sim => run_sim(&mut scenario, &selection),
-        Backend::InProcess => inprocess::run(&scenario, &selection),
+        Backend::InProcess => inprocess::run(&mut scenario, &selection),
         Backend::Udp => panic!("{test}: the udp backend is not built"),
     };
     assert!(verdict.result.passed(), "{test}: {}", verdict.result);
+}
+
+pub(crate) fn run_checks(checks: Vec<Check>, records: &RunRecords, needs: &Needs) {
+    let view = RunView::new(records);
+    for check in checks {
+        check(&view, needs);
+    }
 }
 
 fn refused(test: &str, refusal: &Refusal) -> ! {
@@ -151,6 +158,7 @@ fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
     let sequential = sequential_swarm(&generator, &mut hatches, scenario, needs);
     let verdict = judge(&sequential.records, selection);
     println!("{}", verdict.judged());
+    run_checks(scenario.take_checks(), &sequential.records, needs);
     let follow = match (hatches.checks.is_empty(), needs.sim_parallel_check) {
         (true, false) => None,
         (false, false) => Some("the author checks follow"),
@@ -1263,5 +1271,18 @@ mod tests {
         let mut scenario =
             short().sim_node(1, |spec| SimNode::new(NodeId::dummy(2), factory(spec)));
         sim(&mut scenario);
+    }
+
+    #[test]
+    #[should_panic(expected = "a failing author check")]
+    fn a_failing_check_fails_the_run() {
+        let (calls, called) = counter();
+        let checked = short().check(move |run, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(run.nodes(), 4);
+        });
+        run(checked);
+        assert_eq!(called.load(Ordering::Relaxed), 1);
+        run(short().check(|_, _| panic!("a failing author check")));
     }
 }

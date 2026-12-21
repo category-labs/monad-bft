@@ -38,7 +38,7 @@ use monad_pq_node::{
 use tokio::{sync::oneshot, task};
 
 use self::{
-    hub::{Hub, PortFault},
+    hub::{Due, Hub, Injections, PortFault},
     tap::{Observer, Tap},
 };
 use crate::{
@@ -51,7 +51,8 @@ use crate::{
     offset::{Offset, WallClock},
     oracle::{Verdict, judge},
     recorder::Recorder,
-    run_record::{HubCounts, NodeFailure, RunRecords},
+    run_record::{HubCounts, InjectCount, InjectCounters, NodeFailure, RunRecords},
+    runner::run_checks,
     scenario::{Change, Persist, PersistLog, Scenario},
     select::Selection,
 };
@@ -138,6 +139,7 @@ struct NodeRun {
     boot_panics: bool,
     port_fault: PortFault,
     behavior: Option<Behavior>,
+    injections: Arc<Mutex<Injections>>,
 }
 
 struct Up {
@@ -177,11 +179,11 @@ impl Drop for Unattached {
     }
 }
 
-pub(crate) fn run(scenario: &Scenario, selection: &Selection) -> Verdict {
+pub(crate) fn run(scenario: &mut Scenario, selection: &Selection) -> Verdict {
     run_with(scenario, selection, &Faults::default())
 }
 
-fn run_with(scenario: &Scenario, selection: &Selection, faults: &Faults) -> Verdict {
+fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> Verdict {
     assert!(
         observe::install(),
         "the in-process backend needs the harness's tracing layer as the global subscriber"
@@ -234,6 +236,56 @@ fn run_with(scenario: &Scenario, selection: &Selection, faults: &Faults) -> Verd
             .map(|(_, behavior)| behavior.clone())
             .or_else(double_vote)
     };
+    let instant = |at: Offset| {
+        clock
+            .instant_of(at)
+            .unwrap_or_else(|| panic!("an injection at {at:?} falls before the run starts"))
+    };
+    let injected: Vec<InjectCounters> = scenario
+        .injections()
+        .iter()
+        .map(|_| InjectCounters::default())
+        .collect();
+    let txs: Vec<InjectCounters> = needs
+        .txs
+        .iter()
+        .map(|_| InjectCounters::default())
+        .collect();
+    let mut due: Vec<Vec<(Offset, Due)>> = (0..needs.nodes).map(|_| Vec::new()).collect();
+    for (injections, counters) in scenario.injections().iter().zip(&injected) {
+        for injection in injections {
+            due[usize::try_from(injection.to).expect("a node index")].push((
+                injection.at,
+                Due {
+                    at: instant(injection.at),
+                    claimed: injection.claimed,
+                    message: injection.message.clone(),
+                    counters: counters.clone(),
+                },
+            ));
+        }
+    }
+    for ((op, sends), counters) in needs.txs.iter().enumerate().zip(&txs) {
+        for (at, to, tx) in sends.sends(op) {
+            due[usize::try_from(to).expect("a node index")].push((
+                at,
+                Due {
+                    at: instant(at),
+                    claimed: to,
+                    message: WireMessage::Tx(tx.to_rlp()),
+                    counters: counters.clone(),
+                },
+            ));
+        }
+    }
+    let injections: Vec<Arc<Mutex<Injections>>> = due
+        .into_iter()
+        .map(|mut due| {
+            due.sort_by_key(|(at, _)| *at);
+            let due = due.into_iter().map(|(_, due)| due).collect();
+            Arc::new(Mutex::new(Injections::new(due)))
+        })
+        .collect();
     let lives: Vec<Lifecycle> = (0..needs.nodes)
         .map(|node| Lifecycle::of(needs, node))
         .collect();
@@ -245,7 +297,8 @@ fn run_with(scenario: &Scenario, selection: &Selection, faults: &Faults) -> Verd
     let threads: Vec<_> = (0..)
         .zip(&recorders)
         .zip(lives)
-        .map(|((node, recorder), life)| {
+        .zip(injections)
+        .map(|(((node, recorder), life), injections)| {
             let run = NodeRun {
                 node,
                 generator: generator.clone(),
@@ -260,6 +313,7 @@ fn run_with(scenario: &Scenario, selection: &Selection, faults: &Faults) -> Verd
                 boot_panics: faults.boot_panic == Some(node),
                 port_fault: faults.port(node, &clock),
                 behavior: behavior(node),
+                injections,
             };
             thread::Builder::new()
                 .name(format!("node-{node}"))
@@ -291,9 +345,18 @@ fn run_with(scenario: &Scenario, selection: &Selection, faults: &Faults) -> Verd
     let records = RunRecords {
         nodes,
         wire_counts: Vec::new(),
-        injected: Vec::new(),
+        injected: injected
+            .iter()
+            .map(|counters| InjectCount {
+                delivered: counters.delivered.load(Ordering::Relaxed),
+                accepted: Some(counters.accepted.load(Ordering::Relaxed)),
+            })
+            .collect(),
         fragments: Vec::new(),
-        txs_delivered: Vec::new(),
+        txs_delivered: txs
+            .iter()
+            .map(|counters| counters.delivered.load(Ordering::Relaxed))
+            .collect(),
         double_votes: double_votes
             .iter()
             .map(|fired| fired.load(Ordering::Relaxed))
@@ -301,6 +364,7 @@ fn run_with(scenario: &Scenario, selection: &Selection, faults: &Faults) -> Verd
     };
     let verdict = judge(&records, selection);
     println!("{}", verdict.judged());
+    run_checks(scenario.take_checks(), &records, needs);
     print_host(&settled, proposing, started.elapsed());
     verdict
 }
@@ -495,7 +559,13 @@ impl NodeRun {
         if incarnation > 0 {
             self.hub.up(node);
         }
-        let port = self.hub.attach(node, mover, link, self.port_fault);
+        let port = self.hub.attach(
+            node,
+            mover,
+            link,
+            self.port_fault,
+            Arc::clone(&self.injections),
+        );
         Ok(Up {
             node: Box::pin(harnessed.node),
             writer_crash: harnessed.writer_crash,
@@ -517,7 +587,12 @@ async fn live(mut run: NodeRun) -> NodeEnd {
             let Some((at, Change::Restart(persist))) = changes.next() else {
                 break;
             };
-            tokio::time::sleep_until(run.instant(at).into()).await;
+            let restart = run.instant(at);
+            tokio::time::sleep_until(restart.into()).await;
+            run.injections
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .skip_before(restart);
             match persist {
                 Persist::Kept => {}
                 Persist::Lost => {
@@ -675,13 +750,13 @@ mod tests {
     }
 
     fn faulted_verdict(faults: &Faults) -> Verdict {
-        let scenario = Scenario::new(Question::Runtime, 4)
+        let mut scenario = Scenario::new(Question::Runtime, 4)
             .seed(0x7E57)
             .slots(8)
             .scheme(Scheme::D33Secp);
         let needs = scenario.needs().expect("needs");
         let selection = select(needs, Env::default()).expect("in-process");
-        run_with(&scenario, &selection, faults)
+        run_with(&mut scenario, &selection, faults)
     }
 
     fn of_node(causes: &[String], node: u64) -> Vec<String> {

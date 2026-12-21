@@ -15,7 +15,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
 };
 
 use bytes::Bytes;
@@ -32,6 +32,12 @@ use monad_pq_net::{
 use monad_pq_node::config::Config;
 use rapidhash::v3::rapidhash_v3;
 
+pub(crate) fn frameable(message: &WireMessage) -> bool {
+    frames_of(NodeId::dummy(0), 0, message).is_some()
+}
+
+pub(crate) const FORGER: SocketAddr =
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9_000));
 const FINISHED_KEPT: usize = 32;
 const OPEN_PARTIALS_KEPT: usize = 64;
 const MSG_ID_DOMAIN: &[u8] = b"pq-harness msg-id";
@@ -223,6 +229,35 @@ impl Mover {
                 origin,
             })
             .collect()
+    }
+
+    pub(crate) fn forge_to(
+        &mut self,
+        receiver: u64,
+        claimed: NodeId,
+        msg_id: u64,
+        message: &WireMessage,
+    ) -> Vec<Datagram> {
+        let to = self.address_of(receiver).expect("booted");
+        let from = self.address_of(u64::from(claimed)).unwrap_or(FORGER);
+        self.forge(from, to, claimed, msg_id, message)
+            .unwrap_or_else(|| {
+                panic!(
+                    "an injected message of {} bytes is over the transport's largest message, \
+                     so it cannot be framed: inject a smaller one",
+                    message.payload().len()
+                )
+            })
+    }
+
+    pub(crate) fn receive_all(
+        &mut self,
+        now: Timestamp,
+        datagrams: &[Datagram],
+    ) -> Option<WireInbound<WireMessage>> {
+        datagrams.iter().fold(None, |found, datagram| {
+            self.receive(now, datagram).or(found)
+        })
     }
 
     pub fn receive(

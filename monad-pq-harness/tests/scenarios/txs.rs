@@ -24,26 +24,32 @@ const SEED: u64 = 0x7C5;
 const SLOTS: u64 = 64;
 const TXS: u64 = 40;
 
+fn every_tx_commits_once_on_every_node(run: &RunView<'_>, needs: &Needs) {
+    let injected = needs.injected_txs();
+    assert_eq!(injected.len() as u64, TXS);
+    for node in 0..run.nodes() {
+        let mut seen = BTreeMap::new();
+        for (_, hash) in run.committed_txs(node) {
+            *seen.entry(hash).or_insert(0) += 1;
+        }
+        for hash in &injected {
+            assert_eq!(seen.get(hash), Some(&1), "node {node}");
+        }
+    }
+}
+
+pub(crate) fn client_txs() -> Scenario {
+    Scenario::new(Question::Protocol, 4)
+        .seed(SEED)
+        .slots(SLOTS)
+        .scheme(Scheme::D33LeanSig)
+        .source(Source::Mempool)
+        .txs(0..4, Offset::deadline(16)..Offset::deadline(40), TXS)
+        .check(every_tx_commits_once_on_every_node)
+}
+
 scenario! {
     fn every_client_tx_commits_once_on_every_node() {
-        Scenario::new(Question::Protocol, 4)
-            .seed(SEED)
-            .slots(SLOTS)
-            .scheme(Scheme::D33LeanSig)
-            .source(Source::Mempool)
-            .txs(0..4, Offset::deadline(16)..Offset::deadline(40), TXS)
-            .sim_check(|swarm, needs| {
-                let injected = needs.injected_txs();
-                assert_eq!(injected.len() as u64, TXS);
-                for id in swarm.node_ids() {
-                    let mut seen = BTreeMap::new();
-                    for (_, hash) in swarm.with_node(&id, SimNode::committed_txs) {
-                        *seen.entry(hash).or_insert(0) += 1;
-                    }
-                    for hash in &injected {
-                        assert_eq!(seen.get(hash), Some(&1), "node {id:?}");
-                    }
-                }
-            })
+        client_txs()
     }
 }

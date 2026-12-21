@@ -29,15 +29,14 @@ use crate::{
     needs::{CLOCK_TAIL_DELTAS, outages},
     offset::Offset,
     scenario::{
-        FragmentAttack, InjectFragment, Loses, Needs, Op, Outcome, Persist, Question, Storage,
-        WireAction,
+        FragmentAttack, Inject, InjectFragment, Loses, Needs, Op, Outcome, Persist, Question,
+        Storage, WireAction,
     },
     sim::{LATENCY, parallel_check_threads},
     text::{declared_byzantine, list, nodes},
 };
 
 const MAX_IN_PROCESS_NODES: u64 = 32;
-const IN_PROCESS_INJECTION: &str = "in-process injection and client txs are not lowered yet";
 const NOT_BUILT: &str = "not built yet";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -215,16 +214,17 @@ impl Backend {
 
     fn tx_label(self) -> Label {
         match self {
-            Self::Sim => Label::Native,
-            Self::InProcess => Label::Unsupported(IN_PROCESS_INJECTION),
+            Self::Sim | Self::InProcess => Label::Native,
             Self::Udp => Label::Unsupported("lands with the UDP mux"),
         }
     }
 
-    fn inject_label(self) -> Label {
+    fn inject_label(self, inject: &Inject) -> Label {
         match self {
-            Self::InProcess => Label::Unsupported(IN_PROCESS_INJECTION),
-            Self::Sim | Self::Udp => Label::Native,
+            Self::InProcess | Self::Udp if !inject.frameable() => Label::Unsupported(
+                "a message over the transport's largest message cannot be framed on this backend",
+            ),
+            _ => Label::Native,
         }
     }
 
@@ -255,7 +255,7 @@ impl Backend {
             };
             NamedLabel {
                 op: inject.to_string(),
-                label: self.inject_label(),
+                label: self.inject_label(inject),
                 detail: Some(format!("{}{checked}", inject.summary())),
             }
         }));
@@ -269,11 +269,22 @@ impl Backend {
             label: self.tx_label(),
             detail: Some(format!(
                 "{} client txs as Tx messages to {} in turn, evenly over the window, each \
-                 claiming its recipient's own id (the rpc's self-send case); committed txs are reported, not \
-                 judged",
+                 claiming its recipient's own id (the rpc's self-send case); committed txs are \
+                 reported, not judged",
                 txs.count,
                 nodes(&txs.to)
             )),
+        }));
+        labels.extend((0..needs.checks).map(|_| {
+            NamedLabel {
+            op: ".check(..)".to_owned(),
+            label: Label::Native,
+            detail: Some(
+                "an author check, read-only over the run's records after judging, on whichever \
+                 backend ran; it changes nothing in the run"
+                    .to_owned(),
+            ),
+        }
         }));
         labels.extend(needs.behaviors.iter().map(|node| NamedLabel {
             op: format!(".behavior({node}, ..)"),
@@ -919,7 +930,7 @@ mod tests {
     use monad_mcp_node::config::SourceKind;
     use monad_pq_api::{Entry, Lanes, NodeId, Slot};
     use monad_pq_cadence::CadenceWireMsg;
-    use monad_pq_net::wire::WireMessage;
+    use monad_pq_net::wire::{MAX_MESSAGE_LEN, WireMessage};
     use monad_pq_node::config::Config;
 
     use super::*;
@@ -1708,10 +1719,7 @@ mod tests {
         let needs = scenario.needs().expect("needs");
         let label = |backend: Backend| backend.labels(&needs)[0].label;
         assert_eq!(label(Backend::Sim), Label::Native);
-        assert_eq!(
-            label(Backend::InProcess),
-            Label::Unsupported(IN_PROCESS_INJECTION)
-        );
+        assert_eq!(label(Backend::InProcess), Label::Native);
         assert_eq!(
             label(Backend::Udp),
             Label::Unsupported("lands with the UDP mux")
@@ -3066,5 +3074,41 @@ mod tests {
               tolerates at most f = 1"
             ]
         );
+    }
+
+    #[test]
+    fn a_check_is_native_everywhere_and_an_oversized_injection_is_refused_in_process() {
+        let at = Offset::deadline(10);
+        let checked = plain(4)
+            .inject([injection(at, 2, 1)])
+            .check(|_, _| {})
+            .pin(Backend::InProcess);
+        let selection = plan(&checked, Env::default()).expect("in-process");
+        let check = selection
+            .labels
+            .iter()
+            .find(|label| label.op == ".check(..)")
+            .expect("labelled");
+        assert_eq!(check.label, Label::Native);
+        assert!(
+            check
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.contains("read-only")),
+            "{selection}"
+        );
+        let oversized = Injection {
+            message: WireMessage::ChainSync(vec![0; MAX_MESSAGE_LEN + 1].into()),
+            ..injection(at, 2, 1)
+        };
+        let scenario = plain(4).inject([oversized]);
+        assert_eq!(
+            plan(&scenario, Env::default()).expect("sim").backend,
+            Backend::Sim
+        );
+        let refusal = plan(&scenario.pin(Backend::InProcess), Env::default()).expect_err("refused");
+        let why = "a message over the transport's largest message cannot be framed on this backend";
+        let unmet = unmet(&refusal, Backend::InProcess);
+        assert!(unmet.iter().any(|line| line.ends_with(why)), "{refusal}");
     }
 }

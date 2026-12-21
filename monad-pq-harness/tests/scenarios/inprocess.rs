@@ -19,6 +19,8 @@ use super::{
     double_vote::double_voter,
     persist::iii9_unheld,
     restart::{crash_and_restart, late_validator},
+    spoofing::finalized_forged_from_strangers,
+    txs::client_txs,
 };
 
 scenario! {
@@ -72,5 +74,13 @@ scenario! {
 
     fn iii9_unheld_ledger_lost_restart_recovers_in_process() {
         iii9_unheld(Persist::LedgerLost, Outcome::Assert).pin(Backend::InProcess)
+    }
+
+    fn every_client_tx_commits_once_in_process() {
+        client_txs().pin(Backend::InProcess)
+    }
+
+    fn finalized_forged_from_strangers_is_dropped_by_the_transport_in_process() {
+        finalized_forged_from_strangers(4).pin(Backend::InProcess)
     }
 }

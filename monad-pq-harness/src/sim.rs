@@ -29,12 +29,8 @@ mod wire;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 
@@ -88,15 +84,14 @@ pub use crate::recorder::{VoteKey, cadence_of};
 use crate::{
     configgen::{ConfigGen, ConfigTweak, deadline_of_slot},
     files,
-    mover::{Completion, Counters, Datagram, Mover, PartialShape, SentFragment},
+    mover::{Completion, Counters, Datagram, FORGER, Mover, PartialShape, SentFragment},
     offset::Offset,
     recorder::{Recorder, vote_key},
+    run_record::InjectCounters,
     scenario::{FragmentAttack, InjectFragment, PersistLog},
 };
 
 pub const LATENCY: Duration = Duration::from_millis(10);
-
-const FORGER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9_000));
 
 pub fn time_of(at: Timestamp) -> Time {
     Time(i128::try_from(at.as_nanos()).expect("timestamp fits the sim clock"))
@@ -1026,23 +1021,12 @@ impl SimNode {
                 let frames = match honest {
                     true => frames,
                     false => {
-                        let me = mover.address_of(u64::from(self.id)).expect("booted");
-                        let from = mover.address_of(u64::from(sender)).unwrap_or(FORGER);
                         let msg_id = self.forged_msg_id;
                         self.forged_msg_id += 1;
-                        let forged = mover.forge(from, me, sender, msg_id, &message);
-                        forged.unwrap_or_else(|| {
-                            panic!(
-                                "an injected {kind} of {} bytes is over the transport's largest \
-                                 message, so it cannot be framed: inject a smaller one",
-                                message.payload().len()
-                            )
-                        })
+                        mover.forge_to(u64::from(self.id), sender, msg_id, &message)
                     }
                 };
-                let inbound = frames.iter().fold(None, |found, datagram| {
-                    mover.receive(now, datagram).or(found)
-                });
+                let inbound = mover.receive_all(now, &frames);
                 if honest {
                     let arrivals = self.arrivals.entry(sender).or_default();
                     arrivals.0 += 1;
@@ -1311,12 +1295,6 @@ pub(crate) fn restart_lost_at(swarm: &mut Swarm<SimNode>, id: NodeId, at: Time) 
             node.wipe_stores();
             node.scheduled_restart(ctx)
         });
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct InjectCounters {
-    pub delivered: Arc<AtomicU64>,
-    pub accepted: Arc<AtomicU64>,
 }
 
 // counts deliveries that find `to` up, and the messages handed to its node
