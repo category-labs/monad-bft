@@ -830,6 +830,7 @@ pub struct Scenario {
     pub(crate) byzantine: BTreeSet<u64>,
     pub(crate) behaviors: Vec<(u64, Behavior)>,
     pub(crate) double_votes: Vec<DoubleVoteOp>,
+    pub(crate) restart_hazards: BTreeSet<u64>,
     pub(crate) node_configs: Vec<(u64, ConfigTweak)>,
     pub(crate) allow_emulated: BTreeSet<OpKind>,
     pub(crate) pin: Option<Backend>,
@@ -862,6 +863,7 @@ impl Scenario {
             byzantine: BTreeSet::new(),
             behaviors: Vec::new(),
             double_votes: Vec::new(),
+            restart_hazards: BTreeSet::new(),
             node_configs: Vec::new(),
             allow_emulated: BTreeSet::new(),
             pin: None,
@@ -996,6 +998,11 @@ impl Scenario {
 
     pub fn double_vote(mut self, node: u64, from: Slot) -> Self {
         self.double_votes.push(DoubleVoteOp { node, from });
+        self
+    }
+
+    pub fn expect_restart_hazard(mut self, node: u64) -> Self {
+        self.restart_hazards.insert(node);
         self
     }
 

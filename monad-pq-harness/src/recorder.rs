@@ -25,7 +25,7 @@ use monad_pq_net::wire::WireMessage;
 use crate::{
     files::Tear,
     offset::Offset,
-    run_record::{Equivocated, NodeFailure, RunRecord, TornLog, TornTail},
+    run_record::{Equivocated, NodeFailure, OwnVote, RunRecord, TornLog, TornTail},
     scenario::PersistLog,
 };
 
@@ -57,6 +57,11 @@ pub(crate) fn vote_key(message: &WireMessage) -> Option<VoteKey> {
     Some(key)
 }
 
+pub(crate) fn era_of(lost_persist_at: &[u32], incarnation: u32) -> u32 {
+    let lost = lost_persist_at.iter();
+    lost.filter(|from| **from <= incarnation).count() as u32
+}
+
 #[derive(Default)]
 pub struct Recorder {
     commits: BTreeMap<Slot, (Metablock, CommitPath, Offset)>,
@@ -65,7 +70,8 @@ pub struct Recorder {
     reemitted: u64,
     anchors: Vec<(u32, Slot)>,
     // every distinct own vote sent, with the incarnations it was sent in
-    own_votes: BTreeMap<VoteKey, BTreeMap<Vec<u8>, BTreeSet<u32>>>,
+    own_votes: BTreeMap<VoteKey, BTreeMap<Vec<u8>, BTreeMap<u32, Offset>>>,
+    boots: BTreeMap<u32, Offset>,
     lost_persist_at: Vec<u32>,
     torn_tails: Vec<TornTail>,
     tears: Vec<TornLog>,
@@ -113,9 +119,14 @@ impl Recorder {
         self.anchors.push((incarnation, slot));
     }
 
-    pub fn vote_sent(&mut self, key: VoteKey, incarnation: u32, bytes: &[u8]) {
+    pub fn vote_sent(&mut self, key: VoteKey, incarnation: u32, bytes: &[u8], at: Offset) {
         let sent = self.own_votes.entry(key).or_default();
-        sent.entry(bytes.to_vec()).or_default().insert(incarnation);
+        let incarnations = sent.entry(bytes.to_vec()).or_default();
+        incarnations.entry(incarnation).or_insert(at);
+    }
+
+    pub fn booted(&mut self, incarnation: u32, at: Offset) {
+        self.boots.entry(incarnation).or_insert(at);
     }
 
     pub(crate) fn failed(&mut self, failure: NodeFailure) {
@@ -182,7 +193,7 @@ impl Recorder {
         &self.anchors
     }
 
-    pub fn own_votes(&self) -> &BTreeMap<VoteKey, BTreeMap<Vec<u8>, BTreeSet<u32>>> {
+    pub fn own_votes(&self) -> &BTreeMap<VoteKey, BTreeMap<Vec<u8>, BTreeMap<u32, Offset>>> {
         &self.own_votes
     }
 
@@ -191,8 +202,7 @@ impl Recorder {
     }
 
     fn era_of(&self, incarnation: u32) -> u32 {
-        let lost = self.lost_persist_at.iter();
-        lost.filter(|from| **from <= incarnation).count() as u32
+        era_of(&self.lost_persist_at, incarnation)
     }
 
     pub fn equivocations(&self) -> Vec<VoteKey> {
@@ -209,15 +219,15 @@ impl Recorder {
             .filter(|(_, sent)| {
                 let mut eras = BTreeSet::new();
                 sent.values()
-                    .flat_map(|incarnations| self.eras_of(incarnations))
+                    .flat_map(|incarnations| self.eras_of(incarnations.keys()))
                     .any(|era| !eras.insert(era))
             })
             .map(|(key, _)| *key)
             .collect()
     }
 
-    pub fn eras_of(&self, incarnations: &BTreeSet<u32>) -> BTreeSet<u32> {
-        let eras = incarnations.iter();
+    pub fn eras_of<'a>(&self, incarnations: impl IntoIterator<Item = &'a u32>) -> BTreeSet<u32> {
+        let eras = incarnations.into_iter();
         eras.map(|incarnation| self.era_of(*incarnation)).collect()
     }
 
@@ -251,6 +261,17 @@ impl Recorder {
                 within_persist: within.contains(&key),
             }
         });
+        let mut own_votes = Vec::new();
+        for (key, sent) in &self.own_votes {
+            for (value, incarnations) in sent.values().enumerate() {
+                own_votes.extend(incarnations.iter().map(|(incarnation, at)| OwnVote {
+                    key: *key,
+                    value,
+                    incarnation: *incarnation,
+                    at: *at,
+                }));
+            }
+        }
         RunRecord {
             blocks: self
                 .blocks
@@ -262,13 +283,11 @@ impl Recorder {
                 .iter()
                 .map(|(slot, (metablock, ..))| (*slot, metablock.clone()))
                 .collect(),
-            decided: self
-                .decided()
-                .into_iter()
-                .map(|(_, at, path)| (at, path))
-                .collect(),
+            decided: self.decided(),
             anchors: self.anchors.clone(),
-            own_vote_keys: self.own_votes.len() as u64,
+            own_votes,
+            boots: self.boots.clone(),
+            lost_persist_at: self.lost_persist_at.clone(),
             equivocations: equivocations.collect(),
             txs: self.committed_txs(),
             torn_tails: self.torn_tails.clone(),
@@ -315,15 +334,13 @@ mod tests {
     #[test]
     fn two_votes_in_one_era_equivocate_within_persist() {
         let mut recorder = recorder();
-        recorder.vote_sent(VOTE, 0, b"a");
-        recorder.vote_sent(VOTE, 1, b"a");
-        recorder.vote_sent(VOTE, 1, b"b");
-        assert_eq!(
-            recorder.own_votes()[&VOTE][&b"a"[..]],
-            BTreeSet::from([0, 1])
-        );
+        recorder.vote_sent(VOTE, 0, b"a", Offset::ZERO);
+        recorder.vote_sent(VOTE, 1, b"a", Offset::ZERO);
+        recorder.vote_sent(VOTE, 1, b"b", Offset::ZERO);
+        let incarnations = recorder.own_votes()[&VOTE][&b"a"[..]].keys();
+        assert_eq!(incarnations.copied().collect::<Vec<_>>(), [0, 1]);
         let record = recorder.run_record();
-        assert_eq!(record.own_vote_keys, 1);
+        assert_eq!(record.own_vote_keys(), 1);
         let [equivocated] = &record.equivocations[..] else {
             panic!("{:?}", record.equivocations);
         };
@@ -335,9 +352,9 @@ mod tests {
     #[test]
     fn a_revote_after_a_lost_persist_is_exempt_unless_an_era_repeats() {
         let mut recorder = recorder();
-        recorder.vote_sent(VOTE, 0, b"a");
+        recorder.vote_sent(VOTE, 0, b"a", Offset::ZERO);
         recorder.persist_lost(1);
-        recorder.vote_sent(VOTE, 1, b"b");
+        recorder.vote_sent(VOTE, 1, b"b", Offset::ZERO);
         assert_eq!(recorder.persist_era(), 1);
         let record = recorder.run_record();
         let [equivocated] = &record.equivocations[..] else {
@@ -345,7 +362,7 @@ mod tests {
         };
         assert!(!equivocated.within_persist);
 
-        recorder.vote_sent(VOTE, 1, b"a");
+        recorder.vote_sent(VOTE, 1, b"a", Offset::ZERO);
         let record = recorder.run_record();
         assert!(record.equivocations[0].within_persist);
     }
@@ -353,10 +370,10 @@ mod tests {
     #[test]
     fn a_vote_reported_after_the_persist_was_lost_keeps_its_era() {
         let mut recorder = recorder();
-        recorder.vote_sent(VOTE, 0, b"a");
+        recorder.vote_sent(VOTE, 0, b"a", Offset::ZERO);
         recorder.persist_lost(1);
-        recorder.vote_sent(VOTE, 1, b"b");
-        recorder.vote_sent(VOTE, 0, b"c");
+        recorder.vote_sent(VOTE, 1, b"b", Offset::ZERO);
+        recorder.vote_sent(VOTE, 0, b"c", Offset::ZERO);
         let record = recorder.run_record();
         assert_eq!(record.equivocations[0].sent, 3);
         assert!(record.equivocations[0].within_persist);
@@ -373,8 +390,8 @@ mod tests {
         assert_eq!(
             record.decided,
             [
-                (committed_at, CommitPath::Fast),
-                (Offset::from_millis(9), CommitPath::ChainSync)
+                (Slot(1), committed_at, CommitPath::Fast),
+                (Slot(2), Offset::from_millis(9), CommitPath::ChainSync)
             ]
         );
         assert_eq!(record.commits.len(), 1);
@@ -389,7 +406,7 @@ mod tests {
         recorder.block(entry(1), CommitPath::ChainSync, Offset::from_millis(6));
         assert_eq!(
             recorder.run_record().decided,
-            [(committed_at, CommitPath::Coda)]
+            [(Slot(1), committed_at, CommitPath::Coda)]
         );
     }
 

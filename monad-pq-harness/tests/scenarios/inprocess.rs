@@ -57,7 +57,7 @@ scenario! {
         late_validator().pin(Backend::InProcess)
     }
 
-    fn iii9_unheld_persist_kept_never_revotes_in_process() {
+    fn iii9_unheld_persist_kept_restart_recovers_in_process() {
         iii9_unheld(Persist::Kept, Outcome::Assert).pin(Backend::InProcess)
     }
 

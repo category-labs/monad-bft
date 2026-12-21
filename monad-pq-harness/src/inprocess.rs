@@ -551,7 +551,6 @@ impl NodeRun {
         let harnessed = run_node_with(config(), options)
             .await
             .map_err(|error| NodeFailure::Host(format!("boot failed: {error}")))?;
-        let booted = self.clock.now();
         let (link, epoch) = linked
             .try_recv()
             .expect("the node takes its transport at boot");
@@ -566,6 +565,7 @@ impl NodeRun {
             self.port_fault,
             Arc::clone(&self.injections),
         );
+        let booted = self.clock.now();
         Ok(Up {
             node: Box::pin(harnessed.node),
             writer_crash: harnessed.writer_crash,
@@ -619,6 +619,9 @@ async fn live(mut run: NodeRun) -> NodeEnd {
             }
         };
         end.boots.push((incarnation, up.booted));
+        if incarnation > 0 {
+            run.recorder().booted(incarnation, up.booted);
+        }
         run.torn_tails(incarnation);
         let Up {
             node: mut future,

@@ -69,6 +69,7 @@ scenario! {
 
     fn iii9_negative_control_persist_kept_never_revotes() {
         iii9(Persist::Kept, Outcome::Assert)
+            .expect_restart_hazard(2)
             .sim_check(|swarm, needs| {
                 let last = swarm.with_node(&NodeId::dummy(2), |node| {
                     node.blocks().keys().next_back().copied()
@@ -86,7 +87,9 @@ scenario! {
     }
 
     fn iii9_negative_control_persist_kept_on_file_stores_never_revotes() {
-        iii9(Persist::Kept, Outcome::Assert).storage(Storage::File)
+        iii9(Persist::Kept, Outcome::Assert)
+            .expect_restart_hazard(2)
+            .storage(Storage::File)
     }
 
     fn iii9_positive_control_persist_lost_on_file_stores_revotes_the_open_slot() {
@@ -105,7 +108,31 @@ scenario! {
             },
             Outcome::Assert,
         )
+        .expect_restart_hazard(2)
         .storage(Storage::File)
+    }
+
+    fn iii9_unheld_persist_kept_restart_recovers_on_the_sim() {
+        iii9_unheld(Persist::Kept, Outcome::Assert).pin(Backend::Sim)
+    }
+
+    fn iii9_unheld_persist_lost_restart_is_characterized_on_the_sim() {
+        iii9_unheld(Persist::Lost, Outcome::Characterize).pin(Backend::Sim)
+    }
+
+    fn iii9_unheld_torn_cadence_log_drops_the_torn_tail_on_the_sim() {
+        iii9_unheld(
+            Persist::Torn {
+                logs: vec![PersistLog::Cadence],
+            },
+            Outcome::Assert,
+        )
+        .storage(Storage::File)
+        .pin(Backend::Sim)
+    }
+
+    fn iii9_unheld_ledger_lost_restart_recovers_on_the_sim() {
+        iii9_unheld(Persist::LedgerLost, Outcome::Assert).pin(Backend::Sim)
     }
 
     #[should_panic(expected = "refused")]

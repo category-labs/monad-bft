@@ -58,7 +58,8 @@ impl Observer {
                     && let Some(key) = vote_key(&outbound.message)
                 {
                     let bytes = outbound.message.payload();
-                    self.recorder().vote_sent(key, self.incarnation, bytes);
+                    let at = self.clock.now();
+                    self.recorder().vote_sent(key, self.incarnation, bytes, at);
                 }
             }
             _ => {}

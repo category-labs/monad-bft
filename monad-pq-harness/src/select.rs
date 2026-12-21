@@ -307,6 +307,16 @@ impl Backend {
                 from = op.from.0
             )),
         }));
+        labels.extend(needs.restart_hazards.iter().map(|node| NamedLabel {
+            op: format!(".expect_restart_hazard({node})"),
+            label: Label::Native,
+            detail: Some(format!(
+                "a declared milestone: after each restart of node {node} that keeps its persist, \
+                 the new incarnation must have been eligible to vote again at or below its last \
+                 vote before the restart, or the run is vacuous; judged from the harness's \
+                 own-vote, boot and finalization records"
+            )),
+        }));
         labels.extend(needs.node_configs.iter().map(|node| {
             let judged = match needs.byzantine.contains(node) {
                 true => "it is byzantine, so the safety oracles leave it out",

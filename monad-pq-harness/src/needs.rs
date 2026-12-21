@@ -113,6 +113,7 @@ impl Scenario {
             }
         }
         reasons.extend(self.double_vote_errors());
+        reasons.extend(self.restart_hazard_errors(&behaved));
         let double_voters: BTreeSet<u64> = self
             .double_votes
             .iter()
@@ -264,6 +265,7 @@ impl Scenario {
                 byzantine,
                 behaviors: behaved,
                 double_votes: self.sorted_double_votes(),
+                restart_hazards: self.restart_hazards.clone(),
                 node_configs: configured,
                 sim_nodes: self.sim.nodes.iter().map(|(node, _)| *node).collect(),
                 scopes,
@@ -325,6 +327,36 @@ impl Scenario {
                 errors.push(format!(
                     "{op} fails no-equivocation by construction, so it runs only under \
                      Outcome::ExpectViolation"
+                ));
+            }
+        }
+        errors
+    }
+
+    fn restart_hazard_errors(&self, behaved: &BTreeSet<u64>) -> Vec<String> {
+        let mut errors = Vec::new();
+        for node in &self.restart_hazards {
+            let op = format!(".expect_restart_hazard({node})");
+            if *node >= self.nodes {
+                errors.push(format!("{op}: node ids are 0..{}", self.nodes));
+                continue;
+            }
+            if self.byzantine.contains(node) || behaved.contains(node) {
+                errors.push(format!(
+                    "{op}: node {node} is byzantine and left out of the safety oracles"
+                ));
+            }
+            let kept = self.schedule.iter().any(|step| {
+                matches!(
+                    &step.op,
+                    Op::Restart { node: restarted, persist } if restarted == node
+                        && !matches!(persist, Persist::Lost)
+                )
+            });
+            if !kept {
+                errors.push(format!(
+                    "{op}: node {node} has no .restart(..) that keeps its persist (Kept, Torn or \
+                     LedgerLost) to judge"
                 ));
             }
         }
@@ -1221,6 +1253,7 @@ pub struct Needs {
     pub(crate) byzantine: BTreeSet<u64>,
     pub(crate) behaviors: BTreeSet<u64>,
     pub(crate) double_votes: Vec<DoubleVoteOp>,
+    pub(crate) restart_hazards: BTreeSet<u64>,
     pub(crate) node_configs: BTreeSet<u64>,
     pub(crate) sim_nodes: BTreeSet<u64>,
     pub(crate) scopes: Vec<Scope>,

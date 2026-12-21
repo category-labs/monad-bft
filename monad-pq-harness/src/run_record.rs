@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     ops::Range,
     sync::{Arc, atomic::AtomicU64},
@@ -28,6 +28,7 @@ use serde::Serialize;
 use crate::{
     files::Tear,
     offset::Offset,
+    recorder::VoteKey,
     scenario::PersistLog,
     sim::{AttackTicks, Poisoned},
 };
@@ -99,6 +100,14 @@ pub(crate) struct Equivocated {
     pub view: View,
     pub sent: usize,
     pub within_persist: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OwnVote {
+    pub key: VoteKey,
+    pub value: usize,
+    pub incarnation: u32,
+    pub at: Offset,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -178,9 +187,11 @@ impl fmt::Display for HubCounts {
 pub(crate) struct RunRecord {
     pub blocks: BTreeMap<Slot, BlockEntry>,
     pub commits: BTreeMap<Slot, Metablock>,
-    pub decided: Vec<(Offset, CommitPath)>,
+    pub decided: Vec<(Slot, Offset, CommitPath)>,
     pub anchors: Vec<(u32, Slot)>,
-    pub own_vote_keys: u64,
+    pub own_votes: Vec<OwnVote>,
+    pub boots: BTreeMap<u32, Offset>,
+    pub lost_persist_at: Vec<u32>,
     pub equivocations: Vec<Equivocated>,
     pub txs: Vec<(Slot, Hash)>,
     pub torn_tails: Vec<TornTail>,
@@ -193,15 +204,20 @@ pub(crate) struct RunRecord {
 
 impl RunRecord {
     pub(crate) fn path_mix(&self) -> PathMix {
-        PathMix::of(self.decided.iter().map(|(_, path)| *path))
+        PathMix::of(self.decided.iter().map(|(.., path)| *path))
+    }
+
+    pub(crate) fn own_vote_keys(&self) -> u64 {
+        let keys: BTreeSet<VoteKey> = self.own_votes.iter().map(|vote| vote.key).collect();
+        keys.len() as u64
     }
 
     pub(crate) fn path_mix_between(&self, window: Range<Offset>) -> PathMix {
         let decided = self.decided.iter();
         PathMix::of(
             decided
-                .filter(|(at, _)| window.contains(at))
-                .map(|(_, path)| *path),
+                .filter(|(_, at, _)| window.contains(at))
+                .map(|(.., path)| *path),
         )
     }
 }

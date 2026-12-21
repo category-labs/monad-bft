@@ -632,6 +632,7 @@ impl SimNode {
     pub fn restart(&mut self, ctx: &mut Ctx) {
         self.take_anchors();
         self.incarnation += 1;
+        self.recorder.booted(self.incarnation, offset_of(ctx.now()));
         let stores = self.boot_stores();
         let node = self.build(stores);
         self.anchors_taken = 0;
@@ -853,7 +854,8 @@ impl SimNode {
         let message = SimMessage::new(message, qos);
         if let Some(key) = vote_key(&message.message) {
             let bytes = message.message.payload();
-            self.recorder.vote_sent(key, self.incarnation, bytes);
+            let at = offset_of(ctx.now());
+            self.recorder.vote_sent(key, self.incarnation, bytes, at);
         }
         let mut deliveries = Vec::with_capacity(to.len());
         for node in to {

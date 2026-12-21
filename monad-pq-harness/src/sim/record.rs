@@ -185,7 +185,7 @@ impl SimNode {
         self.recorder.equivocations()
     }
 
-    pub fn own_votes(&self) -> &BTreeMap<VoteKey, BTreeMap<Vec<u8>, BTreeSet<u32>>> {
+    pub fn own_votes(&self) -> &BTreeMap<VoteKey, BTreeMap<Vec<u8>, BTreeMap<u32, Offset>>> {
         self.recorder.own_votes()
     }
 
@@ -286,7 +286,7 @@ impl SimNode {
                 votes.push(SentVote {
                     key: *key,
                     message,
-                    eras: self.recorder.eras_of(incarnations),
+                    eras: self.recorder.eras_of(incarnations.keys()),
                 });
             }
         }

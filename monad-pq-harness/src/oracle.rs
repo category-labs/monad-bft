@@ -28,8 +28,10 @@ use crate::{
     files::Tear,
     needs::{CatchUp, outages},
     offset::Offset,
+    recorder::{VoteKey, era_of},
     run_record::{
-        FragmentCount, HubCounts, NodeFailure, PathMix, RunRecord, RunRecords, all_excluded,
+        FragmentCount, HubCounts, NodeFailure, OwnVote, PathMix, RunRecord, RunRecords,
+        all_excluded,
     },
     scenario::{
         FragmentAttack, InjectFragment, Needs, Op, Outcome, Persist, Stores, Txs, WireAction,
@@ -306,6 +308,382 @@ pub(crate) struct Activation {
     pub activated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub torn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart: Option<Result<RestartReport, String>>,
+}
+
+pub(crate) type Key = (u64, &'static str, u64);
+
+fn key_of((slot, kind, view): VoteKey) -> Key {
+    (slot.0, kind, view)
+}
+
+fn keys(keys: &[Key]) -> String {
+    let shown = list(
+        keys.iter()
+            .take(LISTED)
+            .map(|(slot, kind, view)| match view {
+                0 => format!("slot {slot} {kind}"),
+                view => format!("slot {slot} {kind} view {view}"),
+            }),
+    );
+    if keys.len() > LISTED {
+        format!("{shown}, .. ({} in all)", keys.len())
+    } else {
+        shown
+    }
+}
+
+fn at_slots(keys: &[Key]) -> String {
+    let slots: BTreeSet<u64> = keys.iter().map(|(slot, ..)| *slot).collect();
+    format!("{} vote keys at slots {}", keys.len(), runs(slots))
+}
+
+fn a_vote(vote: &OwnVote) -> bool {
+    vote.key.1 != "finalized"
+}
+
+fn unique(votes: impl IntoIterator<Item = VoteKey>) -> Vec<Key> {
+    let keys: BTreeSet<Key> = votes.into_iter().map(key_of).collect();
+    keys.into_iter().collect()
+}
+
+pub(crate) struct Decided {
+    nodes: BTreeMap<u64, BTreeMap<u64, Offset>>,
+}
+
+impl Decided {
+    fn of(records: &RunRecords, needs: &Needs) -> Self {
+        let nodes = correct(needs).map(|node| {
+            let decided = records.node(node).decided.iter();
+            (node, decided.map(|(slot, at, _)| (slot.0, *at)).collect())
+        });
+        Self {
+            nodes: nodes.collect(),
+        }
+    }
+
+    fn peers(&self, node: u64) -> impl Iterator<Item = &BTreeMap<u64, Offset>> {
+        let peers = self.nodes.iter().filter(move |(peer, _)| **peer != node);
+        peers.map(|(_, decided)| decided)
+    }
+
+    fn final_up_to(&self, before: Offset) -> Option<u64> {
+        let decided = self.nodes.values().flatten();
+        let before = decided.filter(|(_, at)| **at < before);
+        before.map(|(slot, _)| *slot).max()
+    }
+
+    fn peers_decided_before(&self, slot: u64, node: u64, before: Offset) -> usize {
+        let at = self.peers(node).filter_map(|decided| decided.get(&slot));
+        at.filter(|at| **at < before).count()
+    }
+
+    fn open_at_a_peer(&self, slot: u64, node: u64, at: Offset) -> bool {
+        self.peers(node)
+            .filter_map(|decided| decided.get(&slot))
+            .any(|decided_at| *decided_at >= at)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Sent {
+    pub keys: usize,
+    pub slots: (u64, u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Eligibility {
+    Sent { replayed: usize, fresh: usize },
+    Conflicting { keys: usize },
+    OpenAtBoot { slot: u64, final_up_to: Option<u64> },
+    Never,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "check", rename_all = "kebab-case")]
+pub(crate) enum RestartCheck {
+    Hazard {
+        eligibility: Eligibility,
+        conflicting: Vec<Key>,
+    },
+    Lost {
+        revotes: usize,
+        while_open: Vec<Key>,
+        already_final: Vec<Key>,
+        held: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct RestartReport {
+    pub node: u64,
+    pub incarnation: u32,
+    pub booted: Offset,
+    pub sent: BTreeMap<u32, Sent>,
+    pub last_voted: Option<u64>,
+    pub at_or_below: Vec<Key>,
+    pub check: RestartCheck,
+}
+
+impl RestartReport {
+    pub(crate) fn vacuous(&self) -> bool {
+        matches!(
+            self.check,
+            RestartCheck::Hazard {
+                eligibility: Eligibility::Never,
+                ..
+            }
+        )
+    }
+
+    fn never_eligible(&self) -> String {
+        let node = self.node;
+        match self.last_voted {
+            Some(last) => {
+                format!("node {node} was never eligible to vote again at or below slot {last}")
+            }
+            None => format!("node {node} sent no vote before the restart"),
+        }
+    }
+
+    fn of(
+        record: &RunRecord,
+        node: u64,
+        incarnation: u32,
+        lost: bool,
+        held: bool,
+        decided: &Decided,
+    ) -> Result<Self, String> {
+        let booted = *record.boots.get(&incarnation).ok_or_else(|| {
+            format!("incarnation {incarnation} of node {node} has no recorded boot")
+        })?;
+        let lost_at = &record.lost_persist_at;
+        let era = era_of(lost_at, incarnation - 1);
+        let earlier: Vec<&OwnVote> = record
+            .own_votes
+            .iter()
+            .filter(|vote| {
+                vote.incarnation < incarnation && era_of(lost_at, vote.incarnation) == era
+            })
+            .collect();
+        let mut sent = BTreeMap::new();
+        for up_to in 0..=incarnation {
+            let of_it = record
+                .own_votes
+                .iter()
+                .filter(|vote| vote.incarnation == up_to);
+            let keys = unique(of_it.map(|vote| vote.key));
+            if let (Some(first), Some(last)) = (keys.first(), keys.last()) {
+                let slots = (first.0, last.0);
+                let keys = keys.len();
+                sent.insert(up_to, Sent { keys, slots });
+            }
+        }
+        let last_voted = earlier
+            .iter()
+            .filter(|vote| a_vote(vote))
+            .map(|vote| vote.key.0.0)
+            .max();
+        let mut voted: BTreeMap<VoteKey, BTreeSet<usize>> = BTreeMap::new();
+        for vote in &earlier {
+            voted.entry(vote.key).or_default().insert(vote.value);
+        }
+        let new: Vec<&OwnVote> = record
+            .own_votes
+            .iter()
+            .filter(|vote| vote.incarnation == incarnation)
+            .collect();
+        let below: Vec<&&OwnVote> = new
+            .iter()
+            .filter(|vote| a_vote(vote))
+            .filter(|vote| last_voted.is_some_and(|last| vote.key.0.0 <= last))
+            .collect();
+        let at_or_below = unique(below.iter().map(|vote| vote.key));
+        let differs = |vote: &&&OwnVote| {
+            voted
+                .get(&vote.key)
+                .is_some_and(|values| values.iter().any(|value| *value != vote.value))
+        };
+        let revotes: Vec<&&OwnVote> = new.iter().filter(differs).collect();
+        let check = if lost {
+            let while_open = revotes
+                .iter()
+                .filter(|vote| decided.open_at_a_peer(vote.key.0.0, node, vote.at));
+            let already_final = revotes
+                .iter()
+                .filter(|vote| decided.peers_decided_before(vote.key.0.0, node, vote.at) > 0);
+            RestartCheck::Lost {
+                revotes: unique(revotes.iter().map(|vote| vote.key)).len(),
+                while_open: unique(while_open.map(|vote| vote.key)),
+                already_final: unique(already_final.map(|vote| vote.key)),
+                held,
+            }
+        } else {
+            let replays = below.iter().filter(|vote| {
+                voted
+                    .get(&vote.key)
+                    .is_some_and(|values| values.contains(&vote.value))
+            });
+            let replayed = unique(replays.map(|vote| vote.key)).len();
+            let fresh = below.iter().filter(|vote| !voted.contains_key(&vote.key));
+            let fresh = unique(fresh.map(|vote| vote.key)).len();
+            let final_up_to = decided.final_up_to(booted);
+            let open = earlier
+                .iter()
+                .filter(|vote| a_vote(vote))
+                .map(|vote| vote.key.0.0)
+                .filter(|slot| final_up_to.is_none_or(|up_to| *slot > up_to))
+                .max();
+            let conflicting = unique(revotes.iter().map(|vote| vote.key));
+            let eligibility = match open {
+                _ if !conflicting.is_empty() => Eligibility::Conflicting {
+                    keys: conflicting.len(),
+                },
+                _ if replayed + fresh > 0 => Eligibility::Sent { replayed, fresh },
+                Some(slot) => Eligibility::OpenAtBoot { slot, final_up_to },
+                None => Eligibility::Never,
+            };
+            RestartCheck::Hazard {
+                eligibility,
+                conflicting,
+            }
+        };
+        Ok(Self {
+            node,
+            incarnation,
+            booted,
+            sent,
+            last_voted,
+            at_or_below,
+            check,
+        })
+    }
+}
+
+impl fmt::Display for RestartReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (node, incarnation) = (self.node, self.incarnation);
+        let sent = self.sent.iter().map(|(up, sent)| {
+            let (first, last) = sent.slots;
+            format!(
+                "incarnation {up} sent {} vote keys at slots {first}..={last}",
+                sent.keys
+            )
+        });
+        write!(
+            f,
+            "    own votes of node {node}: {}; incarnation {incarnation} booted at {:?}",
+            list(sent),
+            self.booted
+        )?;
+        let open = format!(
+            "milestone re-voted while open (node {node}; a re-vote is a vote of incarnation \
+             {incarnation} that differs from one its lost persist held under the same key, here \
+             sent while some correct peer had not yet decided the slot)"
+        );
+        let final_ = format!(
+            "milestone re-voted a slot already final (node {node}; a re-vote sent after a correct \
+             peer had decided the slot)"
+        );
+        let Some(last) = self.last_voted else {
+            writeln!(f, "; it sent no vote before the restart")?;
+            let none = format!("vacuous: node {node} sent no vote before the restart");
+            return match self.check {
+                RestartCheck::Hazard { .. } => {
+                    writeln!(f, "    restart-safety hazard: {none}")
+                }
+                RestartCheck::Lost { .. } => {
+                    writeln!(f, "    {open}: {none}")?;
+                    writeln!(f, "    {final_}: {none}")
+                }
+            };
+        };
+        let below = match self.at_or_below.len() {
+            0 => "none".to_owned(),
+            _ => at_slots(&self.at_or_below),
+        };
+        writeln!(
+            f,
+            "; its last vote before the restart was at slot {last}, and incarnation \
+             {incarnation} sent votes at or below it: {below}"
+        )?;
+        match &self.check {
+            RestartCheck::Hazard {
+                eligibility,
+                conflicting,
+            } => {
+                let state = match eligibility {
+                    Eligibility::Conflicting { .. } => format!(
+                        "VIOLATED, eligible by a conflicting vote: it sent a different vote under \
+                         {}",
+                        keys(conflicting)
+                    ),
+                    Eligibility::Never => format!("vacuous: {}", self.never_eligible()),
+                    Eligibility::Sent { replayed, fresh } => {
+                        let replay = format!(
+                            "by replay ({replayed} vote keys its persist held, re-sent unchanged)"
+                        );
+                        let fresh_vote =
+                            format!("by a fresh vote ({fresh} vote keys it had not sent before)");
+                        match (*replayed, *fresh) {
+                            (_, 0) => format!("held; eligible {replay}"),
+                            (0, _) => format!("held; eligible {fresh_vote}"),
+                            _ => format!("held; eligible {replay} and {fresh_vote}"),
+                        }
+                    }
+                    Eligibility::OpenAtBoot { slot, final_up_to } => {
+                        let up_to = match final_up_to {
+                            Some(up_to) => {
+                                format!("above slot {up_to}, the highest final at any correct node")
+                            }
+                            None => "above every slot final at a correct node".to_owned(),
+                        };
+                        format!(
+                            "held; eligible: slot {slot}, which node {node} voted on before the \
+                             restart, was {up_to} when incarnation {incarnation} booted"
+                        )
+                    }
+                };
+                writeln!(
+                    f,
+                    "    restart-safety hazard (incarnation {incarnation} sends no vote that \
+                     differs from one its persist holds under the same key; eligible = it sent a \
+                     vote, not a finalized message, at or below slot {last}, or a slot node \
+                     {node} voted on was above the highest slot final at any correct node when it \
+                     booted): {state}"
+                )
+            }
+            RestartCheck::Lost {
+                revotes,
+                while_open,
+                already_final,
+                held,
+            } => {
+                let state = match (while_open.len(), held) {
+                    (0, true) => format!("NOT reached, of {revotes} re-voted keys"),
+                    (0, false) => format!(
+                        "NOT reached, of {revotes} re-voted keys; forcing it needs the \
+                         event-triggered hold"
+                    ),
+                    _ => format!(
+                        "reached, {} (of {revotes} re-voted keys)",
+                        at_slots(while_open)
+                    ),
+                };
+                writeln!(f, "    {open}: {state}")?;
+                let state = match already_final.len() {
+                    0 => format!("NOT reached, of {revotes} re-voted keys"),
+                    _ => format!(
+                        "reached, {} (of {revotes} re-voted keys)",
+                        at_slots(already_final)
+                    ),
+                };
+                writeln!(f, "    {final_}: {state}")
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -723,6 +1101,11 @@ impl fmt::Display for Judged<'_> {
                 Some(torn) => writeln!(f, "  op {}: {state}; {torn}", op.step)?,
                 None => writeln!(f, "  op {}: {state}", op.step)?,
             }
+            match &op.restart {
+                Some(Ok(restart)) => write!(f, "{restart}")?,
+                Some(Err(why)) => writeln!(f, "    restart report: NONE, {why}")?,
+                None => {}
+            }
         }
         for rule in &verdict.wire_rules {
             let past = rule.action.past();
@@ -923,7 +1306,20 @@ impl fmt::Display for Judged<'_> {
                 writeln!(f, "    node {node}: {mix}")?;
             }
         }
-        write!(f, "  oracle verdict: {}", verdict.result)
+        write!(f, "  oracle verdict: {}", verdict.result)?;
+        let unexercised = verdict
+            .ops
+            .iter()
+            .filter(|op| matches!(&op.restart, Some(Ok(restart)) if restart.vacuous()));
+        let unexercised: Vec<&str> = unexercised.map(|op| op.step.as_str()).collect();
+        if needs.outcome == Outcome::Assert && verdict.result.passed() && !unexercised.is_empty() {
+            write!(
+                f,
+                "; the restart-safety hazard is vacuous, NOT passed, at {}",
+                list(unexercised)
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -1021,7 +1417,7 @@ fn equivocation(records: &RunRecords, needs: &Needs) -> SafetyReport {
     let mut exempt = Vec::new();
     for node in correct(needs) {
         let record = records.node(node);
-        compared += record.own_vote_keys;
+        compared += record.own_vote_keys();
         for equivocated in &record.equivocations {
             let (sent, kind) = (equivocated.sent, equivocated.kind);
             let what = match equivocated.view {
@@ -1050,6 +1446,11 @@ fn equivocation(records: &RunRecords, needs: &Needs) -> SafetyReport {
 }
 
 fn activations(records: &RunRecords, needs: &Needs) -> Vec<Activation> {
+    let decided = Decided::of(records, needs);
+    let held = needs
+        .wire_rules
+        .iter()
+        .any(|rule| matches!(rule.action, WireAction::Delay));
     let mut ups: BTreeMap<u64, u32> = BTreeMap::new();
     let mut downs: BTreeMap<u64, u32> = BTreeMap::new();
     let mut activations = Vec::new();
@@ -1080,10 +1481,20 @@ fn activations(records: &RunRecords, needs: &Needs) -> Vec<Activation> {
                     && torn.as_ref().is_none_or(|(dropped, _)| *dropped)
             }
         };
+        let restart = match &step.op {
+            Op::Restart { persist, .. } if activated && !needs.byzantine.contains(&node) => {
+                let lost = matches!(persist, Persist::Lost);
+                Some(RestartReport::of(
+                    record, node, next_up, lost, held, &decided,
+                ))
+            }
+            _ => None,
+        };
         activations.push(Activation {
             step: step.to_string(),
             activated,
             torn: torn.map(|(_, described)| described),
+            restart,
         });
     }
     activations
@@ -1296,6 +1707,43 @@ fn vacuity(
                  milestone was not reached"
             ),
         });
+    }
+    reasons
+}
+
+fn restart_hazards(needs: &Needs, ops: &[Activation]) -> Vec<String> {
+    let mut reasons = Vec::new();
+    for op in ops {
+        match &op.restart {
+            Some(Err(why)) => reasons.push(format!("{}: {why}", op.step)),
+            Some(Ok(report))
+                if report.vacuous() && needs.restart_hazards.contains(&report.node) =>
+            {
+                reasons.push(format!(
+                    "{}: {}, so the restart-safety hazard .expect_restart_hazard({}) declares is \
+                     vacuous",
+                    op.step,
+                    report.never_eligible(),
+                    report.node
+                ))
+            }
+            _ => {}
+        }
+    }
+    for node in &needs.restart_hazards {
+        let judged = ops.iter().any(|op| {
+            matches!(
+                &op.restart,
+                Some(Ok(report)) if report.node == *node
+                    && matches!(report.check, RestartCheck::Hazard { .. })
+            )
+        });
+        if !judged {
+            reasons.push(format!(
+                ".expect_restart_hazard({node}): no restart of node {node} that keeps its persist \
+                 took effect"
+            ));
+        }
     }
     reasons
 }
@@ -1560,6 +2008,7 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         &fragments,
         &anchored,
     );
+    vacuous.extend(restart_hazards(needs, &ops));
     for txs in txs.iter().filter(|txs| txs.delivered == 0) {
         vacuous.push(format!(
             "{} delivered nothing: every target was down",
@@ -1680,7 +2129,10 @@ mod tests {
     };
 
     use monad_mcp_node::config::SourceKind;
-    use monad_pq_api::{CommitPath, Entry, Lanes, NodeId, Timestamp, WirePriority, da::Scheme};
+    use monad_pq_api::{
+        CommitPath, Entry, Lanes, NodeId, Timestamp, WirePriority, chain_sync::ChainHash,
+        da::Scheme,
+    };
     use monad_pq_cadence::CadenceWireMsg;
     use monad_pq_net::wire::WireMessage;
     use monad_pq_node::{
@@ -1693,11 +2145,13 @@ mod tests {
         behavior::{DoubleVote, other},
         configgen::SyncProfile,
         observe::{Observed, Panicked, RunLog, observed_on},
+        run_record::Equivocated,
         runner::{SimRun, sequential_run, verdict_of},
         scenario::{
             Injection, Loses, Persist, PersistLog, Question, Scenario, Source, Storage,
             TimingPreset,
         },
+        select::{Env, Refusal, select},
         sim::{
             DropRule, Mute, NodeSpec, SimMessage, SimNode, at_deadline, cadence_message,
             cadence_of, clock_diff, crash_at, drop_any, relayed_chunks, reliable, restart_at,
@@ -2087,6 +2541,14 @@ mod tests {
             text.contains("node 2 re-voted across a restart over lost persist, at slot "),
             "{text}"
         );
+        assert!(
+            text.contains("    milestone re-voted while open (node 2; a re-vote is a vote of"),
+            "{text}"
+        );
+        assert!(
+            text.contains("a re-vote sent after a correct peer had decided the slot): reached,"),
+            "{text}"
+        );
         let revote = Outcome::ExpectViolation(Some(Safety::LostPersistRevote));
         let verdict = verdict_of(&mut lost().outcome(revote));
         assert_eq!(
@@ -2109,10 +2571,36 @@ mod tests {
                 && cause.ends_with("expect Safety::LostPersistRevote by name)"),
             "{cause}"
         );
-        let kept = plain()
-            .crash(Slot(20), 2, Loses::Memory)
-            .restart(Slot(24), 2, Persist::Kept);
-        let verdict = verdict_of(&mut kept.outcome(revote));
+        let kept = |slots| {
+            plain()
+                .slots(slots)
+                .crash(Slot(20), 2, Loses::Memory)
+                .restart(Slot(24), 2, Persist::Kept)
+        };
+        let verdict = verdict_of(&mut kept(45));
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        let text = verdict.to_string();
+        assert!(
+            text.contains("vacuous: node 2 was never eligible to vote again at or below slot")
+                && text.ends_with(
+                    "oracle verdict: pass; the restart-safety hazard is vacuous, NOT passed, at \
+                     .restart(Slot(24), 2, Persist::Kept)"
+                ),
+            "{text}"
+        );
+        assert!(!text.contains("milestone re-voted"), "{text}");
+        let verdict = verdict_of(&mut kept(45).expect_restart_hazard(2));
+        let reasons = vacuous(&verdict);
+        assert!(
+            matches!(&reasons[..], [reason] if reason.starts_with(
+                ".restart(Slot(24), 2, Persist::Kept): node 2 was never eligible to vote again at \
+                 or below slot "
+            ) && reason.ends_with(
+                ", so the restart-safety hazard .expect_restart_hazard(2) declares is vacuous"
+            )),
+            "{reasons:?}"
+        );
+        let verdict = verdict_of(&mut kept(40).outcome(revote));
         assert_eq!(
             causes(&verdict),
             [
@@ -2124,6 +2612,361 @@ mod tests {
         let verdict = verdict_of(&mut lost().byzantine(2).outcome(revote));
         let cause = &causes(&verdict)[0];
         assert!(cause.contains("node 2 is declared .byzantine"), "{cause}");
+    }
+
+    fn voted(record: &mut RunRecord, slot: u64, value: usize, incarnation: u32, at: i64) {
+        voted_as(record, (slot, "vote"), value, incarnation, at);
+    }
+
+    fn voted_as(
+        record: &mut RunRecord,
+        (slot, kind): (u64, &'static str),
+        value: usize,
+        incarnation: u32,
+        at: i64,
+    ) {
+        record.own_votes.push(OwnVote {
+            key: (Slot(slot), kind, 0),
+            value,
+            incarnation,
+            at: Offset::from_millis(at),
+        });
+    }
+
+    fn decided(at: &[(u64, u64, i64)]) -> Decided {
+        let mut nodes: BTreeMap<u64, BTreeMap<u64, Offset>> =
+            (0..4).map(|node| (node, BTreeMap::new())).collect();
+        for (slot, node, at) in at {
+            let at = Offset::from_millis(*at);
+            nodes.entry(*node).or_default().insert(*slot, at);
+        }
+        Decided { nodes }
+    }
+
+    fn restarted(record: &RunRecord, lost: bool, at: &[(u64, u64, i64)]) -> RestartReport {
+        restarted_held(record, lost, false, at)
+    }
+
+    fn restarted_held(
+        record: &RunRecord,
+        lost: bool,
+        held: bool,
+        at: &[(u64, u64, i64)],
+    ) -> RestartReport {
+        RestartReport::of(record, 2, 1, lost, held, &decided(at)).expect("incarnation 1 booted")
+    }
+
+    fn kept_record() -> RunRecord {
+        let mut record = RunRecord::default();
+        record.boots.insert(1, Offset::from_millis(100));
+        voted(&mut record, 5, 0, 0, 10);
+        voted(&mut record, 6, 0, 0, 20);
+        voted_as(&mut record, (7, "finalized"), 0, 0, 30);
+        voted(&mut record, 8, 0, 1, 120);
+        voted_as(&mut record, (6, "finalized"), 0, 1, 105);
+        record
+    }
+
+    fn eligibility(report: &RestartReport) -> (&Eligibility, &[Key]) {
+        match &report.check {
+            RestartCheck::Hazard {
+                eligibility,
+                conflicting,
+            } => (eligibility, conflicting),
+            check => panic!("{check:?}"),
+        }
+    }
+
+    #[test]
+    fn a_kept_restart_is_eligible_by_a_replayed_or_fresh_vote_or_a_slot_open_at_boot() {
+        let mut record = kept_record();
+        let never = restarted(&record, false, &[(5, 0, 50), (6, 0, 90)]);
+        assert_eq!(eligibility(&never), (&Eligibility::Never, &[][..]));
+        assert_eq!(never.last_voted, Some(6));
+        assert!(never.at_or_below.is_empty());
+        assert!(never.vacuous());
+        assert!(
+            never.to_string().contains(
+                "): vacuous: node 2 was never eligible to vote again at or below slot 6\n"
+            ),
+            "{never}"
+        );
+        let below_a_final_slot = restarted(&record, false, &[(6, 0, 90)]);
+        assert_eq!(eligibility(&below_a_final_slot).0, &Eligibility::Never);
+
+        let open = restarted(&record, false, &[(5, 0, 50), (6, 0, 100)]);
+        assert_eq!(
+            eligibility(&open).0,
+            &Eligibility::OpenAtBoot {
+                slot: 6,
+                final_up_to: Some(5)
+            }
+        );
+        assert!(!open.vacuous());
+        assert!(
+            open.to_string().contains(
+                "held; eligible: slot 6, which node 2 voted on before the restart, was above \
+                 slot 5, the highest final at any correct node when incarnation 1 booted"
+            ),
+            "{open}"
+        );
+        let unfinalized = restarted(&record, false, &[]);
+        assert_eq!(
+            eligibility(&unfinalized).0,
+            &Eligibility::OpenAtBoot {
+                slot: 6,
+                final_up_to: None
+            }
+        );
+
+        voted(&mut record, 6, 0, 1, 110);
+        let replayed = restarted(&record, false, &[(5, 0, 50), (6, 0, 90)]);
+        assert_eq!(
+            eligibility(&replayed),
+            (
+                &Eligibility::Sent {
+                    replayed: 1,
+                    fresh: 0
+                },
+                &[][..]
+            )
+        );
+        assert_eq!(replayed.at_or_below, [(6, "vote", 0)]);
+        assert!(
+            replayed.to_string().contains(
+                "): held; eligible by replay (1 vote keys its persist held, re-sent unchanged)\n"
+            ),
+            "{replayed}"
+        );
+        voted(&mut record, 4, 0, 1, 111);
+        let fresh = restarted(&record, false, &[(5, 0, 50), (6, 0, 90)]);
+        assert_eq!(
+            eligibility(&fresh).0,
+            &Eligibility::Sent {
+                replayed: 1,
+                fresh: 1
+            }
+        );
+        assert!(
+            fresh
+                .to_string()
+                .contains("and by a fresh vote (1 vote keys it had not sent before)\n"),
+            "{fresh}"
+        );
+
+        voted(&mut record, 5, 1, 1, 115);
+        let violated = restarted(&record, false, &[(5, 0, 50), (6, 0, 90)]);
+        assert_eq!(eligibility(&violated).1, [(5, "vote", 0)]);
+        assert!(violated.to_string().contains(
+            "VIOLATED, eligible by a conflicting vote: it sent a different vote under slot 5 vote"
+        ));
+        let counts: Vec<(u32, usize)> = violated
+            .sent
+            .iter()
+            .map(|(incarnation, sent)| (*incarnation, sent.keys))
+            .collect();
+        assert_eq!(counts, [(0, 3), (1, 5)]);
+    }
+
+    #[test]
+    fn a_declared_node_whose_only_re_vote_conflicts_is_eligible_and_its_violation_observed() {
+        let mut record = kept_record();
+        voted(&mut record, 5, 1, 1, 115);
+        let conflicting = restarted(&record, false, &[(5, 0, 50), (6, 0, 90)]);
+        assert_eq!(
+            eligibility(&conflicting),
+            (&Eligibility::Conflicting { keys: 1 }, &[(5, "vote", 0)][..])
+        );
+        assert!(!conflicting.vacuous());
+
+        let scenario = plain()
+            .slots(45)
+            .crash(Slot(20), 2, Loses::Memory)
+            .restart(Slot(24), 2, Persist::Kept)
+            .expect_restart_hazard(2)
+            .outcome(Outcome::ExpectViolation(Some(Safety::NoEquivocation)));
+        let selection = select(scenario.needs().expect("needs"), Env::default()).expect("selected");
+        let block = BlockEntry {
+            slot: Slot(1),
+            entries: Lanes::new(4, |_| Entry::Excluded),
+            proposals: Lanes::new(4, |_| None),
+            chain_hash: ChainHash([0; 32]),
+        };
+        let mut nodes: Vec<RunRecord> = (0..4).map(|_| RunRecord::default()).collect();
+        for node in &mut nodes {
+            node.blocks.insert(Slot(1), block.clone());
+        }
+        record.crashes = 1;
+        record.restarts = 1;
+        record.equivocations.push(Equivocated {
+            slot: Slot(5),
+            kind: "vote",
+            view: 0,
+            sent: 2,
+            within_persist: true,
+        });
+        nodes[2] = record;
+        let records = RunRecords {
+            nodes,
+            wire_counts: Vec::new(),
+            injected: Vec::new(),
+            fragments: Vec::new(),
+            txs_delivered: Vec::new(),
+            double_votes: Vec::new(),
+        };
+        let verdict = judge(&records, &selection);
+        assert_eq!(
+            verdict.result,
+            Final::ExpectedViolationObserved {
+                oracles: vec![Safety::NoEquivocation]
+            },
+            "{verdict}"
+        );
+    }
+
+    #[test]
+    fn a_peer_that_never_reaches_the_slot_or_anchors_past_it_keeps_it_open_for_nobody() {
+        let down = (4, 0, 50);
+        let state_synced = (9, 1, 200);
+        let peers = decided(&[down, state_synced, (5, 3, 105)]);
+        assert!(!peers.open_at_a_peer(5, 2, Offset::from_millis(110)));
+        assert!(peers.open_at_a_peer(5, 2, Offset::from_millis(100)));
+        let never_deciding = decided(&[down, state_synced]);
+        assert!(!never_deciding.open_at_a_peer(5, 2, Offset::from_millis(110)));
+
+        let mut record = kept_record();
+        record.lost_persist_at.push(1);
+        voted(&mut record, 5, 1, 1, 150);
+        let lost = restarted(&record, true, &[down, state_synced, (5, 3, 105)]);
+        assert_eq!(
+            lost.check,
+            RestartCheck::Lost {
+                revotes: 1,
+                while_open: Vec::new(),
+                already_final: vec![(5, "vote", 0)],
+                held: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_restart_without_a_boot_or_an_earlier_vote_is_vacuous() {
+        let record = kept_record();
+        let missing = RestartReport::of(&record, 2, 2, false, false, &decided(&[]));
+        assert_eq!(
+            missing,
+            Err("incarnation 2 of node 2 has no recorded boot".to_owned())
+        );
+        let mut fresh = RunRecord::default();
+        fresh.boots.insert(1, Offset::from_millis(100));
+        voted(&mut fresh, 8, 0, 1, 120);
+        let kept = restarted(&fresh, false, &[]);
+        assert!(kept.vacuous());
+        assert!(
+            kept.to_string().contains(
+                "restart-safety hazard: vacuous: node 2 sent no vote before the restart\n"
+            ),
+            "{kept}"
+        );
+        let lost = restarted(&fresh, true, &[]);
+        let text = lost.to_string();
+        assert!(
+            text.contains("the slot): vacuous: node 2 sent no vote before the restart\n    milestone re-voted a slot already final"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("decided the slot): vacuous: node 2 sent no vote before the restart\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_lost_restart_re_vote_is_judged_against_the_peers_decisions_at_its_send() {
+        let mut record = kept_record();
+        record.lost_persist_at.push(1);
+        voted(&mut record, 5, 1, 1, 110);
+        voted(&mut record, 6, 0, 1, 112);
+        let lost = |held, at: &[(u64, u64, i64)]| restarted_held(&record, true, held, at);
+        let both = lost(false, &[(5, 0, 105), (5, 1, 105), (5, 2, 30), (5, 3, 120)]);
+        assert_eq!(
+            both.check,
+            RestartCheck::Lost {
+                revotes: 1,
+                while_open: vec![(5, "vote", 0)],
+                already_final: vec![(5, "vote", 0)],
+                held: false,
+            }
+        );
+        let text = both.to_string();
+        assert!(
+            text.contains(
+                "had not yet decided the slot): reached, 1 vote keys at slots 5 (of 1 re-voted \
+                 keys)\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "milestone re-voted a slot already final (node 2; a re-vote sent after a correct \
+                 peer had decided the slot): reached, 1 vote keys at slots 5 (of 1 re-voted \
+                 keys)\n"
+            ),
+            "{text}"
+        );
+
+        let final_everywhere = [(5, 0, 105), (5, 1, 105), (5, 3, 105)];
+        let closed = lost(false, &final_everywhere);
+        let text = closed.to_string();
+        assert!(
+            text.contains(
+                "the slot): NOT reached, of 1 re-voted keys; forcing it needs the event-triggered \
+                 hold\n"
+            ),
+            "{text}"
+        );
+        let held = lost(true, &final_everywhere).to_string();
+        assert!(
+            held.contains("the slot): NOT reached, of 1 re-voted keys\n"),
+            "{held}"
+        );
+        assert!(!held.contains("event-triggered"), "{held}");
+
+        let only_itself = lost(false, &[(5, 2, 30), (5, 0, 115)]);
+        assert_eq!(
+            only_itself.check,
+            RestartCheck::Lost {
+                revotes: 1,
+                while_open: vec![(5, "vote", 0)],
+                already_final: Vec::new(),
+                held: false,
+            }
+        );
+        let text = only_itself.to_string();
+        assert!(
+            text.contains("decided the slot): NOT reached, of 1 re-voted keys\n"),
+            "{text}"
+        );
+        assert!(!text.contains("restart-safety hazard"), "{text}");
+        assert!(!text.contains("step 4"), "{text}");
+    }
+
+    #[test]
+    fn an_expected_restart_hazard_is_refused_without_a_restart_that_keeps_persist() {
+        let refused = |scenario: Scenario| match scenario.needs() {
+            Err(Refusal::Scenario(reasons)) => reasons,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            refused(lost().expect_restart_hazard(2)),
+            [
+                ".expect_restart_hazard(2): node 2 has no .restart(..) that keeps its persist \
+              (Kept, Torn or LedgerLost) to judge"
+            ]
+        );
+        assert_eq!(
+            refused(plain().expect_restart_hazard(4)),
+            [".expect_restart_hazard(4): node ids are 0..4"]
+        );
     }
 
     #[test]
