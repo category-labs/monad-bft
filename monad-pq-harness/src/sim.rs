@@ -57,6 +57,7 @@ use monad_sim::{CancelToken, ClockDiff, Ctx, Handle, StepLabel, Time};
 use monad_sim_swarm::{Link, Net, Network, Parallel, SimClient, Swarm};
 use rapidhash::v3::{DEFAULT_RAPID_SECRETS, RapidStreamHasherV3, rapidhash_v3};
 
+pub(crate) use self::network::{Scoped, ScopedDelay, ScopedDrop, jittered_over};
 use self::wire::vote_key;
 pub use self::{
     check::{
@@ -67,18 +68,15 @@ pub use self::{
         DelayRule, DropRule, drop_any, geo, geo_network, lane_slots, priority_class,
         relayed_chunks, reliable, silent_proposers, wan_links,
     },
-    record::{KindTraffic, PathMix, Sent, SentVote, Traffic},
+    record::{KindTraffic, Sent, SentVote, Traffic},
     wire::{
         SimMessage, VoteKey, cadence_message, cadence_of, cadence_slot, chain_sync_message,
         coda_of, da_scope, inbound_cadence, message_slot, ml_dsa_44_surcharge, outbound_cadence,
         send_cadence, sim_wire_size, wire_kind,
     },
 };
-pub(crate) use self::{
-    network::{Scoped, ScopedDelay, ScopedDrop, jittered_over},
-    record::all_excluded,
-};
-use crate::configgen::{ConfigGen, GENESIS_DEADLINE, SLOT_INTERVAL};
+use crate::configgen::{ConfigGen, SLOT_INTERVAL};
+pub use crate::run_record::deadline_of_slot;
 
 pub const LATENCY: Duration = Duration::from_millis(10);
 
@@ -88,12 +86,6 @@ pub fn time_of(at: Timestamp) -> Time {
 
 pub fn timestamp_of(time: Time) -> Timestamp {
     Timestamp::from_nanos(u128::try_from(time.0).expect("the sim clock is past genesis"))
-}
-
-pub fn deadline_of_slot(slot: u64) -> Timestamp {
-    GENESIS_DEADLINE
-        .checked_add_deltas(SLOT_INTERVAL, slot)
-        .expect("in range")
 }
 
 pub fn at_deadline(slot: u64) -> Time {

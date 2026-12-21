@@ -34,6 +34,7 @@ use serde::Serialize;
 use crate::{
     configgen::ConfigGen,
     oracle::{Verdict, judge},
+    run_record::RunRecords,
     scenario::{
         Injection, Needs, Op, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild,
         SimObserver, Stores, WireScope,
@@ -113,20 +114,18 @@ pub(crate) fn verdict_of(scenario: &mut Scenario) -> Verdict {
 pub(crate) fn sequential_run(scenario: &mut Scenario) -> (SimRun, Selection) {
     let selection = selected(scenario);
     let (generator, mut hatches) = sim_setup(scenario, &selection.needs);
-    let run = run_swarm(
+    let run = sequential_swarm(
         &generator,
         &mut hatches,
         scenario.injections(),
         &selection.needs,
-        None,
     );
     (run, selection)
 }
 
 pub(crate) struct SimRun {
     pub swarm: Swarm<SimNode>,
-    pub counts: Vec<u64>,
-    pub injected: Vec<u64>,
+    pub records: RunRecords,
 }
 
 enum Event<'a> {
@@ -147,8 +146,8 @@ fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
     let (generator, mut hatches) = sim_setup(scenario, needs);
     print!("{selection}");
     let injections = scenario.injections();
-    let sequential = run_swarm(&generator, &mut hatches, injections, needs, None);
-    let verdict = judge(&sequential, selection);
+    let sequential = sequential_swarm(&generator, &mut hatches, injections, needs);
+    let verdict = judge(&sequential.records, selection);
     println!("{}", verdict.judged());
     let follow = match (hatches.checks.is_empty(), needs.sim_parallel_check) {
         (true, false) => None,
@@ -166,9 +165,9 @@ fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
         let digest = run_digest(&sequential.swarm);
         drop(sequential);
         let parallel = Parallel::default().threads(parallel_check_threads());
-        let parallel = run_swarm(&generator, &mut hatches, injections, needs, Some(parallel));
+        let (parallel, ..) = run_swarm(&generator, &mut hatches, injections, needs, Some(parallel));
         assert_eq!(
-            run_digest(&parallel.swarm),
+            run_digest(&parallel),
             digest,
             "the parallel run differs from the sequential run: a hatch or the node is not \
              deterministic, or a hatch keeps state across the two runs: build per-run state \
@@ -253,7 +252,7 @@ fn run_swarm(
     injections: &[Vec<Injection>],
     needs: &Needs,
     parallel: Option<Parallel<NodeId>>,
-) -> SimRun {
+) -> (Swarm<SimNode>, Vec<u64>, Vec<u64>) {
     let sequential = parallel.is_none();
     let mut observers = if sequential {
         observers(hatches)
@@ -375,7 +374,7 @@ fn run_swarm(
         }
     }
     swarm.run_until_time(needs.run_end());
-    let counts = drops
+    let wire_counts = drops
         .iter()
         .map(|drop| &drop.count)
         .chain(delays.iter().map(|delay| &delay.count))
@@ -385,10 +384,26 @@ fn run_swarm(
         .iter()
         .map(|delivered| delivered.load(Ordering::Relaxed))
         .collect();
+    (swarm, wire_counts, injected)
+}
+
+fn sequential_swarm(
+    generator: &ConfigGen,
+    hatches: &mut SimHatches,
+    injections: &[Vec<Injection>],
+    needs: &Needs,
+) -> SimRun {
+    let (swarm, wire_counts, injected) = run_swarm(generator, hatches, injections, needs, None);
+    let nodes = (0..needs.nodes)
+        .map(|node| swarm.with_node(&NodeId::dummy(node), SimNode::run_record))
+        .collect();
     SimRun {
         swarm,
-        counts,
-        injected,
+        records: RunRecords {
+            nodes,
+            wire_counts,
+            injected,
+        },
     }
 }
 
@@ -425,10 +440,11 @@ mod tests {
     use super::*;
     use crate::{
         configgen::node_seed,
+        run_record::deadline,
         scenario::{Loses, Question},
         sim::{
             ConfigSource as _, DropRule, Mute, Sent, cadence_of, deadline_of_slot, drop_any,
-            end_of, factory, message_slot, reliable, wire_kind,
+            factory, message_slot, reliable, wire_kind,
         },
     };
 
@@ -721,30 +737,34 @@ mod tests {
 
     #[test]
     fn commit_times_order_the_slots_and_window_the_path_mix() {
-        let mut scenario = short().slots(30).sim_check(|swarm, _| {
-            swarm.with_node(&NodeId::dummy(0), |node| {
-                let decided = node.decided();
-                assert!(decided.len() >= 30);
-                for window in decided.windows(2) {
-                    assert!(window[0].1 <= window[1].1, "{window:?}");
-                }
-                for slot in (0..30).map(Slot) {
-                    let committed = node.commit_time(slot).expect("committed");
-                    let recorded = node.block_time(slot).expect("recorded");
-                    assert!(committed <= recorded, "{slot:?}");
-                    assert!(committed < at_deadline(slot.0 + 3), "{slot:?}");
-                }
-                let by = node.last_committed_by(at_deadline(20)).expect("a slot");
-                assert!(Slot(15) <= by && by <= Slot(25), "{by:?}");
-                assert_eq!(node.last_committed_by(Time(0)), None);
-                let all = node.path_mix_between(Time(0)..end_of(30));
-                assert_eq!(all, node.path_mix());
-                let half = node.path_mix_between(at_deadline(0)..at_deadline(15));
-                assert!(half.total() > 10 && half.total() < all.total(), "{half}");
-                assert_eq!(node.path_mix_between(Time(0)..Time(0)).total(), 0);
-            });
+        let (run, _) = sequential_run(&mut short().slots(30));
+        run.swarm.with_node(&NodeId::dummy(0), |node| {
+            let decided = node.decided();
+            assert!(decided.len() >= 30);
+            for window in decided.windows(2) {
+                assert!(window[0].1 <= window[1].1, "{window:?}");
+            }
+            for slot in (0..30).map(Slot) {
+                let committed = node.commit_time(slot).expect("committed");
+                let recorded = node.block_time(slot).expect("recorded");
+                assert!(committed <= recorded, "{slot:?}");
+                assert!(committed < at_deadline(slot.0 + 3), "{slot:?}");
+            }
+            let by = node.last_committed_by(at_deadline(20)).expect("a slot");
+            assert!(Slot(15) <= by && by <= Slot(25), "{by:?}");
+            assert_eq!(node.last_committed_by(Time(0)), None);
         });
-        sim(&mut scenario);
+        let record = run.records.node(0);
+        let all = record.path_mix_between(Duration::ZERO..deadline(40));
+        assert_eq!(all, record.path_mix());
+        let half = record.path_mix_between(deadline(0)..deadline(15));
+        assert!(half.total() > 10 && half.total() < all.total(), "{half}");
+        assert_eq!(
+            record
+                .path_mix_between(Duration::ZERO..Duration::ZERO)
+                .total(),
+            0
+        );
     }
 
     #[test]

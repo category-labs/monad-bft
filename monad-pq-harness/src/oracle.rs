@@ -18,16 +18,14 @@ use std::{
     fmt,
 };
 
-use monad_pq_api::{Metablock, NodeId, Slot, chain_sync::BlockEntry};
-use monad_sim_swarm::Swarm;
+use monad_pq_api::{Metablock, Slot, chain_sync::BlockEntry};
 use serde::Serialize;
 
 use crate::{
     needs::{CatchUp, outages},
-    runner::SimRun,
+    run_record::{PathMix, RunRecord, RunRecords, all_excluded, deadline},
     scenario::{Needs, Op, Outcome, Persist, Stores, WireAction},
     select::Selection,
-    sim::{PathMix, SimNode, all_excluded, at_deadline},
     text::{list, nodes},
 };
 
@@ -141,17 +139,16 @@ impl Scope {
         self.nodes.is_none_or(|covered| covered == node)
     }
 
-    fn anchor(&self, swarm: &Swarm<SimNode>, node: u64, slots: u64) -> Option<Anchor> {
+    fn anchor(&self, record: &RunRecord, slots: u64) -> Option<Anchor> {
         let anchoring = self.anchored_in?;
-        let slot = swarm.with_node(&NodeId::dummy(node), |sim| {
-            sim.anchors()
-                .iter()
-                .filter(|(incarnation, slot)| {
-                    anchoring.incarnations.contains(*incarnation) && slot.0 >= self.from
-                })
-                .map(|(_, slot)| slot.0)
-                .next_back()
-        })?;
+        let slot = record
+            .anchors
+            .iter()
+            .filter(|(incarnation, slot)| {
+                anchoring.incarnations.contains(*incarnation) && slot.0 >= self.from
+            })
+            .map(|(_, slot)| slot.0)
+            .next_back()?;
         let end = (slot < anchoring.bound).then(|| {
             let end = match self.until {
                 Until::Slot(end) => end.max(slot + 1),
@@ -714,22 +711,20 @@ fn disagreement<T: PartialEq>(slot: Slot, values: Vec<(u64, T)>, what: &str) -> 
     })
 }
 
-fn agreement(swarm: &Swarm<SimNode>, needs: &Needs) -> SafetyReport {
+fn agreement(records: &RunRecords, needs: &Needs) -> SafetyReport {
     let mut blocks: BTreeMap<Slot, Vec<(u64, BlockEntry)>> = BTreeMap::new();
     let mut commits: BTreeMap<Slot, Vec<(u64, Metablock)>> = BTreeMap::new();
     for node in correct(needs) {
-        swarm.with_node(&NodeId::dummy(node), |sim| {
-            for (slot, record) in sim.blocks() {
-                let entry = record.entry.clone();
-                blocks.entry(*slot).or_default().push((node, entry));
-            }
-            for (slot, (metablock, ..)) in sim.commits() {
-                commits
-                    .entry(*slot)
-                    .or_default()
-                    .push((node, metablock.clone()));
-            }
-        });
+        let record = records.node(node);
+        for (slot, entry) in &record.blocks {
+            blocks.entry(*slot).or_default().push((node, entry.clone()));
+        }
+        for (slot, metablock) in &record.commits {
+            commits
+                .entry(*slot)
+                .or_default()
+                .push((node, metablock.clone()));
+        }
     }
     let mut shared: BTreeSet<Slot> = BTreeSet::new();
     shared.extend(
@@ -776,33 +771,30 @@ fn agreement(swarm: &Swarm<SimNode>, needs: &Needs) -> SafetyReport {
     }
 }
 
-fn equivocation(swarm: &Swarm<SimNode>, needs: &Needs) -> SafetyReport {
+fn equivocation(records: &RunRecords, needs: &Needs) -> SafetyReport {
     let mut compared = 0;
     let mut violations = Vec::new();
     let mut exempt = Vec::new();
     for node in correct(needs) {
-        swarm.with_node(&NodeId::dummy(node), |sim| {
-            compared += sim.own_votes().len() as u64;
-            let within: BTreeSet<_> = sim.equivocations_within_persist().into_iter().collect();
-            for key in sim.equivocations() {
-                let (slot, kind, view) = key;
-                let sent = sim.own_votes().get(&key).map_or(0, BTreeMap::len);
-                let what = match view {
-                    0 => format!("{sent} different {kind} messages"),
-                    view => format!("{sent} different {kind} messages in view {view}"),
-                };
-                let violation = Violation {
-                    slot: slot.0,
-                    origins: vec![vec![node]],
-                    what,
-                };
-                if within.contains(&key) {
-                    violations.push(violation);
-                } else {
-                    exempt.push(violation);
-                }
+        let record = records.node(node);
+        compared += record.own_vote_keys;
+        for equivocated in &record.equivocations {
+            let (sent, kind) = (equivocated.sent, equivocated.kind);
+            let what = match equivocated.view {
+                0 => format!("{sent} different {kind} messages"),
+                view => format!("{sent} different {kind} messages in view {view}"),
+            };
+            let violation = Violation {
+                slot: equivocated.slot.0,
+                origins: vec![vec![node]],
+                what,
+            };
+            if equivocated.within_persist {
+                violations.push(violation);
+            } else {
+                exempt.push(violation);
             }
-        });
+        }
     }
     SafetyReport {
         oracle: Safety::NoEquivocation,
@@ -813,15 +805,14 @@ fn equivocation(swarm: &Swarm<SimNode>, needs: &Needs) -> SafetyReport {
     }
 }
 
-fn activations(swarm: &Swarm<SimNode>, needs: &Needs) -> Vec<Activation> {
+fn activations(records: &RunRecords, needs: &Needs) -> Vec<Activation> {
     let mut ups: BTreeMap<u64, u32> = BTreeMap::new();
     let mut downs: BTreeMap<u64, u32> = BTreeMap::new();
     let mut activations = Vec::new();
     for step in &needs.schedule {
         let node = step.op.node();
-        let (crashes, restarts) = swarm.with_node(&NodeId::dummy(node), |sim| {
-            (sim.scheduled_crashes(), sim.scheduled_restarts())
-        });
+        let record = records.node(node);
+        let (crashes, restarts) = (record.crashes, record.restarts);
         let bump = |counts: &mut BTreeMap<u64, u32>| {
             let count = counts.entry(node).or_default();
             *count += 1;
@@ -868,7 +859,7 @@ fn anchored(needs: &Needs, resolved: &[Resolved]) -> Vec<Anchored> {
         .collect()
 }
 
-fn resolve(swarm: &Swarm<SimNode>, needs: &Needs) -> Vec<Resolved> {
+fn resolve(records: &RunRecords, needs: &Needs) -> Vec<Resolved> {
     needs
         .scopes
         .iter()
@@ -876,13 +867,13 @@ fn resolve(swarm: &Swarm<SimNode>, needs: &Needs) -> Vec<Resolved> {
             end: scope.end(needs.slots),
             anchors: (0..needs.nodes)
                 .filter(|node| scope.covers(*node))
-                .filter_map(|node| Some((node, scope.anchor(swarm, node, needs.slots)?)))
+                .filter_map(|node| Some((node, scope.anchor(records.node(node), needs.slots)?)))
                 .collect(),
         })
         .collect()
 }
 
-fn floor(swarm: &Swarm<SimNode>, needs: &Needs, scopes: Vec<Resolved>) -> Floor {
+fn floor(records: &RunRecords, needs: &Needs, scopes: Vec<Resolved>) -> Floor {
     let mut nodes = BTreeMap::new();
     for node in 0..needs.nodes {
         let exempt: Vec<(u64, u64)> = needs
@@ -898,13 +889,12 @@ fn floor(swarm: &Swarm<SimNode>, needs: &Needs, scopes: Vec<Resolved>) -> Floor 
                 .any(|(start, end)| (*start..*end).contains(slot))
         });
         let judged: Vec<u64> = judged.collect();
-        let missing = swarm.with_node(&NodeId::dummy(node), |sim| {
-            judged
-                .iter()
-                .copied()
-                .filter(|slot| !sim.blocks().contains_key(&Slot(*slot)))
-                .collect()
-        });
+        let blocks = &records.node(node).blocks;
+        let missing = judged
+            .iter()
+            .copied()
+            .filter(|slot| !blocks.contains_key(&Slot(*slot)))
+            .collect();
         nodes.insert(
             node,
             FloorNode {
@@ -1100,15 +1090,14 @@ fn result(needs: &Needs, safety: &[SafetyReport], floor: &Floor, vacuous: Vec<St
     }
 }
 
-pub(crate) fn judge(run: &SimRun, selection: &Selection) -> Verdict {
-    let swarm = &run.swarm;
+pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
     let needs = &selection.needs;
-    let safety = vec![agreement(swarm, needs), equivocation(swarm, needs)];
-    let ops = activations(swarm, needs);
+    let safety = vec![agreement(records, needs), equivocation(records, needs)];
+    let ops = activations(records, needs);
     let wire_rules: Vec<WireRule> = needs
         .wire_rules
         .iter()
-        .zip(&run.counts)
+        .zip(&records.wire_counts)
         .map(|(scope, count)| WireRule {
             rule: scope.to_string(),
             action: scope.action,
@@ -1118,24 +1107,21 @@ pub(crate) fn judge(run: &SimRun, selection: &Selection) -> Verdict {
     let injected: Vec<Injected> = needs
         .injects
         .iter()
-        .zip(&run.injected)
+        .zip(&records.injected)
         .map(|(inject, delivered)| Injected {
             op: inject.to_string(),
             messages: inject.messages(),
             delivered: *delivered,
         })
         .collect();
-    let resolved = resolve(swarm, needs);
+    let resolved = resolve(records, needs);
     let anchored = anchored(needs, &resolved);
-    let scope_mix = scope_mix(swarm, needs, &resolved);
-    let floor = floor(swarm, needs, resolved);
+    let scope_mix = scope_mix(records, needs, &resolved);
+    let floor = floor(records, needs, resolved);
     let vacuous = vacuity(&safety, &ops, &wire_rules, &injected, &anchored);
     let result = result(needs, &safety, &floor, vacuous);
     let path_mix = (0..needs.nodes)
-        .map(|node| {
-            let mix = swarm.with_node(&NodeId::dummy(node), SimNode::path_mix);
-            (node, mix)
-        })
+        .map(|node| (node, records.node(node).path_mix()))
         .collect();
     Verdict {
         selection: selection.clone(),
@@ -1151,7 +1137,7 @@ pub(crate) fn judge(run: &SimRun, selection: &Selection) -> Verdict {
     }
 }
 
-fn scope_mix(swarm: &Swarm<SimNode>, needs: &Needs, resolved: &[Resolved]) -> Vec<ScopeMix> {
+fn scope_mix(records: &RunRecords, needs: &Needs, resolved: &[Resolved]) -> Vec<ScopeMix> {
     let mut mixes = Vec::new();
     for (scope, resolved) in needs.scopes.iter().zip(resolved) {
         let covered: Vec<u64> = (0..needs.nodes)
@@ -1163,15 +1149,10 @@ fn scope_mix(swarm: &Swarm<SimNode>, needs: &Needs, resolved: &[Resolved]) -> Ve
         if scope.from >= end || (scope.from == 0 && end >= needs.slots) {
             continue;
         }
-        let window = at_deadline(scope.from)..at_deadline(end);
+        let window = deadline(scope.from)..deadline(end);
         let nodes = covered
             .into_iter()
-            .map(|node| {
-                let mix = swarm.with_node(&NodeId::dummy(node), |sim| {
-                    sim.path_mix_between(window.clone())
-                });
-                (node, mix)
-            })
+            .map(|node| (node, records.node(node).path_mix_between(window.clone())))
             .collect();
         mixes.push(ScopeMix {
             by: scope.by.clone(),
@@ -1192,7 +1173,7 @@ mod tests {
     use alloy_rlp::Decodable as _;
     use monad_mcp_common::stub::KeyPair;
     use monad_pq_api::{
-        CommitPath, Entry, Lanes, Outbound, ProposalId, Timestamp, WirePriority,
+        CommitPath, Entry, Lanes, NodeId, Outbound, ProposalId, Timestamp, WirePriority,
         cadence::CadenceOutput, da::Scheme,
     };
     use monad_pq_cadence::CadenceWireMsg;
@@ -1206,11 +1187,12 @@ mod tests {
     use super::*;
     use crate::{
         configgen::SyncProfile,
-        runner::{sequential_run, verdict_of},
+        runner::{SimRun, sequential_run, verdict_of},
         scenario::{Injection, Loses, Persist, Question, Scenario, TimingPreset},
         sim::{
-            DropRule, NodeSpec, SimMessage, cadence_message, cadence_of, crash_at, drop_any,
-            end_of, relayed_chunks, reliable, restart_at, run_digest, silent_proposers, wire_kind,
+            DropRule, NodeSpec, SimMessage, SimNode, at_deadline, cadence_message, cadence_of,
+            crash_at, drop_any, end_of, relayed_chunks, reliable, restart_at, run_digest,
+            silent_proposers, wire_kind,
         },
     };
 
@@ -1567,7 +1549,7 @@ mod tests {
     fn the_floor_fires_outside_the_derived_scopes() {
         let mut scenario = plain().crash(Slot(10), 3, Loses::Memory);
         let (run, mut selection) = sequential_run(&mut scenario);
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
         assert_eq!(verdict.floor.nodes[&3].checked(), 10 - IN_FLIGHT);
         let text = verdict.to_string();
@@ -1580,7 +1562,7 @@ mod tests {
             "{text}"
         );
         selection.needs.scopes.clear();
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(verdict.floor.status, FloorStatus::Failed);
         let missing = &verdict.floor.nodes[&3].missing;
         let first = missing[0];
@@ -1592,7 +1574,7 @@ mod tests {
             "{cause}"
         );
         selection.needs.outcome = Outcome::Characterize;
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(verdict.floor.status, FloorStatus::Reported);
         assert_eq!(verdict.result, Final::Characterized);
     }
@@ -1657,7 +1639,7 @@ mod tests {
             .needs()
             .expect("needs");
         selection.needs.schedule = unrun.schedule;
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(
             vacuous(&verdict),
             [".crash(Slot(5), 1, Loses::Memory) never took effect"]
@@ -1717,7 +1699,7 @@ mod tests {
     fn a_scoped_drop_rule_touches_only_its_nodes_counts_and_scopes_only_them() {
         let mut scenario = plain().sim_drop([3], everything);
         let (run, selection) = sequential_run(&mut scenario);
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
         assert_eq!(delivered(&run, 3), 0);
         assert!(delivered(&run, 0) > 0);
@@ -1752,7 +1734,7 @@ mod tests {
         let mut scenario =
             plain().sim_drop([3], move |config| relayed_chunks(config, relay.clone()));
         let (run, selection) = sequential_run(&mut scenario);
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
         assert!(verdict.wire_rules[0].count > 0, "{verdict}");
         let excluded = |run: &SimRun| {
@@ -1861,7 +1843,7 @@ mod tests {
     fn a_send_dropped_at_the_sender_is_counted_and_not_logged_as_sent() {
         let mut scenario = plain().sim_drop([1], own_votes);
         let (run, selection) = sequential_run(&mut scenario);
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         run.swarm.with_node(&NodeId::dummy(1), |sim| {
             assert!(sim.sent("vote") > 0);
             assert_eq!(verdict.wire_rules[0].count, sim.sent("vote"), "{verdict}");
@@ -1891,7 +1873,7 @@ mod tests {
             Box::new(|_, message, _| (wire_kind(message) == "vote").then_some(HOLD))
         });
         let (run, selection) = sequential_run(&mut scenario);
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
         let delayed = verdict.wire_rules[0].count;
         run.swarm.with_node(&NodeId::dummy(1), |sim| {
@@ -1941,7 +1923,7 @@ mod tests {
                 })
             });
         let (run, selection) = sequential_run(&mut scenario);
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         let (dropped, delayed) = (verdict.wire_rules[0].count, verdict.wire_rules[1].count);
         assert!(dropped > 0 && delayed > 0, "{verdict}");
         run.swarm.with_node(&NodeId::dummy(1), |sim| {
@@ -1989,7 +1971,7 @@ mod tests {
             assert!(sim.excluded_in_blocks() >= sim.empty_blocks());
             assert!(sim.excluded_in_votes() > 0);
         });
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         let report = safety(&verdict, Safety::Agreement);
         assert!(report.compared > 0);
         assert_eq!(report.empty, report.compared, "{verdict}");
@@ -2011,7 +1993,7 @@ mod tests {
     fn a_short_late_start_is_judged_after_its_catch_up_allowance() {
         let mut scenario = plain().slots(60).join(Slot(15), 3, Stores::Empty);
         let (run, selection) = sequential_run(&mut scenario);
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
         assert_eq!(verdict.anchored[0].by, CatchUp::ChainSync, "{verdict}");
         assert!(verdict.anchored[0].held(), "{verdict}");
@@ -2060,12 +2042,12 @@ mod tests {
     fn a_chain_sync_late_start_that_state_syncs_is_vacuous() {
         let mut scenario = small_join(7, 311);
         let (run, mut selection) = sequential_run(&mut scenario);
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         let anchor = verdict.anchored[0].anchor.expect("it state synced").slot;
         let scope = &mut selection.needs.scopes[0];
         scope.until = Until::Slot(331);
         scope.joined.as_mut().expect("a join's scope").catch_up = CatchUp::ChainSync;
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(
             vacuous(&verdict),
             [format!(
@@ -2090,7 +2072,7 @@ mod tests {
             .crash(Slot(20), 3, Loses::Memory)
             .restart(Slot(360), 3, Persist::Kept);
         let (run, selection) = sequential_run(&mut scenario);
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
         let anchors = run
             .swarm
@@ -2108,7 +2090,7 @@ mod tests {
             .restart(Slot(360), 3, Persist::Kept);
         let (run, mut selection) = sequential_run(&mut scenario);
         selection.needs.scopes[0].until = Until::Slot(30);
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(verdict.floor.scopes[0].end_for(3), anchor.0 + 1);
         assert!(
             verdict.to_string().contains(&format!(
@@ -2126,7 +2108,7 @@ mod tests {
             bound: anchor.0,
             ..anchoring
         });
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(verdict.floor.status, FloorStatus::Failed, "{verdict}");
         assert!(
             verdict.to_string().contains(&format!(
@@ -2137,7 +2119,7 @@ mod tests {
             "{verdict}"
         );
         selection.needs.scopes[0].anchored_in = None;
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(verdict.floor.status, FloorStatus::Failed, "{verdict}");
     }
 
@@ -2151,7 +2133,7 @@ mod tests {
                 Box::new(move |link, _| link.from == three || link.to == three)
             });
         let (run, mut selection) = sequential_run(&mut scenario);
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
         let anchor = verdict.floor.scopes[0].anchors[&3];
         assert_eq!(
@@ -2160,7 +2142,7 @@ mod tests {
         );
         assert!(anchor.slot >= 340, "{verdict}");
         selection.needs.scopes[0].until = Until::Slot(300);
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
         assert_eq!(
             verdict.floor.nodes[&3].judged,
@@ -2185,7 +2167,7 @@ mod tests {
             Persist::LedgerLost,
         );
         let (run, selection) = sequential_run(&mut scenario);
-        let verdict = judge(&run, &selection);
+        let verdict = judge(&run.records, &selection);
         assert_eq!(verdict.result, Final::Pass, "{verdict}");
         assert!(verdict.ops.iter().all(|op| op.activated), "{verdict}");
         assert!(safety(&verdict, Safety::NoEquivocation).exempt.is_empty());

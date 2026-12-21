@@ -18,6 +18,7 @@
 pub mod configgen;
 mod needs;
 pub mod oracle;
+pub mod run_record;
 pub mod runner;
 pub mod scenario;
 pub mod select;
@@ -40,6 +41,7 @@ pub mod prelude {
     pub use crate::{
         configgen::SyncProfile,
         oracle::Safety,
+        run_record::PathMix,
         scenario,
         scenario::{
             Injection, Loses, Needs, OpKind, Outcome, Persist, PersistLog, Question, Scenario,
@@ -47,8 +49,8 @@ pub mod prelude {
         },
         select::Backend,
         sim::{
-            ConfigSource, DelayRule, DropRule, Factory, NodeSpec, PathMix, Sent, SentVote,
-            SimMessage, SimNode, Validator, VoteKey, assert_blocks_agree, assert_blocks_agree_from,
+            ConfigSource, DelayRule, DropRule, Factory, NodeSpec, Sent, SentVote, SimMessage,
+            SimNode, Validator, VoteKey, assert_blocks_agree, assert_blocks_agree_from,
             assert_commits_agree, assert_committed_on, assert_emitted_blocks_agree,
             assert_no_equivocation, at_deadline, cadence_of, cadence_slot, coda_of, da_scope,
             drop_any, end_of,

@@ -15,8 +15,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt,
-    ops::Range,
+    time::Duration,
 };
 
 use alloy_rlp::Decodable as _;
@@ -26,9 +25,9 @@ use monad_pq_coda::View;
 use monad_pq_net::wire::WireMessage;
 use monad_pq_node::ledger_sink::LedgerRecord;
 use monad_sim::Time;
-use serde::Serialize;
 
 use super::{SimNode, VoteKey, message_slot};
+use crate::run_record::{Equivocated, RunRecord, all_excluded};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Traffic {
@@ -72,62 +71,6 @@ pub struct SentVote {
     pub key: VoteKey,
     pub message: CadenceWireMsg,
     pub eras: BTreeSet<u32>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct PathMix {
-    pub fast: u64,
-    pub coda: u64,
-    pub gadget: u64,
-    pub chain_sync: u64,
-    pub coda_rate: f64,
-    pub gadget_rate: f64,
-    pub chain_sync_rate: f64,
-}
-
-impl PathMix {
-    pub fn of(paths: impl IntoIterator<Item = CommitPath>) -> Self {
-        let (mut fast, mut coda, mut gadget, mut chain_sync) = (0, 0, 0, 0);
-        for path in paths {
-            match path {
-                CommitPath::Fast => fast += 1,
-                CommitPath::Coda => coda += 1,
-                CommitPath::HaltingGadget => gadget += 1,
-                CommitPath::ChainSync => chain_sync += 1,
-            }
-        }
-        let total = (fast + coda + gadget + chain_sync).max(1) as f64;
-        Self {
-            fast,
-            coda,
-            gadget,
-            chain_sync,
-            coda_rate: coda as f64 / total,
-            gadget_rate: gadget as f64 / total,
-            chain_sync_rate: chain_sync as f64 / total,
-        }
-    }
-
-    pub fn total(&self) -> u64 {
-        self.fast + self.coda + self.gadget + self.chain_sync
-    }
-}
-
-impl fmt::Display for PathMix {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Fast {} Coda {} HaltingGadget {} ChainSync {} (coda_rate {:.3}, gadget_rate {:.3}, \
-             chain_sync_rate {:.3})",
-            self.fast,
-            self.coda,
-            self.gadget,
-            self.chain_sync,
-            self.coda_rate,
-            self.gadget_rate,
-            self.chain_sync_rate
-        )
-    }
 }
 
 impl SimNode {
@@ -182,14 +125,6 @@ impl SimNode {
 
     pub fn anchors(&self) -> &[(u32, Slot)] {
         &self.anchored
-    }
-
-    pub(crate) fn scheduled_crashes(&self) -> u32 {
-        self.scheduled_crashes
-    }
-
-    pub(crate) fn scheduled_restarts(&self) -> u32 {
-        self.scheduled_restarts
     }
 
     // sends dropped because their recipients did not resolve
@@ -306,19 +241,6 @@ impl SimNode {
             .max()
     }
 
-    pub fn path_mix(&self) -> PathMix {
-        PathMix::of(self.decided().into_iter().map(|(.., path)| path))
-    }
-
-    pub fn path_mix_between(&self, window: Range<Time>) -> PathMix {
-        let decided = self.decided().into_iter();
-        PathMix::of(
-            decided
-                .filter(|(_, at, _)| window.contains(at))
-                .map(|(.., path)| path),
-        )
-    }
-
     // empty unless `log_sends` (a scenario's nodes always log)
     pub fn sends(&self) -> &[Sent] {
         self.sends.as_deref().unwrap_or_default()
@@ -367,6 +289,42 @@ impl SimNode {
         votes
     }
 
+    pub(crate) fn run_record(&self) -> RunRecord {
+        let within: BTreeSet<VoteKey> = self.equivocations_within_persist().into_iter().collect();
+        let equivocations = self.equivocations().into_iter().map(|key| {
+            let (slot, kind, view) = key;
+            Equivocated {
+                slot,
+                kind,
+                view,
+                sent: self.own_votes[&key].len(),
+                within_persist: within.contains(&key),
+            }
+        });
+        RunRecord {
+            blocks: self
+                .blocks
+                .iter()
+                .map(|(slot, record)| (*slot, record.entry.clone()))
+                .collect(),
+            commits: self
+                .commits
+                .iter()
+                .map(|(slot, (metablock, ..))| (*slot, metablock.clone()))
+                .collect(),
+            decided: self
+                .decided()
+                .into_iter()
+                .map(|(_, at, path)| (since_sim_start(at), path))
+                .collect(),
+            anchors: self.anchored.clone(),
+            own_vote_keys: self.own_votes.len() as u64,
+            equivocations: equivocations.collect(),
+            crashes: self.scheduled_crashes,
+            restarts: self.scheduled_restarts,
+        }
+    }
+
     pub fn persist_era(&self) -> u32 {
         self.persist_era
     }
@@ -395,6 +353,6 @@ fn excluded(metablock: &Metablock) -> u64 {
     excluded.count() as u64
 }
 
-pub(crate) fn all_excluded(metablock: &Metablock) -> bool {
-    metablock.iter().all(|entry| *entry == Entry::Excluded)
+fn since_sim_start(time: Time) -> Duration {
+    Duration::from_nanos(u64::try_from(time.0).expect("a time after genesis"))
 }
