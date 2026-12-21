@@ -1671,7 +1671,7 @@ mod tests {
     use crate::{
         behavior::{DoubleVote, other},
         configgen::SyncProfile,
-        observe::{Observed, RunLog, observed_on},
+        observe::{Observed, Panicked, RunLog, observed_on},
         runner::{SimRun, sequential_run, verdict_of},
         scenario::{
             Injection, Loses, Persist, PersistLog, Question, Scenario, Source, Storage,
@@ -1956,6 +1956,24 @@ mod tests {
                 expected[0]
             )),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn a_node_that_panicked_fails_the_verdict() {
+        let (mut run, selection) = sequential_run(&mut plain());
+        let panicked = Panicked {
+            run: None,
+            node: 1,
+            thread: "node-1".to_owned(),
+            message: "boom".to_owned(),
+        };
+        run.records.nodes[1].failures.push(panicked.into());
+        let verdict = judge(&run.records, &selection);
+        assert_eq!(
+            causes(&verdict),
+            ["node 1 failed: panicked on thread node-1: boom"],
+            "{verdict}"
         );
     }
 

@@ -14,15 +14,19 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, VecDeque},
     fmt::{self, Write as _},
     fs::File,
     io::{self, LineWriter, Write as _},
+    panic::{self, PanicHookInfo},
     path::Path,
     sync::{
-        Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex, MutexGuard, Once, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread,
+    time::Duration,
 };
 
 use monad_pq_api::{CommitPath, Slot, chain_sync::BlockEntry};
@@ -39,7 +43,7 @@ use tracing_subscriber::{
     registry::{LookupSpan, SpanRef},
 };
 
-use crate::offset::Offset;
+use crate::{offset::Offset, run_record::NodeFailure};
 
 const RUN_SPAN: &str = "pq_run";
 const NODE_SPAN: &str = "node";
@@ -48,6 +52,13 @@ const MAX_LINES: usize = 1 << 16;
 static INSTALLED: OnceLock<bool> = OnceLock::new();
 static RUNS: LazyLock<Mutex<BTreeMap<u64, Arc<RunShared>>>> = LazyLock::new(Mutex::default);
 static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
+static PANICS: Mutex<Vec<Panicked>> = Mutex::new(Vec::new());
+static PANIC_HOOK: Once = Once::new();
+static ABORT_ON_PANIC: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static ENTERED: RefCell<Vec<Scope>> = const { RefCell::new(Vec::new()) };
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -66,6 +77,23 @@ pub struct ObservedBlock {
     pub entry: BlockEntry,
     pub path: CommitPath,
     pub at: Offset,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Panicked {
+    pub run: Option<u64>,
+    pub node: u64,
+    pub thread: String,
+    pub message: String,
+}
+
+impl From<Panicked> for NodeFailure {
+    fn from(panicked: Panicked) -> Self {
+        Self::Panicked {
+            thread: panicked.thread,
+            message: panicked.message,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,11 +260,16 @@ impl RunLog {
     pub fn log_error(&self, node: u64) -> Option<String> {
         self.with_node(node, |log| log.log_error.clone())
     }
+
+    pub fn take_panics(&self) -> Vec<Panicked> {
+        take_panics_of(Some(self.id))
+    }
 }
 
 impl Drop for RunLog {
     fn drop(&mut self) {
         lock(&RUNS).remove(&self.id);
+        take_panics_of(Some(self.id));
     }
 }
 
@@ -261,7 +294,7 @@ where
     ctx.lookup_current().is_none_or(|span| {
         !span
             .scope()
-            .any(|span| matches!(span.extensions().get::<Tag>(), Some(Tag::Node(_))))
+            .any(|span| matches!(span.extensions().get::<Tag>(), Some(Tag::Node(..))))
     })
 }
 
@@ -271,9 +304,23 @@ pub(crate) fn observed_on<T>(run: &RunLog, f: impl FnOnce() -> T) -> T {
     tracing::subscriber::with_default(subscriber, || run.span().in_scope(f))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Scope {
+    run: u64,
+    node: Option<u64>,
+}
+
 enum Tag {
-    Run(Arc<RunShared>),
-    Node(Arc<Mutex<NodeLog>>),
+    Run(Scope, Arc<RunShared>),
+    Node(Scope, Arc<Mutex<NodeLog>>),
+}
+
+impl Tag {
+    fn scope(&self) -> Scope {
+        match self {
+            Self::Run(scope, _) | Self::Node(scope, _) => *scope,
+        }
+    }
 }
 
 struct IdField {
@@ -313,20 +360,30 @@ impl NodeLayer {
         match attrs.metadata().name() {
             RUN_SPAN => {
                 let run = id_field(attrs, "run")?;
-                Some(Tag::Run(lock(&RUNS).get(&run)?.clone()))
+                let shared = lock(&RUNS).get(&run)?.clone();
+                Some(Tag::Run(Scope { run, node: None }, shared))
             }
             NODE_SPAN => {
                 let node = id_field(attrs, "id")?;
-                let run = span.scope().skip(1).find_map(|parent| {
+                let (run, shared) = span.scope().skip(1).find_map(|parent| {
                     match parent.extensions().get::<Tag>() {
-                        Some(Tag::Run(run)) => Some(run.clone()),
+                        Some(Tag::Run(scope, shared)) => Some((scope.run, shared.clone())),
                         _ => None,
                     }
                 })?;
-                Some(Tag::Node(run.nodes.get(&node)?.clone()))
+                let log = shared.nodes.get(&node)?.clone();
+                let node = Some(node);
+                Some(Tag::Node(Scope { run, node }, log))
             }
             _ => None,
         }
+    }
+
+    fn scope_of<S>(id: &span::Id, ctx: &Context<'_, S>) -> Option<Scope>
+    where
+        S: Subscriber + for<'a> LookupSpan<'a>,
+    {
+        Some(ctx.span(id)?.extensions().get::<Tag>()?.scope())
     }
 }
 
@@ -342,6 +399,23 @@ where
         }
     }
 
+    fn on_enter(&self, id: &span::Id, ctx: Context<'_, S>) {
+        if let Some(scope) = Self::scope_of(id, &ctx) {
+            ENTERED.with(|entered| entered.borrow_mut().push(scope));
+        }
+    }
+
+    fn on_exit(&self, id: &span::Id, ctx: Context<'_, S>) {
+        if let Some(scope) = Self::scope_of(id, &ctx) {
+            ENTERED.with(|entered| {
+                let mut entered = entered.borrow_mut();
+                if let Some(at) = entered.iter().rposition(|top| *top == scope) {
+                    entered.remove(at);
+                }
+            });
+        }
+    }
+
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let Some(scope) = ctx.event_scope(event) else {
             return;
@@ -349,7 +423,7 @@ where
         let log = scope
             .into_iter()
             .find_map(|span| match span.extensions().get::<Tag>() {
-                Some(Tag::Node(log)) => Some(log.clone()),
+                Some(Tag::Node(_, log)) => Some(log.clone()),
                 _ => None,
             });
         let Some(log) = log else {
@@ -495,6 +569,98 @@ fn path_name(path: CommitPath) -> &'static str {
 
 fn commit_path(text: &str) -> Option<CommitPath> {
     PATHS.into_iter().find(|path| path_name(*path) == text)
+}
+
+pub fn install_panic_hook() {
+    PANIC_HOOK.call_once(|| {
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            record_panic(info);
+            previous(info);
+            if ABORT_ON_PANIC.load(Ordering::SeqCst) {
+                std::process::abort();
+            }
+        }));
+    });
+}
+
+pub fn abort_on_panic() {
+    ABORT_ON_PANIC.store(true, Ordering::SeqCst);
+}
+
+pub fn take_unscoped_panics() -> Vec<Panicked> {
+    take_panics_of(None)
+}
+
+fn take_panics_of(run: Option<u64>) -> Vec<Panicked> {
+    let mut panics = lock(&PANICS);
+    let (taken, kept) = panics
+        .drain(..)
+        .partition(|panicked: &Panicked| panicked.run == run);
+    *panics = kept;
+    taken
+}
+
+fn entered_scope() -> Option<Scope> {
+    ENTERED
+        .try_with(|entered| {
+            let entered = entered.try_borrow().ok()?;
+            let node = entered.iter().rev().find(|scope| scope.node.is_some());
+            node.or(entered.last()).copied()
+        })
+        .ok()
+        .flatten()
+}
+
+fn record_panic(info: &PanicHookInfo<'_>) {
+    let thread = thread::current();
+    let name = thread.name().unwrap_or("<unnamed>").to_owned();
+    let scope = entered_scope();
+    let Some(node) = scope
+        .and_then(|scope| scope.node)
+        .or_else(|| node_of_thread(&name))
+    else {
+        return;
+    };
+    let message = info.payload_as_str().unwrap_or("Box<dyn Any>").to_owned();
+    lock(&PANICS).push(Panicked {
+        run: scope.map(|scope| scope.run),
+        node,
+        thread: name,
+        message,
+    });
+}
+
+fn node_of_thread(name: &str) -> Option<u64> {
+    name.strip_prefix("node-")?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+pub fn node_cpu() -> BTreeMap<u64, Duration> {
+    let mut cpu = BTreeMap::new();
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return cpu;
+    };
+    for task in tasks.flatten() {
+        if let Some((node, used)) = thread_cpu(&task.path()) {
+            *cpu.entry(node).or_default() += used;
+        }
+    }
+    cpu
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn node_cpu() -> BTreeMap<u64, Duration> {
+    BTreeMap::new()
+}
+
+#[cfg(target_os = "linux")]
+fn thread_cpu(task: &Path) -> Option<(u64, Duration)> {
+    let name = std::fs::read_to_string(task.join("comm")).ok()?;
+    let node = node_of_thread(name.trim_end())?;
+    let schedstat = std::fs::read_to_string(task.join("schedstat")).ok()?;
+    let nanos = schedstat.split_whitespace().next()?.parse().ok()?;
+    Some((node, Duration::from_nanos(nanos)))
 }
 
 #[cfg(test)]
@@ -769,5 +935,82 @@ mod tests {
                 dropped,
             }]
         );
+    }
+
+    #[test]
+    fn a_panic_in_a_node_span_is_attributed_to_its_run_and_node() {
+        install_panic_hook();
+        let run = registered(4);
+        let joined = thread::scope(|scope| {
+            thread::Builder::new()
+                .name("worker".to_owned())
+                .spawn_scoped(scope, || {
+                    observed_on(&run, || {
+                        let _node = tracing::info_span!("node", id = 3_u64).entered();
+                        panic!("in node three");
+                    })
+                })
+                .expect("spawned")
+                .join()
+        });
+        assert!(joined.is_err());
+        assert_eq!(
+            run.take_panics(),
+            [Panicked {
+                run: Some(run.id),
+                node: 3,
+                thread: "worker".to_owned(),
+                message: "in node three".to_owned(),
+            }]
+        );
+        assert!(run.take_panics().is_empty());
+    }
+
+    #[test]
+    fn a_panic_outside_runs_is_attributed_by_a_node_thread_name_only() {
+        install_panic_hook();
+        let panic_on = |name: &str, message: &'static str| {
+            let joined = thread::Builder::new()
+                .name(name.to_owned())
+                .spawn(move || panic!("{message}"))
+                .expect("spawned")
+                .join();
+            assert!(joined.is_err());
+        };
+        panic_on("node-2", "on node two");
+        panic_on("worker", "on no node");
+        let ours: Vec<Panicked> = take_unscoped_panics()
+            .into_iter()
+            .filter(|panicked| panicked.message.starts_with("on "))
+            .collect();
+        assert_eq!(
+            ours,
+            [Panicked {
+                run: None,
+                node: 2,
+                thread: "node-2".to_owned(),
+                message: "on node two".to_owned(),
+            }]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn node_cpu_reports_a_busy_thread_named_node_0() {
+        let used = thread::Builder::new()
+            .name("node-0".to_owned())
+            .spawn(|| {
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_secs(10) {
+                    if let Some(used) = node_cpu().get(&0).filter(|used| !used.is_zero()) {
+                        return Some(*used);
+                    }
+                }
+                None
+            })
+            .expect("spawned")
+            .join()
+            .expect("joined");
+        assert!(used.is_some());
     }
 }

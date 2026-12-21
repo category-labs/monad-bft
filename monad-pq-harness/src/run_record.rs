@@ -110,11 +110,12 @@ pub(crate) struct TornLog {
     pub tear: Tear,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NodeFailure {
     ReemittedDifferently(Slot),
     OutOfOrder { slot: Slot, after: Slot },
     CommittedTwiceDifferently(Slot),
+    Panicked { thread: String, message: String },
 }
 
 impl fmt::Display for NodeFailure {
@@ -132,6 +133,9 @@ impl fmt::Display for NodeFailure {
             }
             Self::CommittedTwiceDifferently(slot) => {
                 write!(f, "slot {} committed twice differently", slot.0)
+            }
+            Self::Panicked { thread, message } => {
+                write!(f, "panicked on thread {thread}: {message}")
             }
         }
     }
