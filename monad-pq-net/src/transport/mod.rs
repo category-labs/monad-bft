@@ -17,7 +17,9 @@
 //! through three layers, each with its own address:
 //!
 //! - the transport takes a wire message for node ids. A chunk fills one
-//!   datagram. Every other message is fragmented (leanudp).
+//!   datagram. Every other message is fragmented (leanudp), and the receiver
+//!   reassembles a validator of the last two epochs ([`policy`]) with
+//!   priority.
 //! - the sessions ([`sessions`]) take a tagged payload for one node id, and
 //!   give an encrypted datagram for a socket address. An inbound datagram
 //!   gets the node id of its session, so every message that the node sees is
@@ -31,12 +33,13 @@
 //! table arrives only as `TransportInput::Peers`.
 
 pub mod dataplane;
+pub mod policy;
 pub mod sessions;
 
 use std::{future::pending, time::Instant};
 
 use bytes::{Bytes, BytesMut};
-use monad_leanudp::{DecodeOutcome, Decoder, Encoder, FragmentPolicy, IdentityScore, SystemClock};
+use monad_leanudp::{DecodeOutcome, Decoder, Encoder, SystemClock};
 use monad_mcp_common::stub::TransportKeyPair;
 use monad_pq_api::{
     Inbound, NodeId, Outbound,
@@ -50,6 +53,7 @@ use zerocopy::IntoBytes as _;
 pub use self::sessions::{MAX_DATAGRAM_PAYLOAD_LEN, UDP_SEG_LEN};
 use self::{
     dataplane::{DataplaneHandle, DataplaneOutput, DataplaneVariant},
+    policy::TransportPolicy,
     sessions::{AuthenticatedSessions, Tagged},
 };
 use crate::wire::{WireAppTag, WireMessage};
@@ -117,25 +121,14 @@ impl NetworkConfig {
     }
 }
 
-// Each peer of the table has a reassembly pool of its own. No other sender
-// is preferred: a policy by node id comes with the first reason for one.
-struct Regular;
-
-impl IdentityScore for Regular {
-    type Identity = NodeId;
-
-    fn score(&self, _node: &NodeId) -> FragmentPolicy {
-        FragmentPolicy::Regular
-    }
-}
-
 pub struct Transport {
     me: NodeId,
     sessions: AuthenticatedSessions,
     // the nodes that have a session, as last told
     peers: PeerTable,
+    policy: TransportPolicy,
     encoder: Encoder,
-    decoder: Decoder<NodeId, Regular, SystemClock>,
+    decoder: Decoder<NodeId, TransportPolicy, SystemClock>,
     // a longer message is dropped here: the receiver would drop it
     max_message_len: usize,
     dataplane: DataplaneHandle,
@@ -148,12 +141,14 @@ impl Transport {
         let mut leanudp = config.leanudp_config.clone();
         leanudp.max_fragment_payload = MAX_DATAGRAM_PAYLOAD_LEN;
         let max_message_size = leanudp.max_message_size;
-        let (encoder, decoder) = leanudp.build(Regular);
+        let policy = TransportPolicy::default();
+        let (encoder, decoder) = leanudp.build(policy.clone());
         let max_message_len = max_message_size.min(encoder.max_payload_size());
         Self {
             me: key.node_id(),
             sessions,
             peers: PeerTable::default(),
+            policy,
             encoder,
             decoder,
             max_message_len,
@@ -165,8 +160,8 @@ impl Transport {
         match input {
             TransportInput::ToWire(outbound) => self.send(outbound),
             TransportInput::Peers(peers) => self.set_peers(peers),
-            // the peer table is the allow list
-            TransportInput::Epoch(_) => {}
+            // the peer table stays the allow list: an epoch gives priority only
+            TransportInput::Epoch(sealed) => self.policy.advance_epoch(sealed),
         }
     }
 
@@ -178,13 +173,12 @@ impl Transport {
         for node in removed {
             self.sessions.disconnect(node);
         }
-        let me = self.me;
-        let others = || peers.iter().filter(move |(node, _)| **node != me);
-        for (node, record) in others() {
+        for (node, record) in peers.iter() {
+            if *node == self.me {
+                continue;
+            }
             self.sessions.connect(*node, record.address);
         }
-        self.decoder
-            .set_dedicated_identities(others().map(|(node, _)| *node));
         self.peers = peers;
     }
 

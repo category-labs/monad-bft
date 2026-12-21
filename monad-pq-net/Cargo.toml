@@ -27,6 +27,8 @@ alloy-rlp = { workspace = true, features = ["derive"] }
 monad-mcp-epoch = { workspace = true, features = ["enable_stub"] }
 # its udp frame encoder, to check that the rpc's frames decode here
 monad-pq-test-util = { path = "../monad-pq-test-util" }
+# the monad dataplane test runs on two worker threads
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints.clippy]
 iter_over_hash_type = "deny"

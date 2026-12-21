@@ -34,12 +34,13 @@ use super::{
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DataplaneVariant {
-    // a tokio socket, for local runs and tests. It has one queue, so it does
-    // not read the priority.
-    #[default]
+    // a tokio socket, the default where monad-dataplane does not run. It has
+    // one queue, so it does not read the priority.
+    #[cfg_attr(not(target_os = "linux"), default)]
     TokioUdp,
     // monad-dataplane: io_uring in a thread of its own, a queue for each
-    // priority, and pacing by the uplink. Linux only.
+    // priority, and pacing by the uplink. Linux only, and the default there.
+    #[cfg_attr(target_os = "linux", default)]
     MonadUdp,
 }
 

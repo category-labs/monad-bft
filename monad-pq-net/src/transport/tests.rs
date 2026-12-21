@@ -16,6 +16,10 @@
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
+use monad_leanudp::metrics::{
+    COUNTER_LEANUDP_DECODE_FRAGMENTS_DEDICATED, COUNTER_LEANUDP_DECODE_FRAGMENTS_PRIORITY,
+    COUNTER_LEANUDP_DECODE_FRAGMENTS_REGULAR,
+};
 use monad_pq_api::{WirePriority, da::Scheme, network::AppMessage, transport::NameRecord};
 use tokio::time::timeout;
 
@@ -24,7 +28,7 @@ use super::{
     *,
 };
 use crate::{
-    test_util::{Dummy, node, signed_header},
+    test_util::{Dummy, epoch, node, signed_header},
     wire::{MAX_MESSAGE_LEN, Wire},
 };
 
@@ -114,6 +118,17 @@ impl Swarm {
         pairs
             .map(|inbound| (inbound.sender, inbound.message))
             .collect()
+    }
+
+    // the fragments that node `id` gave to each pool: priority, regular, dedicated
+    fn pooled_fragments(&mut self, id: u64) -> [u64; 3] {
+        let metrics = self.nodes[id as usize].decoder.metrics();
+        let mut count = |pool| metrics.gauge(pool).get();
+        [
+            count(COUNTER_LEANUDP_DECODE_FRAGMENTS_PRIORITY),
+            count(COUNTER_LEANUDP_DECODE_FRAGMENTS_REGULAR),
+            count(COUNTER_LEANUDP_DECODE_FRAGMENTS_DEDICATED),
+        ]
     }
 }
 
@@ -271,6 +286,28 @@ fn a_node_that_leaves_the_table_gets_nothing_and_gives_nothing() {
     swarm.send(0, &[2], vote.clone());
     swarm.run();
     assert_eq!(swarm.take(2), vec![(node(0), vote)]);
+}
+
+#[test]
+fn a_validator_is_reassembled_with_priority_and_another_peer_is_not() {
+    let mut swarm = Swarm::new(3);
+    swarm.send(1, &[0], big(3000));
+    swarm.run();
+    assert_eq!(swarm.pooled_fragments(0), [0, 3, 0]);
+
+    // validators 0 and 1: node 2 is a peer and no validator
+    swarm.nodes[0].handle(TransportInput::Epoch(epoch(2)));
+    swarm.send(1, &[0], big(3000));
+    swarm.send(2, &[0], big(5000));
+    swarm.run();
+    assert_eq!(swarm.pooled_fragments(0), [3, 7, 0]);
+    assert_eq!(swarm.take(0).len(), 3);
+}
+
+#[test]
+fn the_monad_dataplane_is_the_default_on_linux_only() {
+    let monad_udp = DataplaneVariant::default() == DataplaneVariant::MonadUdp;
+    assert_eq!(monad_udp, cfg!(target_os = "linux"));
 }
 
 // the transport of node `id` on a loopback socket, and its address

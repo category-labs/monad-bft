@@ -321,7 +321,8 @@ pub struct PqSection {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NetworkSection {
-    // "tokio-udp" when absent, or "monad-udp", which needs linux
+    // "monad-udp", which needs linux, or "tokio-udp"; absent: "monad-udp" on
+    // linux and "tokio-udp" elsewhere
     pub dataplane: Option<DataplaneVariant>,
     // the uplink of the host, for a dataplane that paces; absent: 1000
     pub uplink_mbps: Option<u64>,
@@ -526,7 +527,9 @@ statesync_to_live = 1500
         let config = Config::from_toml(CONFIG).expect("parses");
         let network = config.network();
         assert_eq!(network.port, 9001);
-        assert_eq!(network.dataplane_variant, DataplaneVariant::TokioUdp);
+        let on_linux = cfg!(target_os = "linux");
+        let monad_udp = network.dataplane_variant == DataplaneVariant::MonadUdp;
+        assert_eq!(monad_udp, on_linux);
         assert_eq!(network.uplink_mbps, 1_000);
         // the default limit of the sessions holds two validators at one address
         assert_eq!(network.wireauth_config.max_established_peers_per_ip, 8);
