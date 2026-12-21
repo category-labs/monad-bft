@@ -1,0 +1,793 @@
+// Copyright (C) 2025 Category Labs, Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    net::SocketAddr,
+};
+
+use bytes::Bytes;
+use monad_pq_api::{
+    EpochHandle, NodeId, Timestamp, TimestampDelta, network::WireInbound, transport::TransportInput,
+};
+use monad_pq_net::{
+    transport::Transport,
+    wire::{Fragment, Frame, WireMessage, decode_any_frame, frames_of},
+};
+use monad_pq_node::config::Config;
+use rapidhash::v3::rapidhash_v3;
+
+const PARTIAL_TIMEOUT: TimestampDelta = TimestampDelta::from_millis(1_000);
+const FINISHED_KEPT: usize = 32;
+const OPEN_PARTIALS_KEPT: usize = 64;
+const MSG_ID_DOMAIN: &[u8] = b"pq-harness msg-id";
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Datagram {
+    pub from: SocketAddr,
+    pub to: SocketAddr,
+    pub bytes: Bytes,
+    pub origin: Origin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Honest { incarnation: u32 },
+    Forged,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    pub frames_sent: u64,
+    pub frames_received: u64,
+    pub fragmented_reassembled: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Completion {
+    Honest,
+    Forged,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FragmentTrace {
+    pub honest_sent: u64,
+    pub honest_received: u64,
+    pub forged_received: u64,
+    pub completion: Option<Completion>,
+}
+
+impl FragmentTrace {
+    pub fn activated(&self) -> bool {
+        self.honest_sent > 0
+            && self.honest_received >= self.honest_sent
+            && self.completion.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Incomplete {
+    pub messages: u64,
+    pub fully_received: u64,
+}
+
+type Receiver = (u64, u32);
+
+struct Endpoint {
+    incarnation: u32,
+    transport: Transport,
+}
+
+struct TraceEntry {
+    trace: FragmentTrace,
+    honest_digest: Option<u64>,
+}
+
+struct OpenPartial {
+    first_seen: Timestamp,
+    count: u16,
+    indices: BTreeSet<u16>,
+}
+
+#[derive(Default)]
+struct SenderPartials {
+    open: BTreeMap<u64, OpenPartial>,
+    finished: VecDeque<u64>,
+}
+
+impl SenderPartials {
+    fn finish(&mut self, msg_id: u64) -> Option<OpenPartial> {
+        if self.finished.len() == FINISHED_KEPT {
+            self.finished.pop_front();
+        }
+        self.finished.push_back(msg_id);
+        self.open.remove(&msg_id)
+    }
+}
+
+#[derive(Default)]
+pub struct Mover {
+    addresses: BTreeMap<u64, SocketAddr>,
+    book: BTreeMap<SocketAddr, u64>,
+    endpoints: BTreeMap<u64, Endpoint>,
+    counters: BTreeMap<Receiver, Counters>,
+    last_msg_ids: BTreeMap<NodeId, u64>,
+    traces: BTreeMap<(Receiver, NodeId, u64), TraceEntry>,
+    partials: BTreeMap<Receiver, BTreeMap<NodeId, SenderPartials>>,
+    incomplete: BTreeMap<(Receiver, NodeId), Incomplete>,
+}
+
+impl Mover {
+    pub fn node_of(&self, address: SocketAddr) -> Option<u64> {
+        self.book.get(&address).copied()
+    }
+
+    pub fn address_of(&self, node: u64) -> Option<SocketAddr> {
+        self.addresses.get(&node).copied()
+    }
+
+    pub fn boot(&mut self, config: &Config, incarnation: u32, epoch: EpochHandle) {
+        for validator in &config.node.validators {
+            let node = u64::from(validator.node_id);
+            self.addresses.insert(node, validator.address);
+            self.book.insert(validator.address, node);
+        }
+        let node_id = config.node.node_id;
+        let seed = config.node.seed.expect("a seeded config");
+        let transport = Transport::new(node_id, config.peers(), epoch)
+            .with_msg_id_seed(msg_id_seed(seed))
+            .with_reassembly_timeout(PARTIAL_TIMEOUT);
+        self.down(u64::from(node_id));
+        self.last_msg_ids.remove(&node_id);
+        self.endpoints.insert(
+            u64::from(node_id),
+            Endpoint {
+                incarnation,
+                transport,
+            },
+        );
+    }
+
+    pub fn down(&mut self, node: u64) {
+        if let Some(endpoint) = self.endpoints.remove(&node) {
+            self.partials.remove(&(node, endpoint.incarnation));
+        }
+    }
+
+    pub fn send(&mut self, node: u64, input: TransportInput<WireMessage>) -> Vec<Datagram> {
+        let (Some(from), Some(endpoint)) = (self.address_of(node), self.endpoints.get_mut(&node))
+        else {
+            return Vec::new();
+        };
+        let digest = match &input {
+            TransportInput::ToWire(outbound) => Some(digest_of(&outbound.message)),
+            _ => None,
+        };
+        let sent = endpoint.transport.handle(input);
+        let incarnation = endpoint.incarnation;
+        self.counters
+            .entry((node, incarnation))
+            .or_default()
+            .frames_sent += sent.len() as u64;
+        let first = sent.first().and_then(|(_, bytes)| fragment_of(bytes));
+        if let (Some((sender, fragment)), Some(digest)) = (first, digest) {
+            for (to, _) in &sent {
+                let Some(receiver) = self.receiver_at(*to) else {
+                    continue;
+                };
+                if let Some(entry) = self.traces.get_mut(&(receiver, sender, fragment.msg_id)) {
+                    entry.trace.honest_sent += 1;
+                    entry.honest_digest = Some(digest);
+                }
+            }
+        }
+        sent.into_iter()
+            .map(|(to, bytes)| Datagram {
+                from,
+                to,
+                bytes,
+                origin: Origin::Honest { incarnation },
+            })
+            .collect()
+    }
+
+    pub fn receive(
+        &mut self,
+        now: Timestamp,
+        datagram: &Datagram,
+    ) -> Option<WireInbound<WireMessage>> {
+        let receiver = self.receiver_at(datagram.to)?;
+        let endpoint = self.endpoints.get_mut(&receiver.0)?;
+        let inbound = endpoint
+            .transport
+            .receive(now, &datagram.bytes, datagram.from);
+        self.counters.entry(receiver).or_default().frames_received += 1;
+        self.expire_at(receiver, now);
+        let Some((sender, fragment)) = fragment_of(&datagram.bytes) else {
+            return inbound;
+        };
+        let msg_id = fragment.msg_id;
+        let forged = datagram.origin == Origin::Forged;
+        if inbound.is_some() {
+            self.counters
+                .entry(receiver)
+                .or_default()
+                .fragmented_reassembled += 1;
+            let senders = self.partials.entry(receiver).or_default();
+            senders.entry(sender).or_default().finish(msg_id);
+        } else if !forged {
+            self.hold_open(receiver, sender, &fragment, now);
+        }
+        if let Origin::Honest { incarnation } = datagram.origin {
+            self.observe(sender, incarnation, msg_id);
+        }
+        if let Some(entry) = self.traces.get_mut(&(receiver, sender, msg_id)) {
+            if forged {
+                entry.trace.forged_received += 1;
+            } else {
+                entry.trace.honest_received += 1;
+            }
+            if let Some(inbound) = &inbound {
+                let honest = entry.honest_digest == Some(digest_of(&inbound.message));
+                entry.trace.completion = Some(if honest {
+                    Completion::Honest
+                } else {
+                    Completion::Forged
+                });
+            }
+        }
+        inbound
+    }
+
+    pub fn forge(
+        &mut self,
+        from: SocketAddr,
+        to: SocketAddr,
+        claimed: NodeId,
+        msg_id: u64,
+        message: &WireMessage,
+    ) -> Option<Vec<Datagram>> {
+        let frames = frames_of(claimed, msg_id, message)?;
+        if frames.len() > 1
+            && let Some(receiver) = self.receiver_at(to)
+        {
+            let key = (receiver, claimed, msg_id);
+            self.traces.entry(key).or_insert(TraceEntry {
+                trace: FragmentTrace::default(),
+                honest_digest: None,
+            });
+        }
+        let datagram = |bytes| Datagram {
+            from,
+            to,
+            bytes,
+            origin: Origin::Forged,
+        };
+        Some(frames.into_iter().map(datagram).collect())
+    }
+
+    pub fn expire(&mut self, now: Timestamp) {
+        let receivers: Vec<Receiver> = self.partials.keys().copied().collect();
+        for receiver in receivers {
+            self.expire_at(receiver, now);
+        }
+    }
+
+    pub fn counters(&self, node: u64, incarnation: u32) -> Counters {
+        self.counters
+            .get(&(node, incarnation))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn last_msg_id(&self, claimed: NodeId) -> Option<u64> {
+        self.last_msg_ids.get(&claimed).copied()
+    }
+
+    pub fn trace(
+        &self,
+        receiver: u64,
+        incarnation: u32,
+        claimed: NodeId,
+        msg_id: u64,
+    ) -> Option<FragmentTrace> {
+        let key = ((receiver, incarnation), claimed, msg_id);
+        self.traces.get(&key).map(|entry| entry.trace)
+    }
+
+    pub fn incomplete(&self, receiver: u64, incarnation: u32, claimed: NodeId) -> Incomplete {
+        let key = ((receiver, incarnation), claimed);
+        self.incomplete.get(&key).copied().unwrap_or_default()
+    }
+
+    fn receiver_at(&self, address: SocketAddr) -> Option<Receiver> {
+        let node = self.node_of(address)?;
+        Some((node, self.endpoints.get(&node)?.incarnation))
+    }
+
+    fn observe(&mut self, sender: NodeId, incarnation: u32, msg_id: u64) {
+        let current = self.endpoints.get(&u64::from(sender));
+        if current.is_none_or(|endpoint| endpoint.incarnation != incarnation) {
+            return;
+        }
+        let last = self.last_msg_ids.entry(sender).or_insert(msg_id);
+        if msg_id.wrapping_sub(*last) < 1 << 63 {
+            *last = msg_id;
+        }
+    }
+
+    fn hold_open(
+        &mut self,
+        receiver: Receiver,
+        sender: NodeId,
+        fragment: &Fragment,
+        now: Timestamp,
+    ) {
+        let partials = self
+            .partials
+            .entry(receiver)
+            .or_default()
+            .entry(sender)
+            .or_default();
+        if partials.finished.contains(&fragment.msg_id) {
+            return;
+        }
+        let partial = partials.open.entry(fragment.msg_id).or_insert(OpenPartial {
+            first_seen: now,
+            count: fragment.count,
+            indices: BTreeSet::new(),
+        });
+        partial.indices.insert(fragment.index);
+        if partials.open.len() <= OPEN_PARTIALS_KEPT {
+            return;
+        }
+        let oldest = partials
+            .open
+            .iter()
+            .min_by_key(|(msg_id, partial)| (partial.first_seen, **msg_id))
+            .map(|(msg_id, _)| *msg_id);
+        if let Some(partial) = oldest.and_then(|msg_id| partials.finish(msg_id)) {
+            self.close((receiver, sender), &partial);
+        }
+    }
+
+    fn expire_at(&mut self, receiver: Receiver, now: Timestamp) {
+        let Some(senders) = self.partials.get_mut(&receiver) else {
+            return;
+        };
+        let mut expired = Vec::new();
+        for (sender, partials) in senders {
+            let ids: Vec<u64> = partials
+                .open
+                .iter()
+                .filter(|(_, partial)| {
+                    let age = now.duration_since(partial.first_seen);
+                    age.is_some_and(|age| age >= PARTIAL_TIMEOUT)
+                })
+                .map(|(msg_id, _)| *msg_id)
+                .collect();
+            for msg_id in ids {
+                expired.extend(partials.finish(msg_id).map(|partial| (*sender, partial)));
+            }
+        }
+        for (sender, partial) in expired {
+            self.close((receiver, sender), &partial);
+        }
+    }
+
+    fn close(&mut self, key: (Receiver, NodeId), partial: &OpenPartial) {
+        let incomplete = self.incomplete.entry(key).or_default();
+        incomplete.messages += 1;
+        let fully_received = partial.indices.len() >= usize::from(partial.count);
+        incomplete.fully_received += u64::from(fully_received);
+    }
+}
+
+fn digest_of(message: &WireMessage) -> u64 {
+    rapidhash_v3(&[&[message.kind()], &message.payload()[..]].concat())
+}
+
+fn msg_id_seed(node_seed: u64) -> u64 {
+    rapidhash_v3(&[MSG_ID_DOMAIN, &node_seed.to_le_bytes()].concat())
+}
+
+fn fragment_of(bytes: &[u8]) -> Option<(NodeId, Fragment)> {
+    match decode_any_frame(bytes)? {
+        (sender, Frame::Fragment(fragment)) => Some((sender, fragment)),
+        (_, Frame::Message(_)) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use monad_mcp_node::da::FirstHopDissemination;
+    use monad_pq_api::{
+        Lane, Outbound, ProposalScope, Recipients, Slot, WirePriority, da::Scheme,
+        network::AppMessage,
+    };
+    use monad_pq_cadence::CadenceWireMsg;
+    use monad_pq_net::wire::Wire;
+
+    use super::*;
+    use crate::configgen::{ConfigGen, node_seed, synthetic_address};
+
+    const SEED: u64 = 7;
+    const NOW: Timestamp = Timestamp::from_millis(0);
+
+    struct Net {
+        generator: ConfigGen,
+        epoch: EpochHandle,
+        mover: Mover,
+    }
+
+    impl Net {
+        fn new(seed: u64) -> Self {
+            let generator = ConfigGen::sim(4, seed)
+                .scheme(Scheme::D33LeanSig)
+                .synthetic_addresses();
+            let epoch = generator
+                .node(0)
+                .node
+                .epoch_manager()
+                .expect("valid")
+                .genesis();
+            let mut mover = Mover::default();
+            for id in 0..4 {
+                mover.boot(&generator.node(id), 0, epoch.clone());
+            }
+            Self {
+                generator,
+                epoch,
+                mover,
+            }
+        }
+
+        fn send(&mut self, from: u64, to: u64, message: WireMessage) -> Vec<Datagram> {
+            let input = TransportInput::ToWire(Outbound {
+                to: Recipients::Node(NodeId::dummy(to)),
+                message,
+                qos: WirePriority::Regular,
+            });
+            self.mover.send(from, input)
+        }
+
+        fn deliver_at(
+            &mut self,
+            now: Timestamp,
+            datagrams: &[Datagram],
+        ) -> Vec<WireInbound<WireMessage>> {
+            datagrams
+                .iter()
+                .filter_map(|datagram| self.mover.receive(now, datagram))
+                .collect()
+        }
+
+        fn deliver(&mut self, datagrams: &[Datagram]) -> Vec<WireInbound<WireMessage>> {
+            self.deliver_at(NOW, datagrams)
+        }
+
+        fn forge(&mut self, claimed: u64, msg_id: u64, message: &WireMessage) -> Vec<Datagram> {
+            let (from, to) = (synthetic_address(3), synthetic_address(1));
+            let claimed = NodeId::dummy(claimed);
+            let forged = self.mover.forge(from, to, claimed, msg_id, message);
+            forged.expect("fits")
+        }
+
+        fn signed_header(&self, proposer: u64) -> WireMessage {
+            let scope = ProposalScope::new(Slot(1), Lane::new_unchecked(0));
+            let validators = self.epoch.validators_at(scope.slot).expect("in the epoch");
+            let credential = self.generator.node(proposer).node.credential();
+            let payload = Bytes::from(vec![7; 3000]);
+            let first_hop = FirstHopDissemination::build(
+                Scheme::D33LeanSig,
+                scope,
+                &payload,
+                &credential,
+                &validators,
+            )
+            .expect("fits d33");
+            let message = AppMessage::<CadenceWireMsg>::SignedHeader(first_hop.signed_header_msg());
+            let mut wires = WireMessage::to_wire(&message);
+            wires.next().expect("one wire message")
+        }
+
+        fn next_id(&self, claimed: u64) -> u64 {
+            self.mover
+                .last_msg_id(NodeId::dummy(claimed))
+                .expect("observed")
+                + 1
+        }
+    }
+
+    fn cadence() -> WireMessage {
+        WireMessage::Cadence(Bytes::from_static(b"c"))
+    }
+
+    fn chain_sync(len: usize) -> WireMessage {
+        WireMessage::ChainSync(Bytes::from(vec![3; len]))
+    }
+
+    #[test]
+    fn a_leansig_signed_header_is_fragmented_and_reassembled() {
+        let mut net = Net::new(SEED);
+        let header = net.signed_header(0);
+        let datagrams = net.send(0, 1, header.clone());
+        assert!(datagrams.len() > 1);
+        assert!(
+            datagrams
+                .iter()
+                .all(|datagram| fragment_of(&datagram.bytes).is_some())
+        );
+        assert!(datagrams.iter().all(|datagram| {
+            (datagram.from, datagram.to) == (synthetic_address(0), synthetic_address(1))
+        }));
+        assert_eq!(net.mover.node_of(datagrams[0].to), Some(1));
+
+        let inbound = net.deliver(&datagrams);
+        assert_eq!(inbound.len(), 1);
+        assert_eq!(inbound[0].sender, NodeId::dummy(0));
+        assert_eq!(inbound[0].message, header);
+
+        let frames = datagrams.len() as u64;
+        let sent = Counters {
+            frames_sent: frames,
+            ..Counters::default()
+        };
+        let received = Counters {
+            frames_received: frames,
+            fragmented_reassembled: 1,
+            ..Counters::default()
+        };
+        assert_eq!(net.mover.counters(0, 0), sent);
+        assert_eq!(net.mover.counters(1, 0), received);
+        net.mover.expire(Timestamp::from_millis(5_000));
+        let incomplete = net.mover.incomplete(1, 0, NodeId::dummy(0));
+        assert_eq!(incomplete, Incomplete::default());
+    }
+
+    #[test]
+    fn the_transport_rejects_non_members_and_own_id_claims_except_a_tx() {
+        let mut net = Net::new(SEED);
+        let mut accepted = |claimed: u64, message: WireMessage| {
+            let forged = net.forge(claimed, 0, &message);
+            !net.deliver(&forged).is_empty()
+        };
+        assert!(accepted(2, cadence()));
+        assert!(!accepted(99, cadence()));
+        assert!(!accepted(1, cadence()));
+        assert!(!accepted(
+            1,
+            WireMessage::SignedHeader(Bytes::from_static(b"h"))
+        ));
+        assert!(accepted(1, WireMessage::Tx(Bytes::from_static(b"t"))));
+        assert_eq!(net.mover.counters(1, 0).frames_received, 5);
+    }
+
+    #[test]
+    fn msg_ids_follow_the_seed_and_the_incarnation() {
+        let first_id = |net: &mut Net| {
+            let datagrams = net.send(0, 1, chain_sync(3000));
+            net.deliver(&datagrams);
+            (net.mover.last_msg_id(NodeId::dummy(0)), datagrams)
+        };
+        let (a, a_frames) = first_id(&mut Net::new(SEED));
+        let (b, b_frames) = first_id(&mut Net::new(SEED));
+        let (c, _) = first_id(&mut Net::new(SEED + 1));
+        assert_eq!(a, Some(msg_id_seed(node_seed(SEED, 0, 0))));
+        assert_ne!(a, Some(node_seed(SEED, 0, 0)));
+        assert_eq!((a, a_frames), (b, b_frames));
+        assert_ne!(a, c);
+
+        let mut net = Net::new(SEED);
+        let first = net.send(0, 1, chain_sync(3000));
+        net.deliver(&first);
+        let reborn = net.generator.node_incarnation(0, 1);
+        net.mover.boot(&reborn, 1, net.epoch.clone());
+        assert_eq!(net.mover.last_msg_id(NodeId::dummy(0)), None);
+        let second = net.send(0, 1, chain_sync(1500));
+        net.deliver(&second);
+        let id = net.mover.last_msg_id(NodeId::dummy(0));
+        assert_eq!(id, Some(msg_id_seed(node_seed(SEED, 0, 1))));
+        assert_ne!(id, a);
+        assert_ne!(first.len(), second.len());
+        assert_eq!(net.mover.counters(0, 0).frames_sent, first.len() as u64);
+        assert_eq!(net.mover.counters(0, 1).frames_sent, second.len() as u64);
+    }
+
+    #[test]
+    fn a_downed_node_neither_sends_nor_receives_until_booted() {
+        let mut net = Net::new(SEED);
+        net.mover.down(1);
+        assert!(net.send(1, 0, cadence()).is_empty());
+        let datagrams = net.send(0, 1, cadence());
+        assert!(net.deliver(&datagrams).is_empty());
+        assert_eq!(net.mover.counters(1, 0).frames_received, 0);
+
+        net.mover
+            .boot(&net.generator.node_incarnation(1, 1), 1, net.epoch.clone());
+        assert_eq!(net.deliver(&datagrams).len(), 1);
+        assert_eq!(net.mover.counters(1, 1).frames_received, 1);
+    }
+
+    #[test]
+    fn a_forged_conflicting_fragment_on_an_observed_id_stops_reassembly() {
+        let mut net = Net::new(SEED);
+        let header = net.signed_header(0);
+        let honest = net.send(0, 1, header.clone());
+        assert_eq!(net.deliver(&honest).len(), 1);
+
+        let next = net.next_id(0);
+        let ahead: Vec<Datagram> = (next..next + 7)
+            .map(|msg_id| net.forge(0, msg_id, &chain_sync(5000)).remove(0))
+            .collect();
+        assert!(
+            ahead
+                .iter()
+                .all(|datagram| datagram.origin == Origin::Forged)
+        );
+        assert!(net.deliver(&ahead).is_empty());
+
+        let honest = net.send(0, 1, header);
+        assert!(net.deliver(&honest).is_empty());
+        assert_eq!(net.mover.last_msg_id(NodeId::dummy(0)), Some(next));
+        let poisoned = FragmentTrace {
+            honest_sent: honest.len() as u64,
+            honest_received: honest.len() as u64,
+            forged_received: 1,
+            completion: None,
+        };
+        let trace = |net: &Net, msg_id| net.mover.trace(1, 0, NodeId::dummy(0), msg_id);
+        assert_eq!(trace(&net, next), Some(poisoned));
+        assert!(poisoned.activated());
+        for msg_id in next + 1..next + 7 {
+            let overshot = trace(&net, msg_id).expect("forged");
+            assert_eq!(overshot.honest_sent, 0);
+            assert!(!overshot.activated());
+        }
+        assert_eq!(net.mover.counters(1, 0).fragmented_reassembled, 1);
+    }
+
+    #[test]
+    fn a_completion_with_a_forged_fragment_is_flagged() {
+        let mut net = Net::new(SEED);
+        let header = net.signed_header(0);
+        let honest = net.send(0, 1, header.clone());
+        net.deliver(&honest);
+
+        let next = net.next_id(0);
+        let lookalike = WireMessage::SignedHeader(Bytes::from(vec![0xab; header.payload().len()]));
+        let forged = net.forge(0, next, &lookalike);
+        assert_eq!(forged.len(), honest.len());
+        net.forge(0, next + 1, &lookalike);
+
+        assert!(net.deliver(&forged[..1]).is_empty());
+        let honest = net.send(0, 1, header.clone());
+        let inbound = net.deliver(&honest[1..]);
+        assert_eq!(inbound.len(), 1);
+        assert_ne!(inbound[0].message, header);
+        let mixed = net
+            .mover
+            .trace(1, 0, NodeId::dummy(0), next)
+            .expect("forged");
+        assert_eq!(mixed.completion, Some(Completion::Forged));
+        assert_eq!(mixed.honest_received + 1, mixed.honest_sent);
+        assert!(!mixed.activated());
+
+        let honest = net.send(0, 1, header);
+        assert_eq!(net.deliver(&honest).len(), 1);
+        let clean = net
+            .mover
+            .trace(1, 0, NodeId::dummy(0), next + 1)
+            .expect("forged");
+        assert_eq!(clean.completion, Some(Completion::Honest));
+        assert_eq!(clean.forged_received, 0);
+    }
+
+    #[test]
+    fn spam_partials_that_evict_an_honest_message_are_counted() {
+        let mut net = Net::new(SEED);
+        let header = net.signed_header(0);
+        let honest = net.send(0, 1, header);
+        let (last, head) = honest.split_last().expect("fragments");
+        assert!(net.deliver(head).is_empty());
+
+        let next = net.next_id(0);
+        let spam: Vec<Datagram> = (next + 100..next + 108)
+            .map(|msg_id| net.forge(0, msg_id, &chain_sync(3000)).remove(0))
+            .collect();
+        net.deliver_at(Timestamp::from_millis(10), &spam);
+        let late = net.deliver_at(Timestamp::from_millis(20), std::slice::from_ref(last));
+        assert!(late.is_empty());
+        assert_eq!(net.mover.trace(1, 0, NodeId::dummy(0), next - 1), None);
+
+        let claimed = NodeId::dummy(0);
+        assert_eq!(net.mover.incomplete(1, 0, claimed), Incomplete::default());
+        net.mover.expire(Timestamp::from_millis(2_000));
+        let evicted = Incomplete {
+            messages: 1,
+            fully_received: 1,
+        };
+        assert_eq!(net.mover.incomplete(1, 0, claimed), evicted);
+    }
+
+    #[test]
+    fn an_honest_completion_is_honest_however_many_messages_pass_meanwhile() {
+        let mut net = Net::new(SEED);
+        let header = net.signed_header(0);
+        let first = net.send(0, 1, header.clone());
+        net.deliver(&first);
+
+        let next = net.next_id(0);
+        net.forge(0, next, &chain_sync(5000));
+        let honest = net.send(0, 1, header);
+        let (last, head) = honest.split_last().expect("fragments");
+        assert!(net.deliver(head).is_empty());
+        for _ in 0..40 {
+            let other = net.send(0, 1, chain_sync(3000));
+            assert_eq!(net.deliver(&other).len(), 1);
+        }
+        assert_eq!(net.deliver(std::slice::from_ref(last)).len(), 1);
+        let trace = net
+            .mover
+            .trace(1, 0, NodeId::dummy(0), next)
+            .expect("forged");
+        assert_eq!(trace.completion, Some(Completion::Honest));
+        assert_eq!(trace.forged_received, 0);
+    }
+
+    #[test]
+    fn a_duplicate_fragment_does_not_mask_a_lost_one_nor_a_late_one_reopen() {
+        let mut net = Net::new(SEED);
+        let header = net.signed_header(0);
+        let claimed = NodeId::dummy(0);
+
+        let honest = net.send(0, 1, header.clone());
+        let (_, head) = honest.split_last().expect("fragments");
+        assert!(net.deliver(head).is_empty());
+        assert!(net.deliver(&head[..1]).is_empty());
+
+        let whole = net.send(0, 1, header);
+        assert_eq!(net.deliver(&whole).len(), 1);
+        assert!(net.deliver(&whole[..1]).is_empty());
+
+        net.mover.expire(Timestamp::from_millis(5_000));
+        let lost = Incomplete {
+            messages: 1,
+            fully_received: 0,
+        };
+        assert_eq!(net.mover.incomplete(1, 0, claimed), lost);
+    }
+
+    #[test]
+    fn the_observed_id_is_the_newest_of_the_current_incarnation() {
+        let mut net = Net::new(SEED);
+        let claimed = NodeId::dummy(0);
+        let older = net.send(0, 1, chain_sync(3000));
+        let newer = net.send(0, 1, chain_sync(3000));
+        net.deliver(&newer);
+        let newest = net.mover.last_msg_id(claimed);
+        net.deliver(&older);
+        assert_eq!(net.mover.last_msg_id(claimed), newest);
+
+        let in_flight = net.send(0, 1, chain_sync(3000));
+        net.mover.down(0);
+        net.deliver(&in_flight);
+        assert_eq!(net.mover.last_msg_id(claimed), newest);
+        net.mover
+            .boot(&net.generator.node_incarnation(0, 1), 1, net.epoch.clone());
+        net.deliver(&in_flight);
+        assert_eq!(net.mover.last_msg_id(claimed), None);
+    }
+}

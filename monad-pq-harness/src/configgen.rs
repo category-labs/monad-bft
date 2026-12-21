@@ -13,7 +13,13 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{collections::BTreeMap, fmt, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use monad_mcp_common::spec::KeyPair as _;
 use monad_mcp_node::config::{
@@ -182,6 +188,11 @@ impl ConfigGen {
         }
     }
 
+    pub fn synthetic_addresses(mut self) -> Self {
+        self.addresses = Some((0..self.validators).map(synthetic_address).collect());
+        self
+    }
+
     pub fn timing(mut self, timing: Timing) -> Self {
         self.timing = timing;
         self
@@ -292,6 +303,14 @@ impl ConfigGen {
         }
         config
     }
+}
+
+pub fn synthetic_address(id: u64) -> SocketAddr {
+    let host = u32::try_from(id + 1)
+        .ok()
+        .filter(|host| *host < 1 << 24)
+        .expect("under 2^24 nodes");
+    SocketAddr::from((Ipv4Addr::from(0x0a00_0000 | host), 9_000))
 }
 
 // a node's seed: a function of the simulation seed, the node id and its
@@ -459,6 +478,24 @@ mod tests {
         let reborn = generator.node_incarnation(0, 1);
         assert_ne!(reborn.node.seed, a.node.seed);
         assert_eq!(generator.node_incarnation(0, 0).node.seed, a.node.seed);
+    }
+
+    #[test]
+    fn synthetic_addresses_are_the_validator_addresses() {
+        let generator = ConfigGen::sim(4, 7).synthetic_addresses();
+        let config = generator.node(2);
+        config.validate().expect("valid");
+        let addresses: Vec<SocketAddr> = config
+            .node
+            .validators
+            .iter()
+            .map(|validator| validator.address)
+            .collect();
+        assert_eq!(addresses, (0..4).map(synthetic_address).collect::<Vec<_>>());
+        assert_eq!(addresses[2], "10.0.0.3:9000".parse().expect("valid"));
+        assert_eq!(config.node.network.port, 9_000);
+        let reborn = generator.node_incarnation(2, 1);
+        assert_eq!(reborn.node.validators[3].address, addresses[3]);
     }
 
     #[test]

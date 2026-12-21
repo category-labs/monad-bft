@@ -17,6 +17,7 @@
 
 mod behavior;
 pub mod configgen;
+pub mod mover;
 mod needs;
 pub mod offset;
 pub mod oracle;
