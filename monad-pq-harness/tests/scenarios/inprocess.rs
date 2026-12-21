@@ -15,7 +15,11 @@
 
 use monad_pq_harness::{prelude::*, sim::Mute};
 
-use super::double_vote::double_voter;
+use super::{
+    double_vote::double_voter,
+    persist::iii9_unheld,
+    restart::{crash_and_restart, late_validator},
+};
 
 scenario! {
     fn a_clean_runtime_run_boots_in_process_and_passes_the_floor() {
@@ -37,5 +41,17 @@ scenario! {
 
     fn a_double_voter_fires_no_equivocation_in_process() {
         double_voter().pin(Backend::InProcess)
+    }
+
+    fn a_crashed_validator_recovers_from_its_kept_stores_in_process() {
+        crash_and_restart().pin(Backend::InProcess)
+    }
+
+    fn iii9_unheld_persist_lost_restart_is_characterized_in_process() {
+        iii9_unheld(Persist::Lost, Outcome::Characterize).pin(Backend::InProcess)
+    }
+
+    fn a_late_validator_catches_up_by_chain_sync_in_process() {
+        late_validator().pin(Backend::InProcess)
     }
 }

@@ -55,10 +55,18 @@ fn at_crash(swarm: &Swarm<SimNode>) -> Slot {
         .expect("blocks before the crash")
 }
 
-fn crashed() -> Scenario {
+pub(crate) fn crash_and_restart() -> Scenario {
     base(VALIDATORS, SLOTS)
         .crash(Slot(10), NODE, Loses::Memory)
         .restart(Slot(20), NODE, Persist::Kept)
+}
+
+pub(crate) fn late_validator() -> Scenario {
+    late_start(base(VALIDATORS, SLOTS), 15)
+}
+
+fn crashed() -> Scenario {
+    crash_and_restart()
         .sim_probe(Slot(19), |swarm, _| {
             let at_crash = at_crash(swarm);
             assert!(swarm.with_node(&NodeId::dummy(NODE), |node| node.is_down()));
@@ -298,7 +306,7 @@ scenario! {
     }
 
     fn a_late_validator_catches_up() {
-        late_start(base(VALIDATORS, SLOTS), 15)
+        late_validator()
             .sim_probe(Slot(14), |swarm, _| assert_eq!(last_block(swarm, NODE), None))
             .sim_check(|swarm, _| {
                 assert_blocks_agree(swarm, Slot(SLOTS));

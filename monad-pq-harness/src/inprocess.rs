@@ -18,8 +18,10 @@ mod tap;
 
 use std::{
     convert::identity,
+    path::PathBuf,
+    pin::Pin,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -29,10 +31,10 @@ use std::{
 use monad_pq_api::Timestamp;
 use monad_pq_net::{transport::Link, wire::WireMessage};
 use monad_pq_node::{
-    harness::{Clock, HarnessOptions, HarnessTransport, run_node_with},
+    harness::{Clock, HarnessOptions, HarnessTransport, WriterCrash, run_node_with},
     router::{Effect, NodeRouter, Routed, Router, Sink},
 };
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, task};
 
 use self::{
     hub::{Hub, PortFault},
@@ -41,14 +43,15 @@ use self::{
 use crate::{
     behavior::{Behavior, BehaviorRouter, DoubleVote},
     configgen::{ConfigGen, SLOT_INTERVAL, synthetic_address},
-    files::RunDir,
+    files::{self, RunDir},
     mover::{Counters, Mover},
+    needs::Needs,
     observe::{self, Panicked, RunLog},
     offset::{Offset, WallClock},
     oracle::{Verdict, judge},
     recorder::Recorder,
     run_record::{HubCounts, NodeFailure, RunRecords},
-    scenario::Scenario,
+    scenario::{Change, Persist, Scenario},
     select::Selection,
 };
 
@@ -86,22 +89,37 @@ impl Faults {
     }
 }
 
-struct NodeEnd {
-    failures: Vec<NodeFailure>,
-    booted: Option<Offset>,
-    frames: Counters,
-    cpu: Duration,
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Lifecycle {
+    unborn: bool,
+    changes: Vec<(Offset, Change)>,
 }
 
-impl NodeEnd {
-    fn failed(failure: NodeFailure) -> Self {
-        Self {
-            failures: vec![failure],
-            booted: None,
-            frames: Counters::default(),
-            cpu: Duration::ZERO,
+impl Lifecycle {
+    fn of(needs: &Needs, node: u64) -> Self {
+        let mut life = Self::default();
+        for step in needs.schedule.iter().filter(|step| step.op.node() == node) {
+            life.unborn |= step.starts_down();
+            for (slot, change) in step.changes() {
+                if let Change::Restart(persist @ (Persist::LedgerLost | Persist::Torn { .. })) =
+                    &change
+                {
+                    panic!("{step}: a {persist} restart is not lowered in-process");
+                }
+                life.changes.push((Offset::deadline(slot.0), change));
+            }
         }
+        life.changes.sort_by_key(|(at, _)| *at);
+        life
     }
+}
+
+#[derive(Default)]
+struct NodeEnd {
+    failures: Vec<NodeFailure>,
+    boots: Vec<(u32, Offset)>,
+    frames: Counters,
+    cpu: Duration,
 }
 
 enum Joined {
@@ -113,6 +131,8 @@ enum Joined {
 struct NodeRun {
     node: u64,
     generator: ConfigGen,
+    dir: PathBuf,
+    life: Lifecycle,
     hub: Arc<Hub>,
     run: Arc<RunLog>,
     recorder: Arc<Mutex<Recorder>>,
@@ -122,6 +142,13 @@ struct NodeRun {
     boot_panics: bool,
     port_fault: PortFault,
     behavior: Option<Behavior>,
+}
+
+struct Up {
+    node: Pin<Box<dyn Future<Output = ()>>>,
+    writer_crash: WriterCrash,
+    port: task::JoinHandle<Mover>,
+    booted: Offset,
 }
 
 enum Lowered {
@@ -211,12 +238,23 @@ fn run_with(scenario: &Scenario, selection: &Selection, faults: &Faults) -> Verd
             .map(|(_, behavior)| behavior.clone())
             .or_else(double_vote)
     };
+    let lives: Vec<Lifecycle> = (0..needs.nodes)
+        .map(|node| Lifecycle::of(needs, node))
+        .collect();
+    for (node, life) in (0..).zip(&lives) {
+        if life.unborn {
+            hub.down(node);
+        }
+    }
     let threads: Vec<_> = (0..)
         .zip(&recorders)
-        .map(|(node, recorder)| {
+        .zip(lives)
+        .map(|((node, recorder), life)| {
             let run = NodeRun {
                 node,
                 generator: generator.clone(),
+                dir: dir.node(node),
+                life,
                 hub: Arc::clone(&hub),
                 run: Arc::clone(&run),
                 recorder: Arc::clone(recorder),
@@ -313,7 +351,11 @@ fn settle(
     }
     match joined {
         Joined::Ended(end) => {
-            if let Some(booted) = end.booted.filter(|booted| *booted > proposals_open) {
+            if let Some((_, booted)) = end
+                .boots
+                .first()
+                .filter(|(incarnation, booted)| *incarnation == 0 && *booted > proposals_open)
+            {
                 recorder.failed(NodeFailure::Host(format!(
                     "booted at {booted:?}, after slot 0's proposals opened at \
                      {proposals_open:?}: the genesis lead is too short"
@@ -375,97 +417,158 @@ fn node_thread(run: NodeRun) -> NodeEnd {
     end
 }
 
-async fn live(run: NodeRun) -> NodeEnd {
-    let NodeRun {
-        node,
-        generator,
-        hub,
-        run,
-        recorder,
-        clock,
-        end,
-        panic_at,
-        boot_panics,
-        port_fault,
-        behavior,
-    } = run;
-    let _unattached = Unattached {
-        hub: Arc::clone(&hub),
-        node,
-    };
-    let config = generator.node(node);
-    let epoch = match config.node.epoch_manager() {
-        Ok(manager) => manager.genesis(),
-        Err(error) => {
-            return NodeEnd::failed(NodeFailure::Host(format!("boot failed: {error:?}")));
+impl NodeRun {
+    fn instant(&self, at: Offset) -> Instant {
+        self.clock.instant_of(at).unwrap_or_else(Instant::now)
+    }
+
+    fn recorder(&self) -> MutexGuard<'_, Recorder> {
+        self.recorder.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn incarnate(&self, incarnation: u32, mut mover: Mover) -> Result<Up, NodeFailure> {
+        let node = self.node;
+        let _unattached = Unattached {
+            hub: Arc::clone(&self.hub),
+            node,
+        };
+        let config = || self.generator.node_incarnation(node, incarnation);
+        let epoch = match config().node.epoch_manager() {
+            Ok(manager) => manager.genesis(),
+            Err(error) => return Err(NodeFailure::Host(format!("boot failed: {error:?}"))),
+        };
+        let lower = {
+            let (config, epoch, behavior) = (config(), epoch.clone(), self.behavior.clone());
+            move |inner| match behavior {
+                Some(behavior) => Lowered::Behaved(behavior.wrap(inner, &config, &epoch)),
+                None => Lowered::Correct(inner),
+            }
+        };
+        let observer = Observer {
+            node,
+            incarnation,
+            run: Arc::clone(&self.run),
+            recorder: Arc::clone(&self.recorder),
+            clock: self.clock,
+            epoch,
+            panic_at: self.panic_at,
+        };
+        let (links, mut linked) = oneshot::channel();
+        let boot_panics = self.boot_panics;
+        let transport = HarnessTransport::Link(Box::new(move |epoch| {
+            assert!(!boot_panics, "a test fault in node {node}'s boot");
+            let (handle, link) = Link::pair();
+            assert!(
+                links.send((link, epoch)).is_ok(),
+                "the node thread holds the other end"
+            );
+            handle
+        }));
+        let options = HarnessOptions {
+            wrap_router: |inner| Tap::new(lower(inner), observer),
+            transport,
+            wrap_stores: identity,
+            clock: self.clock.node_clock(),
+        };
+        let harnessed = run_node_with(config(), options)
+            .await
+            .map_err(|error| NodeFailure::Host(format!("boot failed: {error}")))?;
+        let booted = self.clock.now();
+        let (link, epoch) = linked
+            .try_recv()
+            .expect("the node takes its transport at boot");
+        mover.boot(&config(), incarnation, epoch);
+        if incarnation > 0 {
+            self.hub.up(node);
         }
-    };
-    let lower = {
-        let (config, epoch) = (generator.node(node), epoch.clone());
-        move |inner| match behavior {
-            Some(behavior) => Lowered::Behaved(behavior.wrap(inner, &config, &epoch)),
-            None => Lowered::Correct(inner),
-        }
-    };
-    let observer = Observer {
-        node,
-        incarnation: 0,
-        run,
-        recorder,
-        clock,
-        epoch,
-        panic_at,
-    };
-    let (links, mut linked) = oneshot::channel();
-    let transport = HarnessTransport::Link(Box::new(move |epoch| {
-        assert!(!boot_panics, "a test fault in node {node}'s boot");
-        let (handle, link) = Link::pair();
-        assert!(
-            links.send((link, epoch)).is_ok(),
-            "the node thread holds the other end"
-        );
-        handle
-    }));
-    let options = HarnessOptions {
-        wrap_router: |inner| Tap::new(lower(inner), observer),
-        transport,
-        wrap_stores: identity,
-        clock: clock.node_clock(),
-    };
-    let harnessed = match run_node_with(config, options).await {
-        Ok(harnessed) => harnessed,
-        Err(error) => {
-            return NodeEnd::failed(NodeFailure::Host(format!("boot failed: {error}")));
-        }
-    };
-    let booted = clock.now();
-    let (link, epoch) = linked
-        .try_recv()
-        .expect("the node takes its transport at boot");
+        let port = self.hub.attach(node, mover, link, self.port_fault);
+        Ok(Up {
+            node: Box::pin(harnessed.node),
+            writer_crash: harnessed.writer_crash,
+            port: tokio::spawn(port.run()),
+            booted,
+        })
+    }
+}
+
+async fn live(mut run: NodeRun) -> NodeEnd {
+    let node = run.node;
+    let mut end = NodeEnd::default();
+    let mut changes = std::mem::take(&mut run.life.changes).into_iter();
     let mut mover = Mover::default();
-    mover.boot(&generator.node(node), 0, epoch);
-    let port = tokio::spawn(hub.attach(node, mover, link, port_fault).run());
-    let mut failures = Vec::new();
-    tokio::select! {
-        () = harnessed.node => failures.push(NodeFailure::EndedEarly),
-        () = tokio::time::sleep_until(end.into()) => {}
-    }
-    let frames = match port.await {
-        Ok(mover) => mover.counters(node, 0),
-        Err(error) => {
-            failures.push(NodeFailure::Host(format!("its hub port failed: {error}")));
-            Counters::default()
+    let mut incarnation = 0;
+    let mut down = run.life.unborn;
+    loop {
+        if down {
+            let Some((at, Change::Restart(persist))) = changes.next() else {
+                break;
+            };
+            tokio::time::sleep_until(run.instant(at).into()).await;
+            if persist == Persist::Lost {
+                files::remove(&run.dir, &files::LOGS);
+                run.recorder().persist_lost(incarnation + 1);
+            }
+            run.recorder().restarted();
+            incarnation += 1;
         }
-    };
-    if harnessed.writer_crash.join().is_err() {
-        failures.push(NodeFailure::Host("its ledger writer panicked".to_owned()));
+        let up = match run.incarnate(incarnation, mover).await {
+            Ok(up) => up,
+            Err(failure) => {
+                end.failures.push(failure);
+                break;
+            }
+        };
+        end.boots.push((incarnation, up.booted));
+        let Up {
+            node: mut future,
+            writer_crash,
+            port,
+            ..
+        } = up;
+        let crash = changes.next().map(|(at, change)| {
+            assert_eq!(change, Change::Crash, "node {node} restarted while up");
+            run.instant(at)
+        });
+        let crashing = crash.is_some_and(|at| at < run.end);
+        let stop = crash.filter(|_| crashing).unwrap_or(run.end);
+        let ended_early = tokio::select! {
+            () = &mut future => true,
+            () = tokio::time::sleep_until(stop.into()) => false,
+        };
+        if crashing && !ended_early {
+            run.hub.down(node);
+            writer_crash.crash();
+        }
+        drop(future);
+        let port = port.await;
+        if writer_crash.join().is_err() {
+            end.failures
+                .push(NodeFailure::Host("its ledger writer panicked".to_owned()));
+        }
+        mover = match port {
+            Ok(mover) => mover,
+            Err(error) => {
+                end.failures
+                    .push(NodeFailure::Host(format!("its hub port failed: {error}")));
+                break;
+            }
+        };
+        let counters = mover.counters(node, incarnation);
+        end.frames.frames_sent += counters.frames_sent;
+        end.frames.frames_received += counters.frames_received;
+        end.frames.fragmented_reassembled += counters.fragmented_reassembled;
+        if ended_early {
+            end.failures.push(NodeFailure::EndedEarly);
+            break;
+        }
+        if !crashing {
+            break;
+        }
+        mover.down(node);
+        run.recorder().crashed();
+        down = true;
     }
-    NodeEnd {
-        failures,
-        booted: Some(booted),
-        frames,
-        cpu: Duration::ZERO,
-    }
+    end
 }
 
 fn print_host(settled: &[(Recorder, Option<NodeEnd>)], proposing: Duration, wall: Duration) {
@@ -491,19 +594,30 @@ fn print_host(settled: &[(Recorder, Option<NodeEnd>)], proposing: Duration, wall
             println!("  node {node}: its thread did not end normally");
             continue;
         };
-        let first_block_at = recorder
-            .blocks()
-            .keys()
-            .next()
-            .and_then(|slot| recorder.block_time(*slot));
-        let delay = end
-            .booted
-            .zip(first_block_at)
-            .map(|(booted, at)| Offset::from_nanos(at.as_nanos() - booted.as_nanos()));
+        let boots: Vec<String> = end
+            .boots
+            .iter()
+            .map(|(incarnation, booted)| {
+                let first_block_at = recorder
+                    .blocks()
+                    .keys()
+                    .filter_map(|slot| recorder.block_time(*slot))
+                    .filter(|at| at >= booted)
+                    .min();
+                let delay =
+                    first_block_at.map(|at| Offset::from_nanos(at.as_nanos() - booted.as_nanos()));
+                format!(
+                    "incarnation {incarnation} booted at {booted:?}, first new block {delay:?} \
+                     after boot"
+                )
+            })
+            .collect();
         println!(
-            "  node {node}: booted at {:?}, first block {:?} after boot, cpu {:?}, frames sent {} \
-             received {}",
-            end.booted, delay, end.cpu, end.frames.frames_sent, end.frames.frames_received
+            "  node {node}: {}, cpu {:?}, frames sent {} received {}",
+            boots.join("; "),
+            end.cpu,
+            end.frames.frames_sent,
+            end.frames.frames_received
         );
     }
 }
@@ -519,7 +633,7 @@ mod tests {
     use super::*;
     use crate::{
         oracle::Final,
-        scenario::Question,
+        scenario::{Loses, Question, Stores},
         select::{Env, select},
     };
 
@@ -658,5 +772,37 @@ mod tests {
             "{failures:?}"
         );
         assert!(recorder.blocks().is_empty());
+    }
+
+    #[test]
+    fn a_stale_join_lowers_to_a_crash_at_its_freeze_and_a_kept_restart() {
+        let needs = Scenario::new(Question::Protocol, 4)
+            .seed(1)
+            .slots(60)
+            .scheme(Scheme::D33Secp)
+            .join(Slot(30), 3, Stores::Stale { frozen_at: Slot(5) })
+            .crash(Slot(10), 1, Loses::Memory)
+            .restart(Slot(20), 1, Persist::Lost)
+            .needs()
+            .expect("needs");
+        let kept = Change::Restart(Persist::Kept);
+        assert_eq!(
+            Lifecycle::of(&needs, 3),
+            Lifecycle {
+                unborn: false,
+                changes: vec![
+                    (Offset::deadline(5), Change::Crash),
+                    (Offset::deadline(30), kept)
+                ],
+            }
+        );
+        assert_eq!(
+            Lifecycle::of(&needs, 1).changes,
+            [
+                (Offset::deadline(10), Change::Crash),
+                (Offset::deadline(20), Change::Restart(Persist::Lost))
+            ]
+        );
+        assert_eq!(Lifecycle::of(&needs, 0), Lifecycle::default());
     }
 }

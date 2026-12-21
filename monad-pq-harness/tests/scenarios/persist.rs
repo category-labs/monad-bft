@@ -31,15 +31,18 @@ fn hold_votes(config: &Config) -> DelayRule {
     })
 }
 
-fn iii9(persist: Persist, outcome: Outcome) -> Scenario {
+pub(crate) fn iii9_unheld(persist: Persist, outcome: Outcome) -> Scenario {
     Scenario::new(Question::Protocol, 4)
         .seed(0x39)
         .slots(80)
         .scheme(Scheme::D33LeanSig)
         .outcome(outcome)
-        .sim_delay_during(HELD.0, HELD.1, [2, 3], hold_votes)
         .crash(CRASH, 2, Loses::Memory)
         .restart(RESTART, 2, persist)
+}
+
+fn iii9(persist: Persist, outcome: Outcome) -> Scenario {
+    iii9_unheld(persist, outcome).sim_delay_during(HELD.0, HELD.1, [2, 3], hold_votes)
 }
 
 fn open_at_restart(scenario: Scenario) -> Scenario {

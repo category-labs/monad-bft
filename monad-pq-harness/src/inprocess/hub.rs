@@ -19,7 +19,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -40,11 +40,14 @@ struct Inbound {
     to_down_before_end: AtomicU64,
     to_down_after_end: AtomicU64,
     unaddressed: AtomicU64,
+    scheduled_down: AtomicBool,
+    to_scheduled_down: AtomicU64,
 }
 
 pub(crate) struct Hub {
     book: BTreeMap<SocketAddr, u64>,
     inbound: Vec<Inbound>,
+    capacity: usize,
     start: Instant,
     end: Instant,
 }
@@ -72,12 +75,15 @@ impl Hub {
                     to_down_before_end: AtomicU64::new(0),
                     to_down_after_end: AtomicU64::new(0),
                     unaddressed: AtomicU64::new(0),
+                    scheduled_down: AtomicBool::new(false),
+                    to_scheduled_down: AtomicU64::new(0),
                 }
             })
             .collect();
         Arc::new(Self {
             book: (0..).zip(addresses).map(|(node, at)| (*at, node)).collect(),
             inbound,
+            capacity,
             start: Instant::now(),
             end,
         })
@@ -114,9 +120,25 @@ impl Hub {
 
     pub(crate) fn close(&self, node: u64) {
         let inbound = self.inbound(node);
+        inbound.scheduled_down.store(false, Ordering::Relaxed);
         if lock(&inbound.unattached).take().is_some() {
             *lock(&inbound.queue) = None;
         }
+    }
+
+    pub(crate) fn down(&self, node: u64) {
+        let inbound = self.inbound(node);
+        inbound.scheduled_down.store(true, Ordering::Relaxed);
+        *lock(&inbound.queue) = None;
+        *lock(&inbound.unattached) = None;
+    }
+
+    pub(crate) fn up(&self, node: u64) {
+        let inbound = self.inbound(node);
+        let (queue, receiver) = mpsc::channel(self.capacity);
+        *lock(&inbound.unattached) = Some(receiver);
+        *lock(&inbound.queue) = Some(queue);
+        inbound.scheduled_down.store(false, Ordering::Relaxed);
     }
 
     pub(crate) fn counts(&self, node: u64) -> HubCounts {
@@ -125,6 +147,7 @@ impl Hub {
             queue_full: inbound.queue_full.load(Ordering::Relaxed),
             to_down_before_end: inbound.to_down_before_end.load(Ordering::Relaxed),
             to_down_after_end: inbound.to_down_after_end.load(Ordering::Relaxed),
+            to_scheduled_down: inbound.to_scheduled_down.load(Ordering::Relaxed),
             unaddressed: inbound.unaddressed.load(Ordering::Relaxed),
         }
     }
@@ -144,6 +167,9 @@ impl Hub {
         let count = match sent {
             Ok(()) => return,
             Err(TrySendError::Full(_)) => &inbound.queue_full,
+            Err(TrySendError::Closed(_)) if inbound.scheduled_down.load(Ordering::Relaxed) => {
+                &inbound.to_scheduled_down
+            }
             Err(TrySendError::Closed(_)) if Instant::now() < self.end => {
                 &inbound.to_down_before_end
             }
@@ -396,5 +422,26 @@ mod tests {
             ..HubCounts::default()
         };
         assert_eq!(net.hub.counts(2), after);
+    }
+
+    #[test]
+    fn a_node_down_by_the_schedule_counts_apart_and_re_attaches_on_a_fresh_queue() {
+        let net = Net::later(4);
+        let mut sender = net.mover(0);
+        let (handle, port) = net.port(1);
+        net.hub.down(1);
+        net.deliver(&mut sender, 0, 1);
+        let down = HubCounts {
+            to_scheduled_down: 1,
+            ..HubCounts::default()
+        };
+        assert_eq!(net.hub.counts(1), down);
+        net.hub.up(1);
+        drop(handle);
+        runtime().block_on(port.run());
+        net.deliver(&mut sender, 0, 1);
+        assert_eq!(net.hub.counts(1), down);
+        let (_handle, mut port) = net.port(1);
+        assert!(port.receiver.try_recv().is_ok());
     }
 }

@@ -2018,8 +2018,8 @@ mod tests {
         let text = verdict.to_string();
         assert!(
             text.contains(
-                "  hub node 2: queue_full 3, to a down node 0 before the run's end and 0 after, \
-                 unaddressed 0\n"
+                "  hub node 2: queue_full 3, to a down node 0 before the run's end and 0 after, 0 \
+                 while the schedule had it down, unaddressed 0\n"
             ),
             "{text}"
         );

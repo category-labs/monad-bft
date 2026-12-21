@@ -40,8 +40,8 @@ use crate::{
     oracle::{Verdict, judge},
     run_record::{FragmentCount, InjectCount, RunRecords},
     scenario::{
-        Needs, Op, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild, SimObserver,
-        Storage, Stores, WireScope,
+        Change, Needs, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild, SimObserver,
+        Storage, WireScope,
     },
     select::{Backend, Env, Refusal, Selection, select},
     sim::{
@@ -294,7 +294,7 @@ fn run_swarm(
         needs
             .schedule
             .iter()
-            .any(|step| matches!(step.op, Op::Join { node, stores: Stores::Empty } if node == id))
+            .any(|step| step.op.node() == id && step.starts_down())
     };
     let nodes: Vec<SimNode> = (0..needs.nodes)
         .map(|id| {
@@ -366,35 +366,18 @@ fn run_swarm(
     let mut swarm = start_swarm(needs.seed, network(), nodes, parallel);
     for step in &needs.schedule {
         let id = NodeId::dummy(step.op.node());
-        let at = at_deadline(step.at.0);
-        match &step.op {
-            Op::Crash { .. } => crash_at(&mut swarm, id, at),
-            Op::Restart {
-                persist: Persist::Kept,
-                ..
-            } => restart_at(&mut swarm, id, at),
-            Op::Restart {
-                persist: Persist::Lost,
-                ..
-            } => restart_lost_at(&mut swarm, id, at),
-            Op::Restart {
-                persist: Persist::LedgerLost,
-                ..
-            } => restart_without_ledger_at(&mut swarm, id, at),
-            Op::Restart {
-                persist: Persist::Torn { logs },
-                ..
-            } => restart_torn_at(&mut swarm, id, at, logs.clone()),
-            Op::Join {
-                stores: Stores::Empty,
-                ..
-            } => restart_at(&mut swarm, id, at),
-            Op::Join {
-                stores: Stores::Stale { frozen_at },
-                ..
-            } => {
-                crash_at(&mut swarm, id, at_deadline(frozen_at.0));
-                restart_at(&mut swarm, id, at);
+        for (slot, change) in step.changes() {
+            let at = at_deadline(slot.0);
+            match change {
+                Change::Crash => crash_at(&mut swarm, id, at),
+                Change::Restart(Persist::Kept) => restart_at(&mut swarm, id, at),
+                Change::Restart(Persist::Lost) => restart_lost_at(&mut swarm, id, at),
+                Change::Restart(Persist::LedgerLost) => {
+                    restart_without_ledger_at(&mut swarm, id, at)
+                }
+                Change::Restart(Persist::Torn { logs }) => {
+                    restart_torn_at(&mut swarm, id, at, logs)
+                }
             }
         }
     }
@@ -595,7 +578,7 @@ mod tests {
         configgen::{deadline_of_slot, node_seed},
         offset::Offset,
         oracle::Final,
-        scenario::{FragmentAttack, Loses, Outcome, Question},
+        scenario::{FragmentAttack, Loses, Outcome, Question, Stores},
         sim::{
             ConfigSource as _, DropRule, Mute, Sent, cadence_of, drop_any, factory, message_slot,
             reliable, wire_kind,

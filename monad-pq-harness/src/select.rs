@@ -37,7 +37,7 @@ use crate::{
 };
 
 const MAX_IN_PROCESS_NODES: u64 = 32;
-const IN_PROCESS_LIFECYCLE: &str = "in-process crash, restart and join are not lowered yet";
+const IN_PROCESS_LIFECYCLE: &str = "in-process torn and ledger-lost restarts are not lowered yet";
 const IN_PROCESS_INJECTION: &str = "in-process injection and client txs are not lowered yet";
 const NOT_BUILT: &str = "not built yet";
 
@@ -124,21 +124,21 @@ impl Backend {
                  .storage(Storage::File)",
             ),
             (
-                Self::InProcess | Self::Udp,
+                Self::InProcess,
+                Op::Restart {
+                    persist: Persist::LedgerLost | Persist::Torn { .. },
+                    ..
+                },
+            ) => Label::Unsupported(IN_PROCESS_LIFECYCLE),
+            (
+                Self::Udp,
                 Op::Restart {
                     persist: Persist::LedgerLost,
                     ..
                 },
-            ) => Label::Unsupported("a lost ledger store lands with the in-process backend"),
+            ) => Label::Unsupported("a lost ledger store is not lowered on UDP yet"),
             (_, Op::Restart { .. }) => Label::Native,
             (_, Op::Join { .. }) => Label::Native,
-        }
-    }
-
-    fn schedule_label(self, op: &Op, storage: Storage) -> Label {
-        match self {
-            Self::InProcess => Label::Unsupported(IN_PROCESS_LIFECYCLE),
-            Self::Sim | Self::Udp => self.op_label(op, storage),
         }
     }
 
@@ -151,6 +151,28 @@ impl Backend {
                     ..
                 },
             ) => Some("only the Ledger persist log is lost; [ledger].dir is kept".to_owned()),
+            (
+                Self::InProcess,
+                Op::Restart {
+                    persist: Persist::Kept,
+                    ..
+                },
+            ) => Some(
+                "the old incarnation's ledger writer is crashed and joined before the new one \
+                 boots over the same dirs"
+                    .to_owned(),
+            ),
+            (
+                Self::InProcess,
+                Op::Restart {
+                    persist: Persist::Lost,
+                    ..
+                },
+            ) => Some(
+                "the old incarnation's ledger writer is crashed and joined, then its persist logs \
+                 are removed; [ledger].dir is kept"
+                    .to_owned(),
+            ),
             (
                 Self::Sim,
                 Op::Restart {
@@ -303,7 +325,7 @@ impl Backend {
     fn labels(self, needs: &Needs) -> Vec<NamedLabel> {
         let ops = needs.schedule.iter().map(|step| NamedLabel {
             op: step.to_string(),
-            label: self.schedule_label(&step.op, needs.storage),
+            label: self.op_label(&step.op, needs.storage),
             detail: self.op_detail(&step.op),
         });
         ops.chain(self.typed(needs)).collect()
@@ -335,7 +357,7 @@ impl Backend {
             ));
         }
         for step in &needs.schedule {
-            match self.schedule_label(&step.op, needs.storage) {
+            match self.op_label(&step.op, needs.storage) {
                 Label::Native => {}
                 Label::Emulated(_) if needs.allow_emulated.contains(&step.op.kind()) => {}
                 Label::Emulated(why) => unmet.push(format!(
@@ -1049,12 +1071,12 @@ mod tests {
                 .restart(Slot(20), 1, Persist::Kept);
         let refusal = plan(&scenario, Env::default()).expect_err("refused");
         assert!(unmet(&refusal, Backend::Sim)[0].contains("no ledger writer queue"));
-        let in_process = unmet(&refusal, Backend::InProcess);
-        assert_eq!(in_process.len(), 2);
-        assert!(
-            in_process
-                .iter()
-                .all(|why| why.ends_with(IN_PROCESS_LIFECYCLE))
+        assert_eq!(
+            unmet(&refusal, Backend::InProcess),
+            [
+                ".crash(Slot(10), 1, Loses::QueuedWrites) runs emulated (the ledger writer \
+                 finishes the block in hand); allow it with .allow_emulated(OpKind::Crash)"
+            ]
         );
         let torn = Persist::Torn {
             logs: vec![PersistLog::Ledger],
@@ -1086,22 +1108,32 @@ mod tests {
     }
 
     #[test]
-    fn allowing_emulation_does_not_admit_ops_the_in_process_backend_has_not_lowered() {
+    fn allowing_emulation_admits_a_queued_writes_crash_in_process_but_not_a_torn_restart() {
         let scenario = plain(4)
             .crash(Slot(10), 1, Loses::QueuedWrites)
             .restart(Slot(20), 1, Persist::Kept)
             .allow_emulated(OpKind::Crash);
+        let selection = plan(&scenario, Env::default()).expect("in-process");
+        assert_eq!(selection.backend, Backend::InProcess);
+        assert_eq!(
+            selection.labels[0].label,
+            Label::Emulated("the ledger writer finishes the block in hand")
+        );
+        assert_eq!(selection.labels[1].label, Label::Native);
+        let torn = Persist::Torn {
+            logs: vec![PersistLog::Cadence],
+        };
+        let scenario = plain(4)
+            .crash(Slot(10), 1, Loses::QueuedWrites)
+            .restart(Slot(20), 1, torn)
+            .allow_emulated(OpKind::Crash);
         let refusal = plan(&scenario, Env::default()).expect_err("refused");
         assert_eq!(
             unmet(&refusal, Backend::InProcess),
-            [
-                format!(
-                    ".crash(Slot(10), 1, Loses::QueuedWrites) is unsupported: {IN_PROCESS_LIFECYCLE}"
-                ),
-                format!(
-                    ".restart(Slot(20), 1, Persist::Kept) is unsupported: {IN_PROCESS_LIFECYCLE}"
-                ),
-            ]
+            [format!(
+                ".restart(Slot(20), 1, Persist::Torn {{ logs: vec![PersistLog::Cadence] }}) is unsupported: \
+                 {IN_PROCESS_LIFECYCLE}"
+            )]
         );
         assert_eq!(unmet(&refusal, Backend::Udp), [NOT_BUILT]);
     }
@@ -2765,7 +2797,7 @@ mod tests {
             (Backend::InProcess, IN_PROCESS_LIFECYCLE),
             (
                 Backend::Udp,
-                "a lost ledger store lands with the in-process backend",
+                "a lost ledger store is not lowered on UDP yet",
             ),
         ];
         for (backend, why) in unsupported {

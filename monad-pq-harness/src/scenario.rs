@@ -314,6 +314,40 @@ pub(crate) struct Step {
     pub op: Op,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    Crash,
+    Restart(Persist),
+}
+
+impl Step {
+    pub(crate) fn changes(&self) -> Vec<(Slot, Change)> {
+        let kept = || Change::Restart(Persist::Kept);
+        match &self.op {
+            Op::Crash { .. } => vec![(self.at, Change::Crash)],
+            Op::Restart { persist, .. } => vec![(self.at, Change::Restart(persist.clone()))],
+            Op::Join {
+                stores: Stores::Empty,
+                ..
+            } => vec![(self.at, kept())],
+            Op::Join {
+                stores: Stores::Stale { frozen_at },
+                ..
+            } => vec![(*frozen_at, Change::Crash), (self.at, kept())],
+        }
+    }
+
+    pub(crate) fn starts_down(&self) -> bool {
+        matches!(
+            self.op,
+            Op::Join {
+                stores: Stores::Empty,
+                ..
+            }
+        )
+    }
+}
+
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let at = self.at;
