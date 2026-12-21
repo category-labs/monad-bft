@@ -13,9 +13,17 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
-use monad_pq_api::{EpochHandle, Timestamp};
+use alloy_rlp::Decodable as _;
+use monad_mcp_common::stub::KeyPair;
+use monad_pq_api::{
+    Entry, EpochHandle, Outbound, ProposalId, Slot, Timestamp, cadence::CadenceOutput,
+};
+use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_net::wire::WireMessage;
 use monad_pq_node::{
     config::Config,
@@ -84,6 +92,64 @@ impl Router<WireMessage> for BehaviorRouter {
         sink: &mut impl Sink<Routed<WireMessage>>,
     ) {
         self.0.route_dyn(now, effect, sink);
+    }
+}
+
+pub(crate) fn other(entry: Entry) -> Entry {
+    match entry {
+        Entry::Included(_) => Entry::Excluded,
+        Entry::Excluded => {
+            let mut rlp = vec![0xa0];
+            rlp.extend([7; 32]);
+            Entry::Included(ProposalId::decode(&mut &rlp[..]).expect("a pid"))
+        }
+    }
+}
+
+pub(crate) struct DoubleVote {
+    inner: NodeRouter,
+    key: KeyPair,
+    from: Slot,
+    fired: Arc<AtomicU64>,
+    done: bool,
+}
+
+impl DoubleVote {
+    pub(crate) fn new(
+        inner: NodeRouter,
+        config: &Config,
+        from: Slot,
+        fired: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            inner,
+            key: config.node.cadence_key_pair.clone(),
+            from,
+            fired,
+            done: false,
+        }
+    }
+}
+
+impl<W> Router<W> for DoubleVote {
+    fn route(&mut self, now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Routed<W>>) {
+        if !self.done
+            && let Effect::Cadence(CadenceOutput::Message(outbound)) = &effect
+            && let CadenceWireMsg::Vote { slot, entries, .. } = &outbound.message
+            && *slot >= self.from
+        {
+            let message = CadenceWireMsg::signed_vote(*slot, entries.clone().map(other), &self.key);
+            let second = Outbound {
+                to: outbound.to.clone(),
+                message,
+                qos: outbound.qos,
+            };
+            self.inner
+                .route(now, Effect::Cadence(CadenceOutput::Message(second)), sink);
+            self.fired.fetch_add(1, Ordering::Relaxed);
+            self.done = true;
+        }
+        self.inner.route(now, effect, sink);
     }
 }
 

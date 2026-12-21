@@ -33,8 +33,8 @@ use crate::{
     offset::Offset,
     oracle::{CATCH_UP_K, IN_FLIGHT, Incarnations, RECOVERY_ALLOWANCE, Scope, Until},
     scenario::{
-        ClockOffset, Hatch, Inject, InjectFragment, LinkLatency, Op, OpKind, Outcome, Persist,
-        Question, Scenario, Source, Step, Storage, Stores, TimingPreset, Txs, WireAction,
+        ClockOffset, DoubleVoteOp, Hatch, Inject, InjectFragment, LinkLatency, Op, OpKind, Outcome,
+        Persist, Question, Scenario, Source, Step, Storage, Stores, TimingPreset, Txs, WireAction,
         WireScope, f, millis, serialize_scheme, some_micros,
     },
     select::{Backend, Refusal},
@@ -112,13 +112,25 @@ impl Scenario {
                 ));
             }
         }
+        reasons.extend(self.double_vote_errors());
+        let double_voters: BTreeSet<u64> = self
+            .double_votes
+            .iter()
+            .map(|op| op.node)
+            .filter(|node| *node < self.nodes)
+            .collect();
         let f = f(self.nodes);
         let byzantine: BTreeSet<u64> = self.byzantine.union(&behaved).copied().collect();
-        if byzantine.len() as u64 > f {
+        let counted = byzantine.union(&double_voters).count();
+        if counted as u64 > f {
             reasons.push(format!(
-                "{} nodes {}, and n = {} tolerates at most f = {f}",
-                byzantine.len(),
-                declared_byzantine("are", "carry", !behaved.is_empty()),
+                "{counted} nodes {}, and n = {} tolerates at most f = {f}",
+                declared_byzantine(
+                    "are",
+                    "carry",
+                    !behaved.is_empty(),
+                    !double_voters.is_empty()
+                ),
                 self.nodes
             ));
         }
@@ -251,6 +263,7 @@ impl Scenario {
                 sim_transport,
                 byzantine,
                 behaviors: behaved,
+                double_votes: self.sorted_double_votes(),
                 node_configs: configured,
                 sim_nodes: self.sim.nodes.iter().map(|(node, _)| *node).collect(),
                 scopes,
@@ -262,6 +275,65 @@ impl Scenario {
             }),
             _ => Err(Refusal::Scenario(reasons)),
         }
+    }
+
+    fn double_vote_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut voters = BTreeSet::new();
+        for op in &self.double_votes {
+            let node = op.node;
+            if node >= self.nodes {
+                errors.push(format!("{op}: node ids are 0..{}", self.nodes));
+                continue;
+            }
+            if !voters.insert(node) {
+                errors.push(format!("{op}: a node takes one .double_vote"));
+            }
+            if op.from.0 >= self.slots {
+                errors.push(format!("{op}: the run ends at slot {}", self.slots));
+            }
+            if self.byzantine.contains(&node) {
+                errors.push(format!(
+                    "{op} and .byzantine({node}): a double voter is judged by the safety \
+                     oracles, a .byzantine node is not"
+                ));
+            }
+            if self.behaviors.iter().any(|(behaved, _)| *behaved == node) {
+                errors.push(format!(
+                    "{op} and .behavior({node}, ..): a .behavior node is byzantine and not judged, \
+                     so it cannot also be a judged double voter"
+                ));
+            }
+            if self.sim.nodes.iter().any(|(hatched, _)| *hatched == node) {
+                errors.push(format!(
+                    "{op} and .sim_node({node}, ..): the .sim_node builds the node, so the double \
+                     vote has no router to wrap"
+                ));
+            }
+            if let Some(inject) = self
+                .fragment_injects
+                .iter()
+                .find(|inject| inject.claimed == node)
+            {
+                errors.push(format!(
+                    "{op}: node {node} is the claimed sender of {inject}; give the double vote to \
+                     another node"
+                ));
+            }
+            if !matches!(self.outcome, Outcome::ExpectViolation(_)) {
+                errors.push(format!(
+                    "{op} fails no-equivocation by construction, so it runs only under \
+                     Outcome::ExpectViolation"
+                ));
+            }
+        }
+        errors
+    }
+
+    fn sorted_double_votes(&self) -> Vec<DoubleVoteOp> {
+        let mut double_votes = self.double_votes.clone();
+        double_votes.sort_by_key(|op| op.node);
+        double_votes
     }
 
     fn wire_scopes(&self) -> impl Iterator<Item = &WireScope> {
@@ -1147,6 +1219,7 @@ pub struct Needs {
     pub(crate) sim_transport: Option<String>,
     pub(crate) byzantine: BTreeSet<u64>,
     pub(crate) behaviors: BTreeSet<u64>,
+    pub(crate) double_votes: Vec<DoubleVoteOp>,
     pub(crate) node_configs: BTreeSet<u64>,
     pub(crate) sim_nodes: BTreeSet<u64>,
     pub(crate) scopes: Vec<Scope>,

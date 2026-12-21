@@ -249,6 +249,18 @@ impl Backend {
                  checked by the harness"
             )),
         }));
+        labels.extend(needs.double_votes.iter().map(|op| NamedLabel {
+            op: op.to_string(),
+            label: Label::Native,
+            detail: Some(format!(
+                "node {node} sends a second, different Cadence vote (entries flipped), signed \
+                 with its own key, for the first slot at or after {from} it votes in, once per \
+                 incarnation; counted toward f but not byzantine, so the safety oracles judge it; it stays in the \
+                 clock quorum and scopes nothing; activation: double votes it emitted",
+                node = op.node,
+                from = op.from.0
+            )),
+        }));
         labels.extend(needs.node_configs.iter().map(|node| {
             let judged = match needs.byzantine.contains(node) {
                 true => "it is byzantine, so the safety oracles leave it out",
@@ -683,6 +695,7 @@ fn counted_correct(needs: &Needs) -> Vec<String> {
         .chain(spoofed)
         .chain(lost)
         .chain(needs.node_configs.iter().copied())
+        .chain(needs.double_votes.iter().map(|op| op.node))
         .collect();
     let f = needs.f();
     if suspect.len() as u64 > f {
@@ -699,7 +712,12 @@ fn counted_correct(needs: &Needs) -> Vec<String> {
              of an .inject, {restart} over lost persist,{configured} or {}: {} exceeds f = {f}, \
              beyond the fault threshold the protocol tolerates if they misbehave",
             nodes(&suspect),
-            declared_byzantine(are, carry, !needs.behaviors.is_empty()),
+            declared_byzantine(
+                are,
+                carry,
+                !needs.behaviors.is_empty(),
+                !needs.double_votes.is_empty()
+            ),
             suspect.len()
         ));
     }
@@ -2766,6 +2784,151 @@ mod tests {
             [
                 ".behavior(4, ..): node ids are 0..4",
                 ".node_config(5, ..): node ids are 0..4"
+            ]
+        );
+    }
+
+    fn double_voting(scenario: Scenario) -> Scenario {
+        scenario.outcome(Outcome::ExpectViolation(Some(Safety::NoEquivocation)))
+    }
+
+    #[test]
+    fn a_double_vote_is_native_judged_in_the_clock_quorum_and_scopes_nothing() {
+        let scenario = double_voting(plain(4).double_vote(1, Slot(10)));
+        let selection = plan(&scenario, Env::default()).expect("selected");
+        let needs = &selection.needs;
+        assert!(needs.byzantine.is_empty());
+        assert!(needs.scopes.is_empty());
+        for backend in [Backend::InProcess, Backend::Udp] {
+            assert_eq!(backend.unmet(needs), ["not built yet (build step 3)"]);
+        }
+        let header = selection.to_string();
+        assert!(
+            header.contains(
+                ".double_vote(1, Slot(10)): native; node 1 sends a second, different Cadence vote \
+                 (entries flipped), signed with its own key, for the first slot at or after 10 it \
+                 votes in, once per incarnation; counted toward f but not byzantine, so the safety oracles judge it; it \
+                 stays in the clock quorum and scopes nothing; activation: double votes it emitted"
+            ),
+            "{header}"
+        );
+        assert!(!header.contains("exceeds f"), "{header}");
+        let value = serde_json::to_value(needs).expect("serializes");
+        assert_eq!(
+            value["double_votes"],
+            serde_json::json!([{ "node": 1, "from": 10 }])
+        );
+        let behind = Offset::from_millis(-150);
+        let skewed = |scenario: Scenario| {
+            let scenario = scenario.clock_offset(2, behind).clock_offset(3, behind);
+            let needs = scenario.needs().expect("needs");
+            needs.clock_tail.expect("a tail").silent
+        };
+        assert_eq!(
+            skewed(double_voting(plain(4).double_vote(1, Slot(10)))),
+            BTreeSet::new()
+        );
+        assert_eq!(skewed(plain(4).behavior(1, Mute::new)), BTreeSet::from([1]));
+        let scenario = double_voting(plain(4).double_vote(1, Slot(10)).node_config(2, |_| {}));
+        let header = plan(&scenario, Env::default())
+            .expect("selected")
+            .to_string();
+        assert!(
+            header.contains(
+                "nodes 1, 2 carry a .sim_node, have sends a .sim_drop may withhold, are a claimed \
+                 sender of an .inject, restart over lost persist, carry a .node_config, or are \
+                 declared .byzantine or carry a .double_vote: 2 exceeds f = 1"
+            ),
+            "{header}"
+        );
+    }
+
+    #[test]
+    fn a_double_vote_is_refused_where_it_cannot_be_judged() {
+        let op = ".double_vote(1, Slot(10))";
+        let by_construction = format!(
+            "{op} fails no-equivocation by construction, so it runs only under \
+             Outcome::ExpectViolation"
+        );
+        assert_eq!(
+            refused(plain(4).double_vote(1, Slot(10))),
+            [by_construction.as_str()]
+        );
+        assert_eq!(
+            refused(
+                plain(4)
+                    .double_vote(1, Slot(10))
+                    .outcome(Outcome::Characterize)
+            ),
+            [by_construction.as_str()]
+        );
+        assert_eq!(
+            refused(double_voting(
+                plain(4)
+                    .double_vote(4, Slot(10))
+                    .double_vote(1, Slot(100))
+                    .double_vote(1, Slot(10))
+            )),
+            [
+                ".double_vote(4, Slot(10)): node ids are 0..4",
+                ".double_vote(1, Slot(100)): the run ends at slot 100",
+                ".double_vote(1, Slot(10)): a node takes one .double_vote"
+            ]
+        );
+        assert_eq!(
+            refused(double_voting(
+                plain(4).byzantine(1).double_vote(1, Slot(10))
+            )),
+            [format!(
+                "{op} and .byzantine(1): a double voter is judged by the safety oracles, a \
+                 .byzantine node is not"
+            )]
+        );
+        assert_eq!(
+            refused(double_voting(
+                plain(4).behavior(1, Mute::new).double_vote(1, Slot(10))
+            )),
+            [format!(
+                "{op} and .behavior(1, ..): a .behavior node is byzantine and not judged, so it \
+                 cannot also be a judged double voter"
+            )]
+        );
+        assert_eq!(
+            refused(double_voting(
+                plain(4)
+                    .sim_node(1, |node| node.validator())
+                    .double_vote(1, Slot(10))
+            )),
+            [format!(
+                "{op} and .sim_node(1, ..): the .sim_node builds the node, so the double vote has \
+                 no router to wrap"
+            )]
+        );
+        assert_eq!(
+            refused(double_voting(
+                fragments(plain(4), 1, [2, 3], 7, 50).double_vote(1, Slot(10))
+            )),
+            [format!(
+                "{op}: node 1 is the claimed sender of .inject_fragment(FragmentAttack::Conflicting, \
+                 1, [2, 3], 1.4s..2.2s, 7, 50ms); give the double vote to another node"
+            )]
+        );
+        assert_eq!(
+            refused(double_voting(
+                plain(4).double_vote(1, Slot(10)).double_vote(2, Slot(10))
+            )),
+            [
+                "2 nodes are declared .byzantine or carry a .double_vote, and n = 4 tolerates at most \
+              f = 1"
+            ]
+        );
+        assert_eq!(
+            refused(double_voting(
+                plain(4).behavior(3, Mute::new).double_vote(1, Slot(10))
+            )),
+            [
+                "2 nodes are declared .byzantine or carry a .behavior or .double_vote, and n = 4 \
+              tolerates at most f = 1"
             ]
         );
     }

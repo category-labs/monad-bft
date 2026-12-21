@@ -28,9 +28,16 @@ pub(crate) fn nodes<T: fmt::Display>(ids: impl IntoIterator<Item = T>) -> String
     }
 }
 
-pub(crate) fn declared_byzantine(are: &str, carry: &str, behaviors: bool) -> String {
-    match behaviors {
-        true => format!("{are} declared .byzantine or {carry} a .behavior"),
-        false => format!("{are} declared .byzantine"),
+pub(crate) fn declared_byzantine(
+    are: &str,
+    carry: &str,
+    behaviors: bool,
+    double_votes: bool,
+) -> String {
+    match (behaviors, double_votes) {
+        (true, true) => format!("{are} declared .byzantine or {carry} a .behavior or .double_vote"),
+        (true, false) => format!("{are} declared .byzantine or {carry} a .behavior"),
+        (false, true) => format!("{are} declared .byzantine or {carry} a .double_vote"),
+        (false, false) => format!("{are} declared .byzantine"),
     }
 }

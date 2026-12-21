@@ -750,6 +750,19 @@ impl fmt::Display for Txs {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct DoubleVoteOp {
+    pub node: u64,
+    #[serde(serialize_with = "slot_number")]
+    pub from: Slot,
+}
+
+impl fmt::Display for DoubleVoteOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, ".double_vote({}, {:?})", self.node, self.from)
+    }
+}
+
 pub struct Scenario {
     pub(crate) question: Question,
     pub(crate) outcome: Outcome,
@@ -770,6 +783,7 @@ pub struct Scenario {
     pub(crate) txs: Vec<Txs>,
     pub(crate) byzantine: BTreeSet<u64>,
     pub(crate) behaviors: Vec<(u64, Behavior)>,
+    pub(crate) double_votes: Vec<DoubleVoteOp>,
     pub(crate) node_configs: Vec<(u64, ConfigTweak)>,
     pub(crate) allow_emulated: BTreeSet<OpKind>,
     pub(crate) pin: Option<Backend>,
@@ -800,6 +814,7 @@ impl Scenario {
             txs: Vec::new(),
             byzantine: BTreeSet::new(),
             behaviors: Vec::new(),
+            double_votes: Vec::new(),
             node_configs: Vec::new(),
             allow_emulated: BTreeSet::new(),
             pin: None,
@@ -928,6 +943,11 @@ impl Scenario {
         wrap: impl Fn(NodeRouter, &Config, &EpochHandle) -> R + Send + Sync + 'static,
     ) -> Self {
         self.behaviors.push((node, Behavior::new(wrap)));
+        self
+    }
+
+    pub fn double_vote(mut self, node: u64, from: Slot) -> Self {
+        self.double_votes.push(DoubleVoteOp { node, from });
         self
     }
 

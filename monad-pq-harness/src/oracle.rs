@@ -1322,7 +1322,7 @@ fn hints(needs: &Needs, safety: &[SafetyReport], expected: &BTreeSet<Safety>) ->
         hints.push(format!(
             "{} {}, and {their} votes and blocks are left out of the safety oracles",
             nodes(&needs.byzantine),
-            declared_byzantine(is, carries, !needs.behaviors.is_empty())
+            declared_byzantine(is, carries, !needs.behaviors.is_empty(), false)
         ));
     }
     if expected.contains(&Safety::LostPersistRevote) && lost.is_empty() {
@@ -1377,6 +1377,7 @@ fn result(
     forged: Vec<String>,
     vacuous: Vec<String>,
     inconclusive: Vec<String>,
+    unseen: Vec<String>,
 ) -> Final {
     let expected = expected(needs.outcome);
     let mut causes: Vec<String> = forged;
@@ -1414,7 +1415,8 @@ fn result(
             Some(expectation) => expectation.to_string(),
             None => "any safety oracle (agreement, no-equivocation)".to_owned(),
         };
-        let hints = hints(needs, safety, &expected);
+        let mut hints = hints(needs, safety, &expected);
+        hints.extend(unseen);
         let hints = if hints.is_empty() {
             String::new()
         } else {
@@ -1552,6 +1554,25 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
             txs.op
         ));
     }
+    let double_votes = filled(
+        &records.double_votes,
+        needs.double_votes.len(),
+        "double_votes",
+    );
+    let mut unseen = Vec::new();
+    for (op, emitted) in needs.double_votes.iter().zip(double_votes) {
+        if *emitted == 0 {
+            vacuous.push(format!(
+                "{op} never fired: node {} sent no vote at or after slot {}",
+                op.node, op.from.0
+            ));
+        } else if !observed(&safety, Safety::NoEquivocation) {
+            unseen.push(format!(
+                "node {} emitted {emitted} double votes the oracle did not see",
+                op.node
+            ));
+        }
+    }
     let forged = forged_completions(&fragments);
     let inconclusive = match needs.outcome {
         Outcome::Assert => fragments
@@ -1560,7 +1581,15 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
             .collect(),
         Outcome::ExpectViolation(_) | Outcome::Characterize => Vec::new(),
     };
-    let result = result(needs, &safety, &floor, forged, vacuous, inconclusive);
+    let result = result(
+        needs,
+        &safety,
+        &floor,
+        forged,
+        vacuous,
+        inconclusive,
+        unseen,
+    );
     let path_mix = (0..needs.nodes)
         .map(|node| (node, records.node(node).path_mix()))
         .collect();
@@ -1613,13 +1642,8 @@ mod tests {
         time::Duration,
     };
 
-    use alloy_rlp::Decodable as _;
-    use monad_mcp_common::stub::KeyPair;
     use monad_mcp_node::config::SourceKind;
-    use monad_pq_api::{
-        CommitPath, Entry, Lanes, NodeId, Outbound, ProposalId, Timestamp, WirePriority,
-        cadence::CadenceOutput, da::Scheme,
-    };
+    use monad_pq_api::{CommitPath, Entry, Lanes, NodeId, Timestamp, WirePriority, da::Scheme};
     use monad_pq_cadence::CadenceWireMsg;
     use monad_pq_net::wire::WireMessage;
     use monad_pq_node::{
@@ -1629,6 +1653,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        behavior::{DoubleVote, other},
         configgen::SyncProfile,
         runner::{SimRun, sequential_run, verdict_of},
         scenario::{
@@ -1650,42 +1675,6 @@ mod tests {
             .slots(40)
             .scheme(Scheme::D33Secp)
             .sim_sequential()
-    }
-
-    fn other(entry: Entry) -> Entry {
-        match entry {
-            Entry::Included(_) => Entry::Excluded,
-            Entry::Excluded => {
-                let mut rlp = vec![0xa0];
-                rlp.extend([7; 32]);
-                Entry::Included(ProposalId::decode(&mut &rlp[..]).expect("a pid"))
-            }
-        }
-    }
-
-    struct DoubleVote {
-        inner: NodeRouter,
-        key: KeyPair,
-    }
-
-    impl<W> Router<W> for DoubleVote {
-        fn route(&mut self, now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Routed<W>>) {
-            if let Effect::Cadence(CadenceOutput::Message(outbound)) = &effect
-                && let CadenceWireMsg::Vote { slot, entries, .. } = &outbound.message
-                && *slot == AT
-            {
-                let message =
-                    CadenceWireMsg::signed_vote(AT, entries.clone().map(other), &self.key);
-                let second = Outbound {
-                    to: outbound.to.clone(),
-                    message,
-                    qos: outbound.qos,
-                };
-                let effect = Effect::Cadence(CadenceOutput::Message(second));
-                self.inner.route(now, effect, sink);
-            }
-            self.inner.route(now, effect, sink);
-        }
     }
 
     struct Rewrite {
@@ -1717,11 +1706,8 @@ mod tests {
     }
 
     fn double_voter(scenario: Scenario, node: u64) -> Scenario {
-        scenario.sim_node(node, move |spec| {
-            spec.wrap_router(move |inner, _, _| DoubleVote {
-                inner,
-                key: NodeId::dummy(node).keypair(),
-            })
+        scenario.sim_node(node, |spec| {
+            spec.wrap_router(|inner, config, _| DoubleVote::new(inner, config, AT, Arc::default()))
         })
     }
 
@@ -1818,7 +1804,7 @@ mod tests {
     #[test]
     fn expect_violation_passes_only_on_the_named_oracle() {
         let named = Outcome::ExpectViolation(Some(Safety::NoEquivocation));
-        let verdict = verdict_of(&mut double_voter(plain(), 1).outcome(named));
+        let verdict = verdict_of(&mut plain().double_vote(1, AT).outcome(named));
         assert_eq!(
             verdict.result,
             Final::ExpectedViolationObserved {
@@ -1826,10 +1812,10 @@ mod tests {
             }
         );
         let any = Outcome::ExpectViolation(None);
-        let verdict = verdict_of(&mut double_voter(plain(), 1).outcome(any));
+        let verdict = verdict_of(&mut plain().double_vote(1, AT).outcome(any));
         assert!(verdict.result.passed(), "{verdict}");
         let other = Outcome::ExpectViolation(Some(Safety::Agreement));
-        let verdict = verdict_of(&mut double_voter(plain(), 1).outcome(other));
+        let verdict = verdict_of(&mut plain().double_vote(1, AT).outcome(other));
         assert_eq!(
             causes(&verdict),
             [
@@ -1847,6 +1833,39 @@ mod tests {
         );
         let value = serde_json::to_value(any).expect("serializes");
         assert_eq!(value, serde_json::json!({ "expect-violation": "any" }));
+    }
+
+    #[test]
+    fn a_typed_double_vote_is_judged_and_counts_what_it_emitted() {
+        let named = Outcome::ExpectViolation(Some(Safety::NoEquivocation));
+        let mut scenario = plain().double_vote(1, AT).outcome(named);
+        let (run, _) = sequential_run(&mut scenario);
+        assert_eq!(run.records.double_votes, [1]);
+        let verdict = verdict_of(&mut plain().double_vote(1, AT).outcome(named));
+        let report = safety(&verdict, Safety::NoEquivocation);
+        assert_eq!(report.violations.len(), 1, "{verdict}");
+        assert_eq!(report.violations[0].slot, AT.0);
+        assert_eq!(report.violations[0].origins, [[1]]);
+        assert!(
+            verdict
+                .to_string()
+                .contains(".double_vote(1, Slot(10)): native; node 1 sends"),
+            "{verdict}"
+        );
+    }
+
+    #[test]
+    fn a_double_vote_that_never_fires_is_vacuous() {
+        let named = Outcome::ExpectViolation(Some(Safety::NoEquivocation));
+        let down = plain()
+            .crash(Slot(5), 1, Loses::Memory)
+            .double_vote(1, AT)
+            .outcome(named);
+        let verdict = verdict_of(&mut down.sim_sequential());
+        assert_eq!(
+            vacuous(&verdict),
+            [".double_vote(1, Slot(10)) never fired: node 1 sent no vote at or after slot 10"]
+        );
     }
 
     #[test]
@@ -1972,7 +1991,7 @@ mod tests {
     #[test]
     fn a_within_era_equivocation_fails_beside_an_expected_lost_persist_re_vote() {
         let revote = Outcome::ExpectViolation(Some(Safety::LostPersistRevote));
-        let verdict = verdict_of(&mut double_voter(lost(), 1).outcome(revote));
+        let verdict = verdict_of(&mut lost().double_vote(1, AT).outcome(revote));
         assert_eq!(
             causes(&verdict),
             ["no-equivocation violated: slot 10: 2 different vote messages ({1})"],

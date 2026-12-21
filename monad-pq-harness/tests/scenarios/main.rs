@@ -17,6 +17,7 @@
 
 mod catchup;
 mod coda;
+mod double_vote;
 mod equivocation;
 mod fast;
 mod fragments;

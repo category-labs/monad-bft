@@ -147,6 +147,7 @@ pub(crate) struct RunRecords {
     pub injected: Vec<InjectCount>,
     pub fragments: Vec<FragmentCount>,
     pub txs_delivered: Vec<u64>,
+    pub double_votes: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]

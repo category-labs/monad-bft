@@ -33,6 +33,7 @@ use monad_sim_swarm::{Network, Parallel, Swarm, Wiring};
 use serde::Serialize;
 
 use crate::{
+    behavior::DoubleVote,
     configgen::ConfigGen,
     files::RunDir,
     oracle::{Verdict, judge},
@@ -163,6 +164,7 @@ fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
     if needs.sim_parallel_check {
         let digest = run_digest(&sequential.swarm);
         let fragments = sequential.records.fragments.clone();
+        let double_votes = sequential.records.double_votes.clone();
         drop(sequential);
         let parallel = Parallel::default().threads(parallel_check_threads());
         let parallel = run_swarm(&generator, &mut hatches, scenario, needs, Some(parallel));
@@ -176,6 +178,10 @@ fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
         assert_eq!(
             parallel.fragments, fragments,
             "the parallel run's fragment attack counts differ from the sequential run's"
+        );
+        assert_eq!(
+            parallel.double_votes, double_votes,
+            "the parallel run's double vote counts differ from the sequential run's"
         );
     }
     verdict
@@ -280,6 +286,8 @@ fn run_swarm(
         .map(|(id, build)| (*id, build))
         .collect();
     let store_dir = (needs.storage == Storage::File).then(RunDir::new);
+    let double_votes: Vec<Arc<AtomicU64>> =
+        needs.double_votes.iter().map(|_| Arc::default()).collect();
     let unborn = |id: u64| {
         needs
             .schedule
@@ -307,7 +315,16 @@ fn run_swarm(
                         behavior.wrap(inner, config, epoch_handle)
                     })
                 }
-                (None, None) => spec.validator(),
+                (None, None) => match needs.double_votes.iter().position(|op| op.node == id) {
+                    Some(index) => {
+                        let (from, fired) = (needs.double_votes[index].from, &double_votes[index]);
+                        let fired = Arc::clone(fired);
+                        spec.wrap_router(move |inner, config, _| {
+                            DoubleVote::new(inner, config, from, Arc::clone(&fired))
+                        })
+                    }
+                    None => spec.validator(),
+                },
             };
             let node = node
                 .with_wire_rules(Arc::clone(&drops), Arc::clone(&delays))
@@ -484,12 +501,17 @@ fn run_swarm(
         .iter()
         .map(|counters| counters.delivered.load(Ordering::Relaxed))
         .collect();
+    let double_votes = double_votes
+        .iter()
+        .map(|fired| fired.load(Ordering::Relaxed))
+        .collect();
     SwarmRun {
         swarm,
         wire_counts,
         injected,
         fragments,
         txs_delivered,
+        double_votes,
         store_dir,
     }
 }
@@ -500,6 +522,7 @@ struct SwarmRun {
     injected: Vec<InjectCount>,
     fragments: Vec<FragmentCount>,
     txs_delivered: Vec<u64>,
+    double_votes: Vec<u64>,
     store_dir: Option<RunDir>,
 }
 
@@ -515,6 +538,7 @@ fn sequential_swarm(
         injected,
         fragments,
         txs_delivered,
+        double_votes,
         store_dir,
     } = run_swarm(generator, hatches, scenario, needs, None);
     let nodes = (0..needs.nodes)
@@ -528,6 +552,7 @@ fn sequential_swarm(
             injected,
             fragments,
             txs_delivered,
+            double_votes,
         },
         _store_dir: store_dir,
     }
