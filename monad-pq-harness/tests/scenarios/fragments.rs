@@ -37,21 +37,24 @@ fn window() -> std::ops::Range<Offset> {
     Offset::deadline(10)..Offset::deadline(30)
 }
 
-fn attack(name: &'static str, kind: FragmentAttack) -> Scenario {
+pub(crate) fn headers_poisoned(kind: FragmentAttack) -> Scenario {
     Scenario::new(Question::Protocol, 4)
         .seed(SEED)
         .slots(SLOTS)
         .scheme(Scheme::D33LeanSig)
         .outcome(Outcome::Characterize)
         .inject_fragment(kind, PROPOSER, VICTIMS, window(), AHEAD, REFRESH)
-        .sim_check(move |swarm, _| {
-            let summary = summarize(name, swarm);
-            for victim in VICTIMS.map(NodeId::dummy) {
-                let (arrived, reassembled) =
-                    swarm.with_node(&victim, |node| node.arrivals_from(NodeId::dummy(PROPOSER)));
-                assert!(arrived > reassembled, "{victim:?}\n{summary}");
-            }
-        })
+}
+
+fn attack(name: &'static str, kind: FragmentAttack) -> Scenario {
+    headers_poisoned(kind).sim_check(move |swarm, _| {
+        let summary = summarize(name, swarm);
+        for victim in VICTIMS.map(NodeId::dummy) {
+            let (arrived, reassembled) =
+                swarm.with_node(&victim, |node| node.arrivals_from(NodeId::dummy(PROPOSER)));
+            assert!(arrived > reassembled, "{victim:?}\n{summary}");
+        }
+    })
 }
 
 scenario! {

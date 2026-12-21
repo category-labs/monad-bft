@@ -17,6 +17,7 @@ use monad_pq_harness::{prelude::*, sim::Mute};
 
 use super::{
     double_vote::double_voter,
+    fragments::headers_poisoned,
     persist::iii9_unheld,
     restart::{crash_and_restart, late_validator},
     spoofing::finalized_forged_from_strangers,
@@ -78,6 +79,14 @@ scenario! {
 
     fn every_client_tx_commits_once_in_process() {
         client_txs().pin(Backend::InProcess)
+    }
+
+    fn conflicting_fragments_kill_the_proposers_signed_headers_in_process() {
+        headers_poisoned(FragmentAttack::Conflicting).pin(Backend::InProcess)
+    }
+
+    fn count_mismatched_fragments_kill_the_proposers_signed_headers_in_process() {
+        headers_poisoned(FragmentAttack::CountMismatch).pin(Backend::InProcess)
     }
 
     fn finalized_forged_from_strangers_is_dropped_by_the_transport_in_process() {

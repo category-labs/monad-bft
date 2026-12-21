@@ -70,6 +70,7 @@ pub enum Observed {
     Anchored { slot: Slot },
     TornTail { file: String, dropped: u64 },
     ContradictingFragment { msg_id: u64 },
+    DifferingFragment { msg_id: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -143,6 +144,7 @@ struct NodeLog {
     pending: Option<Pending>,
     pairing_errors: Vec<PairingError>,
     blocks: Vec<ObservedBlock>,
+    fragment_drops: u64,
 }
 
 impl NodeLog {
@@ -182,8 +184,12 @@ impl NodeLog {
     }
 
     fn observe(&mut self, observed: Observed) {
-        if let Observed::Finalized { slot, path } = observed {
-            self.pair(Pending::Path(slot, path));
+        match observed {
+            Observed::Finalized { slot, path } => self.pair(Pending::Path(slot, path)),
+            Observed::ContradictingFragment { .. } | Observed::DifferingFragment { .. } => {
+                self.fragment_drops += 1;
+            }
+            Observed::Anchored { .. } | Observed::TornTail { .. } => {}
         }
         self.observed.push(observed);
     }
@@ -251,6 +257,10 @@ impl RunLog {
 
     pub fn take_observed(&self, node: u64) -> Vec<Observed> {
         self.with_node(node, |log| std::mem::take(&mut log.observed))
+    }
+
+    pub fn fragment_drops(&self, node: u64) -> u64 {
+        self.with_node(node, |log| log.fragment_drops)
     }
 
     pub fn lines(&self, node: u64) -> Vec<String> {
@@ -546,6 +556,9 @@ impl Fields {
             "contradicting fragment, message dropped" => Some(Observed::ContradictingFragment {
                 msg_id: self.number("msg_id")?,
             }),
+            "differing fragment, message dropped" => Some(Observed::DifferingFragment {
+                msg_id: self.number("msg_id")?,
+            }),
             _ => None,
         }
     }
@@ -721,6 +734,11 @@ mod tests {
                     "persist log torn tail dropped"
                 );
                 tracing::debug!(msg_id = 11_u64, "contradicting fragment, message dropped");
+                tracing::debug!(
+                    msg_id = 12_u64,
+                    index = 0_u64,
+                    "differing fragment, message dropped"
+                );
                 log_record(&record(5, CommitPath::ChainSync));
             });
             tracing::info_span!("node", id = 4).in_scope(|| tracing::info!(n = 1, "on four"));
@@ -734,6 +752,7 @@ mod tests {
                     dropped: 48,
                 },
                 Observed::ContradictingFragment { msg_id: 11 },
+                Observed::DifferingFragment { msg_id: 12 },
                 Observed::Finalized {
                     slot: Slot(5),
                     path: CommitPath::ChainSync,
@@ -741,14 +760,15 @@ mod tests {
             ]
         );
         assert!(run.take_observed(3).is_empty());
-        assert_eq!(run.lines(3).len(), 4);
+        assert_eq!(run.fragment_drops(3), 2);
+        assert_eq!(run.lines(3).len(), 5);
         assert_eq!(
             run.lines(3)[2],
             "DEBUG monad_pq_harness::observe::tests: contradicting fragment, message dropped \
              msg_id=11"
         );
         assert_eq!(
-            run.lines(3)[3],
+            run.lines(3)[4],
             "INFO monad_pq_node::ledger_sink: finalized slot=5 block=---- at=5000000 \
              path=ChainSync"
         );

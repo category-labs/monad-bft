@@ -841,6 +841,36 @@ mod tests {
     }
 
     #[test]
+    fn the_layer_sees_the_transport_drop_a_message_with_a_differing_fragment() {
+        let mut net = Net::new(SEED);
+        let header = net.signed_header(0);
+        net.send(0, 2, header.clone());
+        let sent = net.mover(0).last_sent(0).expect("spent");
+        let shape = PartialShape {
+            inner_kind: sent.inner_kind,
+            count: sent.count,
+            sent: 1,
+        };
+        let (from, to) = (synthetic_address(3), synthetic_address(1));
+        let next = sent.msg_id + 1;
+        let forged = net
+            .mover_at(to)
+            .forge_partial(from, to, NodeId::dummy(0), next, shape);
+        let honest = net.send(0, 1, header);
+        let run = RunLog::register(4, None).expect("in memory");
+        observe::observed_on(&run, || {
+            let _node = tracing::info_span!("node", id = 1_u64).entered();
+            net.deliver(&forged);
+            assert!(net.deliver(&honest).is_empty());
+        });
+        assert_eq!(
+            run.take_observed(1),
+            [Observed::DifferingFragment { msg_id: next }]
+        );
+        assert_eq!(run.fragment_drops(1), 1);
+    }
+
+    #[test]
     fn a_completion_with_a_forged_fragment_is_flagged() {
         let mut net = Net::new(SEED);
         let header = net.signed_header(0);

@@ -17,6 +17,7 @@ mod hub;
 mod tap;
 
 use std::{
+    collections::BTreeMap,
     convert::identity,
     ffi::OsStr,
     path::{Path, PathBuf},
@@ -30,28 +31,33 @@ use std::{
 };
 
 use monad_pq_api::Timestamp;
-use monad_pq_net::{transport::Link, wire::WireMessage};
+use monad_pq_net::{
+    transport::{Link, REASSEMBLY_TIMEOUT},
+    wire::WireMessage,
+};
 use monad_pq_node::{
     harness::{Clock, HarnessOptions, HarnessTransport, WriterCrash, run_node_with},
     router::{Effect, NodeRouter, Routed, Router, Sink},
 };
 use tokio::{sync::oneshot, task};
+use tracing::Instrument;
 
 use self::{
-    hub::{Due, Hub, Injections, PortFault},
+    hub::{Carried, Due, Hub, Incarnation, Injections, PortFault, Tick},
     tap::{Observer, Tap},
 };
 use crate::{
     behavior::{Behavior, BehaviorRouter, DoubleVote},
     configgen::{ConfigGen, SLOT_INTERVAL, synthetic_address},
     files::{self, RunDir},
-    mover::{Counters, Mover},
+    fragment_attack::Poisoned,
+    mover::Counters,
     needs::Needs,
     observe::{self, Observed, Panicked, RunLog},
     offset::{Offset, WallClock},
     oracle::{Verdict, judge},
     recorder::Recorder,
-    run_record::{HubCounts, InjectCount, InjectCounters, NodeFailure, RunRecords},
+    run_record::{FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, RunRecords},
     runner::run_checks,
     scenario::{Change, Persist, PersistLog, Scenario},
     select::Selection,
@@ -117,6 +123,7 @@ struct NodeEnd {
     boots: Vec<(u32, Offset)>,
     frames: Counters,
     cpu: Duration,
+    carried: Option<(Carried, u32)>,
 }
 
 enum Joined {
@@ -145,7 +152,7 @@ struct NodeRun {
 struct Up {
     node: Pin<Box<dyn Future<Output = ()>>>,
     writer_crash: WriterCrash,
-    port: task::JoinHandle<Mover>,
+    port: task::JoinHandle<Carried>,
     booted: Offset,
 }
 
@@ -278,12 +285,26 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
             ));
         }
     }
+    let mut ticks: Vec<Vec<Tick>> = (0..needs.nodes).map(|_| Vec::new()).collect();
+    for (op, inject) in needs.fragment_injects.iter().enumerate() {
+        for at in inject.ticks() {
+            ticks[usize::try_from(inject.claimed).expect("a node index")].push(Tick {
+                at: instant(at),
+                op,
+                attack: inject.kind,
+                ahead: inject.ahead,
+                victims: inject.to.iter().copied().collect(),
+            });
+        }
+    }
     let injections: Vec<Arc<Mutex<Injections>>> = due
         .into_iter()
-        .map(|mut due| {
+        .zip(ticks)
+        .map(|(mut due, mut ticks)| {
             due.sort_by_key(|(at, _)| *at);
+            ticks.sort_by_key(|tick| tick.at);
             let due = due.into_iter().map(|(_, due)| due).collect();
-            Arc::new(Mutex::new(Injections::new(due)))
+            Arc::new(Mutex::new(Injections::new(due, ticks.into())))
         })
         .collect();
     let lives: Vec<Lifecycle> = (0..needs.nodes)
@@ -321,7 +342,16 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
                 .unwrap_or_else(|error| panic!("node {node}'s thread: {error}"))
         })
         .collect();
-    let joined = join_by(threads, end + STOP_GRACE);
+    let mut joined = join_by(threads, end + STOP_GRACE);
+    let carried: Vec<Option<(Carried, u32)>> = joined
+        .iter_mut()
+        .map(|joined| match joined {
+            Joined::Ended(end) => end.carried.take(),
+            Joined::Panicked | Joined::Stuck => None,
+        })
+        .collect();
+    let expiry = hub.timestamp_at(end) + REASSEMBLY_TIMEOUT;
+    let (fragments, drops) = fragment_counts(needs, carried, expiry, &run);
     let mut panics = run.take_panics();
     let proposals_open = Offset::deadline(0) - proposing;
     let mut settled = Vec::new();
@@ -352,7 +382,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
                 accepted: Some(counters.accepted.load(Ordering::Relaxed)),
             })
             .collect(),
-        fragments: Vec::new(),
+        fragments,
         txs_delivered: txs
             .iter()
             .map(|counters| counters.delivered.load(Ordering::Relaxed))
@@ -366,7 +396,61 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     println!("{}", verdict.judged());
     run_checks(scenario.take_checks(), &records, needs);
     print_host(&settled, proposing, started.elapsed());
+    for (node, drops) in drops {
+        print_drops(node, drops);
+    }
     verdict
+}
+
+fn fragment_counts(
+    needs: &Needs,
+    mut carried: Vec<Option<(Carried, u32)>>,
+    expiry: Timestamp,
+    run: &RunLog,
+) -> (Vec<FragmentCount>, BTreeMap<u64, (u64, u64)>) {
+    let mut drops: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    let index = |node: u64| usize::try_from(node).expect("a node index");
+    let fragments = needs
+        .fragment_injects
+        .iter()
+        .enumerate()
+        .map(|(op, inject)| {
+            let (ticks, claimed_incarnation) = carried[index(inject.claimed)]
+                .as_ref()
+                .map(|(carried, incarnation)| (carried.attacker.ticks_of(op), *incarnation))
+                .unwrap_or_default();
+            let mut count = FragmentCount::new(ticks, claimed_incarnation);
+            for victim in inject.to.iter().copied() {
+                let Some((carried, incarnation)) = &mut carried[index(victim)] else {
+                    count.add_victim(victim, &Poisoned::default(), (0, 0));
+                    continue;
+                };
+                let Carried {
+                    mover,
+                    victim: poisoned,
+                    ..
+                } = carried;
+                mover.expire(expiry);
+                let poisoned = poisoned.tally(mover, *incarnation, op);
+                count.add_victim(victim, &poisoned, (0, 0));
+                let (_, activated) = drops
+                    .entry(victim)
+                    .or_insert((run.fragment_drops(victim), 0));
+                *activated += poisoned.activated;
+            }
+            count
+        })
+        .collect();
+    (fragments, drops)
+}
+
+fn print_drops(node: u64, (drops, activated): (u64, u64)) {
+    println!(
+        "  node {node}: its transport logged {drops} messages dropped on a contradicting or \
+         differing fragment; forged fragments activated {activated}; an activation can be \
+         silent (an id buried with an expired or evicted forged partial) and a logged drop can \
+         be another kill, so neither bounds the other; reported, not judged"
+    );
 }
 
 fn join_by(threads: Vec<JoinHandle<NodeEnd>>, deadline: Instant) -> Vec<Joined> {
@@ -504,7 +588,7 @@ impl NodeRun {
         }
     }
 
-    async fn incarnate(&self, incarnation: u32, mut mover: Mover) -> Result<Up, NodeFailure> {
+    async fn incarnate(&self, incarnation: u32, mut carried: Carried) -> Result<Up, NodeFailure> {
         let node = self.node;
         let _unattached = Unattached {
             hub: Arc::clone(&self.hub),
@@ -554,22 +638,23 @@ impl NodeRun {
         let (link, epoch) = linked
             .try_recv()
             .expect("the node takes its transport at boot");
-        mover.boot(&config(), incarnation, epoch);
+        carried.mover.boot(&config(), incarnation, epoch);
         if incarnation > 0 {
             self.hub.up(node);
         }
-        let port = self.hub.attach(
-            node,
-            mover,
-            link,
-            self.port_fault,
-            Arc::clone(&self.injections),
-        );
+        let life = Incarnation {
+            number: incarnation,
+            clock: self.clock,
+            fault: self.port_fault,
+        };
+        let injections = Arc::clone(&self.injections);
+        let port = self.hub.attach(node, carried, link, life, injections);
         let booted = self.clock.now();
+        let span = tracing::info_span!("node", id = node);
         Ok(Up {
             node: Box::pin(harnessed.node),
             writer_crash: harnessed.writer_crash,
-            port: tokio::spawn(port.run()),
+            port: tokio::spawn(port.run().instrument(span)),
             booted,
         })
     }
@@ -579,9 +664,10 @@ async fn live(mut run: NodeRun) -> NodeEnd {
     let node = run.node;
     let mut end = NodeEnd::default();
     let mut changes = std::mem::take(&mut run.life.changes).into_iter();
-    let mut mover = Mover::default();
+    let mut carried = Carried::new(node);
     let mut incarnation = 0;
     let mut down = run.life.unborn;
+    let mut down_since = down.then(Instant::now);
     loop {
         if down {
             let Some((at, Change::Restart(persist))) = changes.next() else {
@@ -589,10 +675,16 @@ async fn live(mut run: NodeRun) -> NodeEnd {
             };
             let restart = run.instant(at);
             tokio::time::sleep_until(restart.into()).await;
-            run.injections
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .skip_before(restart);
+            let missed = {
+                let mut injections = run
+                    .injections
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                injections.skip_before(restart);
+                injections.ticks_before(restart)
+            };
+            down_ticks(&mut carried, node, missed, down_since.take());
+            run.hub.skip_poisons_before(node, restart);
             match persist {
                 Persist::Kept => {}
                 Persist::Lost => {
@@ -611,11 +703,11 @@ async fn live(mut run: NodeRun) -> NodeEnd {
             run.recorder().restarted();
             incarnation += 1;
         }
-        let up = match run.incarnate(incarnation, mover).await {
+        let up = match run.incarnate(incarnation, carried).await {
             Ok(up) => up,
             Err(failure) => {
                 end.failures.push(failure);
-                break;
+                return end;
             }
         };
         end.boots.push((incarnation, up.booted));
@@ -642,6 +734,7 @@ async fn live(mut run: NodeRun) -> NodeEnd {
         if crashing && !ended_early {
             run.hub.down(node);
             writer_crash.crash();
+            down_since = Some(stop);
         }
         drop(future);
         let port = port.await;
@@ -649,15 +742,15 @@ async fn live(mut run: NodeRun) -> NodeEnd {
             end.failures
                 .push(NodeFailure::Host("its ledger writer panicked".to_owned()));
         }
-        mover = match port {
-            Ok(mover) => mover,
+        carried = match port {
+            Ok(carried) => carried,
             Err(error) => {
                 end.failures
                     .push(NodeFailure::Host(format!("its hub port failed: {error}")));
-                break;
+                return end;
             }
         };
-        let counters = mover.counters(node, incarnation);
+        let counters = carried.mover.counters(node, incarnation);
         end.frames.frames_sent += counters.frames_sent;
         end.frames.frames_received += counters.frames_received;
         end.frames.fragmented_reassembled += counters.fragmented_reassembled;
@@ -668,11 +761,29 @@ async fn live(mut run: NodeRun) -> NodeEnd {
         if !crashing {
             break;
         }
-        mover.down(node);
+        carried.mover.down(node);
         run.recorder().crashed();
         down = true;
     }
+    let missed = run
+        .injections
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ticks_before(run.end);
+    down_ticks(&mut carried, node, missed, down_since);
+    end.carried = Some((carried, incarnation));
     end
+}
+
+fn down_ticks(carried: &mut Carried, node: u64, missed: Vec<Tick>, since: Option<Instant>) {
+    let Some(since) = since else {
+        return;
+    };
+    for tick in missed.into_iter().filter(|tick| tick.at >= since) {
+        carried
+            .attacker
+            .tick(tick.op, tick.ahead, None, node, 0, true);
+    }
 }
 
 fn print_host(settled: &[(Recorder, Option<NodeEnd>)], proposing: Duration, wall: Duration) {

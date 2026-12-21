@@ -1624,13 +1624,36 @@ fn floor(records: &RunRecords, needs: &Needs, scopes: Vec<Resolved>) -> Floor {
     floor
 }
 
+struct FragmentView<'a> {
+    reports: &'a [FragmentReport],
+    host_failed: BTreeSet<u64>,
+}
+
+impl<'a> FragmentView<'a> {
+    fn new(reports: &'a [FragmentReport], records: &RunRecords) -> Self {
+        let host_failed = (0..)
+            .zip(&records.nodes)
+            .filter(|(_, record)| {
+                record.failures.iter().any(|failure| {
+                    matches!(failure, NodeFailure::Host(_) | NodeFailure::Panicked { .. })
+                })
+            })
+            .map(|(node, _)| node)
+            .collect();
+        Self {
+            reports,
+            host_failed,
+        }
+    }
+}
+
 fn vacuity(
     needs: &Needs,
     safety: &[SafetyReport],
     ops: &[Activation],
     wire_rules: &[WireRule],
     injected: &[Injected],
-    fragments: &[FragmentReport],
+    fragments: &FragmentView<'_>,
     anchored: &[Anchored],
 ) -> Vec<String> {
     let mut reasons = Vec::new();
@@ -1653,8 +1676,10 @@ fn vacuity(
             injected.op
         ));
     }
-    for report in fragments.iter().filter(|report| report.activated()) {
-        let unaffected = report.unaffected();
+    let host_failed = &fragments.host_failed;
+    for report in fragments.reports.iter().filter(|report| report.activated()) {
+        let mut unaffected = report.unaffected();
+        unaffected.retain(|victim| !host_failed.contains(victim));
         if !unaffected.is_empty() {
             reasons.push(format!(
                 "{} activated nothing at {}: those victims were unaffected",
@@ -1663,12 +1688,24 @@ fn vacuity(
             ));
         }
     }
-    for report in fragments.iter().filter(|report| !report.activated()) {
+    let unjudged = |report: &&FragmentReport| {
+        host_failed.contains(&report.claimed)
+            || report
+                .activated_at
+                .keys()
+                .any(|victim| host_failed.contains(victim))
+    };
+    for report in fragments
+        .reports
+        .iter()
+        .filter(|report| !report.activated())
+        .filter(|report| !unjudged(report))
+    {
         let (op, claimed) = (&report.op, report.claimed);
         let ticks = report.ticks;
         let scheme = scheme_name(needs.scheme);
         reasons.push(match (ticks.observed, report.kind) {
-            (0, _) if ticks.down == ticks.ticks => format!(
+            (0, _) if ticks.ticks > 0 && ticks.down == ticks.ticks => format!(
                 "{op} poisoned nothing: node {claimed} was down at every refresh tick in the \
                  window, so no id was observed"
             ),
@@ -2005,7 +2042,7 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         &ops,
         &wire_rules,
         &injected,
-        &fragments,
+        &FragmentView::new(&fragments, records),
         &anchored,
     );
     vacuous.extend(restart_hazards(needs, &ops));

@@ -202,12 +202,13 @@ impl Backend {
         match (self, kind) {
             (Self::Sim, FragmentAttack::SpamPartials) => Label::Unsupported(
                 "needs honest partials in flight; the sim delivers a message's frames at once \
-                 (in-process/UDP)",
+                 (UDP)",
             ),
-            (Self::Sim, _) => Label::Native,
-            (Self::InProcess, _) => {
-                Label::Unsupported("the in-process fragment attack is not lowered yet")
-            }
+            (Self::InProcess, FragmentAttack::SpamPartials) => Label::Unsupported(
+                "needs honest partials in flight; the hub hands a message's frames to the \
+                 victim's port in one burst, open only between two of its polls (UDP)",
+            ),
+            (Self::Sim | Self::InProcess, _) => Label::Native,
             (Self::Udp, _) => Label::Unsupported("lands with the mux forge path"),
         }
     }
@@ -2431,10 +2432,7 @@ mod tests {
                 .label
         };
         assert_eq!(label(Backend::Sim), Label::Native);
-        assert_eq!(
-            label(Backend::InProcess),
-            Label::Unsupported("the in-process fragment attack is not lowered yet")
-        );
+        assert_eq!(label(Backend::InProcess), Label::Native);
         assert_eq!(
             label(Backend::Udp),
             Label::Unsupported("lands with the mux forge path")
@@ -2465,7 +2463,7 @@ mod tests {
     }
 
     #[test]
-    fn spam_partials_are_unsupported_on_the_sim() {
+    fn spam_partials_are_unsupported_on_the_sim_and_in_process() {
         let window = Offset::deadline(12)..Offset::deadline(20);
         let refresh = std::time::Duration::from_millis(50);
         let spam =
@@ -2475,7 +2473,16 @@ mod tests {
             unmet(&refusal, Backend::Sim).contains(
                 &".inject_fragment(FragmentAttack::SpamPartials, 0, [1], 1.4s..2.2s, 7, 50ms) is \
                   unsupported: needs honest partials in flight; the sim delivers a message's \
-                  frames at once (in-process/UDP)"
+                  frames at once (UDP)"
+                    .to_owned()
+            ),
+            "{refusal}"
+        );
+        assert!(
+            unmet(&refusal, Backend::InProcess).contains(
+                &".inject_fragment(FragmentAttack::SpamPartials, 0, [1], 1.4s..2.2s, 7, 50ms) is \
+                  unsupported: needs honest partials in flight; the hub hands a message's frames \
+                  to the victim's port in one burst, open only between two of its polls (UDP)"
                     .to_owned()
             ),
             "{refusal}"

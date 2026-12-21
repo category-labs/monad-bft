@@ -26,11 +26,17 @@ use std::{
 
 use monad_pq_api::{NodeId, Timestamp, transport::TransportOutput};
 use monad_pq_net::{transport::NodeLink, wire::WireMessage};
-use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
+use tokio::sync::{
+    Notify,
+    mpsc::{self, Receiver, Sender, error::TrySendError},
+};
 
 use crate::{
+    fragment_attack::{Attacker, Poison, Victim},
     mover::{Datagram, Mover},
+    offset::WallClock,
     run_record::{HubCounts, InjectCounters},
+    scenario::FragmentAttack,
 };
 
 pub(crate) struct Due {
@@ -40,16 +46,26 @@ pub(crate) struct Due {
     pub counters: InjectCounters,
 }
 
+pub(crate) struct Tick {
+    pub at: Instant,
+    pub op: usize,
+    pub attack: FragmentAttack,
+    pub ahead: u64,
+    pub victims: Vec<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct Injections {
     due: VecDeque<Due>,
+    ticks: VecDeque<Tick>,
     forged_msg_id: u64,
 }
 
 impl Injections {
-    pub(crate) fn new(due: VecDeque<Due>) -> Self {
+    pub(crate) fn new(due: VecDeque<Due>, ticks: VecDeque<Tick>) -> Self {
         Self {
             due,
+            ticks,
             forged_msg_id: 0,
         }
     }
@@ -57,6 +73,34 @@ impl Injections {
     pub(crate) fn skip_before(&mut self, since: Instant) {
         self.due.retain(|due| due.at >= since);
     }
+
+    pub(crate) fn ticks_before(&mut self, until: Instant) -> Vec<Tick> {
+        let missed = self.ticks.partition_point(|tick| tick.at < until);
+        self.ticks.drain(..missed).collect()
+    }
+}
+
+pub(crate) struct Carried {
+    pub mover: Mover,
+    pub attacker: Attacker,
+    pub victim: Victim,
+}
+
+impl Carried {
+    pub(crate) fn new(node: u64) -> Self {
+        Self {
+            mover: Mover::default(),
+            attacker: Attacker::default(),
+            victim: Victim::new(node),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Incarnation {
+    pub number: u32,
+    pub clock: WallClock,
+    pub fault: PortFault,
 }
 
 struct Inbound {
@@ -68,6 +112,8 @@ struct Inbound {
     unaddressed: AtomicU64,
     scheduled_down: AtomicBool,
     to_scheduled_down: AtomicU64,
+    poisons: Mutex<VecDeque<(Instant, Poison)>>,
+    poisoned: Notify,
 }
 
 pub(crate) struct Hub {
@@ -103,6 +149,8 @@ impl Hub {
                     unaddressed: AtomicU64::new(0),
                     scheduled_down: AtomicBool::new(false),
                     to_scheduled_down: AtomicU64::new(0),
+                    poisons: Mutex::new(VecDeque::new()),
+                    poisoned: Notify::new(),
                 }
             })
             .collect();
@@ -122,9 +170,9 @@ impl Hub {
     pub(crate) fn attach(
         self: &Arc<Self>,
         node: u64,
-        mover: Mover,
+        carried: Carried,
         link: NodeLink,
-        fault: PortFault,
+        incarnation: Incarnation,
         injections: Arc<Mutex<Injections>>,
     ) -> Port {
         let inbound = self.inbound(node);
@@ -136,14 +184,45 @@ impl Hub {
             .expect("an attached node has a queue");
         Port {
             node,
-            mover,
+            carried,
             link,
             receiver,
             queue,
             hub: Arc::clone(self),
-            fault,
+            incarnation,
             injections,
         }
+    }
+
+    fn poison(&self, victim: u64, at: Instant, poison: Poison) {
+        let inbound = self.inbound(victim);
+        let mut poisons = lock(&inbound.poisons);
+        let after = poisons.partition_point(|(due, _)| *due <= at);
+        poisons.insert(after, (at, poison));
+        drop(poisons);
+        inbound.poisoned.notify_one();
+    }
+
+    fn next_poison(&self, node: u64) -> Option<Instant> {
+        lock(&self.inbound(node).poisons).front().map(|(at, _)| *at)
+    }
+
+    fn take_poison(&self, node: u64) -> Option<Poison> {
+        let mut poisons = lock(&self.inbound(node).poisons);
+        poisons
+            .front()
+            .is_some_and(|(at, _)| *at <= Instant::now())
+            .then(|| poisons.pop_front())
+            .flatten()
+            .map(|(_, poison)| poison)
+    }
+
+    pub(crate) fn skip_poisons_before(&self, node: u64, since: Instant) {
+        lock(&self.inbound(node).poisons).retain(|(at, _)| *at >= since);
+    }
+
+    pub(crate) fn timestamp_at(&self, at: Instant) -> Timestamp {
+        Timestamp::from_nanos(at.saturating_duration_since(self.start).as_nanos())
     }
 
     pub(crate) fn close(&self, node: u64) {
@@ -213,12 +292,12 @@ impl Hub {
 
 pub(crate) struct Port {
     node: u64,
-    mover: Mover,
+    carried: Carried,
     link: NodeLink,
     receiver: Receiver<Datagram>,
     queue: Sender<Datagram>,
     hub: Arc<Hub>,
-    fault: PortFault,
+    incarnation: Incarnation,
     injections: Arc<Mutex<Injections>>,
 }
 
@@ -234,6 +313,55 @@ impl Port {
         lock(&self.injections).due.front().map(|due| due.at)
     }
 
+    fn next_tick(&self) -> Option<Instant> {
+        lock(&self.injections).ticks.front().map(|tick| tick.at)
+    }
+
+    fn scheduled_down(&self) -> bool {
+        self.hub
+            .inbound(self.node)
+            .scheduled_down
+            .load(Ordering::Relaxed)
+    }
+
+    fn tick(&mut self) {
+        let Some(tick) = lock(&self.injections).ticks.pop_front() else {
+            return;
+        };
+        let down = self.scheduled_down();
+        let mover = (!down).then_some(&self.carried.mover);
+        let (node, incarnation) = (self.node, self.incarnation.number);
+        let attacker = &mut self.carried.attacker;
+        let Some(seen) = attacker.tick(tick.op, tick.ahead, mover, node, incarnation, down) else {
+            return;
+        };
+        let poison = Poison {
+            op: tick.op,
+            attack: tick.attack,
+            claimed: NodeId::dummy(node),
+            seen,
+            ahead: tick.ahead,
+        };
+        let at = Instant::now();
+        for victim in tick.victims {
+            self.hub.poison(victim, at, poison);
+        }
+    }
+
+    fn poisoned(&mut self) {
+        let Some(poison) = self.hub.take_poison(self.node) else {
+            return;
+        };
+        if self.scheduled_down() {
+            return;
+        }
+        let Carried { mover, victim, .. } = &mut self.carried;
+        let now = self.hub.now();
+        for inbound in victim.poison(mover, self.incarnation.number, now, poison) {
+            self.link.send(TransportOutput::FromWire(inbound));
+        }
+    }
+
     fn inject(&mut self) {
         let (due, msg_id) = {
             let mut injections = lock(&self.injections);
@@ -244,45 +372,51 @@ impl Port {
             injections.forged_msg_id += 1;
             (due, msg_id)
         };
-        if self
-            .hub
-            .inbound(self.node)
-            .scheduled_down
-            .load(Ordering::Relaxed)
-        {
+        if self.scheduled_down() {
             return;
         }
         let claimed = NodeId::dummy(due.claimed);
-        let frames = self
-            .mover
-            .forge_to(self.node, claimed, msg_id, &due.message);
+        let mover = &mut self.carried.mover;
+        let frames = mover.forge_to(self.node, claimed, msg_id, &due.message);
         due.counters.delivered.fetch_add(1, Ordering::Relaxed);
-        if let Some(inbound) = self.mover.receive_all(self.hub.now(), &frames) {
+        if let Some(inbound) = mover.receive_all(self.hub.now(), &frames) {
             due.counters.accepted.fetch_add(1, Ordering::Relaxed);
             self.link.send(TransportOutput::FromWire(inbound));
         }
     }
 
-    pub(crate) async fn run(mut self) -> Mover {
+    pub(crate) async fn run(mut self) -> Carried {
+        let hub = Arc::clone(&self.hub);
+        let notify = &hub.inbound(self.node).poisoned;
         loop {
-            let next_due = self.next_due();
+            let woken = notify.notified();
+            let (next_due, next_tick) = (self.next_due(), self.next_tick());
+            let next_poison = hub.next_poison(self.node);
+            let fault = self.incarnation.fault;
             tokio::select! {
                 input = self.link.recv() => {
                     let Some(input) = input else {
                         break;
                     };
-                    for datagram in self.mover.send(self.node, input) {
+                    let Carried { mover, attacker, .. } = &mut self.carried;
+                    for datagram in mover.send(self.node, input) {
                         self.hub.deliver(self.node, datagram);
                     }
+                    let now = self.incarnation.clock.now();
+                    attacker.note_spent(mover, self.node, self.incarnation.number, now);
                 }
                 Some(datagram) = self.receiver.recv() => {
-                    if let Some(inbound) = self.mover.receive(self.hub.now(), &datagram) {
+                    let mover = &mut self.carried.mover;
+                    if let Some(inbound) = mover.receive(self.hub.now(), &datagram) {
                         self.link.send(TransportOutput::FromWire(inbound));
                     }
                 }
                 () = until(next_due) => self.inject(),
-                () = until(self.fault.at) => {
-                    assert!(!self.fault.panics, "a test fault in node {}'s hub port", self.node);
+                () = until(next_tick) => self.tick(),
+                () = until(next_poison) => self.poisoned(),
+                () = woken => {}
+                () = until(fault.at) => {
+                    assert!(!fault.panics, "a test fault in node {}'s hub port", self.node);
                     break;
                 }
             }
@@ -295,7 +429,7 @@ impl Port {
             *queue = None;
         }
         drop(queue);
-        self.mover
+        self.carried
     }
 }
 
@@ -315,6 +449,7 @@ mod tests {
         transport::{Link, TransportHandle},
         wire::WireMessage,
     };
+    use monad_pq_node::harness::Clock;
 
     use super::*;
     use crate::{
@@ -362,15 +497,18 @@ mod tests {
             mover
         }
 
+        fn carried(&self, node: u64) -> Carried {
+            Carried {
+                mover: self.mover(node),
+                ..Carried::new(node)
+            }
+        }
+
         fn port(&self, node: u64) -> (TransportHandle, Port) {
             let (handle, link) = Link::pair();
-            let port = self.hub.attach(
-                node,
-                self.mover(node),
-                link,
-                PortFault::default(),
-                Arc::default(),
-            );
+            let port = self
+                .hub
+                .attach(node, self.carried(node), link, first(), Arc::default());
             (handle, port)
         }
 
@@ -378,6 +516,14 @@ mod tests {
             for datagram in mover.send(from, to_wire(to, cadence())) {
                 self.hub.deliver(from, datagram);
             }
+        }
+    }
+
+    fn first() -> Incarnation {
+        Incarnation {
+            number: 0,
+            clock: WallClock::genesis_after(Clock::start(), Duration::ZERO),
+            fault: PortFault::default(),
         }
     }
 
@@ -424,7 +570,7 @@ mod tests {
         drop(handles);
         let mut movers: Vec<Mover> = threads
             .into_iter()
-            .map(|thread| thread.join().expect("the port ends with its link"))
+            .map(|thread| thread.join().expect("the port ends with its link").mover)
             .collect();
         let (zero, one) = (movers[0].counters(0, 0), movers[1].counters(1, 0));
         assert!(zero.frames_sent > 1);
@@ -524,15 +670,11 @@ mod tests {
             message: cadence(),
             counters: counters.clone(),
         };
-        let injections = Injections::new([due(2, &member), due(9, &stranger)].into());
+        let injections =
+            Injections::new([due(2, &member), due(9, &stranger)].into(), VecDeque::new());
         let (mut handle, link) = Link::pair();
-        let port = net.hub.attach(
-            1,
-            net.mover(1),
-            link,
-            PortFault::default(),
-            Arc::new(Mutex::new(injections)),
-        );
+        let injections = Arc::new(Mutex::new(injections));
+        let port = net.hub.attach(1, net.carried(1), link, first(), injections);
         let thread = thread::spawn(move || runtime().block_on(port.run()));
         assert_eq!(received(&mut handle), (NodeId::dummy(2), cadence()));
         drop(handle);
