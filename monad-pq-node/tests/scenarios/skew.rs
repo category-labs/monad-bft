@@ -14,8 +14,8 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 //! Clock skew: how far the validators' clocks may be apart. A validator
-//! reads the simulation's time plus its offset; deadlines are a function of
-//! the slot, so a clock that is ahead votes early and one that is behind
+//! reads the simulation's time plus its offset; all of them agree on the
+//! deadlines, so a clock that is ahead votes early and one that is behind
 //! proposes late. 10 ms links, delta 150 ms, proposals sealed 500 ms before
 //! the deadline (the lead).
 //!

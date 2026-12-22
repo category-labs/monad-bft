@@ -21,6 +21,12 @@
 
 mod availability;
 pub mod chorus;
+mod context;
+mod fallback;
+mod pins;
+mod rounds;
+#[cfg(test)]
+pub(crate) mod test_util;
 
 use monad_mcp_common::{SlotRecipients, SlotScoped};
 use monad_mcp_epoch::stub::{EpochHandle, SlotOutOfBound};

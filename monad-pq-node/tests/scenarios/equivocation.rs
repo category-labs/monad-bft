@@ -51,8 +51,8 @@ fn byzantine(validators: u64, seen: Equivocations) -> SimNode {
     )
 }
 
-// LATENCY plus up to 1 ms hashed from link and send time: under constant latency the sim's
-// FIFO tie-break by sender fills every first clean set with node 0's side, so A always won
+// LATENCY plus up to 1 ms hashed from link and send time, so that the order of arrival
+// differs between slots and does not favour one side
 fn jittered() -> Network<NodeId, SimMessage> {
     Network::with_link_latency(|link, _| {
         // a hash stable across Rust releases, unlike DefaultHasher
@@ -101,7 +101,7 @@ fn run(validators: u64, parallel: Option<Parallel<NodeId>>) -> u64 {
         }
     }
     // both envelopes reached their halves and both won some lanes (the run is
-    // deterministic; the jitter decides which side fills each first clean set)
+    // deterministic; which side wins a lane depends on the votes in time)
     assert!(a_won > 0 && b_won > 0, "A {a_won} B {b_won}\n{summary}");
     let others: Vec<NodeId> = (1..validators).map(NodeId::dummy).collect();
     let (half_a, half_b) = others.split_at(others.len() / 2);

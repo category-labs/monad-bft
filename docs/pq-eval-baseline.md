@@ -1,5 +1,7 @@
 # Quantum Cadence node: baseline measurements
 
+> These figures predate the rewrite of Cadence, Coda and the Conductor on 2026-12-21 and have not been measured again since. A run of the current code need not reproduce them.
+
 Reference figures for the Quantum Cadence node (`monad-pq-*`) from the evaluation suite
 (`monad-pq-node/tests/eval/`, see its `README.md` for every parameter and metric, and
 `docs/pq-simulation-guide.md` for how to run it). They serve two purposes: a benchmark of the

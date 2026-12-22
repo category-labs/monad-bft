@@ -18,6 +18,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Debug,
     num::NonZeroU64,
     sync::Arc,
 };
@@ -25,7 +26,7 @@ use std::{
 use monad_mcp_common::{
     SlotScoped,
     spec::{ProposalHeader as _, Stake as _, ValidatorData as _},
-    stub::{NodeCredential, ValidatorData},
+    stub::{KeyPair, NodeCredential, ValidatorData},
 };
 use monad_mcp_epoch::stub::election::FixedProposerSchedule;
 use monad_pq_api::{
@@ -37,12 +38,14 @@ use monad_pq_api::{
     chain_sync::{ChainCert, ChainHash, ChainVote},
     persist::PersistStore,
 };
+use monad_pq_coda::{Choice, CodaMessage, DUMMY_VIEW, Step};
 
 use super::{
-    Cadence, CadenceConfig, CadenceWireMsg,
+    Cadence, CadenceConfig, CadenceWireMsg, LaneMessage, PathEntry, SlotCodaMessage,
     conductor::ConductorConfig,
-    persist::{PersistKey, PersistValue},
-    slot::chorus::tests::{decoded, invalid, proposal_header},
+    message::WindowMessage,
+    persist::{PersistKey, PersistValue, SlotPersist, WindowPersist},
+    slot::test_util::{decoded, invalid, proposal_header},
 };
 
 const DELTA: TimestampDelta = TimestampDelta::from_millis(50);
@@ -50,6 +53,7 @@ const LATENCY: TimestampDelta = TimestampDelta::from_millis(10);
 const INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
 const GENESIS: Timestamp = Timestamp::from_millis(200);
 const REPEAT: TimestampDelta = TimestampDelta::from_millis(60);
+const SLOTS_PER_WINDOW: u64 = 4;
 
 fn deadline(slot: u64) -> Timestamp {
     GENESIS.checked_add_deltas(INTERVAL, slot).unwrap()
@@ -81,8 +85,8 @@ enum Ev {
     },
     Da {
         to: u64,
-        slot: Slot,
-        event: ChorusDAEvent,
+        root: RootId,
+        step: DaStep,
     },
     Repeat,
     Crash(u64),
@@ -91,6 +95,109 @@ enum Ev {
         to: u64,
         cap: Slot,
     },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct RootId {
+    slot: Slot,
+    lane: u8,
+    pid: ProposalId,
+}
+
+// what arrives at the DA of a node, or is due there
+#[derive(Clone, Copy)]
+enum DaStep {
+    // the proposer's signed header and the node's own chunks
+    Disseminated,
+    // the chunks of this validator, without the signed header
+    Relayed(u64),
+    // ask every holder of the pin, and again after 2Δ
+    PullRound,
+    // ask the holders that a later pin added
+    PullFrom(ValidatorSet),
+    // a pull of this validator
+    Pulled(u64),
+    // the signed header, and those of the chunks of `from` and of the node
+    // itself that `from` holds
+    Served {
+        from: u64,
+        has_own: bool,
+        has_requested: bool,
+    },
+}
+
+// What the DA of one node has, as monad-mcp-da: a crash loses it all, and
+// nothing is disseminated twice.
+struct SimDa {
+    // its passes over the pulls that wait are Δ apart from here
+    started: Timestamp,
+    // the open slots, with their deadlines
+    deadlines: BTreeMap<Slot, Timestamp>,
+    proposals: BTreeMap<(Slot, u8), Vec<Held>>,
+}
+
+struct Held {
+    pid: ProposalId,
+    has_header: bool,
+    // whose chunks the node holds
+    chunks_of: BTreeSet<u64>,
+    is_decoded: bool,
+    // the holders to pull from
+    pin: Option<ValidatorSet>,
+}
+
+impl SimDa {
+    fn new(started: Timestamp) -> Self {
+        Self {
+            started,
+            deadlines: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+        }
+    }
+
+    fn lane(&mut self, root: RootId) -> &mut Vec<Held> {
+        self.proposals.entry((root.slot, root.lane)).or_default()
+    }
+
+    fn held(&mut self, root: RootId) -> &mut Held {
+        let lane = self.lane(root);
+        let position = lane.iter().position(|held| held.pid == root.pid);
+        let position = position.unwrap_or_else(|| {
+            lane.push(Held {
+                pid: root.pid,
+                has_header: false,
+                chunks_of: BTreeSet::new(),
+                is_decoded: false,
+                pin: None,
+            });
+            lane.len() - 1
+        });
+        &mut lane[position]
+    }
+
+    // the first pass that is not before `time`
+    fn pass_from(&self, time: Timestamp) -> Timestamp {
+        let mut pass = self.started;
+        while pass < time {
+            pass = pass + DELTA;
+        }
+        pass
+    }
+
+    // chunks wait for their signed header only with a pin, or in a lane that
+    // has no signed header yet
+    fn keeps_chunks(&mut self, root: RootId) -> bool {
+        let lane = self.lane(root);
+        let mut own = lane.iter().filter(|held| held.pid == root.pid);
+        own.any(|held| held.has_header || held.pin.is_some())
+            || lane.iter().all(|held| !held.has_header)
+    }
+
+    fn add_header(&mut self, root: RootId) {
+        self.held(root).has_header = true;
+        let lane = self.lane(root);
+        lane.retain(|held| held.has_header || held.pin.is_some());
+    }
 }
 
 // what the harness saw of a node, across its restarts
@@ -114,10 +221,34 @@ struct Node {
     store: PersistStore<PersistKey, PersistValue>,
     // messages repeated until CapAgreed
     live: Vec<(Slot, Recipients, CadenceWireMsg)>,
+    da: SimDa,
     trace: Trace,
 }
 
 type DropRule = Box<dyn Fn(u64, u64, &CadenceWireMsg) -> bool>;
+
+// splitmix64
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (mixed ^ (mixed >> 31)) % bound
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.below(items.len() as u64) as usize]
+    }
+}
+
+// a network with random delays below Δ, which may also lose messages
+struct Weather {
+    rng: Rng,
+    loss_percent: u64,
+}
 
 struct Sim {
     n: u64,
@@ -135,11 +266,17 @@ struct Sim {
     epoch: EpochHandle,
     // per (slot, lane) the disseminated roots; absent: everyone, valid
     plans: BTreeMap<(u64, u8), Vec<Root>>,
-    // (node, slot, lane, pid) DA resolved, with its validity
-    resolved: Vec<(u64, u64, u8, ProposalId, bool)>,
-    // roots whose holders never relay (a Byzantine positive claim)
+    // roots whose holders never relay or serve (a Byzantine positive claim)
     unrelayed: Vec<ProposalId>,
+    // roots whose relayed chunks never reach this validator; pulls still work
+    lost_relays: Vec<(ProposalId, u64)>,
+    // (by, to): the pulls of one validator that never reach another
+    lost_pulls: Vec<(u64, u64)>,
+    // validators whose DA neither relays nor serves
+    byzantine: Vec<u64>,
     drop: DropRule,
+    // None: every message takes LATENCY
+    weather: Option<Weather>,
 }
 
 impl Sim {
@@ -190,15 +327,19 @@ impl Sim {
             nodes: Vec::new(),
             epoch,
             plans: BTreeMap::new(),
-            resolved: Vec::new(),
             unrelayed: Vec::new(),
+            lost_relays: Vec::new(),
+            lost_pulls: Vec::new(),
+            byzantine: Vec::new(),
             drop: Box::new(|_, _, _| false),
+            weather: None,
         };
         for id in 0..n {
             sim.nodes.push(Node {
                 cadence: Some(sim.cadence(id)),
                 store: PersistStore::default(),
                 live: Vec::new(),
+                da: SimDa::new(Timestamp::GENESIS),
                 trace: Trace::default(),
             });
         }
@@ -223,10 +364,11 @@ impl Sim {
 
     fn cadence(&self, id: u64) -> Cadence {
         let nz = |value| NonZeroU64::new(value).unwrap();
+        let (window, boundary) = (nz(SLOTS_PER_WINDOW), nz(SLOTS_PER_WINDOW / 2));
         let config = CadenceConfig {
             credential: NodeCredential::dummy(id),
             delta: DELTA,
-            conductor: ConductorConfig::new(nz(4), nz(2), INTERVAL, GENESIS).unwrap(),
+            conductor: ConductorConfig::new(window, boundary, INTERVAL, GENESIS).unwrap(),
         };
         Cadence::new(config, self.epoch.clone())
     }
@@ -313,11 +455,7 @@ impl Sim {
                     cadence.handle(now, CadenceInput::Message(inbound))
                 });
             }
-            Ev::Da { to, slot, event } => {
-                self.with_node(to, |cadence| {
-                    cadence.handle(now, CadenceInput::DAEvent(slot, event))
-                });
-            }
+            Ev::Da { to, root, step } => self.da_step(to, root, step),
             Ev::Repeat => {
                 for from in 0..self.n {
                     if self.nodes[from as usize].cadence.is_none() {
@@ -333,8 +471,11 @@ impl Sim {
             Ev::Crash(id) => {
                 let node = &mut self.nodes[id as usize];
                 node.cadence = None;
-                // the network's repeats die with the process
+                // the network's repeats and DA die with the process
                 node.live.clear();
+                node.da = SimDa::new(now);
+                self.queue
+                    .retain(|_, ev| !matches!(ev, Ev::Da { to, .. } if *to == id));
             }
             Ev::Restart(id) => {
                 let mut cadence = self.cadence(id);
@@ -342,6 +483,7 @@ impl Sim {
                     cadence.recover(*key, value.clone());
                 }
                 self.nodes[id as usize].cadence = Some(cadence);
+                self.nodes[id as usize].da = SimDa::new(now);
                 self.with_node(id, |cadence| cadence.recovered(now));
             }
             Ev::ChainCert { to, cap } => {
@@ -392,6 +534,11 @@ impl Sim {
         let now = self.now;
         match output {
             CadenceOutput::Message(outbound) => {
+                assert!(
+                    self.is_persisted(id, &outbound.message),
+                    "node {id} sent what it did not persist: {:?}",
+                    outbound.message
+                );
                 let node = &mut self.nodes[id as usize];
                 node.trace.sent.push((now, outbound.message.clone()));
                 if let Some(RepeatUntil::CapAdvanced(slot)) = outbound.qos.repeat_until {
@@ -415,13 +562,16 @@ impl Sim {
                 }
             }
             CadenceOutput::DACommand(slot, command) => {
-                if let ChorusDACommand::Pin { j, pid, holders } = command {
-                    let lane = usize::from(j) as u8;
-                    // outside the reach, DA pulls the signed header from a holder
-                    let reach = self.reach_of(slot.get(), lane, pid);
-                    let from_holder = reach.iter().any(|r| holders.contains(self.index(*r)));
-                    if reach.contains(&id) || from_holder {
-                        self.da_decode(id, slot.get(), lane, pid, now + LATENCY);
+                match &command {
+                    ChorusDACommand::Pin { j, pid, holders } => {
+                        self.da_pin(id, slot, *j, *pid, *holders)
+                    }
+                    ChorusDACommand::Halt { j, pid } => {
+                        let lane = (slot, usize::from(*j) as u8);
+                        let held = self.nodes[id as usize].da.proposals.get_mut(&lane);
+                        for held in held.into_iter().flatten() {
+                            held.pin = held.pin.filter(|_| Some(held.pid) == *pid);
+                        }
                     }
                 }
                 self.nodes[id as usize].trace.da.push((slot, command));
@@ -463,57 +613,43 @@ impl Sim {
             if (self.drop)(from, to, &message) {
                 continue;
             }
+            let Some(latency) = self.latency() else {
+                continue;
+            };
             let ev = Ev::Deliver {
                 to,
                 from,
                 message: message.clone(),
             };
-            self.schedule(LATENCY, ev);
+            self.schedule(latency, ev);
         }
     }
 
-    // a proposer's header and our own chunks arrive Δ/2 before the deadline;
-    // deviation(F-da-replay): a restarted node's DA reports again what it
-    // resolved, on the slot's Opened
-    fn da_opened(&mut self, id: u64, slot: Slot, deadline: Timestamp) {
-        let now = self.now;
-        let resolved: Vec<_> = self
-            .resolved
-            .iter()
-            .filter(|(node, s, ..)| *node == id && *s == slot.get())
-            .copied()
-            .collect();
-        for (_, s, lane, pid, valid) in resolved {
-            self.da_resolve_to(id, s, lane, pid, valid, now + LATENCY);
-        }
+    // None: the message is lost
+    fn latency(&mut self) -> Option<TimestampDelta> {
+        let Some(Weather { rng, loss_percent }) = &mut self.weather else {
+            return Some(LATENCY);
+        };
+        let is_lost = rng.below(100) < *loss_percent;
+        let latency = TimestampDelta::from_millis(1 + rng.below(DELTA.as_millis() - 5));
+        (!is_lost).then_some(latency)
+    }
 
+    // a proposer's header and our own chunks arrive Δ/2 before the deadline;
+    // a slot that opens later than that has missed them
+    fn da_opened(&mut self, id: u64, slot: Slot, deadline: Timestamp) {
+        self.nodes[id as usize].da.deadlines.insert(slot, deadline);
         let when = deadline.saturating_sub_delta(TimestampDelta::from_millis(25));
+        if when <= self.now {
+            return;
+        }
         for lane in 0..self.num_lanes {
-            let mut admitted = false;
-            for root in self.roots(slot.get(), lane) {
-                if !root.reach.contains(&id) {
-                    continue;
-                }
-                let pid = root.header.pid();
-                let j = Lane::new_unchecked(lane);
-                for event in [
-                    ProposalDAEvent::HeaderReceived(root.header.clone()),
-                    ProposalDAEvent::ObligationFulfilled(pid),
-                ] {
-                    let event = ChorusDAEvent { j, event };
-                    self.schedule_at(
-                        when,
-                        Ev::Da {
-                            to: id,
-                            slot,
-                            event,
-                        },
-                    );
-                }
-                // DA admits the first signed header and decodes it from relays
-                if !admitted {
-                    admitted = true;
-                    self.da_decode(id, slot.get(), lane, pid, when + LATENCY);
+            for planned in self.roots(slot.get(), lane) {
+                if planned.reach.contains(&id) {
+                    let pid = planned.header.pid();
+                    let root = RootId { slot, lane, pid };
+                    let step = DaStep::Disseminated;
+                    self.schedule_at(when, Ev::Da { to: id, root, step });
                 }
             }
         }
@@ -525,58 +661,153 @@ impl Sim {
             .expect("a validator")
     }
 
-    fn reach_of(&self, slot: u64, lane: u8, pid: ProposalId) -> Vec<u64> {
-        let mut roots = self.roots(slot, lane).into_iter();
-        let root = roots.find(|root| root.header.pid() == pid);
-        root.map_or_else(Vec::new, |root| root.reach)
-    }
+    fn da_pin(&mut self, id: u64, slot: Slot, j: Lane, pid: ProposalId, holders: ValidatorSet) {
+        let now = self.now;
+        // the proposer holds what it proposed
+        let proposers = self.epoch.proposers_at(slot).unwrap();
+        let proposer = proposers.proposer(j).expect("a proposer");
+        let proposer = self.validators.index_of(&proposer).expect("a validator");
+        let named = holders.union(&ValidatorSet::from_iter([proposer]));
 
-    // DA relays on arrival, so a root that reached f+1 holders decodes at a
-    // node that admitted or pinned it, unless its holders never relay. As in
-    // Chorus, f+1 is by stake: DA assigns the chunks by stake, and a root
-    // that one heavy validator voted for alone is a candidate, which Step 3
-    // waits for until it decodes or f+1 vote against it.
-    fn da_decode(&mut self, to: u64, slot: u64, lane: u8, pid: ProposalId, time: Timestamp) {
-        let Some(root) = self
-            .roots(slot, lane)
-            .into_iter()
-            .find(|root| root.header.pid() == pid)
-        else {
-            return;
+        let lane = usize::from(j) as u8;
+        let root = RootId { slot, lane, pid };
+        let da = &mut self.nodes[id as usize].da;
+        let first_pull = da.deadlines[&slot] + DELTA;
+        let known = da.held(root).pin.replace(named);
+        let (time, step) = match known {
+            None if now < first_pull => (da.pass_from(first_pull), DaStep::PullRound),
+            None => (now, DaStep::PullRound),
+            Some(known) => {
+                da.held(root).pin = Some(known.union(&named));
+                if now < first_pull {
+                    return;
+                }
+                let added = named.iter().filter(|holder| !known.contains(*holder));
+                (now, DaStep::PullFrom(added.collect()))
+            }
         };
-        let seen = self
-            .resolved
-            .iter()
-            .any(|(n, s, l, p, _)| (*n, *s, *l, *p) == (to, slot, lane, pid));
-        if !self.is_small(&root.reach) || self.unrelayed.contains(&pid) || seen {
-            return;
-        }
-        self.resolved.push((to, slot, lane, pid, root.valid));
-        self.da_resolve_to(to, slot, lane, pid, root.valid, time);
+        self.schedule_at(time, Ev::Da { to: id, root, step });
     }
 
-    fn da_resolve_to(
-        &mut self,
-        to: u64,
-        slot: u64,
-        lane: u8,
-        pid: ProposalId,
-        valid: bool,
-        time: Timestamp,
-    ) {
-        let header = self
-            .roots(slot, lane)
-            .into_iter()
-            .find(|root| root.header.pid() == pid)
-            .expect("a planned root")
-            .header;
-        let j = Lane::new_unchecked(lane);
-        let outcome = if valid { decoded(pid) } else { invalid(pid) };
-        for event in [ProposalDAEvent::HeaderReceived(header), outcome] {
-            let event = ChorusDAEvent { j, event };
-            let slot = Slot(slot);
-            self.schedule_at(time, Ev::Da { to, slot, event });
+    // a relay, a pull or an answer, over the same network as the messages
+    fn da_send(&mut self, to: u64, root: RootId, step: DaStep) {
+        if let Some(latency) = self.latency() {
+            self.schedule(latency, Ev::Da { to, root, step });
         }
+    }
+
+    fn da_step(&mut self, to: u64, root: RootId, step: DaStep) {
+        let now = self.now;
+        let da = &mut self.nodes[to as usize].da;
+        if !da.deadlines.contains_key(&root.slot) {
+            return;
+        }
+        let withheld = self.unrelayed.contains(&root.pid) || self.byzantine.contains(&to);
+        match step {
+            DaStep::Disseminated => {
+                self.da_header(to, root);
+                self.da_event(to, root, ProposalDAEvent::ObligationFulfilled(root.pid));
+                let held = self.nodes[to as usize].da.held(root);
+                held.chunks_of.insert(to);
+                self.da_decode(to, root);
+                for other in (0..self.n).filter(|id| *id != to && !withheld) {
+                    if !self.lost_relays.contains(&(root.pid, other)) {
+                        self.da_send(other, root, DaStep::Relayed(to));
+                    }
+                }
+            }
+            DaStep::Relayed(from) => {
+                if da.keeps_chunks(root) {
+                    da.held(root).chunks_of.insert(from);
+                    self.da_decode(to, root);
+                }
+            }
+            DaStep::PullRound => {
+                let next = da.pass_from(now + DELTA * 2);
+                let held = da.held(root);
+                if let (false, Some(holders)) = (held.is_decoded, held.pin) {
+                    self.da_pull(to, root, holders);
+                    self.schedule_at(next, Ev::Da { to, root, step });
+                }
+            }
+            DaStep::PullFrom(holders) => {
+                if !da.held(root).is_decoded {
+                    self.da_pull(to, root, holders);
+                }
+            }
+            DaStep::Pulled(by) => {
+                // decoding a valid proposal gives every chunk, an invalid one none
+                let is_valid = self.planned(root).valid;
+                // a node that is down has no open slot and returned above
+                let held = self.nodes[to as usize].da.held(root);
+                if held.has_header && !withheld {
+                    let has_all = held.is_decoded && is_valid;
+                    let step = DaStep::Served {
+                        from: to,
+                        has_own: has_all || held.chunks_of.contains(&to),
+                        has_requested: has_all || held.chunks_of.contains(&by),
+                    };
+                    self.da_send(by, root, step);
+                }
+            }
+            DaStep::Served {
+                from,
+                has_own,
+                has_requested,
+            } => {
+                self.da_header(to, root);
+                let held = self.nodes[to as usize].da.held(root);
+                held.chunks_of.extend(has_own.then_some(from));
+                held.chunks_of.extend(has_requested.then_some(to));
+                self.da_decode(to, root);
+            }
+        }
+    }
+
+    fn da_pull(&mut self, by: u64, root: RootId, holders: ValidatorSet) {
+        for holder in holders.iter() {
+            let to = u64::from(*self.validators.node_id(holder));
+            if to != by && !self.lost_pulls.contains(&(by, to)) {
+                self.da_send(to, root, DaStep::Pulled(by));
+            }
+        }
+    }
+
+    // the signed header, reported once
+    fn da_header(&mut self, to: u64, root: RootId) {
+        let da = &mut self.nodes[to as usize].da;
+        if !da.held(root).has_header {
+            da.add_header(root);
+            let header = self.planned(root).header;
+            self.da_event(to, root, ProposalDAEvent::HeaderReceived(header));
+        }
+    }
+
+    // The chunks of f+1 validators decode. As in Chorus, f+1 is by stake: DA
+    // assigns the chunks by stake, so one heavy validator can be enough.
+    fn da_decode(&mut self, to: u64, root: RootId) {
+        let held = self.nodes[to as usize].da.held(root);
+        let owners: Vec<u64> = held.chunks_of.iter().copied().collect();
+        if held.is_decoded || !held.has_header || !self.is_small(&owners) {
+            return;
+        }
+        self.nodes[to as usize].da.held(root).is_decoded = true;
+        let is_valid = self.planned(root).valid;
+        let outcome = if is_valid { decoded } else { invalid };
+        self.da_event(to, root, outcome(root.pid));
+    }
+
+    fn da_event(&mut self, to: u64, root: RootId, event: ProposalDAEvent) {
+        let now = self.now;
+        let j = Lane::new_unchecked(root.lane);
+        let event = CadenceInput::DAEvent(root.slot, ChorusDAEvent { j, event });
+        self.with_node(to, |cadence| cadence.handle(now, event));
+    }
+
+    fn planned(&self, root: RootId) -> Root {
+        let mut planned = self.roots(root.slot.get(), root.lane).into_iter();
+        let planned = planned.find(|planned| planned.header.pid() == root.pid);
+        planned.expect("a planned root")
     }
 
     // a raw delivery under `from`, past the drop rule: a Byzantine sender
@@ -594,8 +825,61 @@ impl Sim {
         }
     }
 
+    // the Vote of a Byzantine validator in slot 0
+    fn inject_vote(&mut self, time: Timestamp, from: u64, to: &[u64], entries: &[Entry]) {
+        let entries = Lanes::from_vec(entries.to_vec()).unwrap();
+        let vote = CadenceWireMsg::signed_vote(Slot(0), entries, &KeyPair::dummy(from));
+        self.inject_at(time, from, to, vote);
+    }
+
+    fn inject_path(&mut self, time: Timestamp, from: u64, to: &[u64], entries: &[PathEntry]) {
+        let entries = Lanes::from_vec(entries.to_vec()).unwrap();
+        let vote = CadenceWireMsg::signed_path_vote(Slot(0), entries, &KeyPair::dummy(from));
+        self.inject_at(time, from, to, vote);
+    }
+
     fn trace(&self, id: u64) -> &Trace {
         &self.nodes[id as usize].trace
+    }
+
+    // the stored record of a slot
+    fn record(&self, id: u64, slot: u64) -> Option<&SlotPersist> {
+        let mut entries = self.nodes[id as usize].store.entries();
+        entries.find_map(|(key, value)| match value {
+            PersistValue::Slot(record) if *key == PersistKey::Slot(Slot(slot)) => Some(record),
+            _ => None,
+        })
+    }
+
+    // the stored record of the agreement on a window
+    fn window_record(&self, id: u64, window: u64) -> Option<&WindowPersist> {
+        let mut entries = self.nodes[id as usize].store.entries();
+        let records = entries.find_map(|(key, value)| match value {
+            PersistValue::Windows(records) if *key == PersistKey::Windows => Some(records),
+            _ => None,
+        })?;
+        let mut windows = records.windows.iter();
+        windows.find(|record| record.window == window)
+    }
+
+    // whether a restart from the store would send the message again
+    fn is_persisted(&self, id: u64, message: &CadenceWireMsg) -> bool {
+        let slot = message.slot().get();
+        if let CadenceWireMsg::Window { message, .. } = message {
+            let record = self.window_record(id, slot / SLOTS_PER_WINDOW);
+            return record.is_some_and(|record| match message {
+                WindowMessage::Coda(message) => record.coda.sent.contains(message),
+                WindowMessage::Finalized(deadline) => record.deadline == Some(*deadline),
+            });
+        }
+        let record = self.record(id, slot);
+        record.is_some_and(|record| is_recorded(record, message))
+    }
+
+    // the entry of one lane that the node gave to the fallback
+    fn adopted(&self, id: u64, slot: u64, lane: u8) -> Option<Entry> {
+        let adopted = self.record(id, slot)?.adopted.as_ref()?;
+        Some(adopted[Lane::new_unchecked(lane)])
     }
 
     fn commit(&self, id: u64, slot: u64) -> Option<&(Timestamp, Slot, Metablock, CommitPath)> {
@@ -614,12 +898,20 @@ impl Sim {
         })
     }
 
-    // per node and slot: Commit before Completed, Completed only after a
-    // quorum of Finalized, and every node commits the same metablock
+    // per slot: Commit before Completed, Completed after a quorum of Finalized,
+    // one metablock and one deadline over all nodes, no conflicting messages
     fn check_invariants(&self) {
         let mut decided: BTreeMap<Slot, Metablock> = BTreeMap::new();
+        let mut deadlines: BTreeMap<Slot, Timestamp> = BTreeMap::new();
         for id in 0..self.n {
             let trace = self.trace(id);
+            check_no_conflicting_messages(id, trace);
+            for (_, event) in &trace.lifecycle {
+                if let SlotLifecycle::Opened { slot, deadline } = event {
+                    let agreed = deadlines.entry(*slot).or_insert(*deadline);
+                    assert_eq!(agreed, deadline, "node {id}: the deadline of {slot:?}");
+                }
+            }
             let mut firsts: BTreeSet<Slot> = BTreeSet::new();
             // the first commit of each slot; later ones are replays
             let first_commits = trace.commits.iter().filter(|c| firsts.insert(c.1));
@@ -661,6 +953,89 @@ fn describe(output: &CadenceOutput<CadenceWireMsg>) -> String {
         CadenceOutput::DACommand(slot, command) => format!("DACommand({slot:?}, {command:?})"),
         CadenceOutput::SpeculativeCommit(slot, _) => format!("SpeculativeCommit({slot:?})"),
         CadenceOutput::Commit(slot, _, path) => format!("Commit({slot:?}, {path:?})"),
+    }
+}
+
+// whether a restart from the record would send the message again
+fn is_recorded(record: &SlotPersist, message: &CadenceWireMsg) -> bool {
+    match message {
+        CadenceWireMsg::Vote { entries, .. } => record.vote.as_ref() == Some(entries),
+        CadenceWireMsg::PathVote { entries, .. } => record.path_vote.as_ref() == Some(entries),
+        CadenceWireMsg::Finalized { metablock, .. } => {
+            matches!(&record.finalized, Some((finalized, _)) if finalized == metablock)
+        }
+        CadenceWireMsg::Coda { messages, .. } => {
+            messages.iter().all(|LaneMessage { lane, message }| {
+                let coda = record.coda.as_ref();
+                coda.is_some_and(|lanes| lanes[*lane].sent.contains(message))
+            })
+        }
+        CadenceWireMsg::Window { .. } => false,
+    }
+}
+
+// Over all restarts: one Vote, PathVote and Finalized per slot, one Finalized
+// per window, and the rules of `check_coda_messages` per lane and per window.
+fn check_no_conflicting_messages(id: u64, trace: &Trace) {
+    // Slot, then the kind of message
+    let mut once: BTreeMap<(Slot, u8), &CadenceWireMsg> = BTreeMap::new();
+    let mut coda: BTreeMap<(Slot, usize), Vec<&SlotCodaMessage>> = BTreeMap::new();
+    let mut windows: BTreeMap<Slot, Vec<&CodaMessage<Timestamp>>> = BTreeMap::new();
+    for (_, message) in &trace.sent {
+        let kind = match message {
+            CadenceWireMsg::Vote { .. } => 0,
+            CadenceWireMsg::PathVote { .. } => 1,
+            CadenceWireMsg::Finalized { .. } => 2,
+            CadenceWireMsg::Coda { slot, messages } => {
+                for LaneMessage { lane, message } in messages {
+                    let sent = coda.entry((*slot, usize::from(*lane))).or_default();
+                    if !sent.contains(&message) {
+                        sent.push(message);
+                    }
+                }
+                continue;
+            }
+            CadenceWireMsg::Window { slot, message } => match message {
+                WindowMessage::Finalized(_) => 3,
+                WindowMessage::Coda(message) => {
+                    let sent = windows.entry(*slot).or_default();
+                    if !sent.contains(&message) {
+                        sent.push(message);
+                    }
+                    continue;
+                }
+            },
+        };
+        let first = once.entry((message.slot(), kind)).or_insert(message);
+        assert_eq!(
+            *first, message,
+            "node {id} sent a second, different message"
+        );
+    }
+    for ((slot, lane), sent) in coda {
+        check_coda_messages(&sent, &format!("node {id} {slot:?} lane {lane}"));
+    }
+    for (slot, sent) in windows {
+        check_coda_messages(&sent, &format!("node {id} window at {slot:?}"));
+    }
+}
+
+// The distinct messages of one sender in one instance: one PROPOSAL, VOTE-1
+// and VOTE-2 per view, and no VOTE-2 beside a CANDIDATE for another value.
+fn check_coda_messages<V: PartialEq + Debug>(sent: &[&CodaMessage<V>], instance: &str) {
+    for (at, a) in sent.iter().enumerate() {
+        for b in &sent[..at] {
+            let is_repeated = a.step == b.step && a.view == b.view;
+            let is_single = !matches!(a.step, Step::Candidate | Step::Safe);
+            assert!(!(is_repeated && is_single), "{instance}: {a:?} and {b:?}");
+            for (vote, candidate) in [(a, b), (b, a)] {
+                let excluded = vote.step == Step::Vote2
+                    && candidate.step == Step::Candidate
+                    && candidate.view == vote.view + 1
+                    && candidate.value != vote.value;
+                assert!(!excluded, "{instance}: {vote:?} beside {candidate:?}");
+            }
+        }
     }
 }
 
@@ -778,6 +1153,13 @@ fn a_lane_reaching_f_plus_one_is_included_through_coda() {
         };
         assert!(!entries[Lane::new_unchecked(1)].is_fast());
         assert!(sim.trace(id).speculative.iter().all(|s| s.1 != Slot(0)));
+        // nodes 2 and 3 waited for the proposal: a pull at D + Δ, answered
+        if id >= 2 {
+            let mut sent = sim.trace(id).sent.iter();
+            let path_vote = sent.find(|(_, message)| *message == path_votes[0]);
+            let answered = deadline(0) + DELTA + LATENCY * 2;
+            assert_eq!(path_vote.unwrap().0, answered, "node {id}");
+        }
     }
     assert!(coda >= 1);
     // the next slots are fast again
@@ -801,7 +1183,8 @@ fn an_undecodable_f_plus_one_root_falls_back_to_bottom_after_the_bound() {
     sim.start();
     sim.run_until(deadline(5));
     sim.check_invariants();
-    let bound = deadline(0) + DELTA * 3;
+    // Step 3 waits until the time of Step 5, and no longer
+    let bound = deadline(0) + DELTA * 2;
     for id in 0..4 {
         let (_, _, metablock, path) = sim.commit(id, 0).expect("committed");
         assert_ne!(*path, CommitPath::Fast);
@@ -816,13 +1199,13 @@ fn an_undecodable_f_plus_one_root_falls_back_to_bottom_after_the_bound() {
             .iter()
             .find(|(_, m)| matches!(m, CadenceWireMsg::PathVote { slot: Slot(0), .. }))
             .expect("path vote");
-        assert!(*time >= bound, "node {id} did not wait for DA");
+        assert_eq!(*time, bound, "node {id}");
         let CadenceWireMsg::PathVote { entries, .. } = message else {
             unreachable!()
         };
         assert_eq!(
             entries[Lane::new_unchecked(1)],
-            crate::PathEntry::Fallback(Entry::Excluded)
+            PathEntry::Fallback(Entry::Excluded)
         );
     }
     // validators that never saw the header pin the root, naming its positive
@@ -865,7 +1248,7 @@ fn a_voter_pinned_to_a_rival_root_accepts_a_fast_entry() {
     ];
     sim.plan(0, 0, roots);
     let entries = Lanes::from_vec(vec![Entry::Included(b.pid())]).unwrap();
-    let key = monad_mcp_common::stub::KeyPair::dummy(0);
+    let key = KeyPair::dummy(0);
     let vote = CadenceWireMsg::signed_vote(Slot(0), entries, &key);
     let early = deadline(0).saturating_sub_delta(TimestampDelta::from_millis(20));
     sim.inject_at(early, 0, &[2], vote);
@@ -1071,7 +1454,8 @@ fn a_restart_reopens_from_the_agreed_cap_and_replays_halted_slots() {
     sim.check_invariants();
 
     let trace = sim.trace(1);
-    // nothing of slots 0 and 1 is reopened or resent
+    // nothing of slots 0 and 1 is reopened or resent; the messages of a
+    // window outlive its slots
     let reopened = trace.lifecycle.iter().any(|(t, event)| {
         *t > crash && matches!(event, SlotLifecycle::Opened { slot, .. } if *slot < Slot(2))
     });
@@ -1079,6 +1463,7 @@ fn a_restart_reopens_from_the_agreed_cap_and_replays_halted_slots() {
     assert!(
         trace.sent[before..]
             .iter()
+            .filter(|(_, m)| !matches!(m, CadenceWireMsg::Window { .. }))
             .all(|(_, m)| m.slot() >= Slot(2))
     );
     // slot 2 halted before the crash and lies above the cap: it is reopened,
@@ -1279,29 +1664,20 @@ fn eight_validators_include_an_f_plus_one_lane_through_coda() {
     assert!(coda >= 1);
 }
 
-// the Coda messages a node sent for a slot, by (kind, view)
-fn coda_sent(trace: &Trace, slot: u64) -> Vec<(u8, u64, CadenceWireMsg)> {
-    use monad_pq_coda::CodaMessage;
-
-    trace
-        .sent
-        .iter()
-        .filter_map(|(_, message)| match message {
-            CadenceWireMsg::Coda {
-                slot: s,
-                message: coda,
-            } if *s == Slot(slot) => {
-                let kind = match coda {
-                    CodaMessage::Prepare { .. } => 0,
-                    CodaMessage::Vote1 { .. } => 1,
-                    CodaMessage::Vote2 { .. } => 2,
-                    CodaMessage::Echo { .. } => return None,
-                };
-                Some((kind, coda.view(), message.clone()))
-            }
-            _ => None,
-        })
-        .collect()
+// the Coda messages a node sent for a lane of a slot, in order; a restart
+// repeats them
+fn coda_sent(trace: &Trace, slot: u64, lane: u8) -> Vec<(Timestamp, SlotCodaMessage)> {
+    let mut sent = Vec::new();
+    for (time, message) in &trace.sent {
+        let CadenceWireMsg::Coda { slot: s, messages } = message else {
+            continue;
+        };
+        let of_lane = messages
+            .iter()
+            .filter(|m| *s == Slot(slot) && m.lane == Lane::new_unchecked(lane));
+        sent.extend(of_lane.map(|m| (*time, m.message)));
+    }
+    sent
 }
 
 #[test]
@@ -1326,25 +1702,16 @@ fn a_crash_inside_coda_recovers_its_votes() {
     sim.run_until(deadline(6));
     sim.check_invariants();
 
-    let trace = sim.trace(3);
-    let before: Vec<_> = trace
-        .sent
-        .iter()
-        .filter(|(t, m)| *t < crash && matches!(m, CadenceWireMsg::Coda { slot: Slot(0), .. }))
-        .collect();
+    // check_invariants compared every vote of the two lives
+    let sent = coda_sent(sim.trace(3), 0, 1);
+    let (before, after): (Vec<_>, Vec<_>) = sent.into_iter().partition(|(t, _)| *t < crash);
     assert!(!before.is_empty(), "node 3 was inside Coda at the crash");
-    let sent = coda_sent(trace, 0);
-    for (kind, view, message) in &sent {
-        for (other_kind, other_view, other) in &sent {
-            if kind == other_kind && view == other_view {
-                assert_eq!(message, other, "two different Coda votes in view {view}");
-            }
-        }
+    for (_, message) in before {
+        assert!(
+            after.iter().any(|(_, again)| *again == message),
+            "not re-sent after the restart: {message:?}"
+        );
     }
-    assert!(
-        sent.len() > before.len(),
-        "Coda's votes are re-sent after the restart"
-    );
     for id in [0, 1, 3] {
         let (_, _, metablock, path) = sim.commit(id, 0).expect("committed");
         assert_eq!(*metablock, sim.full_metablock(0), "node {id}");
@@ -1354,10 +1721,6 @@ fn a_crash_inside_coda_recovers_its_votes() {
 
 #[test]
 fn eight_validators_with_f_byzantine_agree_on_the_full_metablock() {
-    use monad_mcp_common::stub::KeyPair;
-
-    use crate::PathEntry;
-
     let mut sim = Sim::new(8, 3);
     // validators 6 and 7 (f = 2) are Byzantine: their honest outputs are
     // dropped and only what they inject below arrives
@@ -1402,6 +1765,746 @@ fn eight_validators_with_f_byzantine_agree_on_the_full_metablock() {
         assert_eq!(*metablock, sim.full_metablock(0), "node {id}");
         assert_eq!(*path, CommitPath::Fast, "node {id}");
         assert!(sim.commit(id, 2).is_some());
+    }
+}
+
+fn root(lane: u8, variant: u8) -> Entry {
+    Entry::Included(header(0, lane, variant).pid())
+}
+
+fn partial(lane: u8, variant: u8, reach: &[u64]) -> Root {
+    Root {
+        header: header(0, lane, variant),
+        reach: reach.to_vec(),
+        valid: true,
+    }
+}
+
+// D-chorus-020. Lane 1 reaches validators 0 and 1. Validator 3 is Byzantine
+// and claims a fast ⊥ for it without a quorum, which two negative votes make
+// acceptable. So every node has a clean set that excludes the lane, complete
+// before the one of the three fallback entries that includes it.
+fn a_false_claim_of_exclusion(stakes: &[u64]) {
+    let mut sim = Sim::with_stakes(stakes, 2);
+    assert!(sim.is_small(&[0, 1]) && sim.is_small(&[2, 3]) && !sim.is_small(&[3]));
+    assert!(sim.is_quorum(&[0, 1, 2]) && !sim.is_quorum(&[0, 1]));
+    sim.drop = Box::new(|from, _, _| from == 3);
+    sim.plan(0, 1, vec![partial(1, 0, &[0, 1])]);
+    let d = deadline(0);
+    sim.inject_vote(d, 3, &[0, 1, 2], &[root(0, 0), Entry::Excluded]);
+    let claim = [
+        PathEntry::Fast(root(0, 0)),
+        PathEntry::Fast(Entry::Excluded),
+    ];
+    sim.inject_path(d + LATENCY, 3, &[0, 1, 2], &claim);
+    sim.start();
+    sim.run_until(deadline(6));
+    sim.check_invariants();
+    for id in 0..3 {
+        assert_eq!(sim.adopted(id, 0, 1), Some(root(1, 0)), "node {id}");
+        let (_, _, metablock, path) = sim.commit(id, 0).expect("committed");
+        assert_eq!(*metablock, sim.full_metablock(0), "node {id}");
+        assert_ne!(*path, CommitPath::Fast);
+        assert!(sim.commit(id, 4).is_some(), "node {id} kept going");
+    }
+}
+
+#[test]
+fn a_false_claim_of_exclusion_does_not_exclude_a_lane() {
+    a_false_claim_of_exclusion(&[1; 4]);
+    a_false_claim_of_exclusion(&[4, 3, 4, 3]);
+}
+
+// Validator 0 proposes, leads view 1 and is Byzantine: it lets nodes 1 and 2
+// adopt a root and node 3 adopt ⊥, and then it says nothing. The dummy view
+// has no quorum for either, and view 1 no proposal.
+fn a_split_with_an_offline_leader() -> Sim {
+    let mut sim = Sim::new(4, 1);
+    assert_eq!(sim.index(0), ValidatorIndex::new_unchecked(0));
+    sim.drop = Box::new(|from, _, _| from == 0);
+    sim.plan(0, 0, vec![partial(0, 0, &[0, 1])]);
+    let d = deadline(0);
+    sim.inject_vote(d, 0, &[1, 2], &[root(0, 0)]);
+    sim.inject_vote(d, 0, &[3], &[Entry::Excluded]);
+    let claim = [PathEntry::Fallback(root(0, 0))];
+    sim.inject_path(d + LATENCY, 0, &[1, 2], &claim);
+    sim
+}
+
+#[test]
+fn coda_decides_in_view_one_with_its_leader_offline() {
+    let mut sim = a_split_with_an_offline_leader();
+    sim.start();
+    sim.run_until(deadline(8));
+    sim.check_invariants();
+    assert_eq!(sim.adopted(1, 0, 0), Some(root(0, 0)));
+    assert_eq!(sim.adopted(2, 0, 0), Some(root(0, 0)));
+    assert_eq!(sim.adopted(3, 0, 0), Some(Entry::Excluded));
+    for id in 1..4 {
+        let (time, _, metablock, path) = sim.commit(id, 0).expect("committed");
+        // the only value with support beyond f
+        assert_eq!(*metablock, sim.full_metablock(0), "node {id}");
+        assert_eq!(*path, CommitPath::Coda, "node {id}");
+        let sent = coda_sent(sim.trace(id), 0, 0);
+        let proposed = |m: &SlotCodaMessage| (m.step, m.view) == (Step::Proposal, 1);
+        assert!(!sent.iter().any(|(_, m)| proposed(m)));
+        // the quick timeout of 2Δ after entering the view, not the full 4Δ
+        let first = |step, view| {
+            let mut sent = sent.iter();
+            sent.find(|(_, m)| (m.step, m.view) == (step, view))
+                .map(|(time, _)| *time)
+                .expect("sent")
+        };
+        let prepared = first(Step::Safe, 1);
+        let voted = first(Step::Vote1, 1);
+        assert!(voted >= prepared + DELTA * 2, "node {id}");
+        assert!(*time < prepared + DELTA * 4, "node {id}");
+        assert!(sim.commit(id, 3).is_some(), "node {id} kept going");
+    }
+}
+
+// Node 2 crashes at every stage of that fallback. check_invariants compares
+// what it sent in its two lives.
+#[test]
+fn a_crash_anywhere_inside_coda_sends_no_conflicting_message() {
+    let d = deadline(0);
+    let mut inside = 0;
+    for offset in (95..270).step_by(5) {
+        let mut sim = a_split_with_an_offline_leader();
+        let crash = d + TimestampDelta::from_millis(offset);
+        let restart = crash + TimestampDelta::from_millis(35);
+        sim.schedule_at(crash, Ev::Crash(2));
+        sim.schedule_at(restart, Ev::Restart(2));
+        sim.start();
+        sim.run_until(deadline(12));
+        sim.check_invariants();
+        let sent = coda_sent(sim.trace(2), 0, 0);
+        let (before, after): (Vec<_>, Vec<_>) = sent.into_iter().partition(|(t, _)| *t <= crash);
+        for (_, message) in &before {
+            assert!(
+                after.iter().any(|(_, again)| again == message),
+                "crash at D + {offset}: {message:?} is not repeated"
+            );
+        }
+        let mut commits = sim.trace(2).commits.iter();
+        let committed = commits.any(|c| c.1 == Slot(0) && c.0 <= crash);
+        inside += usize::from(!before.is_empty() && !committed);
+        for id in 1..4 {
+            assert!(sim.commit(id, 0).is_some(), "crash at D + {offset}");
+            assert!(sim.commit(id, 3).is_some(), "crash at D + {offset}");
+        }
+    }
+    assert!(inside > 10, "only {inside} crashes hit a running fallback");
+}
+
+// Node 1 crashes at every stage of windows 1 and 2, from the agreement on the
+// deadlines of window 1 on. check_invariants compares its two lives.
+#[test]
+fn a_crash_anywhere_in_later_windows_keeps_inputs_deadlines_and_votes() {
+    let windows = 1..=2;
+    // crashes that hit a running agreement, and an open window
+    let (mut running, mut open) = (0, 0);
+    // slot 1 is the last one the input to window 1 waits for
+    let first = deadline(1);
+    for offset in (0..1_100).step_by(7) {
+        let mut sim = Sim::new(4, 2);
+        let crash = first + TimestampDelta::from_millis(offset);
+        sim.schedule_at(crash, Ev::Crash(1));
+        sim.schedule_at(crash + TimestampDelta::from_millis(130), Ev::Restart(1));
+        sim.start();
+        sim.run_until(crash);
+        let records: Vec<_> = windows
+            .clone()
+            .filter_map(|window| sim.window_record(1, window))
+            .collect();
+        running += usize::from(records.iter().any(|record| !record.halted));
+        open += usize::from(records.iter().any(|record| record.halted));
+        sim.run_until(deadline(20));
+        sim.check_invariants();
+        for window in windows.clone() {
+            let slot = Slot(window * SLOTS_PER_WINDOW);
+            let inputs = window_inputs(sim.trace(1), slot);
+            // none if the others agreed while the node was behind
+            assert!(inputs.len() <= 1, "crash at {crash:?}: inputs {inputs:?}");
+        }
+        for slot in 0..4 * SLOTS_PER_WINDOW {
+            for id in 0..4 {
+                let is_committed = sim.commit(id, slot).is_some();
+                assert!(is_committed, "crash at {crash:?}: node {id} slot {slot}");
+            }
+            let (votes, path_votes) = sent_votes(sim.trace(1), slot);
+            assert!(distinct(&votes) <= 1 && distinct(&path_votes) <= 1);
+        }
+    }
+    assert!(running > 5 && open > 100, "{running} running, {open} open");
+}
+
+// `ids` crash together at `crash` and come back Δ later, without the data
+// their DA held
+fn restart_together(sim: &mut Sim, crash: Timestamp, ids: &[u64]) {
+    for id in ids {
+        sim.schedule_at(crash, Ev::Crash(*id));
+        sim.schedule_at(crash + DELTA, Ev::Restart(*id));
+    }
+}
+
+// every node commits `first` in slot 0 and every proposal of the slots after
+fn check_recovered(sim: &Sim, first: &Metablock, case: &str) {
+    sim.check_invariants();
+    for id in 0..sim.n {
+        for slot in 0..3 * SLOTS_PER_WINDOW {
+            let expected = match slot {
+                0 => first.clone(),
+                _ => sim.full_metablock(slot),
+            };
+            let commit = sim.commit(id, slot);
+            let (_, _, metablock, _) =
+                commit.unwrap_or_else(|| panic!("{case}: node {id} did not commit slot {slot}"));
+            assert_eq!(*metablock, expected, "{case}: node {id} slot {slot}");
+        }
+    }
+}
+
+// All validators crash together before anyone voted. The proposals are lost
+// unless the nodes are back before they are disseminated, and the slot
+// commits either way.
+#[test]
+fn a_restart_of_all_validators_before_the_votes_recovers() {
+    let disseminated = deadline(0).saturating_sub_delta(TimestampDelta::from_millis(25));
+    let (mut kept, mut lost) = (0, 0);
+    for before in (0..=100).step_by(5) {
+        let mut sim = Sim::new(4, 2);
+        let crash = disseminated.saturating_sub_delta(TimestampDelta::from_millis(before));
+        restart_together(&mut sim, crash, &[0, 1, 2, 3]);
+        sim.start();
+        sim.run_until(crash);
+        for id in 0..4 {
+            assert!(sent_votes(sim.trace(id), 0).0.is_empty(), "no vote yet");
+        }
+        sim.run_until(deadline(20));
+        let first = if crash + DELTA < disseminated {
+            kept += 1;
+            sim.full_metablock(0)
+        } else {
+            lost += 1;
+            Lanes::new(2, |_| Entry::Excluded)
+        };
+        check_recovered(&sim, &first, &format!("crash at {crash:?}"));
+    }
+    assert!(kept > 5 && lost > 5, "{kept} kept, {lost} lost");
+}
+
+// Two of four voted for the roots, too few for a fast entry. Nobody can get
+// the data after the crash, so the bound of 2Δ excludes both lanes.
+#[test]
+fn a_restart_of_all_validators_with_votes_below_a_quorum_recovers() {
+    let d = deadline(0);
+    for before in (5..=20).step_by(5) {
+        let mut sim = Sim::new(4, 2);
+        sim.plan(0, 1, vec![partial(1, 0, &[0, 1])]);
+        let crash = d.saturating_sub_delta(TimestampDelta::from_millis(before));
+        restart_together(&mut sim, crash, &[0, 1, 2, 3]);
+        sim.start();
+        sim.run_until(crash);
+        for id in 0..4 {
+            let (votes, path_votes) = sent_votes(sim.trace(id), 0);
+            assert_eq!(votes.len(), usize::from(id < 2), "node {id}");
+            assert!(path_votes.is_empty(), "node {id}");
+        }
+        sim.run_until(deadline(20));
+        let excluded = Lanes::new(2, |_| Entry::Excluded);
+        check_recovered(&sim, &excluded, &format!("crash at D - {before}"));
+    }
+}
+
+// All validators crash together once f+1 of them finalized: the metablock
+// spreads by their Finalized, without any data.
+#[test]
+fn a_restart_of_all_validators_after_f_plus_one_finalized_recovers() {
+    for finalizers in 2..=4 {
+        let mut sim = Sim::new(4, 2);
+        let crash = deadline(0) + TimestampDelta::from_millis(20);
+        restart_together(&mut sim, crash, &[0, 1, 2, 3]);
+        // until the crash only the first `finalizers` can finalize
+        sim.drop = Box::new(move |_, to, message| match message {
+            CadenceWireMsg::PathVote { .. } => to >= finalizers,
+            CadenceWireMsg::Finalized { .. } => true,
+            _ => false,
+        });
+        sim.start();
+        sim.run_until(crash);
+        sim.drop = Box::new(|_, _, _| false);
+        for id in 0..4 {
+            let is_finalized = sim.commit(id, 0).is_some();
+            assert_eq!(is_finalized, id < finalizers, "node {id}");
+        }
+        sim.run_until(deadline(20));
+        let full = sim.full_metablock(0);
+        check_recovered(&sim, &full, &format!("{finalizers} finalized"));
+        for id in finalizers..4 {
+            let (_, _, _, path) = sim.commit(id, 0).expect("committed");
+            assert_eq!(*path, CommitPath::HaltingGadget, "node {id}");
+        }
+    }
+}
+
+// All validators crash together inside the fallback, after everyone adopted:
+// Coda needs no data, so the lane that reached only f+1 is still included.
+#[test]
+fn a_restart_of_all_validators_inside_coda_recovers() {
+    let mut inside = 0;
+    for offset in (100..=120).step_by(5) {
+        let mut sim = Sim::new(4, 2);
+        sim.plan(0, 1, vec![partial(1, 0, &[0, 1])]);
+        let crash = deadline(0) + TimestampDelta::from_millis(offset);
+        restart_together(&mut sim, crash, &[0, 1, 2, 3]);
+        sim.start();
+        sim.run_until(crash);
+        for id in 0..4 {
+            assert_eq!(sim.adopted(id, 0, 1), Some(root(1, 0)), "node {id}");
+        }
+        inside += usize::from((0..4).all(|id| sim.commit(id, 0).is_none()));
+        sim.run_until(deadline(20));
+        let full = sim.full_metablock(0);
+        check_recovered(&sim, &full, &format!("crash at D + {offset}"));
+    }
+    assert!(inside > 0, "every crash came after the decision");
+}
+
+// Three of four crash together after every path vote and before they commit.
+// Node 3 alone still has the data, whether it finalized before the crash or
+// not. Its one Finalized is below f+1, so the first of the others to commit
+// pulled the proposals from node 3.
+#[test]
+fn one_validator_that_kept_the_data_is_enough_to_recover_the_others() {
+    for has_finalized in [false, true] {
+        let mut sim = Sim::new(4, 2);
+        let crash = deadline(0) + TimestampDelta::from_millis(20);
+        restart_together(&mut sim, crash, &[0, 1, 2]);
+        sim.drop = Box::new(move |_, to, message| {
+            let is_path_vote = matches!(message, CadenceWireMsg::PathVote { .. });
+            is_path_vote && !(has_finalized && to == 3)
+        });
+        sim.start();
+        sim.run_until(crash);
+        sim.drop = Box::new(|_, _, _| false);
+        for id in 0..4 {
+            assert_eq!(sent_votes(sim.trace(id), 0).1.len(), 1, "node {id}");
+            let is_finalized = sim.commit(id, 0).is_some();
+            assert_eq!(is_finalized, has_finalized && id == 3, "node {id}");
+        }
+        sim.run_until(deadline(20));
+        let full = sim.full_metablock(0);
+        let case = format!("node 3 kept the data, finalized: {has_finalized}");
+        check_recovered(&sim, &full, &case);
+
+        let first = (0..3)
+            .map(|id| sim.commit(id, 0).expect("committed"))
+            .min_by_key(|commit| commit.0)
+            .unwrap();
+        assert_eq!(first.3, CommitPath::Fast, "{case}");
+        // the restart is past the first pull at D + Δ: a pull and its answer
+        let pulled = crash + DELTA + LATENCY * 2;
+        assert!(first.0 >= pulled, "{case}: {:?}", first.0);
+    }
+}
+
+// As above, but nodes 0 and 1 are cut off from node 3 and hear of no
+// Finalized. Their first pulls ask nodes that lost the data too; node 2 pulls
+// it from node 3, and their next round, 2Δ after the first, from node 2.
+#[test]
+fn a_pull_is_repeated_until_a_holder_has_the_data_again() {
+    let mut sim = Sim::new(4, 2);
+    sim.lost_pulls = vec![(0, 3), (1, 3)];
+    let crash = deadline(0) + TimestampDelta::from_millis(20);
+    restart_together(&mut sim, crash, &[0, 1, 2]);
+    sim.drop = Box::new(|_, _, message| matches!(message, CadenceWireMsg::PathVote { .. }));
+    sim.start();
+    sim.run_until(crash);
+    sim.drop = Box::new(|from, to, message| {
+        let is_finalized = matches!(message, CadenceWireMsg::Finalized { .. });
+        to < 2 && message.slot() == Slot(0) && (from == 3 || is_finalized)
+    });
+    sim.run_until(deadline(3));
+    sim.check_invariants();
+    let restart = crash + DELTA;
+    let (time, ..) = sim.commit(2, 0).expect("committed");
+    assert!(*time < restart + DELTA * 2);
+    for id in 0..2 {
+        let (time, _, metablock, path) = sim.commit(id, 0).expect("committed");
+        assert_eq!(*metablock, sim.full_metablock(0), "node {id}");
+        assert_eq!(*path, CommitPath::Fast, "node {id}");
+        assert_eq!(*time, restart + DELTA * 2 + LATENCY * 2, "node {id}");
+    }
+}
+
+// Byzantine proposer 0 reaches validators 0, 1 and 2, serves no pull and tells
+// nobody that it finalized. The relays to `cut_off` are lost, and validator 2
+// loses its chunk in a restart at `crash`.
+fn a_withholding_proposer_and_a_restarted_voter(cut_off: &[u64], crash: Timestamp) -> Sim {
+    let mut sim = Sim::new(4, 1);
+    sim.plan(0, 0, vec![partial(0, 0, &[0, 1, 2])]);
+    let pid = header(0, 0, 0).pid();
+    sim.lost_relays = cut_off.iter().map(|to| (pid, *to)).collect();
+    sim.byzantine.push(0);
+    sim.drop = Box::new(|from, _, message| {
+        from == 0 && matches!(message, CadenceWireMsg::Finalized { .. })
+    });
+    restart_together(&mut sim, crash, &[2]);
+    sim
+}
+
+// The chunks of validators 1 and 2 both reached validator 3, which had no
+// signed header in time and voted ⊥. No voter that is left has two chunks, so
+// the others need validator 3, which only its path vote names as a holder.
+#[test]
+fn a_path_voter_that_voted_bottom_serves_the_voters() {
+    let crash = deadline(0) + TimestampDelta::from_millis(20);
+    let mut sim = a_withholding_proposer_and_a_restarted_voter(&[1, 2], crash);
+    let included = root(0, 0);
+    sim.start();
+    // the last moment before validator 2 is back
+    sim.run_until(crash + TimestampDelta::from_millis(49));
+    let lane = Lane::new_unchecked(0);
+    for (id, voted) in [(1, included), (2, included), (3, Entry::Excluded)] {
+        let record = sim.record(id, 0).expect("a record");
+        let vote = record.vote.as_ref().map(|vote| vote[lane]);
+        assert_eq!(vote, Some(voted), "node {id}");
+        let path_vote = record.path_vote.as_ref().map(|vote| vote[lane]);
+        assert_eq!(path_vote, Some(PathEntry::Fast(included)), "node {id}");
+        assert!(sim.commit(id, 0).is_none(), "node {id}");
+    }
+    // from D + 2Δ on everyone is asked; the path vote names it before that
+    let (slot, pid) = (Slot(0), header(0, 0, 0).pid());
+    let path_voter = sim.index(3);
+    let pin = sim.nodes[1].da.held(RootId { slot, lane: 0, pid }).pin;
+    assert!(pin.is_some_and(|holders| holders.contains(path_voter)));
+    sim.run_until(deadline(20));
+    let full = sim.full_metablock(0);
+    check_recovered(&sim, &full, "validator 3 decoded");
+    // one Finalized is below f+1, so the second to commit had the data
+    let mut commits: Vec<_> = (1..4).map(|id| sim.commit(id, 0).unwrap()).collect();
+    commits.sort_by_key(|commit| commit.0);
+    for commit in &commits[..2] {
+        assert_eq!(commit.3, CommitPath::Fast);
+    }
+}
+
+// Validator 3 hears the vote of validator 2 only after D + 2Δ, so it votes ⊥
+// in both rounds, and decodes from the chunks of 1 and 2 after that. Then
+// validator 2 restarts, and nothing says that validator 3 has the data.
+#[test]
+fn a_validator_that_decodes_after_voting_bottom_twice_serves_the_others() {
+    let late = |offset| deadline(0) + TimestampDelta::from_millis(offset);
+    let crash = late(190);
+    let mut sim = a_withholding_proposer_and_a_restarted_voter(&[1, 2, 3], crash);
+    let pulls_of = |by: u64| (0..4).map(move |to| (by, to));
+    let silent = |from: u64, message: &CadenceWireMsg| {
+        let is_late = matches!(
+            message,
+            CadenceWireMsg::Finalized { .. } | CadenceWireMsg::Coda { .. }
+        );
+        from == 0 && is_late
+    };
+    sim.lost_pulls = (1..4).flat_map(pulls_of).collect();
+    sim.drop = Box::new(move |from, to, message| {
+        let is_vote = matches!(message, CadenceWireMsg::Vote { .. });
+        silent(from, message) || (is_vote && from == 2 && to == 3)
+    });
+    sim.start();
+    sim.run_until(late(110));
+    let lane = Lane::new_unchecked(0);
+    let record = sim.record(3, 0).expect("a record");
+    let vote = record.vote.as_ref().map(|vote| vote[lane]);
+    assert_eq!(vote, Some(Entry::Excluded));
+    let path_vote = record.path_vote.as_ref().map(|vote| vote[lane]);
+    assert_eq!(path_vote, Some(PathEntry::Fallback(Entry::Excluded)));
+
+    sim.drop = Box::new(move |from, _, message| silent(from, message));
+    sim.lost_pulls = (1..3).flat_map(pulls_of).collect();
+    sim.run_until(crash);
+    sim.lost_pulls.clear();
+    let (slot, pid) = (Slot(0), header(0, 0, 0).pid());
+    for id in 1..4 {
+        let held = sim.nodes[id].da.held(RootId { slot, lane: 0, pid });
+        assert_eq!(held.is_decoded, id == 3, "node {id}");
+    }
+    sim.run_until(deadline(20));
+    let full = sim.full_metablock(0);
+    check_recovered(&sim, &full, "validator 3 decoded late");
+}
+
+// As above, but validator 3 never gets a second chunk: the correct validators
+// share the chunk of validator 1, below f+1, and no pull may invent another.
+#[test]
+fn a_pull_brings_only_chunks_that_the_holder_has() {
+    let crash = deadline(0) + TimestampDelta::from_millis(20);
+    let mut sim = a_withholding_proposer_and_a_restarted_voter(&[1, 2, 3], crash);
+    sim.start();
+    sim.run_until(deadline(3));
+    let (slot, pid) = (Slot(0), header(0, 0, 0).pid());
+    for id in 1..4 {
+        let held = sim.nodes[id].da.held(RootId { slot, lane: 0, pid });
+        assert!(held.has_header && !held.is_decoded, "node {id}");
+        assert_eq!(held.chunks_of, BTreeSet::from([1]), "node {id}");
+    }
+}
+
+// The same run: the correct validators cannot decode the root they voted for.
+#[test]
+#[ignore = "F-da-replay: DA persists nothing, so one restarted voter can take the last chunk that made the root decodable, and slot 0 never commits"]
+fn a_restarted_voter_does_not_stall_a_slot_whose_proposer_withholds() {
+    let crash = deadline(0) + TimestampDelta::from_millis(20);
+    let mut sim = a_withholding_proposer_and_a_restarted_voter(&[1, 2, 3], crash);
+    sim.start();
+    sim.run_until(crash);
+    for id in 0..3 {
+        let vote = sim.record(id, 0).and_then(|record| record.vote.as_ref());
+        let entry = vote.map(|vote| vote[Lane::new_unchecked(0)]);
+        assert_eq!(entry, Some(root(0, 0)), "node {id}");
+    }
+    sim.run_until(deadline(20));
+    sim.check_invariants();
+    let stuck: Vec<_> = (1..4)
+        .filter(|id| sim.commit(*id, 0).is_none())
+        .map(|id| {
+            let lanes = &sim.nodes[id as usize].da.proposals;
+            let held = lanes.get(&(Slot(0), 0)).into_iter().flatten();
+            let chunks_of: Vec<_> = held.map(|held| held.chunks_of.clone()).collect();
+            (id, chunks_of)
+        })
+        .collect();
+    assert!(
+        stuck.is_empty(),
+        "validators that did not commit slot 0, with the owners of their chunks: {stuck:?}"
+    );
+}
+
+// the distinct inputs of a node to the agreement on the window from `slot` on
+fn window_inputs(trace: &Trace, slot: Slot) -> BTreeSet<Timestamp> {
+    let inputs = trace.sent.iter().filter_map(|(_, message)| match message {
+        CadenceWireMsg::Window {
+            slot: of,
+            message: WindowMessage::Coda(vote),
+        } if *of == slot && vote.step == Step::Vote1 && vote.view == DUMMY_VIEW => Some(vote.value),
+        _ => None,
+    });
+    inputs.collect()
+}
+
+// The Byzantine proposer 0 shows each correct node another picture: nodes 1
+// and 2 adopt a root each, node 3 adopts ⊥. No input has support beyond f.
+#[test]
+fn a_lane_that_decides_empty_is_excluded() {
+    let mut sim = Sim::new(4, 2);
+    sim.drop = Box::new(|from, _, _| from == 0);
+    let (a, b) = (root(0, 1), root(0, 2));
+    let roots = vec![partial(0, 1, &[0, 1]), partial(0, 2, &[0, 2])];
+    sim.plan(0, 0, roots);
+    let d = deadline(0);
+    let fallback = PathEntry::Fallback;
+    let other = root(1, 0);
+    for (to, entry) in [(1, a), (2, b), (3, Entry::Excluded)] {
+        sim.inject_vote(d, 0, &[to], &[entry, other]);
+        let path = [fallback(entry), PathEntry::Fast(other)];
+        sim.inject_path(d + LATENCY, 0, &[to], &path);
+    }
+    sim.start();
+    sim.run_until(deadline(8));
+    sim.check_invariants();
+    for (id, adopted) in [(1, a), (2, b), (3, Entry::Excluded)] {
+        assert_eq!(sim.adopted(id, 0, 0), Some(adopted), "node {id}");
+    }
+    for id in 1..4 {
+        let record = sim.record(id, 0).expect("a record");
+        let coda = record.coda.as_ref().expect("a fallback");
+        let decided = coda[Lane::new_unchecked(0)].decided.as_ref();
+        // EMPTY itself, and not a decision for the input ⊥
+        assert_eq!(decided, Some(&Choice::Empty), "node {id}");
+        let (_, _, metablock, path) = sim.commit(id, 0).expect("committed");
+        let entries: Vec<Entry> = metablock.iter().copied().collect();
+        assert_eq!(entries, [Entry::Excluded, other], "node {id}");
+        assert_eq!(*path, CommitPath::Coda, "node {id}");
+        assert!(sim.commit(id, 3).is_some(), "node {id} kept going");
+    }
+}
+
+// Everything a Byzantine validator can say in slot 0, at random times and to
+// random validators.
+fn inject_noise(sim: &mut Sim, rng: &mut Rng, from: u64) {
+    let everyone: Vec<u64> = (0..sim.n).filter(|id| *id != from).collect();
+    let d = deadline(0);
+    let start = d.saturating_sub_delta(TimestampDelta::from_millis(40));
+    let entry = |rng: &mut Rng, lane: u8| {
+        // both proposals of lane 0, the proposal of the others, one that
+        // nobody disseminated, or ⊥ (twice as likely)
+        let options = [root(lane, 0), root(lane, 1), root(lane, 9)];
+        let choice = rng.below(5) as usize;
+        options.get(choice).copied().unwrap_or(Entry::Excluded)
+    };
+    for to in everyone {
+        let after = |rng: &mut Rng, millis| start + TimestampDelta::from_millis(rng.below(millis));
+        for _ in 0..2 {
+            let entries: Vec<Entry> = (0..sim.num_lanes).map(|lane| entry(rng, lane)).collect();
+            let time = after(rng, 100);
+            sim.inject_vote(time, from, &[to], &entries);
+
+            let entries: Vec<PathEntry> = (0..sim.num_lanes)
+                .map(|lane| match rng.below(2) {
+                    0 => PathEntry::Fast(entry(rng, lane)),
+                    _ => PathEntry::Fallback(entry(rng, lane)),
+                })
+                .collect();
+            let time = after(rng, 180);
+            sim.inject_path(time, from, &[to], &entries);
+
+            let metablock = Lanes::new(sim.num_lanes as usize, |lane: Lane| {
+                entry(rng, usize::from(lane) as u8)
+            });
+            let slot = Slot(0);
+            let time = after(rng, 300);
+            sim.inject_at(
+                time,
+                from,
+                &[to],
+                CadenceWireMsg::Finalized { slot, metablock },
+            );
+        }
+        for _ in 0..12 {
+            let steps = [
+                Step::Proposal,
+                Step::Vote1,
+                Step::Vote2,
+                Step::Candidate,
+                Step::Safe,
+            ];
+            // one lane more than there is
+            let lane = rng.below(u64::from(sim.num_lanes) + 1) as u8;
+            let value = match rng.below(4) {
+                0 => Choice::Empty,
+                _ => Choice::Value(entry(rng, lane.min(sim.num_lanes - 1))),
+            };
+            let message = CodaMessage {
+                step: rng.pick(&steps),
+                view: DUMMY_VIEW + rng.below(4),
+                value,
+            };
+            let lane = Lane::new_unchecked(lane);
+            let messages = vec![LaneMessage { lane, message }];
+            let slot = Slot(0);
+            let time = after(rng, 400);
+            sim.inject_at(time, from, &[to], CadenceWireMsg::Coda { slot, messages });
+        }
+    }
+}
+
+struct Attack<'a> {
+    stakes: &'a [u64],
+    // includes proposer 0, which equivocates
+    byzantine: &'a [u64],
+    loss_percent: u64,
+    // a correct validator that crashes in the slot and comes back
+    restarts: Option<u64>,
+}
+
+fn run_attack(attack: &Attack, seed: u64) -> Sim {
+    let mut rng = Rng(seed);
+    let mut sim = Sim::with_stakes(attack.stakes, 3);
+    assert!(!sim.is_small(attack.byzantine), "at most f");
+    let byzantine = attack.byzantine.to_vec();
+    sim.byzantine = byzantine.clone();
+    sim.drop = Box::new(move |from, _, _| byzantine.contains(&from));
+    // each validator gets one of the proposals of lane 0, both, or none
+    let mut reach = [vec![0], vec![0]];
+    for id in 1..sim.n {
+        match rng.below(4) {
+            0 => reach[0].push(id),
+            1 => reach[1].push(id),
+            2 => reach.iter_mut().for_each(|reach| reach.push(id)),
+            _ => {}
+        }
+    }
+    let mut roots = vec![partial(0, 0, &reach[0]), partial(0, 1, &reach[1])];
+    roots[1].valid = rng.below(4) != 0;
+    if rng.below(2) == 0 {
+        roots.reverse();
+    }
+    sim.plan(0, 0, roots);
+    for from in attack.byzantine {
+        inject_noise(&mut sim, &mut rng, *from);
+    }
+    if let Some(id) = attack.restarts {
+        let crash = deadline(0) + TimestampDelta::from_millis(rng.below(250));
+        sim.schedule_at(crash, Ev::Crash(id));
+        let restart = crash + TimestampDelta::from_millis(20 + rng.below(100));
+        sim.schedule_at(restart, Ev::Restart(id));
+    }
+    let loss_percent = attack.loss_percent;
+    sim.weather = Some(Weather { rng, loss_percent });
+    sim.start();
+    sim.run_until(deadline(25));
+    sim.check_invariants();
+    for id in (0..sim.n).filter(|id| !attack.byzantine.contains(id)) {
+        for slot in 0..4 {
+            assert!(
+                sim.commit(id, slot).is_some(),
+                "seed {seed}: node {id} is stuck in slot {slot}"
+            );
+        }
+    }
+    sim
+}
+
+const EQUAL: Attack = Attack {
+    stakes: &[1; 7],
+    byzantine: &[0, 6],
+    loss_percent: 0,
+    restarts: None,
+};
+
+// three validators, and less than a third of the stake; a fourth is heavy
+const UNEQUAL: Attack = Attack {
+    stakes: &[2, 6, 5, 4, 3, 2, 1],
+    byzantine: &[0, 5, 6],
+    loss_percent: 0,
+    restarts: None,
+};
+
+#[test]
+fn f_byzantine_validators_neither_split_nor_stall_nor_censor() {
+    let mut paths = BTreeSet::new();
+    for attack in [EQUAL, UNEQUAL] {
+        for seed in 0..25 {
+            let sim = run_attack(&attack, seed);
+            let (_, _, metablock, path) = sim.commit(1, 0).unwrap();
+            // the correct proposers reached everyone in a timely slot
+            for lane in [1, 2] {
+                let committed = metablock[Lane::new_unchecked(lane)];
+                assert_eq!(committed, root(lane, 0), "seed {seed}");
+            }
+            let equivocated = metablock[Lane::new_unchecked(0)];
+            assert_ne!(equivocated, root(0, 9), "seed {seed}");
+            paths.insert((format!("{path:?}"), equivocated.is_included()));
+        }
+    }
+    // the seeds reach both outcomes of the attacked lane, through Coda too
+    assert!(paths.iter().any(|(_, included)| *included), "{paths:?}");
+    assert!(paths.iter().any(|(_, included)| !*included), "{paths:?}");
+    assert!(paths.iter().any(|(path, _)| path == "Coda"), "{paths:?}");
+}
+
+// Loss and a restart break the timing, so only safety and progress are left.
+#[test]
+fn an_attack_with_loss_and_a_restart_stays_safe_and_live() {
+    for attack in [EQUAL, UNEQUAL] {
+        let attack = Attack {
+            loss_percent: 25,
+            restarts: Some(2),
+            ..attack
+        };
+        for seed in 100..120 {
+            run_attack(&attack, seed);
+        }
     }
 }
 

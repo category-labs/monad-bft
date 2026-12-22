@@ -15,8 +15,8 @@
 
 //! Messages under a forged sender. The transport takes the sender of a
 //! frame from the frame and accepts it if it names a member
-//! (deviation(F-sender-auth)), and `Finalized`, Coda messages and chain
-//! votes carry no signature (deviation(F-cadence-unsigned)): whoever can
+//! (deviation(F-sender-auth)), and `Finalized`, Coda and window messages and
+//! chain votes carry no signature (deviation(F-cadence-unsigned)): whoever can
 //! send frames to a validator can speak for any other in those messages.
 //! `Swarm::inject` hands a message to a node past the network under a
 //! claimed sender, as such an attacker would.
@@ -30,22 +30,24 @@
 //! behaviour of an authenticated channel fail today and are ignored; next to
 //! each, a test pins what happens instead.
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use monad_pq_api::{
-    CommitPath, Entry, Lane, Lanes, Metablock, NodeId, Slot,
+    CommitPath, Entry, Lane, Lanes, Metablock, NodeId, Slot, Timestamp,
     chain_sync::{ChainHash, ChainSyncMessage, ChainVote},
 };
-use monad_pq_cadence::{CadenceWireMsg, PathEntry};
-use monad_pq_coda::{CodaMessage, CodaMetablock, CodaValue};
+use monad_pq_cadence::{CadenceWireMsg, LaneMessage, PathEntry, WindowMessage};
+use monad_pq_coda::{Choice, CodaMessage, DUMMY_VIEW, Step};
 use monad_pq_net::wire::WireMessage;
-use monad_sim::Time;
+use monad_sim::{ClockDiff, Time};
 use monad_sim_swarm::Swarm;
 
 use crate::harness::{
-    DropRule, SimMessage, SimNode, assert_blocks_agree, assert_commits_agree, assert_committed_on,
-    assert_emitted_blocks_agree, assert_no_equivocation, at_deadline, cadence_message,
-    chain_sync_message, drop_any, end_of, node_config, reliable, start_swarm, summarize, validator,
+    DropRule, SimMessage, SimNode, WindowOutcome, assert_blocks_agree, assert_commits_agree,
+    assert_committed_on, assert_emitted_blocks_agree, assert_no_equivocation, assert_windows_agree,
+    at_deadline, cadence_message, chain_sync_message, coda_statements, deadline_of_slot, drop_any,
+    end_of, factory, node_config, reliable, start_swarm, summarize, validator, window_message,
+    with_windows,
 };
 
 const SEED: u64 = 0x5900F;
@@ -216,11 +218,11 @@ fn chain_votes_forged_from_f_senders_change_nothing() {
 // Coda is signature-free too. A slot goes to Coda here as in coda.rs:
 // validator 0's signed headers and chunks do not reach validators 2 and 3
 // for slots 10..20. Throughout that window every validator gets, as from
-// validator 1 and every 20 ms (so often ahead of its real messages), a
-// VOTE-1 and a VOTE-2 for the all-EMPTY value and an EMPTY echo per lane,
-// for every slot that may be in Coda and the first two views. One forged sender is one Byzantine validator (the
-// first message of a sender counts): Coda still decides, and everyone the
-// same.
+// validator 1 and every 20 ms (so ahead of its real messages), for every
+// slot that may be in Coda, every lane and the first two views: a VOTE-1
+// (of ⊥ in the dummy view, of EMPTY after it), and an EMPTY VOTE-2,
+// CANDIDATE and SAFE. One forged sender is one Byzantine validator (the
+// first vote of a sender counts): Coda still decides, and everyone the same.
 #[test]
 fn coda_messages_forged_from_f_senders_keep_agreement() {
     let validators = 4;
@@ -241,38 +243,48 @@ fn coda_messages_forged_from_f_senders_keep_agreement() {
     let mut swarm = start_swarm(SEED, network, nodes, None);
 
     let lanes = bottom(validators).size();
-    let empty = || -> CodaMetablock { Lanes::new(lanes, |_| CodaValue::Empty) };
+    // one message, for every lane
+    let on_every_lane = |step, view, value| -> Vec<LaneMessage> {
+        let message = CodaMessage { step, view, value };
+        (0..lanes)
+            .map(|lane| Lane::from_u8(lane as u8).expect("a lane"))
+            .map(|lane| LaneMessage { lane, message })
+            .collect()
+    };
     let mut forged = Vec::new();
-    for view in [1, 2] {
-        let value = empty();
-        forged.push(CodaMessage::Vote1 { view, value });
-        let (lock, guard) = (None, empty());
-        forged.push(CodaMessage::Vote2 { view, lock, guard });
-        for lane in 0..lanes {
-            let lane = Lane::from_u8(lane as u8).expect("a lane");
-            let value = CodaValue::Empty;
-            forged.push(CodaMessage::Echo { view, lane, value });
-        }
+    for view in [DUMMY_VIEW, 1] {
+        // an EMPTY vote is malformed in the dummy view, and would not count
+        let first_vote = if view == DUMMY_VIEW {
+            Choice::Value(Entry::Excluded)
+        } else {
+            Choice::Empty
+        };
+        forged.push(on_every_lane(Step::Vote1, view, first_vote));
+        forged.push(on_every_lane(Step::Vote2, view, Choice::Empty));
+        forged.push(on_every_lane(Step::Candidate, view + 1, Choice::Empty));
+        forged.push(on_every_lane(Step::Safe, view + 1, Choice::Empty));
     }
-    // Coda keeps nothing before it starts, at the slot's deadline plus
-    // delta at the earliest: the forgeries come every 20 ms
+    // Coda counts messages from the opening of the slot on, and validator 1
+    // votes two deltas after the deadline: the forgeries come first
     let claimed = NodeId::dummy(1);
-    for slot in 5..25 {
-        for step in 0..40 {
+    let (slots, times) = (5..25, 40);
+    for slot in slots.clone() {
+        for step in 0..times {
             let at = at_deadline(slot) + Duration::from_millis(20 * step);
             for to in (0..validators)
                 .map(NodeId::dummy)
                 .filter(|to| *to != claimed)
             {
-                for message in &forged {
-                    let message = message.clone();
+                for messages in &forged {
+                    let messages = messages.clone();
                     let slot = Slot(slot);
-                    let message = cadence(CadenceWireMsg::Coda { slot, message });
+                    let message = cadence(CadenceWireMsg::Coda { slot, messages });
                     swarm.inject(at, &to, claimed, message);
                 }
             }
         }
     }
+    let num_forged = slots.count() as u64 * times * forged.len() as u64;
     swarm.run_until_time(end_of(SLOTS));
     let summary = summarize("spoofing coda f", &swarm);
 
@@ -283,11 +295,153 @@ fn coda_messages_forged_from_f_senders_keep_agreement() {
         swarm.with_node(&id, |node| {
             let coda = node.committed_on(CommitPath::Coda);
             assert!(!coda.is_empty(), "no Coda commit at {id:?}\n{summary}");
-            // the forgeries were delivered (20 slots, 40 times, 2 views)
+            // the forgeries were delivered, beside the real messages
             if id != claimed {
-                assert!(node.delivered("coda-vote1") >= 1600, "{id:?}\n{summary}");
+                assert!(node.delivered("coda") > num_forged, "{id:?}\n{summary}");
             }
         });
+    }
+}
+
+// slots per window, and those up to the sync boundary
+const WINDOW: (u64, u64) = (20, 16);
+
+// wrong deadlines of the window from `first` on: the least and the largest
+// there are, one before the natural deadline and one long after it
+fn wrong_deadlines(first: u64) -> [Timestamp; 4] {
+    [
+        Timestamp::from_nanos(0),
+        Timestamp::from_nanos(u128::MAX),
+        deadline_of_slot(first - 1),
+        deadline_of_slot(first + 100),
+    ]
+}
+
+// which of the wrong deadlines the receivers are told
+#[derive(Clone, Copy, Debug)]
+enum Told {
+    Different,
+    Same(usize),
+}
+
+const TOLD: [Told; 5] = [
+    Told::Different,
+    Told::Same(0),
+    Told::Same(1),
+    Told::Same(2),
+    Told::Same(3),
+];
+
+// The agreements on windows 1 and 2 with every step of Coda and `Finalized`
+// forged as from validators 1..=f, the same f at every receiver, before and
+// throughout them.
+fn run_with_forged_windows(
+    validators: u64,
+    told: Told,
+    offset_ms: impl Fn(u64) -> i128,
+    rules: Vec<DropRule>,
+) -> Swarm<SimNode> {
+    let (slots, boundary) = WINDOW;
+    let nodes = (0..validators)
+        .map(|id| {
+            let config = move || with_windows(node_config(SEED, id, validators), slots, boundary);
+            SimNode::new(NodeId::dummy(id), factory(config))
+                .with_clock_offset(ClockDiff(offset_ms(id) * 1_000_000))
+        })
+        .collect();
+    let mut swarm = start_swarm(SEED, drop_any(reliable(), rules), nodes, None);
+
+    let (from, until) = (at_deadline(boundary - 2), at_deadline(3 * slots));
+    let throughout = (0..)
+        .map(|step| from + Duration::from_millis(20 * step))
+        .take_while(|at| *at < until);
+    let times: Vec<Time> = [at_deadline(2)].into_iter().chain(throughout).collect();
+    let claimed = 1..=f(validators);
+    for to in 0..validators {
+        let mut forged = Vec::new();
+        for first in [slots, 2 * slots] {
+            let deadline = wrong_deadlines(first)[match told {
+                Told::Different => to as usize % 4,
+                Told::Same(which) => which,
+            }];
+            let statements = coda_statements(deadline, deadline).into_iter();
+            let coda = statements.map(WindowMessage::Coda);
+            let all = coda.chain([WindowMessage::Finalized(deadline)]);
+            forged.extend(all.map(|message| window_message(Slot(first), message)));
+        }
+        for at in &times {
+            for from in claimed.clone().filter(|from| *from != to) {
+                for message in &forged {
+                    let (to, from) = (NodeId::dummy(to), NodeId::dummy(from));
+                    swarm.inject(*at, &to, from, message.clone());
+                }
+            }
+        }
+    }
+    // the slots a stall delayed still end in the run
+    swarm.run_until_time(end_of(SLOTS) + Duration::from_secs(3));
+
+    let name = format!("spoofing windows f {validators} {told:?}");
+    let summary = summarize(&name, &swarm);
+    let statements = coda_statements((), ()).len() as u64;
+    for id in swarm.node_ids() {
+        swarm.with_node(&id, |node| {
+            for first in [slots, 2 * slots].map(Slot) {
+                assert!(node.deadlines().contains_key(&first), "{id:?}\n{summary}");
+            }
+            if !claimed.clone().any(|from| NodeId::dummy(from) == id) {
+                // one `Finalized` per window, time and claimed sender
+                let forged = 2 * times.len() as u64 * f(validators);
+                let (finalized, coda) = ("window-finalized", "window-coda");
+                assert!(node.delivered(finalized) > forged, "{id:?}\n{summary}");
+                let forged = forged * statements;
+                assert!(node.delivered(coda) > forged, "{id:?}\n{summary}");
+            }
+        });
+    }
+    assert_blocks_agree(&swarm, Slot(SLOTS));
+    assert_commits_agree(&swarm);
+    assert_no_equivocation(&swarm);
+    swarm
+}
+
+// the correct validators are those nobody forges
+fn windows(swarm: &Swarm<SimNode>, validators: u64) -> BTreeMap<Slot, WindowOutcome> {
+    let claimed: Vec<NodeId> = (1..=f(validators)).map(NodeId::dummy).collect();
+    assert_windows_agree(swarm, WINDOW.0, |id| !claimed.contains(&id))
+}
+
+// Every correct validator votes for the natural deadline, so no other one
+// may come out.
+#[test]
+fn window_messages_forged_from_f_senders_change_no_deadline() {
+    for (validators, told) in [4, 7].into_iter().flat_map(|n| TOLD.map(|told| (n, told))) {
+        let swarm = run_with_forged_windows(validators, told, |_| 0, Vec::new());
+        assert_untouched(&format!("spoofing windows f {validators}"), &swarm);
+        let windows = windows(&swarm, validators);
+        for first in [WINDOW.0, 2 * WINDOW.0] {
+            let outcome = &windows[&Slot(first)];
+            assert_eq!(outcome.deadline, deadline_of_slot(first), "{outcome:?}");
+        }
+    }
+}
+
+// A partition holds the end of window 0 past the natural deadline of window
+// 1, so each input is the validator's own clock plus delta, and they differ.
+#[test]
+fn window_messages_forged_from_f_senders_keep_the_deadline_in_range() {
+    for (validators, told) in [4, 7].into_iter().flat_map(|n| TOLD.map(|told| (n, told))) {
+        let half = NodeId::dummy(validators / 2);
+        let (from, to) = (at_deadline(10), at_deadline(25));
+        let split: DropRule = Box::new(move |link, _| {
+            (link.from < half) != (link.to < half) && (from..to).contains(&link.now)
+        });
+        let offset_ms = |id| 20 * i128::from(id) - 60;
+        let swarm = run_with_forged_windows(validators, told, offset_ms, vec![split]);
+        let outcome = &windows(&swarm, validators)[&Slot(WINDOW.0)];
+        let inputs = &outcome.inputs;
+        assert!(inputs.start() < inputs.end(), "{outcome:?}");
+        assert!(*inputs.start() > deadline_of_slot(WINDOW.0), "{outcome:?}");
     }
 }
 

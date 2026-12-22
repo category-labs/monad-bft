@@ -25,7 +25,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
-    ops::Range,
+    num::NonZeroU64,
+    ops::{Range, RangeInclusive},
     time::Duration,
 };
 
@@ -40,8 +41,8 @@ use monad_mcp_node::{
     da,
 };
 use monad_pq_api::{
-    CommitPath, Component, Entry, Metablock, NodeId, ProposalScope, Slot, SlotLifecycle, Timestamp,
-    TimestampDelta, WirePriority,
+    CommitPath, Component, Entry, Lane, Metablock, NodeId, ProposalScope, Slot, SlotLifecycle,
+    Timestamp, TimestampDelta, WirePriority,
     chain_sync::{BlockEntry, ChainSyncMessage},
     da::Scheme,
     ledger::ExecState,
@@ -50,8 +51,8 @@ use monad_pq_api::{
     state_sync::StateSyncMessage,
     transport::TransportInput,
 };
-use monad_pq_cadence::CadenceWireMsg;
-use monad_pq_coda::{CodaMessage, View};
+use monad_pq_cadence::{CadenceWireMsg, LaneMessage, WindowMessage};
+use monad_pq_coda::{CodaMessage, DUMMY_VIEW, Step, View};
 use monad_pq_net::wire::WireMessage;
 use monad_pq_node::{
     Node, NodeOutput, NodeStores,
@@ -80,6 +81,8 @@ pub fn timestamp_of(time: Time) -> Timestamp {
     Timestamp::from_nanos(u128::try_from(time.0).expect("the sim clock is past genesis"))
 }
 
+// The natural deadline, the slot's own unless an earlier window was delayed
+// (see `SimNode::deadlines`).
 pub fn deadline_of_slot(slot: u64) -> Timestamp {
     GENESIS_DEADLINE
         .checked_add_deltas(SLOT_INTERVAL, slot)
@@ -126,41 +129,106 @@ pub fn cadence_of(message: &WireMessage) -> Option<CadenceWireMsg> {
     }
 }
 
-pub fn cadence_slot(message: &CadenceWireMsg) -> Slot {
+// the slot whose consensus a message belongs to; None for the Conductor's
+pub fn consensus_slot(message: &CadenceWireMsg) -> Option<Slot> {
     match message {
         CadenceWireMsg::Vote { slot, .. }
         | CadenceWireMsg::PathVote { slot, .. }
         | CadenceWireMsg::Finalized { slot, .. }
-        | CadenceWireMsg::Coda { slot, .. } => *slot,
+        | CadenceWireMsg::Coda { slot, .. } => Some(*slot),
+        CadenceWireMsg::Window { .. } => None,
     }
 }
 
-// the slot and view of a Coda message
-pub fn coda_of(message: &WireMessage) -> Option<(Slot, CodaMessage)> {
+// the slot and the lane messages of a batch of the fallback
+pub fn coda_of(message: &WireMessage) -> Option<(Slot, Vec<LaneMessage>)> {
     match cadence_of(message)? {
-        CadenceWireMsg::Coda { slot, message } => Some((slot, message)),
+        CadenceWireMsg::Coda { slot, messages } => Some((slot, messages)),
         _ => None,
     }
 }
 
-// A vote a validator may send once: (slot, kind, Coda view or 0). Sending
-// two different ones under one key is equivocation.
-pub type VoteKey = (Slot, &'static str, View);
+// the votes that decide the dummy view of Coda
+pub fn is_dummy_second_vote(LaneMessage { message, .. }: &LaneMessage) -> bool {
+    message.step == Step::Vote2 && message.view == DUMMY_VIEW
+}
 
-fn vote_key(message: &WireMessage) -> Option<VoteKey> {
-    let key = match cadence_of(message)? {
-        CadenceWireMsg::Vote { slot, .. } => (slot, "vote", 0),
-        CadenceWireMsg::PathVote { slot, .. } => (slot, "path-vote", 0),
-        CadenceWireMsg::Finalized { slot, .. } => (slot, "finalized", 0),
-        CadenceWireMsg::Coda { slot, message } => match message {
-            CodaMessage::Prepare { view, .. } => (slot, "coda-prepare", view),
-            CodaMessage::Vote1 { view, .. } => (slot, "coda-vote1", view),
-            CodaMessage::Vote2 { view, .. } => (slot, "coda-vote2", view),
-            // a validator may echo several values per lane and view
-            CodaMessage::Echo { .. } => return None,
-        },
+// A vote a validator may send once. Sending two different ones under one
+// key is equivocation.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct VoteKey {
+    // the first slot of its window for a `window-*` kind
+    pub slot: Slot,
+    pub kind: &'static str,
+    // 0 for a kind without views
+    pub view: View,
+    // of a `coda-*` kind
+    pub lane: Option<Lane>,
+}
+
+impl VoteKey {
+    pub fn of_slot(slot: Slot, kind: &'static str) -> Self {
+        Self {
+            slot,
+            kind,
+            view: 0,
+            lane: None,
+        }
+    }
+}
+
+// the kinds of PROPOSAL, VOTE-1 and VOTE-2
+const LANE_KINDS: [&str; 3] = ["coda-proposal", "coda-vote1", "coda-vote2"];
+const WINDOW_KINDS: [&str; 3] = ["window-proposal", "window-vote1", "window-vote2"];
+
+// None: a validator may name several values in one view
+fn vote_kind(step: Step, [proposal, vote1, vote2]: [&'static str; 3]) -> Option<&'static str> {
+    match step {
+        Step::Proposal => Some(proposal),
+        Step::Vote1 => Some(vote1),
+        Step::Vote2 => Some(vote2),
+        Step::Candidate | Step::Safe => None,
+    }
+}
+
+// The votes in a message with their bytes, one by one: a recovered validator
+// batches the votes it repeats in another way.
+pub fn votes_of(message: &WireMessage) -> Vec<(VoteKey, Vec<u8>)> {
+    let whole = |slot, kind| {
+        let bytes = message.payload().to_vec();
+        vec![(VoteKey::of_slot(slot, kind), bytes)]
     };
-    Some(key)
+    match cadence_of(message) {
+        None => Vec::new(),
+        Some(CadenceWireMsg::Vote { slot, .. }) => whole(slot, "vote"),
+        Some(CadenceWireMsg::PathVote { slot, .. }) => whole(slot, "path-vote"),
+        Some(CadenceWireMsg::Finalized { slot, .. }) => whole(slot, "finalized"),
+        Some(CadenceWireMsg::Coda { slot, messages }) => messages
+            .iter()
+            .filter_map(|LaneMessage { lane, message }| {
+                let key = VoteKey {
+                    slot,
+                    kind: vote_kind(message.step, LANE_KINDS)?,
+                    view: message.view,
+                    lane: Some(*lane),
+                };
+                Some((key, alloy_rlp::encode(message)))
+            })
+            .collect(),
+        Some(CadenceWireMsg::Window { slot, message }) => match message {
+            WindowMessage::Finalized(_) => whole(slot, "window-finalized"),
+            WindowMessage::Coda(vote) => vote_kind(vote.step, WINDOW_KINDS)
+                .map(|kind| {
+                    let key = VoteKey {
+                        view: vote.view,
+                        ..VoteKey::of_slot(slot, kind)
+                    };
+                    (key, alloy_rlp::encode(vote))
+                })
+                .into_iter()
+                .collect(),
+        },
+    }
 }
 
 // a name per message kind, for meters and drop rules
@@ -170,11 +238,11 @@ pub fn wire_kind(message: &WireMessage) -> &'static str {
             Ok(CadenceWireMsg::Vote { .. }) => "vote",
             Ok(CadenceWireMsg::PathVote { .. }) => "path-vote",
             Ok(CadenceWireMsg::Finalized { .. }) => "finalized",
-            Ok(CadenceWireMsg::Coda { message, .. }) => match message {
-                CodaMessage::Prepare { .. } => "coda-prepare",
-                CodaMessage::Vote1 { .. } => "coda-vote1",
-                CodaMessage::Vote2 { .. } => "coda-vote2",
-                CodaMessage::Echo { .. } => "coda-echo",
+            // a batch may hold several steps
+            Ok(CadenceWireMsg::Coda { .. }) => "coda",
+            Ok(CadenceWireMsg::Window { message, .. }) => match message {
+                WindowMessage::Coda(_) => "window-coda",
+                WindowMessage::Finalized(_) => "window-finalized",
             },
             Err(_) => "cadence-malformed",
         },
@@ -225,6 +293,32 @@ pub fn cadence_message(message: CadenceWireMsg) -> SimMessage {
     SimMessage::new(WireMessage::Cadence(bytes.into()), WirePriority::High)
 }
 
+// a window message on the wire, to inject; slot: the first of its window
+pub fn window_message(slot: Slot, message: WindowMessage) -> SimMessage {
+    cadence_message(CadenceWireMsg::Window { slot, message })
+}
+
+// Every step for `value`, in the views an instance reaches and far ahead;
+// some are malformed in the dummy view. `input` is the dummy vote.
+pub fn coda_statements<V: Clone>(input: V, value: V) -> Vec<CodaMessage<V>> {
+    let steps = [
+        Step::Proposal,
+        Step::Vote1,
+        Step::Vote2,
+        Step::Candidate,
+        Step::Safe,
+    ];
+    let mut statements = Vec::new();
+    for view in [DUMMY_VIEW, 1, 2, 3, 1 << 40, View::MAX] {
+        for step in steps {
+            let is_input = (view, step) == (DUMMY_VIEW, Step::Vote1);
+            let value = if is_input { &input } else { &value }.clone();
+            statements.push(CodaMessage { step, view, value });
+        }
+    }
+    statements
+}
+
 // a Chain Sync message on the wire, to inject
 pub fn chain_sync_message(message: ChainSyncMessage) -> SimMessage {
     let bytes = alloy_rlp::encode(message);
@@ -265,6 +359,24 @@ pub struct CrashTrigger {
 }
 
 pub type SendDelay = Box<dyn Fn(Time, &WireMessage) -> Option<Duration> + Send>;
+
+pub type CodaLoss = Box<dyn Fn(&LaneMessage) -> bool + Send>;
+
+// the message without the lane messages `lost` matches; None if none is left
+fn without_lost(message: &SimMessage, lost: &CodaLoss) -> Option<SimMessage> {
+    let Some((slot, mut messages)) = coda_of(&message.message) else {
+        return Some(message.clone());
+    };
+    messages.retain(|message| !lost(message));
+    if messages.is_empty() {
+        return None;
+    }
+    let bytes = alloy_rlp::encode(CadenceWireMsg::Coda { slot, messages });
+    Some(SimMessage {
+        message: WireMessage::Cadence(bytes.into()),
+        ..message.clone()
+    })
+}
 
 // sees every output of the node as the harness takes it: the sim time, the
 // node's clock, the output
@@ -331,6 +443,8 @@ pub struct SimNode {
     blocks: BTreeMap<Slot, LedgerRecord>,
     // BlockEntries emitted again, the same: Chain Sync's recovered log
     reemitted: u64,
+    // of every slot it opened, the same in every incarnation
+    deadlines: BTreeMap<Slot, Timestamp>,
     agreed_cap: Slot,
     exec_cap: Slot,
     // the Ledger's latest Executed, the one at the last crash, and the first
@@ -363,6 +477,7 @@ pub struct SimNode {
     crash_now: Option<Duration>,
     // holds a sent message back this long before it goes on the wire
     send_delay: Option<SendDelay>,
+    coda_loss: Option<CodaLoss>,
     tap: Option<OutputTap>,
     // the node's clock reads sim time + clock_offset
     clock_offset: ClockDiff,
@@ -394,6 +509,7 @@ impl SimNode {
             received_cadence: BTreeSet::new(),
             carried: BTreeSet::new(),
             chunk_pids: BTreeMap::new(),
+            deadlines: BTreeMap::new(),
             agreed_cap: Slot::FIRST,
             exec_cap: Slot::FIRST,
             delivery_hasher: RapidStreamHasherV3::new(&DEFAULT_RAPID_SECRETS),
@@ -404,6 +520,7 @@ impl SimNode {
             crash_on: None,
             crash_now: None,
             send_delay: None,
+            coda_loss: None,
             tap: None,
             clock_offset: ClockDiff(0),
             down: false,
@@ -535,6 +652,29 @@ impl SimNode {
         }
     }
 
+    // The deadlines of the slots Cadence opened here. A delay moves those of
+    // the later windows past `deadline_of_slot`.
+    pub fn deadlines(&self) -> &BTreeMap<Slot, Timestamp> {
+        &self.deadlines
+    }
+
+    // What this node gave to the deadline agreements, by the first slot of
+    // the window: its VOTE-1 in the dummy view.
+    pub fn window_inputs(&self) -> BTreeMap<Slot, Timestamp> {
+        let inputs = self
+            .own_votes
+            .iter()
+            .filter(|(key, _)| key.kind == "window-vote1" && key.view == DUMMY_VIEW);
+        inputs
+            .map(|(key, sent)| {
+                let vote = sent.first().expect("a key has a vote");
+                let vote: CodaMessage<Timestamp> =
+                    alloy_rlp::decode_exact(vote).expect("an own vote decodes");
+                (key.slot, vote.value)
+            })
+            .collect()
+    }
+
     // the highest CapAgreed (from a chain cert) this node saw
     pub fn agreed_cap(&self) -> Slot {
         self.agreed_cap
@@ -607,6 +747,13 @@ impl SimNode {
         self
     }
 
+    // Every lane message `lost` matches is lost on the wire to everyone, and
+    // the rest of its batch arrives; a drop rule can only drop the batch.
+    pub fn lose_coda(mut self, lost: impl Fn(&LaneMessage) -> bool + Send + 'static) -> Self {
+        self.coda_loss = Some(Box::new(lost));
+        self
+    }
+
     // crash right after the first sent message `trigger` matches, and boot
     // again from the kept stores `down_for` later
     pub fn crash_on_send(
@@ -635,12 +782,13 @@ impl SimNode {
         &self.own_votes
     }
 
-    // the highest Coda view this node sent a message of, if any
+    // The highest Coda view this node sent a VOTE-2 of: the next view may
+    // start, and its leader vote, while this one still decides.
     pub fn max_coda_view(&self) -> Option<View> {
         self.own_votes
             .keys()
-            .filter(|(_, kind, _)| kind.starts_with("coda"))
-            .map(|(_, _, view)| *view)
+            .filter(|key| key.kind == "coda-vote2")
+            .map(|key| key.view)
             .max()
     }
 
@@ -726,7 +874,12 @@ impl SimNode {
                     self.last_block_at_boot_state = self.blocks.keys().next_back().copied();
                 }
             }
-            Observation::Lifecycle(_) | Observation::BlockEntry(_) => {}
+            Observation::Lifecycle(SlotLifecycle::Opened { slot, deadline }) => {
+                let first = *self.deadlines.entry(slot).or_insert(deadline);
+                assert_eq!(first, deadline, "node {:?} at {slot:?}", self.id);
+            }
+            Observation::Lifecycle(SlotLifecycle::Completed { .. })
+            | Observation::BlockEntry(_) => {}
         }
     }
 
@@ -739,22 +892,27 @@ impl SimNode {
         for _ in &to {
             sent.add(&message.message);
         }
-        if let Some(key) = vote_key(&message.message) {
-            let bytes = message.message.payload().to_vec();
-            self.own_votes.entry(key).or_default().insert(bytes);
+        for (key, vote) in votes_of(&message.message) {
+            self.own_votes.entry(key).or_default().insert(vote);
         }
+        let on_wire = match &self.coda_loss {
+            Some(lost) => without_lost(&message, lost),
+            None => Some(message.clone()),
+        };
         let mut deliveries = Vec::with_capacity(to.len());
         for node in to {
-            let mut copy = message.clone();
+            let mut copy = on_wire.clone();
             if let WireMessage::Cadence(bytes) = &message.message {
                 let mut key = u64::from(node).to_le_bytes().to_vec();
                 key.extend_from_slice(bytes);
                 if !self.sent_cadence.insert(rapidhash_v3(&key)) {
                     self.resent += 1;
-                    copy.resend = true;
+                    if let Some(copy) = &mut copy {
+                        copy.resend = true;
+                    }
                 }
             }
-            deliveries.push((node, copy));
+            deliveries.extend(copy.map(|copy| (node, copy)));
         }
         if let Some(crash) = &self.crash_on
             && (crash.trigger)(&message.message)
@@ -812,7 +970,8 @@ impl SimNode {
                 let mut key = u64::from(from).to_le_bytes().to_vec();
                 key.extend_from_slice(bytes);
                 let first = self.received_cadence.insert(rapidhash_v3(&key));
-                let Some(slot) = cadence_of(&message.message).map(|m| cadence_slot(&m)) else {
+                let Some(slot) = cadence_of(&message.message).and_then(|m| consensus_slot(&m))
+                else {
                     return;
                 };
                 if first && message.resend && !self.commits.contains_key(&slot) {
@@ -1022,6 +1181,14 @@ pub fn wan_config(seed: u64, id: u64, validators: u64, delta: TimestampDelta) ->
     let mut config = node_config(seed, id, validators);
     config.node.cadence.delta = delta;
     config.node.proposal.propose_before_deadline = delta;
+    config
+}
+
+// the config with windows of `slots`, the sync boundary after `boundary`
+pub fn with_windows(mut config: Config, slots: u64, boundary: u64) -> Config {
+    let count = |slots| NonZeroU64::new(slots).expect("at least a slot");
+    config.node.cadence.slots_per_window = count(slots);
+    config.node.cadence.sync_boundary_slots = count(boundary);
     config
 }
 
@@ -1263,18 +1430,74 @@ pub fn assert_committed_on(swarm: &Swarm<SimNode>, horizon: Slot, path: CommitPa
     }
 }
 
-// every slot that more than one node committed through Cadence has the same
-// metablock at all of them
+// no two nodes opened a slot with different deadlines, or committed different
+// metablocks for it through Cadence
 pub fn assert_commits_agree(swarm: &Swarm<SimNode>) {
     let mut seen: BTreeMap<Slot, (NodeId, Metablock)> = BTreeMap::new();
+    let mut deadlines: BTreeMap<Slot, (NodeId, Timestamp)> = BTreeMap::new();
     for id in swarm.node_ids() {
         swarm.with_node(&id, |node| {
+            for (slot, deadline) in &node.deadlines {
+                let (first, agreed) = deadlines.entry(*slot).or_insert((id, *deadline));
+                assert_eq!(agreed, deadline, "{id:?} and {first:?} opened {slot:?}");
+            }
             for (slot, (metablock, _)) in &node.commits {
                 let (first, agreed) = seen.entry(*slot).or_insert((id, metablock.clone()));
                 assert_eq!(agreed, metablock, "{id:?} and {first:?} committed {slot:?}");
             }
         });
     }
+}
+
+// The agreement on the first deadline of a window, as a run shows it.
+#[derive(Clone, Debug)]
+pub struct WindowOutcome {
+    pub deadline: Timestamp,
+    // from the smallest to the largest input of the `correct` validators
+    pub inputs: RangeInclusive<Timestamp>,
+}
+
+// Every window has one first deadline, in the range of the `correct` inputs.
+// Returns the windows after the first that some node opened, by first slot.
+pub fn assert_windows_agree(
+    swarm: &Swarm<SimNode>,
+    slots_per_window: u64,
+    correct: impl Fn(NodeId) -> bool,
+) -> BTreeMap<Slot, WindowOutcome> {
+    let mut opened: BTreeMap<Slot, (NodeId, Timestamp)> = BTreeMap::new();
+    let mut inputs: BTreeMap<Slot, Vec<Timestamp>> = BTreeMap::new();
+    for id in swarm.node_ids() {
+        swarm.with_node(&id, |node| {
+            for (slot, deadline) in &node.deadlines {
+                let offset = slot.0 % slots_per_window;
+                let since_first = SLOT_INTERVAL.checked_mul(offset).expect("in range");
+                let first = deadline.saturating_sub_delta(since_first);
+                let window = Slot(slot.0 - offset);
+                let (other, agreed) = opened.entry(window).or_insert((id, first));
+                assert_eq!(*agreed, first, "{id:?} and {other:?} at {slot:?}");
+            }
+            if correct(id) {
+                for (window, input) in node.window_inputs() {
+                    inputs.entry(window).or_default().push(input);
+                }
+            }
+        });
+    }
+    if let Some((id, deadline)) = opened.remove(&Slot::FIRST) {
+        assert_eq!(deadline, GENESIS_DEADLINE, "{id:?}");
+    }
+    let outcomes = opened.into_iter().map(|(window, (id, deadline))| {
+        let given = inputs.get(&window).into_iter().flatten().copied();
+        let smallest = given.clone().min().expect("a correct input");
+        let largest = given.max().expect("a correct input");
+        let inputs = smallest..=largest;
+        assert!(
+            inputs.contains(&deadline),
+            "{id:?} opened {window:?} at {deadline:?}, out of {inputs:?}"
+        );
+        (window, WindowOutcome { deadline, inputs })
+    });
+    outcomes.collect()
 }
 
 // no node sent two different votes under one key, over all incarnations

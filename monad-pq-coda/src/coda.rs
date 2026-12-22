@@ -13,677 +13,632 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! The Coda state machine (paper Alg. 2). Every rule reads only the kept
-//! received messages and the own view-specific variables; the own messages
-//! count once they come back through `handle_message` (P-coda-self).
+//! One instance of one-shot Coda, for any [`Rule`].
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-
-use monad_mcp_common::{spec::Stake as _, stub::Stake};
-use monad_pq_api::{Lane, Timestamp, ValidatorIndex};
-
-use super::{
-    CodaConfig, CodaMessage, CodaMetablock, CodaOutput, CodaPersist, CodaValue, CodaViewPersist,
-    View,
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::Bound,
 };
 
-// the view-specific variables of one view (persistent)
-#[derive(Clone, Default)]
-struct ViewState {
-    guard: Option<CodaMetablock>,
-    lock: Option<CodaMetablock>,
-    vote1: Option<CodaMetablock>,
-    vote2: Option<(Option<CodaMetablock>, CodaMetablock)>,
-    echoes: BTreeSet<(Lane, CodaValue)>,
+use monad_pq_api::{Timestamp, TimestampDelta, ValidatorIndex, ValidatorSet};
+
+use super::{
+    message::{CodaMessage, CodaPersist, CountedVote, DUMMY_VIEW, Step, View},
+    quorum::{MultiPool, Quorums, VotePool},
+    rule::{CodaValue, Rule},
+};
+
+// Views above the current one that are kept of each other validator, the
+// highest: enough for V - 1 to V + 2 of a correct one, see may_vote_in. What
+// is dropped has to come again: the caller repeats every message of the
+// record at a bounded interval, until it drops the instance.
+const MAX_FUTURE_VIEWS: usize = 4;
+
+// time to first vote after entering a view, in units of Delta
+const TIMEOUT: u64 = 4;
+
+// the same if the leader was not heard in the view: the SAFE of a correct
+// leader arrives within 2 Delta of the first entry
+const QUICK_TIMEOUT: u64 = 2;
+
+#[derive(Clone)]
+pub struct CodaConfig {
+    pub quorums: Quorums,
+    pub me: ValidatorIndex,
+    // capital Delta of the paper
+    pub delta: TimestampDelta,
 }
 
-// the kept received messages of one view (not persistent)
-#[derive(Default)]
-struct Received {
-    // P-coda-first-wins: the first PREPARE/VOTE-1/VOTE-2 per sender counts
-    prepare: Option<CodaMetablock>,
-    vote1: BTreeMap<ValidatorIndex, CodaMetablock>,
-    vote2: BTreeMap<ValidatorIndex, (Option<CodaMetablock>, CodaMetablock)>,
-    echoes: BTreeMap<(Lane, CodaValue), BTreeSet<ValidatorIndex>>,
-    echoes_per_sender: BTreeMap<(ValidatorIndex, Lane), usize>,
+impl CodaConfig {
+    // round robin from validator 0 in view 1; the dummy view has no leader
+    pub fn leader(&self, view: View) -> Option<ValidatorIndex> {
+        let turn = view.checked_sub(1)? % self.quorums.num_validators() as u64;
+        Some(ValidatorIndex::new_unchecked(turn as usize))
+    }
 }
 
-impl Received {
-    fn vote1_stake(&self, config: &CodaConfig, x: &CodaMetablock) -> Stake {
-        let senders = self.vote1.iter().filter(|(_, v)| *v == x);
-        config.stake_of(senders.map(|(sender, _)| sender))
-    }
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum CodaOutput<V> {
+    // to every other validator: the own message is counted already
+    Broadcast(CodaMessage<V>),
+    // once per process: a recovered instance that had decided repeats it
+    Decide(V),
+    // persistent() changed; it is written before the other outputs of the
+    // same call are released
+    PersistChanged,
+}
 
-    fn echo_stake(&self, config: &CodaConfig, lane: Lane, value: CodaValue) -> Stake {
-        self.echoes
-            .get(&(lane, value))
-            .map_or(Stake::ZERO, |senders| config.stake_of(senders))
-    }
+// The first 2f+1 matching SAFE of a view.
+struct Entry<V> {
+    at: Timestamp,
+    value: V,
+}
 
-    fn forget(&mut self, sender: ValidatorIndex, leader: bool) {
-        if leader {
-            self.prepare = None;
+// What was received in one view, and the own messages of it.
+struct ViewState<V> {
+    // with its sender, the leader of the view
+    proposal: Option<(ValidatorIndex, V)>,
+    first_votes: VotePool<V>,
+    second_votes: VotePool<V>,
+    // both name this view as the one they prepare
+    candidates: MultiPool<V>,
+    safe: MultiPool<V>,
+    entry: Option<Entry<V>>,
+}
+
+impl<V: CodaValue> ViewState<V> {
+    fn new(num_validators: usize) -> Self {
+        // CANDIDATE: at most a value per first vote. SAFE: the values of the
+        // correct voters, fewer than two more per faulty one, and EMPTY.
+        let values_per_voter = 2 * num_validators;
+        Self {
+            proposal: None,
+            first_votes: VotePool::default(),
+            second_votes: VotePool::default(),
+            candidates: MultiPool::new(values_per_voter),
+            safe: MultiPool::new(values_per_voter),
+            entry: None,
         }
-        self.vote1.remove(&sender);
-        self.vote2.remove(&sender);
-        self.echoes.retain(|_, senders| {
-            senders.remove(&sender);
-            !senders.is_empty()
-        });
-        self.echoes_per_sender.retain(|&(s, _), _| s != sender);
+    }
+
+    // false if the message changes nothing
+    fn add(&mut self, sender: ValidatorIndex, step: Step, value: V) -> bool {
+        match step {
+            Step::Proposal => {
+                let first = self.proposal.is_none();
+                self.proposal.get_or_insert((sender, value));
+                first
+            }
+            Step::Vote1 => self.first_votes.add(sender, value),
+            Step::Vote2 => self.second_votes.add(sender, value),
+            Step::Candidate => self.candidates.add(sender, value),
+            Step::Safe => self.safe.add(sender, value),
+        }
+    }
+
+    // CANDIDATE does not count: it belongs to the work of the view before
+    fn heard(&self, sender: ValidatorIndex) -> bool {
+        let proposed = self.proposal.as_ref().is_some_and(|(by, _)| *by == sender);
+        proposed
+            || self.first_votes.has_voted(sender)
+            || self.second_votes.has_voted(sender)
+            || self.safe.has_voted(sender)
+    }
+
+    fn remove(&mut self, sender: ValidatorIndex) {
+        self.proposal.take_if(|(by, _)| *by == sender);
+        self.first_votes.remove(sender);
+        self.second_votes.remove(sender);
+        self.candidates.remove(sender);
+        self.safe.remove(sender);
     }
 
     fn is_empty(&self) -> bool {
-        self.prepare.is_none()
-            && self.vote1.is_empty()
-            && self.vote2.is_empty()
-            && self.echoes.is_empty()
+        self.proposal.is_none()
+            && self.first_votes.is_empty()
+            && self.second_votes.is_empty()
+            && self.candidates.is_empty()
+            && self.safe.is_empty()
     }
 }
 
-pub struct Coda {
+pub struct Coda<R: Rule> {
     config: CodaConfig,
-    started: bool,
-    view: View,
-    entered_at: Timestamp,
-    // the deadline of the current view has been processed
-    timer_done: bool,
-    decided: Option<CodaMetablock>,
-    // views `view - 1` and `view` only
-    views: BTreeMap<View, ViewState>,
-    // views >= `view - 1`; above `view + 1` bounded by `top` (see `admit`)
-    received: BTreeMap<View, Received>,
-    // the highest view received from each sender
-    top: BTreeMap<ValidatorIndex, View>,
-    // the view whose VOTE-2 quorum decided (not persistent)
-    decided_in: Option<View>,
-    outputs: VecDeque<CodaOutput>,
-    // outputs of the running call, released after a PersistChanged if dirty
-    batch: Vec<CodaOutput>,
-    dirty: bool,
+    record: CodaPersist<R::Value>,
+    // PersistChanged is queued for the running call
+    persist_queued: bool,
+    // the highest view entered
+    current: View,
+    // Past views stay: a view passes with f+1 correct validators, and the
+    // votes that decide it may come from the slowest one, much later.
+    views: BTreeMap<View, ViewState<R::Value>>,
+    // where the record has the messages of a view, and a counted vote
+    sent_in: BTreeMap<View, Vec<usize>>,
+    counted_at: BTreeMap<(View, ValidatorIndex), usize>,
+    // the views above the current one that hold messages of a sender
+    future_views: BTreeMap<ValidatorIndex, BTreeSet<View>>,
+    // the views entered without a VOTE-1: their timers run
+    waiting: BTreeSet<View>,
+    // the views whose rules may have something to do, with the values that
+    // CANDIDATE and SAFE named: a faulty validator can fill a pool with others
+    changed: BTreeMap<View, Vec<R::Value>>,
+    outputs: VecDeque<CodaOutput<R::Value>>,
+    #[cfg(test)]
+    checks_rules: bool,
 }
 
-impl Coda {
+impl<R: Rule> Coda<R> {
+    // takes part from the start; only the dummy vote waits for the input
     pub fn new(config: CodaConfig) -> Self {
-        assert!(config.me.get() < config.num_validators());
-        let last_lane = u8::try_from(config.num_lanes.wrapping_sub(1)).ok();
-        assert!(last_lane.and_then(Lane::from_u8).is_some(), "coda lanes");
         Self {
             config,
-            started: false,
-            view: 0,
-            entered_at: Timestamp::MIN,
-            timer_done: false,
-            decided: None,
+            record: CodaPersist::default(),
+            persist_queued: false,
+            current: DUMMY_VIEW,
             views: BTreeMap::new(),
-            received: BTreeMap::new(),
-            top: BTreeMap::new(),
-            decided_in: None,
+            sent_in: BTreeMap::new(),
+            counted_at: BTreeMap::new(),
+            future_views: BTreeMap::new(),
+            waiting: BTreeSet::new(),
+            changed: BTreeMap::new(),
             outputs: VecDeque::new(),
-            batch: Vec::new(),
-            dirty: false,
+            #[cfg(test)]
+            checks_rules: false,
         }
     }
 
-    pub fn start(&mut self, now: Timestamp, input: CodaMetablock) {
-        assert_eq!(
-            input.as_slice().len(),
-            self.config.num_lanes,
-            "coda input lanes"
-        );
-        if self.started {
-            return;
-        }
-        self.started = true;
-        self.views.entry(1).or_default().guard = Some(input);
-        self.enter(now, 1);
-        self.evaluate(now);
-        self.flush();
-    }
-
-    pub fn handle_message(&mut self, now: Timestamp, sender: ValidatorIndex, message: CodaMessage) {
-        // P-coda-before-start: nothing is kept before start; retransmission
-        // delivers it again
-        if !self.started || sender.get() >= self.config.num_validators() {
-            return;
-        }
-        if !self.well_formed(&message) {
-            return;
-        }
-        let view = message.view();
-        if matches!(message, CodaMessage::Prepare { .. })
-            && self.config.leader(view) != Some(sender)
-        {
-            return;
-        }
-        if !self.admit(sender, view) {
-            return;
-        }
-        // a count of values, not of stake
-        let max_echoes = self.config.num_validators() + 1;
-        let received = self.received.entry(view).or_default();
-        match message {
-            CodaMessage::Prepare { value, .. } => {
-                // P-coda-first-wins: an equivocating leader's later PREPARE is ignored
-                if received.prepare.is_none() {
-                    received.prepare = Some(value);
-                }
-            }
-            CodaMessage::Vote1 { value, .. } => {
-                received.vote1.entry(sender).or_insert(value);
-            }
-            CodaMessage::Vote2 { lock, guard, .. } => {
-                received.vote2.entry(sender).or_insert((lock, guard));
-            }
-            CodaMessage::Echo { lane, value, .. } => {
-                // deviation(F-coda-echo-cap): a correct validator echoes at
-                // most |P_j| + 1 <= n + 1 values per proposer and view
-                let count = received
-                    .echoes_per_sender
-                    .entry((sender, lane))
-                    .or_default();
-                if *count >= max_echoes {
-                    return;
-                }
-                if received
-                    .echoes
-                    .entry((lane, value))
-                    .or_default()
-                    .insert(sender)
-                {
-                    *count += 1;
-                }
-            }
-        }
-        self.evaluate(now);
-        self.flush();
-    }
-
-    pub fn next_due(&self) -> Option<Timestamp> {
-        if !self.started || self.timer_done {
-            return None;
-        }
-        Some(self.deadline())
-    }
-
-    pub fn handle_due(&mut self, now: Timestamp) {
-        if !self.started {
-            return;
-        }
-        self.evaluate(now);
-        self.flush();
-    }
-
-    pub fn poll(&mut self) -> Option<CodaOutput> {
-        self.outputs.pop_front()
-    }
-
-    pub fn view(&self) -> Option<View> {
-        self.started.then_some(self.view)
-    }
-
-    pub fn decision(&self) -> Option<&CodaMetablock> {
-        self.decided.as_ref()
-    }
-
-    pub fn persistent(&self) -> CodaPersist {
-        CodaPersist {
-            view: self.view,
-            entered_at: self.entered_at,
-            decided: self.decided.clone(),
-            views: self
-                .views
-                .iter()
-                .map(|(&view, state)| CodaViewPersist {
-                    view,
-                    guard: state.guard.clone(),
-                    lock: state.lock.clone(),
-                    vote1: state.vote1.clone(),
-                    vote2: state.vote2.clone(),
-                    echoes: state.echoes.iter().copied().collect(),
-                })
-                .collect(),
-        }
-    }
-
-    // after a crash: state from persistent memory, received messages gone;
-    // re-emits every own message of the kept views (retransmission resumes)
-    pub fn recover(config: CodaConfig, persist: CodaPersist, now: Timestamp) -> Self {
-        assert!(persist.is_valid(), "invalid coda persist");
+    // broadcasts every recorded message again
+    pub fn recover(config: CodaConfig, record: CodaPersist<R::Value>, now: Timestamp) -> Self {
         let mut coda = Self::new(config);
-        if persist.view == 0 {
-            return coda;
+        for vote in record.counted {
+            coda.count_recorded(vote.clone());
+            coda.record_counted(vote);
         }
-        coda.started = true;
-        coda.view = persist.view;
-        coda.entered_at = persist.entered_at;
-        coda.decided = persist.decided;
-        for state in persist.views {
-            coda.views.insert(
-                state.view,
-                ViewState {
-                    guard: state.guard,
-                    lock: state.lock,
-                    vote1: state.vote1,
-                    vote2: state.vote2,
-                    echoes: state.echoes.into_iter().collect(),
-                },
-            );
+        for message in record.sent {
+            coda.count(coda.config.me, message.clone());
+            coda.record_sent(message.clone());
+            coda.outputs.push_back(CodaOutput::Broadcast(message));
         }
-        let mut resend = Vec::new();
-        for (&view, state) in &coda.views {
-            if let Some(guard) = &state.guard
-                && coda.config.leader(view) == Some(coda.config.me)
-            {
-                resend.push(CodaMessage::Prepare {
-                    view,
-                    value: guard.clone(),
-                });
-            }
-            if let Some(value) = &state.vote1 {
-                resend.push(CodaMessage::Vote1 {
-                    view,
-                    value: value.clone(),
-                });
-            }
-            if let Some((lock, guard)) = &state.vote2 {
-                resend.push(CodaMessage::Vote2 {
-                    view,
-                    lock: lock.clone(),
-                    guard: guard.clone(),
-                });
-            }
-            for &(lane, value) in &state.echoes {
-                resend.push(CodaMessage::Echo { view, lane, value });
-            }
-        }
-        coda.outputs
-            .extend(resend.into_iter().map(CodaOutput::Broadcast));
-        coda.evaluate(now);
-        coda.flush();
+        coda.record.decided = record.decided.clone();
+        coda.outputs.extend(record.decided.map(CodaOutput::Decide));
+        coda.apply_rules(now);
         coda
     }
 
-    // deviation(F-coda-future-dos): messages of views view-1..=view+1 are all
-    // kept; of a later view only from a sender's two highest views seen, so a
-    // sender holds at most two far views. Liveness (catch-up of a laggard)
-    // rests on correct senders' alive messages being in their top two views:
-    // argued in findings, not proved.
-    fn admit(&mut self, sender: ValidatorIndex, view: View) -> bool {
-        if view < self.view.saturating_sub(1) {
-            return false;
+    // votes for the input in the dummy view, at most once per instance
+    pub fn start(&mut self, now: Timestamp, input: R::Input) {
+        if !self.has_sent(Step::Vote1, DUMMY_VIEW) {
+            self.send(Step::Vote1, DUMMY_VIEW, R::from_input(input));
         }
-        let near = self.view + 1;
-        if view <= near {
-            return true;
+        self.apply_rules(now);
+    }
+
+    // the caller authenticated the sender, a validator of the table
+    pub fn handle_message(
+        &mut self,
+        now: Timestamp,
+        sender: ValidatorIndex,
+        message: CodaMessage<R::Value>,
+    ) {
+        // an own message was counted when it was sent
+        if sender == self.config.me || !self.is_well_formed(sender, &message) {
+            return;
         }
-        let top = self.top.get(&sender).copied().unwrap_or(0);
-        if view.saturating_add(1) < top {
-            return false;
+        if message.view > self.current && !self.make_room(sender, message.view) {
+            return;
         }
-        if view > top {
-            self.top.insert(sender, view);
-            if view - 1 > near + 1 {
-                let leader = |v| self.config.leader(v) == Some(sender);
-                for (&v, received) in self.received.range_mut(near + 1..view - 1) {
-                    received.forget(sender, leader(v));
-                }
-                self.received
-                    .retain(|&v, received| v <= near || !received.is_empty());
+        if self.count(sender, message) {
+            self.apply_rules(now);
+        }
+    }
+
+    pub fn next_due(&self) -> Option<Timestamp> {
+        self.waiting.iter().filter_map(|view| self.due(*view)).min()
+    }
+
+    pub fn handle_due(&mut self, now: Timestamp) {
+        for view in self.waiting.clone() {
+            if self.due(view).is_some_and(|due| due <= now) {
+                self.time_out(view);
             }
         }
-        true
+        self.apply_rules(now);
+    }
+
+    pub fn poll(&mut self) -> Option<CodaOutput<R::Value>> {
+        self.outputs.pop_front()
+    }
+
+    pub fn decided(&self) -> Option<&R::Value> {
+        self.record.decided.as_ref()
+    }
+
+    pub fn persistent(&self) -> &CodaPersist<R::Value> {
+        &self.record
+    }
+
+    pub fn config(&self) -> &CodaConfig {
+        &self.config
     }
 
     #[cfg(test)]
-    pub(crate) fn kept_views(&self) -> Vec<View> {
-        self.received.keys().copied().collect()
+    pub(crate) fn num_views(&self) -> usize {
+        self.views.len()
     }
 
     #[cfg(test)]
-    pub(crate) fn decided_in(&self) -> Option<View> {
-        self.decided_in
+    pub(crate) fn current_view(&self) -> View {
+        self.current
     }
 
-    fn well_formed(&self, message: &CodaMessage) -> bool {
-        let lanes = self.config.num_lanes;
-        let fits = |x: &CodaMetablock| x.as_slice().len() == lanes;
-        // the last view has no successor to enter
-        (1..View::MAX).contains(&message.view())
-            && match message {
-                CodaMessage::Prepare { value, .. } | CodaMessage::Vote1 { value, .. } => {
-                    fits(value)
-                }
-                CodaMessage::Vote2 { lock, guard, .. } => {
-                    fits(guard) && lock.as_ref().is_none_or(fits)
-                }
-                CodaMessage::Echo { lane, .. } => usize::from(*lane) < lanes,
-            }
+    // now, and at the end of every call from here on
+    #[cfg(test)]
+    pub(crate) fn check_rules(&mut self, now: Timestamp) {
+        self.checks_rules = true;
+        self.assert_nothing_left(now);
     }
 
-    fn lanes(&self) -> impl Iterator<Item = Lane> + use<> {
-        (0..self.config.num_lanes).map(|lane| Lane::new_unchecked(lane as u8))
-    }
-
-    fn deadline(&self) -> Timestamp {
-        self.entered_at + self.config.view_timeout
-    }
-
-    fn broadcast(&mut self, message: CodaMessage) {
-        self.batch.push(CodaOutput::Broadcast(message));
-    }
-
-    fn flush(&mut self) {
-        if self.dirty {
-            self.outputs.push_back(CodaOutput::PersistChanged);
-            self.dirty = false;
+    // A view that is not marked as changed has nothing to do: every rule on
+    // every view, with every value named in it, does nothing.
+    #[cfg(test)]
+    fn assert_nothing_left(&mut self, now: Timestamp) {
+        if self.is_finished() {
+            return;
         }
-        self.outputs.extend(self.batch.drain(..));
-    }
-
-    fn enter(&mut self, now: Timestamp, view: View) {
-        self.view = view;
-        self.entered_at = now;
-        self.timer_done = false;
-        self.dirty = true;
-        let keep = view.saturating_sub(1);
-        self.views.retain(|&v, _| v >= keep);
-        self.received.retain(|&v, _| v >= keep);
-        if view >= 3 {
-            self.batch.push(CodaOutput::Abandon { below_view: keep });
-        }
-        let state = self.views.entry(view).or_default();
-        let guard = state.guard.clone().expect("a view is entered with a guard");
-        if view == 1 {
-            state.vote1 = Some(guard.clone());
-            self.broadcast(CodaMessage::Vote1 { view, value: guard });
-        } else if self.config.leader(view) == Some(self.config.me) {
-            self.broadcast(CodaMessage::Prepare { view, value: guard });
-        }
-    }
-
-    // runs every rule until none fires; rules are idempotent
-    fn evaluate(&mut self, now: Timestamp) {
-        loop {
-            let timed_out = now >= self.deadline();
-            if timed_out {
-                self.timer_done = true;
-            }
-            let mut fired = self.on_prepare();
-            fired |= self.on_vote1_quorum();
-            fired |= self.on_vote2_quorum();
-            if timed_out {
-                fired |= self.on_timeout();
-                fired |= self.on_view_change();
-            }
-            fired |= self.on_amplification();
-            fired |= self.on_entry(now);
-            if !fired {
-                return;
-            }
-        }
-    }
-
-    fn on_prepare(&mut self) -> bool {
-        let view = self.view;
-        if view < 2 || self.views.get(&view).is_some_and(|s| s.vote1.is_some()) {
-            return false;
-        }
-        let Some(x) = self.received.get(&view).and_then(|r| r.prepare.clone()) else {
-            return false;
+        let state = |coda: &Self| {
+            let entered = coda.views.values().filter(|state| state.entry.is_some());
+            (coda.outputs.len(), coda.current, entered.count())
         };
-        if !self.justified(&x) {
-            return false;
+        let before = state(self);
+        for view in self.views.keys().copied().collect::<Vec<_>>() {
+            let pools = &self.views[&view];
+            let named = pools.candidates.values().chain(pools.safe.values());
+            let named: Vec<_> = named.cloned().collect();
+            self.run_rules(view, &named, now);
+            assert_eq!(state(self), before, "view {view} was not marked");
+            assert!(self.changed.is_empty(), "view {view} marked another one");
         }
-        self.views.entry(view).or_default().vote1 = Some(x.clone());
-        self.dirty = true;
-        self.broadcast(CodaMessage::Vote1 { view, value: x });
-        true
     }
 
-    // every entry of x has f+1 echoes of the previous view
-    fn justified(&self, x: &CodaMetablock) -> bool {
-        let Some(received) = self.received.get(&(self.view - 1)) else {
-            return false;
-        };
-        x.indexed_iter().all(|(lane, &value)| {
-            let stake = received.echo_stake(&self.config, lane, value);
-            self.config.is_small(stake)
-        })
+    fn is_well_formed(&self, sender: ValidatorIndex, message: &CodaMessage<R::Value>) -> bool {
+        match (message.view, message.step) {
+            (DUMMY_VIEW, Step::Vote1) => R::is_input(&message.value),
+            (DUMMY_VIEW, Step::Vote2) => true,
+            (DUMMY_VIEW, _) => false,
+            (view, Step::Proposal) => self.config.leader(view) == Some(sender),
+            _ => true,
+        }
     }
 
-    fn on_vote1_quorum(&mut self) -> bool {
-        let view = self.view;
-        let config = &self.config;
-        let state = self.views.entry(view).or_default();
-        if state.vote2.is_some() {
-            return false;
-        }
-        let Some(received) = self.received.get(&view) else {
-            return false;
-        };
-        let Some(x) = received
-            .vote1
-            .values()
-            .find(|x| config.is_quorum(received.vote1_stake(config, x)))
-            .cloned()
-        else {
-            return false;
-        };
-        let guard = state.guard.clone().expect("the current view has a guard");
-        state.lock = Some(x.clone());
-        state.vote2 = Some((Some(x.clone()), guard.clone()));
-        self.dirty = true;
-        self.broadcast(CodaMessage::Vote2 {
-            view,
-            lock: Some(x),
-            guard,
-        });
-        true
-    }
-
-    // decide on a quorum of VOTE-2 with the same lock in the current or previous view
-    fn on_vote2_quorum(&mut self) -> bool {
-        if self.decided.is_some() {
-            return false;
-        }
-        let views = [self.view.saturating_sub(1), self.view];
-        let decision = views.iter().find_map(|&view| {
-            let received = self.received.get(&view)?;
-            let locks: Vec<(&ValidatorIndex, &CodaMetablock)> = received
-                .vote2
-                .iter()
-                .filter_map(|(sender, (lock, _))| Some((sender, lock.as_ref()?)))
-                .collect();
-            let stake = |x: &CodaMetablock| {
-                let senders = locks.iter().filter(|(_, y)| *y == x);
-                self.config.stake_of(senders.map(|(sender, _)| *sender))
-            };
-            locks
-                .iter()
-                .find(|(_, x)| self.config.is_quorum(stake(x)))
-                .map(|(_, x)| (view, (*x).clone()))
-        });
-        let Some((view, x)) = decision else {
-            return false;
-        };
-        self.decided_in = Some(view);
-        self.decided = Some(x.clone());
-        self.dirty = true;
-        self.batch.push(CodaOutput::Decide(x));
-        true
-    }
-
-    fn on_timeout(&mut self) -> bool {
-        let view = self.view;
-        let state = self.views.entry(view).or_default();
-        if state.vote2.is_some() {
-            return false;
-        }
-        let guard = state.guard.clone().expect("the current view has a guard");
-        state.vote2 = Some((None, guard.clone()));
-        self.dirty = true;
-        self.broadcast(CodaMessage::Vote2 {
-            view,
-            lock: None,
-            guard,
-        });
-        true
-    }
-
-    // the view-change rule, evaluated by the counts of app:coda:count.
-    // P-coda-view-change-counts
-    fn on_view_change(&mut self) -> bool {
-        let view = self.view;
-        let config = &self.config;
-        let Some(received) = self.received.get(&view) else {
-            return false;
-        };
-        // accepted VOTE-2: without a lock on receipt, with lock x after f+1 VOTE-1 for x
-        let mut unlocked: Vec<(ValidatorIndex, &CodaMetablock)> = Vec::new();
-        let mut locked: Vec<(&CodaMetablock, Stake)> = Vec::new();
-        for (sender, (lock, guard)) in &received.vote2 {
-            let stake = config.stake(*sender);
-            match lock {
-                None => unlocked.push((*sender, guard)),
-                Some(lock) if config.is_small(received.vote1_stake(config, lock)) => {
-                    match locked.iter_mut().find(|(l, _)| *l == lock) {
-                        Some((_, sum)) => *sum = *sum + stake,
-                        None => locked.push((lock, stake)),
-                    }
-                }
-                Some(_) => {}
-            }
-        }
-        let unlocked_stake = config.stake_of(unlocked.iter().map(|(sender, _)| sender));
-        let mut echoes = Vec::new();
-        // the paper's 2f+1 is more than 2/3 of the stake throughout
-        // condition 1: a lock l with stake(L_l) + stake(U) a quorum
-        for (lock, stake) in &locked {
-            if config.is_quorum(*stake + unlocked_stake) {
-                echoes.extend(lock.indexed_iter().map(|(lane, &value)| (lane, value)));
-            }
-        }
-        for lane in self.lanes() {
-            let mut stakes: BTreeMap<CodaValue, Stake> = BTreeMap::new();
-            for (sender, guard) in &unlocked {
-                let sum = stakes.entry(guard[lane]).or_insert(Stake::ZERO);
-                *sum = *sum + config.stake(*sender);
-            }
-            // condition 2: a quorum unlocked, f+1 of them share the entry; two
-            // entries may both qualify, both are echoed. P-coda-quorum
-            if config.is_quorum(unlocked_stake) {
-                echoes.extend(
-                    stakes
-                        .iter()
-                        .filter(|&(_, &stake)| config.is_small(stake))
-                        .map(|(&value, _)| (lane, value)),
-                );
-            }
-            // condition 3, Σ_v min(S_v, F) > Q, over-approximates the paper's quorum of
-            // whole validators; safe: it needs only F + B <= Q (3B < T). P-coda-stake-cond3
-            let capped: Stake = stakes
-                .values()
-                .map(|&stake| stake.min(config.honest_threshold()))
-                .sum();
-            if config.is_quorum(capped) {
-                echoes.push((lane, CodaValue::Empty));
-            }
-        }
-        let mut fired = false;
-        for (lane, value) in echoes {
-            fired |= self.echo(view, lane, value);
-        }
-        fired
-    }
-
-    // Bracha amplification for the current and previous view
-    fn on_amplification(&mut self) -> bool {
-        let config = &self.config;
-        let mut echoes = Vec::new();
-        for view in [self.view.saturating_sub(1), self.view] {
-            if let Some(received) = self.received.get(&view) {
-                echoes.extend(
-                    received
-                        .echoes
-                        .iter()
-                        .filter(|(_, senders)| config.is_small(config.stake_of(*senders)))
-                        .map(|(&(lane, value), _)| (view, lane, value)),
-                );
-            }
-        }
-        let mut fired = false;
-        for (view, lane, value) in echoes {
-            if view >= 1 {
-                fired |= self.echo(view, lane, value);
-            }
-        }
-        fired
-    }
-
-    fn echo(&mut self, view: View, lane: Lane, value: CodaValue) -> bool {
-        if !self
+    // false if the message changes nothing
+    fn count(&mut self, sender: ValidatorIndex, message: CodaMessage<R::Value>) -> bool {
+        let CodaMessage { step, view, value } = message;
+        let num_validators = self.config.quorums.num_validators();
+        let state = self
             .views
             .entry(view)
-            .or_default()
-            .echoes
-            .insert((lane, value))
-        {
+            .or_insert_with(|| ViewState::new(num_validators));
+        if !state.add(sender, step, value.clone()) {
             return false;
         }
-        self.dirty = true;
-        self.broadcast(CodaMessage::Echo { view, lane, value });
+        let named = self.changed.entry(view).or_default();
+        if matches!(step, Step::Candidate | Step::Safe) {
+            named.push(value);
+        }
         true
     }
 
-    // a metablock whose every entry has echoes of `view` whose stake
-    // `reaches`; the smallest value per lane. P-coda-entry-choice
-    fn echoed_metablock(
-        &self,
-        view: View,
-        reaches: fn(&CodaConfig, Stake) -> bool,
-    ) -> Option<CodaMetablock> {
-        let received = self.received.get(&view)?;
-        let values: Option<Vec<CodaValue>> = self
-            .lanes()
-            .map(|lane| {
-                received
-                    .echoes
-                    .iter()
-                    .find(|((l, _), senders)| {
-                        *l == lane && reaches(&self.config, self.config.stake_of(*senders))
-                    })
-                    .map(|((_, value), _)| *value)
-            })
-            .collect();
-        CodaMetablock::from_vec(values?)
+    // Keeps the highest future views of a sender: the network moves on in
+    // them, and a node that was away jumps to the newest.
+    fn make_room(&mut self, sender: ValidatorIndex, view: View) -> bool {
+        let current = self.current;
+        let kept = self.future_views.entry(sender).or_default();
+        kept.retain(|view| *view > current);
+        kept.insert(view);
+        if kept.len() <= MAX_FUTURE_VIEWS {
+            return true;
+        }
+        match kept.pop_first() {
+            Some(lowest) if lowest != view => {
+                self.evict(sender, lowest);
+                true
+            }
+            _ => false,
+        }
     }
 
-    // the entry rule (a quorum of echoes of a view >= current) and the catch-up rule
-    // (f+1 echoes of a later view); the highest view entered wins
-    fn on_entry(&mut self, now: Timestamp) -> bool {
-        let mut target: Option<(View, CodaMetablock)> = None;
-        let views: Vec<View> = self.received.range(self.view..).map(|(&v, _)| v).collect();
-        for view in views.into_iter().rev() {
-            if target.as_ref().is_some_and(|(t, _)| *t > view + 1) {
-                break;
-            }
-            if let Some(x) = self.echoed_metablock(view, CodaConfig::is_quorum) {
-                target = Some((view + 1, x));
-                break;
-            }
-            if view > self.view
-                && target.is_none()
-                && let Some(x) = self.echoed_metablock(view, CodaConfig::is_small)
-            {
-                target = Some((view, x));
-            }
-        }
-        let Some((view, guard)) = target else {
-            return false;
+    // all but a recorded vote, which the sender could change otherwise
+    fn evict(&mut self, sender: ValidatorIndex, view: View) {
+        let recorded = self.counted_at.get(&(view, sender));
+        let recorded = recorded.map(|at| self.record.counted[*at].value.clone());
+        let Some(state) = self.views.get_mut(&view) else {
+            return;
         };
-        self.views.entry(view).or_default().guard = Some(guard);
-        self.enter(now, view);
-        true
+        state.remove(sender);
+        if let Some(value) = recorded {
+            state.first_votes.add(sender, value);
+        }
+        if state.is_empty() {
+            self.views.remove(&view);
+        }
+    }
+
+    // the sending rules read the record, never the pools: those are lost in
+    // a crash
+    fn sent(&self, step: Step, view: View) -> impl Iterator<Item = &R::Value> {
+        let sent = self.sent_in.get(&view).into_iter().flatten();
+        sent.map(|at| &self.record.sent[*at])
+            .filter(move |message| message.step == step)
+            .map(|message| &message.value)
+    }
+
+    fn has_sent(&self, step: Step, view: View) -> bool {
+        self.sent(step, view).next().is_some()
+    }
+
+    fn has_sent_value(&self, step: Step, view: View, value: &R::Value) -> bool {
+        self.sent(step, view).any(|sent| sent == value)
+    }
+
+    fn has_sent_other(&self, step: Step, view: View, value: &R::Value) -> bool {
+        self.sent(step, view).any(|sent| sent != value)
+    }
+
+    fn record_sent(&mut self, message: CodaMessage<R::Value>) {
+        let at = self.record.sent.len();
+        self.sent_in.entry(message.view).or_default().push(at);
+        self.record.sent.push(message);
+    }
+
+    fn record_counted(&mut self, vote: CountedVote<R::Value>) {
+        let at = self.record.counted.len();
+        self.counted_at
+            .entry((vote.view, vote.sender))
+            .or_insert(at);
+        self.record.counted.push(vote);
+    }
+
+    fn count_recorded(&mut self, vote: CountedVote<R::Value>) {
+        if vote.sender.get() < self.config.quorums.num_validators() {
+            let message = CodaMessage {
+                step: Step::Vote1,
+                view: vote.view,
+                value: vote.value,
+            };
+            self.count(vote.sender, message);
+        }
+    }
+
+    // the votes counted in a view that are not recorded yet; the own one is
+    // among the messages sent
+    fn record_first_votes(&mut self, view: View) {
+        let Some(state) = self.views.get(&view) else {
+            return;
+        };
+        let mut votes = Vec::new();
+        for (value, voters) in state.first_votes.iter() {
+            for sender in voters {
+                if sender != self.config.me && !self.counted_at.contains_key(&(view, sender)) {
+                    votes.push(CountedVote {
+                        view,
+                        sender,
+                        value: value.clone(),
+                    });
+                }
+            }
+        }
+        for vote in votes {
+            self.record_counted(vote);
+        }
+    }
+
+    fn queue_persist(&mut self) {
+        if !self.persist_queued {
+            self.persist_queued = true;
+            self.outputs.push_back(CodaOutput::PersistChanged);
+        }
+    }
+
+    fn send(&mut self, step: Step, view: View, value: R::Value) {
+        let message = CodaMessage { step, view, value };
+        self.queue_persist();
+        self.record_sent(message.clone());
+        self.count(self.config.me, message.clone());
+        self.outputs.push_back(CodaOutput::Broadcast(message));
+        if step == Step::Vote1 {
+            self.waiting.remove(&view);
+        }
+    }
+
+    // A quorum by itself would pass views forever in one call. It stops at the
+    // decision: its VOTE-2 is all that the others need.
+    fn is_finished(&self) -> bool {
+        let alone = ValidatorSet::from_iter([self.config.me]);
+        self.record.decided.is_some() && self.config.quorums.is_strong(&alone)
+    }
+
+    // Votes stay within one view of the current one. So correct validators
+    // name no view above V + 2, V being the highest that one of them entered.
+    fn may_vote_in(&self, view: View) -> bool {
+        view <= self.current.saturating_add(1)
+    }
+
+    // Ends every call that may change the record. The rules of a view read its
+    // state, the own messages of it and of the next one, which only rule a
+    // send out, and `current`. So a view is due again when a message is
+    // counted in it, an own one included, or when `current` lets it vote.
+    fn apply_rules(&mut self, now: Timestamp) {
+        while !self.is_finished()
+            && let Some((view, named)) = self.changed.pop_first()
+        {
+            self.run_rules(view, &named, now);
+        }
+        self.changed.clear();
+        self.persist_queued = false;
+        #[cfg(test)]
+        if self.checks_rules {
+            self.assert_nothing_left(now);
+        }
+    }
+
+    fn run_rules(&mut self, view: View, named: &[R::Value], now: Timestamp) {
+        self.send_safe(view, named);
+        self.enter(view, named, now);
+        self.decide(view);
+        if self.may_vote_in(view) {
+            self.vote_for_proposal(view);
+            // before CANDIDATE, which could rule the second vote out
+            self.send_second_vote(view);
+            self.send_candidates(view);
+        }
+    }
+
+    // 2f+1 CANDIDATE or f+1 SAFE: SAFE
+    fn send_safe(&mut self, view: View, named: &[R::Value]) {
+        for value in named {
+            let Some(state) = self.views.get(&view) else {
+                return;
+            };
+            let quorums = &self.config.quorums;
+            let is_safe = quorums.is_strong(&state.candidates.voters_of(value))
+                || quorums.is_weak(&state.safe.voters_of(value));
+            if is_safe && !self.has_sent_value(Step::Safe, view, value) {
+                self.send(Step::Safe, view, value.clone());
+            }
+        }
+    }
+
+    // the first 2f+1 SAFE: start the timer, and propose as the leader
+    fn enter(&mut self, view: View, named: &[R::Value], now: Timestamp) {
+        let Some(state) = self.views.get_mut(&view) else {
+            return;
+        };
+        if state.entry.is_some() {
+            return;
+        }
+        let quorums = &self.config.quorums;
+        let has_quorum = |value: &&R::Value| quorums.is_strong(&state.safe.voters_of(value));
+        let Some(value) = named.iter().find(has_quorum).cloned() else {
+            return;
+        };
+        state.entry = Some(Entry {
+            at: now,
+            value: value.clone(),
+        });
+        if !self.has_sent(Step::Vote1, view) {
+            self.waiting.insert(view);
+        }
+        if self.config.leader(view) == Some(self.config.me) && !self.has_sent(Step::Proposal, view)
+        {
+            self.send(Step::Proposal, view, value);
+        }
+        self.advance(view);
+    }
+
+    // the views up to the one after `view` may vote now
+    fn advance(&mut self, view: View) {
+        if view > self.current {
+            let allowed = (
+                Bound::Excluded(self.current.saturating_add(1)),
+                Bound::Included(view.saturating_add(1)),
+            );
+            for (allowed, _) in self.views.range(allowed) {
+                self.changed.entry(*allowed).or_default();
+            }
+            self.current = view;
+        }
+    }
+
+    // the leader's PROPOSAL and f+1 SAFE for its value: VOTE-1
+    fn vote_for_proposal(&mut self, view: View) {
+        let Some(state) = self.views.get(&view) else {
+            return;
+        };
+        let Some((_, value)) = &state.proposal else {
+            return;
+        };
+        let is_safe = self.config.quorums.is_weak(&state.safe.voters_of(value));
+        if is_safe && !self.has_sent(Step::Vote1, view) {
+            self.send(Step::Vote1, view, value.clone());
+        }
+    }
+
+    // when the timer of a waiting view expires
+    fn due(&self, view: View) -> Option<Timestamp> {
+        let state = self.views.get(&view)?;
+        let entry = state.entry.as_ref()?;
+        let leader = self.config.leader(view)?;
+        let deltas = if state.heard(leader) {
+            TIMEOUT
+        } else {
+            QUICK_TIMEOUT
+        };
+        entry.at.checked_add_deltas(self.config.delta, deltas)
+    }
+
+    // VOTE-1 for the value that started the timer
+    fn time_out(&mut self, view: View) {
+        let state = self.views.get(&view);
+        let Some(entry) = state.and_then(|state| state.entry.as_ref()) else {
+            return;
+        };
+        self.send(Step::Vote1, view, entry.value.clone());
+    }
+
+    // support >= 2f+1: VOTE-2, unless a CANDIDATE named another value
+    fn send_second_vote(&mut self, view: View) {
+        let Some(state) = self.views.get(&view) else {
+            return;
+        };
+        if self.has_sent(Step::Vote2, view) {
+            return;
+        }
+        let supported = R::supported(&state.first_votes, &self.config.quorums);
+        let next = view.checked_add(1);
+        let allowed = |value: &R::Value| {
+            next.is_none_or(|next| !self.has_sent_other(Step::Candidate, next, value))
+        };
+        if let Some(value) = supported.into_iter().find(allowed) {
+            self.send(Step::Vote2, view, value);
+        }
+    }
+
+    // 2f+1 VOTE-2: decide
+    fn decide(&mut self, view: View) {
+        let Some(state) = self.views.get(&view) else {
+            return;
+        };
+        if self.record.decided.is_some() {
+            return;
+        }
+        if let Some(agreement) = state.second_votes.strong(&self.config.quorums) {
+            let value = agreement.into_verdict();
+            self.queue_persist();
+            self.record.decided = Some(value.clone());
+            self.outputs.push_back(CodaOutput::Decide(value));
+        }
+    }
+
+    // the values the first votes support: CANDIDATE for the next view, unless
+    // the VOTE-2 of this one named another value
+    fn send_candidates(&mut self, view: View) {
+        let Some(state) = self.views.get(&view) else {
+            return;
+        };
+        let Some(next) = view.checked_add(1) else {
+            return;
+        };
+        let mut values = R::candidates(&state.first_votes, &self.config.quorums);
+        values.retain(|value| {
+            !self.has_sent_value(Step::Candidate, next, value)
+                && !self.has_sent_other(Step::Vote2, view, value)
+        });
+        if values.is_empty() {
+            return;
+        }
+        self.record_first_votes(view);
+        for value in values {
+            self.send(Step::Candidate, next, value);
+        }
     }
 }

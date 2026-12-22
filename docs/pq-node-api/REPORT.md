@@ -1,5 +1,7 @@
 # PQ Node Components & API: interface report
 
+> This report predates the rewrite of Cadence, Coda and the Conductor on 2026-12-21. For those three, `findings.md` is current.
+
 ## 1. Summary
 
 - `monad-pq-api`: the contract. One Input/Output enum pair per component, plus `Component` (`monad-pq-api/src/lib.rs:103-131`), `SlotLifecycle`, `PersistCommand` and RLP for chain/state sync. A metablock is `Lanes<Entry>` (`Entry::Included(pid) | Excluded`, `monad-pq-api/src/lib.rs:54-62`), encoded with mcp's `Lanes` codec; mcp types are reused (`Electorate` over `Arc<ValidatorData>`, `keccak256` from mcp-ledger, `ValidatorMap`, derived `LogRecord` RLP).
@@ -30,7 +32,7 @@ Legend: ✓ worked as specified · + added · − missing · ∅ unused · Δ ch
 | Transport | ToWire/FromWire/Peers/Epoch | + kind-7 `Fragment`, exercised by the e2e restart catch-up (F-pq-datagram, F-binary-persist); + self-claimed Tx exemption (F-rpc-self-sender); − channel auth (F-sender-auth) | `LinkLatency`, `WirePriority` (F-transport-unused) | membership read at `slots().start` (F-membership) | mcp UDP frame (F-compat); stub signatures (ML-DSA sizes computed, not run); no pacing (F-pq-datagram); no rate limit (none in `monad-pq-net/src`) |
 | Peer Discovery | `Peers` → Transport (E1) | − a wire route for `PeerDiscoveryMessage` (F-disc-path) | `Message`, `Epoch`, `Send` (F-disc-static) | — | static table |
 | Cadence | all page inputs/outputs | + `CommitPath::ChainSync` (F-path-sync); + `PersistKey::Conductor` (F-persist-key); − `Finalized` output (F-finalized-edge); − Coda view (F-coda-view-hidden) | `RepeatUntil::Commit`, cert `signers`, Coda `Abandon` (F-cadence-unused) | `Path`→`CommitPath` (F-path); no CapAdvance or conductor message (F-conductor-cap, F-no-conductor-msg) | NopAcs; stub signatures |
-| DA | Command/Consensus/Resolved; `Propose` (option 1) | − `Epoch` (F-epoch-inputs); − holder count / re-query (F-da-wait, F-da-cap) | `CapAgreed` | signed header, chunks and pull as one `DAMessage` in and out (F-da-v2); `Pin` as the only command (F-pin); prunes at `ExecAgreed` (F-lifecycle-map) | mcp-da stub crypto; persists nothing; restart behaviour not verified (F-da-replay) |
+| DA | Command/Consensus/Resolved; `Propose` (option 1) | − `Epoch` (F-epoch-inputs); − holder count / re-query (F-da-wait, F-da-cap) | `CapAgreed` | signed header, chunks and pull as one `DAMessage` in and out (F-da-v2); `Pin` and `Halt` as the only commands (F-pin); prunes at `ExecAgreed` (F-lifecycle-map) | mcp-da stub crypto; persists nothing, so it replays nothing after a restart: a restart of all validators can stop the chain for good (F-da-replay) |
 | Proposing | Tx, Lifecycle, `Propose(scope, bytes)` | + `Forward(Outbound<Tx>)` (F-prop-forward); − `Epoch` (F-epoch-inputs); − scheme in output (F-prop-unused) | `LinkLatency`, `ProposingTicket`, path (F-prop-unused, F-prop-path) | `Finalized` derived from Cadence Commit (F-finalized-edge) and, for Chain-Sync slots, from BlockEntry (F-cs-settle); chaining gate at `CapAgreed` | mcp fixed-lead planner and mempool |
 | Chain Sync | Commit+Resolved → ordered `BlockEntry`; votes and cert; Req/Resp pull, exercised by the catch-up scenario and e2e restart | + `Anchor` (F-cs-jump, added); − Commit output (F-cs-path); − anchor in `MetablockResp` (F-cs-anchor); − slot cap per `MetablockResp` (F-lanes-cap) | Lifecycle except `CapAgreed` (F-cs-lifecycle); `out_of_reach()`, `committed_via_chain_sync()` have no caller | votes at the metablock tip (F-cs-vote-point); f+1 (stake > floor(T/3)) validation (P-cs-f1); proposals checked against the header (F-cs-proposal-check); stake-weighted counting (F-count-not-stake); vote refresh (F-cs-repeat); dense log (F-cs-dense) | — |
 | Translation | BlockEntry → Block | − deadline, commit time, path (F-ledger-meta) | — | — | identity merge |
@@ -55,7 +57,7 @@ Status values: as specified · adapted (exists, but its type or meaning changed)
 | E5 | Network → DA : Received | adapted (`SignedHeader`, `Chunk`, `Pull` → `DAInput::Message(DAMessage)`) | 200-207 | F-da-v2 |
 | E6 | Network → Proposing : Tx | as specified | 208-217 | F-e17 |
 | E7 | Proposing → DA : Propose | adapted (the router supplies the scheme) | 322-333 | F-prop-unused |
-| E8 | Cadence → DA : DACommand | adapted (mcp-da has one command, `Pin`) | 256-259 | F-pin |
+| E8 | Cadence → DA : DACommand | adapted (mcp-da has two commands, `Pin` and `Halt`) | 256-259 | F-pin |
 | E9 | DA → Cadence : DAEvent | as specified, but insufficient | 283-286 | F-da-wait, F-da-cap |
 | E10 | Cadence → Proposing : Finalized | adapted (derived from Commit) | 267-270 | F-finalized-edge |
 | E10' | ChainSync → Proposing : Finalized(.., ChainSync) | added (router derives it from a BlockEntry with no Commit seen; stateful router) | 114-127, 136-148 | F-cs-settle |
@@ -161,7 +163,7 @@ pub enum DAOutput { Consensus(Slot, ChorusDAEvent),
 - **Missing:**
   - `Epoch` (`monad-pq-da/src/lib.rs:56-58`). By code reading, the `expect`s at `monad-mcp-da/src/runtime.rs:219-225` would panic at the next epoch (F-epoch-inputs).
   - A `Decodable` signal and a re-query command (F-da-wait, F-da-cap).
-- **Commands:** mcp-da has one, `Pin`; nothing is pulled without it (F-pin).
+- **Commands:** mcp-da has `Pin`, without which nothing is pulled, and `Halt`, which drops the other pins of a halted slot (F-pin).
 
 ### Proposing (`monad-pq-proposing/src/lib.rs`)
 ```rust
@@ -339,7 +341,7 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
   - DA decodes only the pinned root, or before a pin the first admitted one, and drops the lane's other roots once pinned (F-da-wait, updated).
   - **Open:** "pin to accept a fast entry" and "keep the first pin" conflict under an equivocating proposer: a validator pinned to an undecodable root cannot accept a fast entry for the rival root, and the slot can stall (F-pin; test `a_voter_pinned_to_a_rival_root_accepts_a_fast_entry`, ignored). Undecided; several pins per lane is the recommended option and needs a DA and spec change.
   - Resolutions cannot be bounded without a re-query (F-da-cap; regression `junk_decodes_past_the_cap_do_not_hide_a_quorum_root`).
-  - DA must re-report after a restart. The test harness's fake DA does; mcp-da's behaviour is not verified (F-da-replay).
+  - DA must re-report after a restart, and the real DA does not: it persists nothing and starts empty, so a restart of all validators can stop the chain for good. Open; DA persistence is deferred (F-da-replay).
 - **API should say:** add `Decodable{pid, holders}` and `QueryResolution{j, pid}`, and state DA's re-report duty.
 
 ### 5.12 Fragmentation and datagram size for PQ signatures
@@ -540,8 +542,8 @@ pub enum DAInput { Message(Inbound<DAMessage, NodeId>) /* F-da-v2 */,
                    Lifecycle(SlotLifecycle), Command(Slot, ChorusDACommand),
                    Propose { scheme: Scheme, proposal: Proposal<Bytes> },
                    Epoch(EpochHandle) }                                  // F-epoch-inputs
-// after recovered(), DA re-reports HeaderReceived / ObligationFulfilled /
-// Resolved for every slot it sees Opened again            F-da-replay
+// after recovered(), DA should re-report HeaderReceived / ObligationFulfilled /
+// Resolved for every slot it sees Opened again; today it does not   F-da-replay
 // ChorusDACommand  += QueryResolution { j: Lane, pid: ProposalId }     // F-da-cap
 // ProposalDAEvent  += Decodable { pid: ProposalId, holders: ValidatorSet } // F-da-wait
 // several pins per lane (own vote plus roots with f+1 positive votes)   F-pin (open)
@@ -770,7 +772,7 @@ Added after the table above; the counts above do not include them. Each asserts 
 | F-da-adapter | DA adapter mapping; no send order | 5.3 |
 | F-da-cap | resolutions cannot be bounded without a re-query | 5.11 |
 | F-da-merge | superseded by F-da-v2 | 5.4 |
-| F-da-replay | DA must re-report after restart (mcp-da not verified) | 5.11 |
+| F-da-replay | DA must re-report after a restart; verified: it persists and replays nothing (open, deferred) | 5.11 |
 | F-da-v2 | mcp-da v2: signed header, chunks and pull; one `DAMessage` for DA | 5.4 |
 | F-da-wait | DAEvent has no chunks or holder count | 5.11 |
 | F-dedup-first | first message per sender counts, before verify; failed checks are remembered | 5.13 |
@@ -802,7 +804,7 @@ Added after the table above; the counts above do not include them. Each asserts 
 | F-persist-gate | outputs staged until persists drain | 5.14 |
 | F-persist-key | `PersistKey{Slot, Conductor}` | 5.14 |
 | F-persist-log | record format, nonce sync markers, group commit per node step (three entries) | 5.14 |
-| F-pin | `Pin` is the only DA command; one pin per lane; open stall under equivocation | 5.11 |
+| F-pin | the DA commands `Pin` and `Halt`; several pins per lane; the stall under equivocation no longer occurs in simulation (real DA not run) | 5.11 |
 | F-pq-datagram | kind-7 fragmentation and its costs | 5.12 |
 | F-pq-kinds | frame kinds diverge from mcp's at 5; the signed header is kind 8 | 4 Transport |
 | F-prop-forward | `ProposingOutput::Forward`; tx routing in Proposing | 5.18 |

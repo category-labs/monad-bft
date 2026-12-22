@@ -23,7 +23,7 @@ use monad_sim_swarm::Parallel;
 
 use crate::harness::{
     SimMessage, assert_blocks_agree, assert_commits_agree, assert_no_equivocation,
-    assert_parallel_matches, cadence_of, cadence_slot, end_of, reliable, run_digest, start_swarm,
+    assert_parallel_matches, cadence_of, consensus_slot, end_of, reliable, run_digest, start_swarm,
     summarize, validator,
 };
 
@@ -37,7 +37,8 @@ fn first_copy_lost(message: &SimMessage) -> bool {
     let Some(cadence) = cadence_of(&message.message) else {
         return false;
     };
-    !message.resend && FIRST_COPIES_LOST.contains(&cadence_slot(&cadence).0)
+    !message.resend
+        && consensus_slot(&cadence).is_some_and(|slot| FIRST_COPIES_LOST.contains(&slot.0))
 }
 
 fn run(validators: u64, loss: f64, parallel: Option<Parallel<NodeId>>) -> u64 {

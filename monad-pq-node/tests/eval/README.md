@@ -70,8 +70,8 @@ thread count, either domain layout). Run large jobs under a memory cap
 | `EVAL_PAYLOAD_BYTES` | unset | every occupied lane carries a proposal of exactly this many bytes (the node's `source = "fixed"`; 1 to 1 048 576, the most the DA scheme encodes) instead of the random payloads of at most 4 KiB; `params.payload_bytes`. See [Proposal size](#proposal-size) |
 | `EVAL_CUTOFF` | `remote` | the validators S5 cuts off: `remote` (the f most remote) or `regions:SGP+TYO` (every validator in these regions of the table: a regional outage); at least one and at most f, else the run panics. The variant name gains `-<regions>`. See [Partitions](#partitions) |
 | `EVAL_SAMPLE_MS` | unset | a `sample` checkpoint in `phases` every this many ms of virtual time from the genesis deadline; every checkpoint then carries `sent_bytes_by_node`, the bytes each validator sent so far: traffic over time and its peaks; `params.sample_ms` |
-| `EVAL_REPEATER_MS` | unset: 2Δ | `[pq].repeater_interval_ms`; unset keeps the node's default, twice Δ. It must stay well below Coda's view timeout of 5Δ |
-| `EVAL_REPEATER_BACKOFF_MS` | unset: twice the interval | `[pq].repeater_backoff_limit_ms`: the longest gap between the repeats of a slot without progress; the interval itself turns the back-off off. It must stay below 5Δ too |
+| `EVAL_REPEATER_MS` | unset: 2Δ | `[pq].repeater_interval_ms`; unset keeps the node's default, twice Δ. It must stay well below Coda's view timeout of 4Δ |
+| `EVAL_REPEATER_BACKOFF_MS` | unset: twice the interval | `[pq].repeater_backoff_limit_ms`: the longest gap between the repeats of a slot without progress; the interval itself turns the back-off off. The default, 4Δ, is as long as Coda's view timeout, so a lost message can cost a view |
 | `EVAL_OUT` | unset | directory for the JSON records; unset: stdout only |
 | `EVAL_LABEL` | `unlabeled` | stored in every record, e.g. `baseline` |
 | `MCP_SIM_THREADS` | unset | `0`: the sequential engine; `k`: the parallel engine on `k` threads (domains: `EVAL_DOMAINS`); unset: parallel on the default pool from n = 32 on, else sequential. Recorded as `params.engine`; compare wall times only between runs on the same engine |
@@ -208,8 +208,8 @@ ledger of the metrics is the node's emitted blocks.
 - `paths`, `path_fraction`: (node, slot) ledger records of correct nodes by
   path (fast, coda, gadget, chain-sync); `nodes[].paths`: the same for one
   correct node. `coda_views`: the Coda records by the highest view the node
-  sent a Coda message of for the slot (Cadence does not report the deciding
-  view).
+  sent a VOTE-2 of for the slot, 0 being the dummy view and `none` no VOTE-2
+  (Cadence does not report the deciding view).
 - `latency_ms` (`_by_path`): emission − `D_s`, over (node, slot) records of
   correct nodes; p50/p90/p99/max. `commit_latency_ms` (`_by_path`):
   Cadence's commit − `D_s`, over the records Cadence committed. Negative:
@@ -288,11 +288,13 @@ ledger of the metrics is the node's emitted blocks.
   `*_per_slot` divides by the slots some correct node finalized during the
   whole run (`traffic.per_slot_divisor`); `traffic.sent_mbps_per_node`:
   payload bytes sent per validator and second of virtual time, in Mbit/s.
-  Kinds (harness `wire_kind`): `vote`, `path-vote`, `finalized`, `coda-*`,
-  `da-signed-header`, `da-chunk`, `da-pull`, `tx`, `chain-vote`,
-  `metablock-req` / `-resp`, `proposal-req` / `-resp`, `state-vote`,
-  `state-req` / `-resp`. A hollow DA scheme sends less than it stands for:
-  the uplink charges the nominal sizes, the byte meters count what was sent.
+  Kinds (harness `wire_kind`): `vote`, `path-vote`, `finalized`, `coda` (a
+  batch over all lanes and steps), `window-coda`, `window-finalized` (the
+  agreements on the window deadlines), `da-signed-header`, `da-chunk`,
+  `da-pull`, `tx`, `chain-vote`, `metablock-req` / `-resp`, `proposal-req` /
+  `-resp`, `state-vote`, `state-req` / `-resp`. A hollow DA scheme sends less
+  than it stands for: the uplink charges the nominal sizes, the byte meters
+  count what was sent.
 - `equivocation` (S7): `lanes` / `slots` the proposer signed two headers
   for, and which envelope the chain took (`committed_a`, `committed_b`,
   `committed_none`), the same at every node.
@@ -357,6 +359,11 @@ the suite's throughput figures under faults.
 
 ## Limits, and what this node does not report
 
+- `D_s` is the natural deadline, `200 ms + s·τ`. A window opens only after
+  its deadline agreement, so a stall (S4) moves the real deadlines of every
+  later window back for good. The latency, on-time and recovery figures of
+  those slots include that shift, and the last slots of a long stall do not
+  fall due within the run (`missing`): with K = 300 the shift is about 26 s.
 - Signatures are a size model (above); no signature counts.
 - The ledger is the emitted `BlockEntry` stream: in slot order and always
   with its payloads. There is no header-only record, so no `payloadless`

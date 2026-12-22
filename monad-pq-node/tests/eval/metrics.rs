@@ -51,7 +51,8 @@ struct Finalized {
     lanes: Vec<(Option<NodeId>, bool)>,
     // included lanes whose proposal does not re-encode to its root
     invalid: u64,
-    // the highest Coda view this node sent a message of for the slot
+    // the highest Coda view this node sent a VOTE-2 of for the slot; 0 is
+    // the dummy view
     coda_view: Option<u64>,
 }
 
@@ -152,10 +153,10 @@ fn ledger_of(swarm: &Swarm<SimNode>, outcome: &Outcome, id: u64) -> BTreeMap<Slo
     let nanos = |time: Time| time.0;
     swarm.with_node(&NodeId::dummy(id), |node| {
         let mut views: BTreeMap<Slot, u64> = BTreeMap::new();
-        for (slot, kind, view) in node.own_votes().keys() {
-            if kind.starts_with("coda") {
-                let highest = views.entry(*slot).or_default();
-                *highest = (*highest).max(*view);
+        for key in node.own_votes().keys() {
+            if key.kind == "coda-vote2" {
+                let highest = views.entry(key.slot).or_default();
+                *highest = (*highest).max(key.view);
             }
         }
         node.blocks()
@@ -208,7 +209,8 @@ pub fn measure(scenario: &Scenario, outcome: &Outcome, params: &Params) -> Recor
     let mut latencies_by_path: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
     let mut commit_latencies = Vec::new();
     let mut commit_latencies_by_path: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
-    let mut coda_views: BTreeMap<u64, u64> = BTreeMap::new();
+    // None: the node sent no VOTE-2 for the slot
+    let mut coda_views: BTreeMap<Option<u64>, u64> = BTreeMap::new();
     let mut vote_equivocations = 0u64;
     for id in 0..scenario.n {
         let ledger = &ledgers[&id];
@@ -295,7 +297,7 @@ pub fn measure(scenario: &Scenario, outcome: &Outcome, params: &Params) -> Recor
                     .push(latency);
             }
             if record.path == CommitPath::Coda {
-                *coda_views.entry(record.coda_view.unwrap_or(0)).or_default() += 1;
+                *coda_views.entry(record.coda_view).or_default() += 1;
             }
         }
         // this node's measured ledger records by path
@@ -653,7 +655,7 @@ pub fn measure(scenario: &Scenario, outcome: &Outcome, params: &Params) -> Recor
         "on_time_fraction": round(100.0 * on_time as f64 / slots.max(1) as f64),
         "paths": paths,
         "path_fraction": path_fraction,
-        "coda_views": coda_views.iter().map(|(view, count)| (view.to_string(), json!(count))).collect::<serde_json::Map<_, _>>(),
+        "coda_views": coda_views.iter().map(|(view, count)| (view.map_or("none".to_string(), |view| view.to_string()), json!(count))).collect::<serde_json::Map<_, _>>(),
         "gaps_max": max_of("gaps"),
         "missing_max": max_of("missing"),
         "invalid_proposals_max": max_of("invalid_proposals"),

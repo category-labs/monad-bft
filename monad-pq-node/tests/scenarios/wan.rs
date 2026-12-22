@@ -19,13 +19,13 @@
 use std::time::Duration;
 
 use monad_pq_api::{CommitPath, NodeId, Slot, TimestampDelta};
-use monad_sim::ClockDiff;
+use monad_sim::{ClockDiff, Time};
 use monad_sim_swarm::{Geo, Links, Parallel, RegionTable, Swarm, normal_clock_offsets};
 
 use crate::harness::{
     SimMessage, SimNode, assert_blocks_agree, assert_commits_agree, assert_no_equivocation,
     at_deadline, end_of, factory, geo, geo_network, ml_dsa_44_surcharge, priority_class,
-    run_digest, sim_wire_size, start_swarm, summarize, wan_config, wan_links,
+    run_digest, sim_wire_size, start_swarm, summarize, timestamp_of, wan_config, wan_links,
 };
 
 const SEED: u64 = 7;
@@ -163,63 +163,118 @@ fn the_global_wan_runs_the_same_on_the_parallel_engine() {
 // validators on the global WAN, every Vote and PathVote charged an ML-DSA-44
 // signature, split in halves (no quorum on either side) for `STALL` slots.
 // In steady state these validators send 4 Mbit/s each.
-const STALL_FROM: u64 = 50;
 const STALL: u64 = 300;
 const AFTER: u64 = 300;
 
-fn stall_with_large_votes(uplink_bps: u64) -> Swarm<SimNode> {
-    let (validators, delta) = (4, TimestampDelta::from_millis(200));
-    let geo = geo(
-        &RegionTable::public_internet_eu_na_heavy(),
-        validators,
-        SEED,
-    );
-    let links = Links {
-        uplink_bps: Some(uplink_bps),
-        ..wan_links(JITTER)
-    };
-    let size = |message: &SimMessage| sim_wire_size(message) + ml_dsa_44_surcharge(message.kind);
-    let window = at_deadline(STALL_FROM)..at_deadline(STALL_FROM + STALL);
-    let halves = [[0, 1], [2, 3]].map(|half| half.map(NodeId::dummy));
-    let network = geo
-        .network(&links, size, priority_class)
-        .partition(window, halves);
-    let nodes = (0..validators)
-        .map(|id| {
-            let config = factory(move || wan_config(SEED, id, validators, delta));
-            SimNode::new(NodeId::dummy(id), config)
-        })
-        .collect();
-    let mut swarm = start_swarm(SEED, network, nodes, None);
-    swarm.run_until_time(end_of(STALL_FROM + STALL + AFTER));
-    swarm
+struct Stall {
+    from: u64,
+    // The first slot of the window that was not open at `from`: its deadline
+    // is agreed after the heal, and the slot clock goes on from there.
+    resumes_at: Slot,
+    uplink_bps: u64,
 }
 
-// 30 s after the heal every validator has emitted every slot but the last
-// second's
-fn assert_recovered(name: &str, swarm: &Swarm<SimNode>) {
-    let summary = summarize(name, swarm);
-    println!("{summary}");
-    assert_commits_agree(swarm);
-    assert_no_equivocation(swarm);
-    assert_blocks_agree(swarm, Slot(STALL_FROM + STALL + AFTER - 10));
+impl Stall {
+    fn heal(&self) -> Time {
+        at_deadline(self.from + STALL)
+    }
+
+    fn end(&self) -> Time {
+        end_of(self.from + STALL + AFTER)
+    }
+
+    fn run(&self) -> Swarm<SimNode> {
+        let (validators, delta) = (4, TimestampDelta::from_millis(200));
+        let geo = geo(
+            &RegionTable::public_internet_eu_na_heavy(),
+            validators,
+            SEED,
+        );
+        let links = Links {
+            uplink_bps: Some(self.uplink_bps),
+            ..wan_links(JITTER)
+        };
+        let size =
+            |message: &SimMessage| sim_wire_size(message) + ml_dsa_44_surcharge(message.kind);
+        let window = at_deadline(self.from)..self.heal();
+        let halves = [[0, 1], [2, 3]].map(|half| half.map(NodeId::dummy));
+        let network = geo
+            .network(&links, size, priority_class)
+            .partition(window, halves);
+        let nodes = (0..validators)
+            .map(|id| {
+                let config = factory(move || wan_config(SEED, id, validators, delta));
+                SimNode::new(NodeId::dummy(id), config)
+            })
+            .collect();
+        let mut swarm = start_swarm(SEED, network, nodes, None);
+        swarm.run_until_time(self.end());
+        swarm
+    }
+
+    // The slot clock resumes within 2 s of the heal, and 30 s after the heal
+    // every validator is on it: it has emitted every slot due but the last
+    // second's.
+    fn assert_recovered(&self, name: &str) {
+        let swarm = self.run();
+        let summary = summarize(name, &swarm);
+        println!("{summary}");
+        assert_commits_agree(&swarm);
+        assert_no_equivocation(&swarm);
+        let resumed_by = timestamp_of(self.heal() + Duration::from_secs(2));
+        let settled = timestamp_of(self.end() - Duration::from_secs(1));
+        let mut due = Slot::FIRST;
+        for id in swarm.node_ids() {
+            swarm.with_node(&id, |node| {
+                let resumed = node.deadlines().get(&self.resumes_at);
+                assert!(
+                    resumed.is_some_and(|deadline| *deadline <= resumed_by),
+                    "{id:?} resumed at {resumed:?}\n{summary}"
+                );
+                let mut slots = node.deadlines().iter();
+                let next = slots.find(|(_, deadline)| **deadline > settled);
+                let (next, _) = next.unwrap_or_else(|| panic!("{id:?} ran out of slots"));
+                due = due.max(*next);
+            });
+        }
+        assert_blocks_agree(&swarm, due);
+    }
 }
 
 // with 40 Mbit/s the backlog of the stall clears and the validators are back
 // on the slot clock
 #[test]
 fn a_long_stall_with_large_votes_recovers_on_a_wide_uplink() {
-    let swarm = stall_with_large_votes(40_000_000);
-    assert_recovered("stall, large votes, 40 Mbit/s", &swarm);
+    let stall = Stall {
+        from: 50,
+        resumes_at: Slot(100),
+        uplink_bps: 40_000_000,
+    };
+    stall.assert_recovered("stall, large votes, 40 Mbit/s");
 }
 
-// with 16 Mbit/s, four times the steady load, they never are: after the heal
-// the window of open slots is full, the repeats of its votes alone are more
-// than the uplink carries, and the queues grow, so no slot closes in time
-// and the window stays full
+// so they are with 16 Mbit/s, four times the steady load: no window opens
+// during the stall, so only the last 50 slots of window 0 repeat
 #[test]
-#[ignore = "F-repeat-overload: after a long stall the repeats of a full window of open slots exceed a narrow uplink, and the validators never return to the slot clock"]
 fn a_long_stall_with_large_votes_recovers_on_a_narrow_uplink() {
-    let swarm = stall_with_large_votes(16_000_000);
-    assert_recovered("stall, large votes, 16 Mbit/s", &swarm);
+    let stall = Stall {
+        from: 50,
+        resumes_at: Slot(100),
+        uplink_bps: 16_000_000,
+    };
+    stall.assert_recovered("stall, large votes, 16 Mbit/s");
+}
+
+// The worst case is a stall just after a window opened, with 110 slots open.
+// With 12 Mbit/s the repeats of their votes alone are more than the uplink
+// carries, and the next window is not open 30 s after the heal.
+#[test]
+#[ignore = "F-repeat-overload: after a stall the repeats of a full window of open slots exceed a narrow uplink, and the next window opens more than 30 s after the heal"]
+fn a_long_stall_of_a_full_window_recovers_on_a_narrow_uplink() {
+    let stall = Stall {
+        from: 90,
+        resumes_at: Slot(200),
+        uplink_bps: 12_000_000,
+    };
+    stall.assert_recovered("stall of a full window, large votes, 12 Mbit/s");
 }

@@ -17,21 +17,30 @@
 //! stores (or starts from none) and emits the same chain. A crash right
 //! after a vote (before the next one) or in the middle of Coda must not
 //! make the recovered validator send a different vote for the same slot
-//! and view: the wire records of all its incarnations are compared.
+//! and view: the wire records of all its incarnations are compared. After a
+//! crash in Coda it also repeats its votes before it hears from anyone, so
+//! they come from its stores.
 
-use std::time::Duration;
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use monad_pq_api::{CommitPath, NodeId, Slot, Timestamp};
 use monad_pq_cadence::CadenceWireMsg;
-use monad_pq_coda::CodaMessage;
+use monad_pq_coda::Step;
 use monad_pq_net::wire::WireMessage;
+use monad_pq_node::NodeOutput;
+use monad_sim::Time;
 use monad_sim_swarm::{Network, Parallel, Swarm};
 
 use crate::harness::{
-    DropRule, SimMessage, SimNode, assert_blocks_agree, assert_blocks_agree_from,
+    DropRule, SimMessage, SimNode, VoteKey, assert_blocks_agree, assert_blocks_agree_from,
     assert_commits_agree, assert_emitted_blocks_agree, assert_no_equivocation,
-    assert_parallel_matches, at_deadline, cadence_of, coda_of, crash_at, drop_any, end_of, mute,
-    node_config, reliable, restart_at, run_digest, start_swarm, summarize, timestamp_of, validator,
+    assert_parallel_matches, at_deadline, cadence_of, coda_of, crash_at, drop_any, end_of,
+    is_dummy_second_vote, mute, node_config, reliable, restart_at, run_digest, start_swarm,
+    summarize, timestamp_of, validator, votes_of,
 };
 
 const VALIDATORS: u64 = 4;
@@ -166,7 +175,7 @@ fn crash_after_vote(parallel: Option<Parallel<NodeId>>) -> u64 {
         assert_eq!(node.incarnation(), 1, "the crash fired\n{summary}");
         let sent = |kind| {
             node.own_votes()
-                .get(&(VOTED_SLOT, kind, 0))
+                .get(&VoteKey::of_slot(VOTED_SLOT, kind))
                 .map(|v| v.len())
         };
         // the vote went out once before the crash; the recovered node
@@ -185,75 +194,120 @@ fn a_crash_between_vote_and_path_vote_does_not_change_the_votes() {
     assert_parallel_matches(crash_after_vote);
 }
 
-// a Coda run (see coda.rs): validator 0's signed headers and chunks never
-// reach 2 and 3 in a window, and, if `mute`, every view-1 VOTE-1 is dropped
-// so Coda reaches view 2; validator 3 crashes right after its first Coda message of `kind`
+const MID_CODA_DOWN: Duration = Duration::from_millis(150);
+// after its restart validator 3 hears nobody this long
+const UNHEARD: Duration = Duration::from_millis(50);
+
+// The Coda votes of validator 3 up to its crash, and those it sent again
+// before it could hear anyone.
+#[derive(Default)]
+struct CodaVotes {
+    crash: Option<(Time, Slot)>,
+    before: BTreeSet<(VoteKey, Vec<u8>)>,
+    repeated: BTreeSet<(VoteKey, Vec<u8>)>,
+}
+
+// A Coda run (see coda.rs) in which validator 3 crashes right after its first
+// message with a `step`. `mute` loses every VOTE-2 of the dummy view.
 fn crash_mid_coda(
-    kind: &'static str,
+    step: Step,
     mute: bool,
     parallel: Option<Parallel<NodeId>>,
-) -> Swarm<SimNode> {
+) -> (Swarm<SimNode>, Arc<Mutex<CodaVotes>>) {
     let (start, end) = (at_deadline(10), at_deadline(20));
     let starved = [NodeId::dummy(2), NodeId::dummy(3)];
-    let mut rules: Vec<DropRule> = vec![Box::new(move |link, message| {
+    let withheld: DropRule = Box::new(move |link, message| {
         matches!(
             message.message,
             WireMessage::SignedHeader(_) | WireMessage::Chunk(_)
         ) && link.from == NodeId::dummy(0)
             && starved.contains(&link.to)
             && (start..end).contains(&link.now)
-    })];
-    if mute {
-        rules.push(Box::new(|_, message| {
-            matches!(
-                coda_of(&message.message),
-                Some((_, CodaMessage::Vote1 { view: 1, .. }))
-            )
-        }));
-    }
+    });
+    let votes = Arc::new(Mutex::new(CodaVotes::default()));
+    let unheard: DropRule = Box::new({
+        let votes = votes.clone();
+        move |link, _| {
+            let crash = votes.lock().expect("not poisoned").crash;
+            link.to == NodeId::dummy(NODE)
+                && crash
+                    .is_some_and(|(at, _)| (at..at + MID_CODA_DOWN + UNHEARD).contains(&link.now))
+        }
+    });
+    let slot_of_step = move |message: &WireMessage| {
+        let (slot, messages) = coda_of(message)?;
+        let mut steps = messages.iter().map(|lane| lane.message.step);
+        steps.any(|sent| sent == step).then_some(slot)
+    };
     let nodes = (0..VALIDATORS)
         .map(|id| {
-            let node = validator(SEED, id, VALIDATORS);
+            let mut node = validator(SEED, id, VALIDATORS);
+            if mute {
+                node = node.lose_coda(is_dummy_second_vote);
+            }
             if id != NODE {
                 return node;
             }
-            let coda = move |message: &WireMessage| {
-                coda_of(message).is_some_and(|(_, message)| {
-                    let name = match message {
-                        CodaMessage::Prepare { .. } => "coda-prepare",
-                        CodaMessage::Vote1 { .. } => "coda-vote1",
-                        CodaMessage::Vote2 { .. } => "coda-vote2",
-                        CodaMessage::Echo { .. } => "coda-echo",
-                    };
-                    name == kind
-                })
-            };
-            node.crash_on_send(coda, Duration::from_millis(150))
+            let votes = votes.clone();
+            node.tap_outputs(move |now, _, output| {
+                let NodeOutput::Transport(outbound) = output else {
+                    return;
+                };
+                let message = &outbound.message;
+                let mut votes = votes.lock().expect("not poisoned");
+                let sent = votes_of(message).into_iter();
+                let sent = sent.filter(|(key, _)| key.kind.starts_with("coda-vote"));
+                match votes.crash {
+                    None => {
+                        votes.before.extend(sent);
+                        votes.crash = slot_of_step(message).map(|slot| (now, slot));
+                    }
+                    Some((at, _)) if now < at + MID_CODA_DOWN + UNHEARD => {
+                        votes.repeated.extend(sent);
+                    }
+                    Some(_) => {}
+                }
+            })
+            .crash_on_send(
+                move |message| slot_of_step(message).is_some(),
+                MID_CODA_DOWN,
+            )
         })
         .collect();
-    let mut swarm = start_swarm(SEED, drop_any(reliable(), rules), nodes, parallel);
+    let network = drop_any(reliable(), vec![withheld, unheard]);
+    let mut swarm = start_swarm(SEED, network, nodes, parallel);
     swarm.run_until_time(end_of(SLOTS));
-    swarm
+    (swarm, votes)
 }
 
-fn check_mid_coda(kind: &'static str, mute: bool, parallel: Option<Parallel<NodeId>>) -> u64 {
-    let swarm = crash_mid_coda(kind, mute, parallel);
-    let summary = summarize(&format!("restart mid-coda {kind} {mute}"), &swarm);
+fn check_mid_coda(step: Step, mute: bool, parallel: Option<Parallel<NodeId>>) -> u64 {
+    let (swarm, votes) = crash_mid_coda(step, mute, parallel);
+    let summary = summarize(&format!("restart mid-coda {step:?} {mute}"), &swarm);
     assert_blocks_agree(&swarm, Slot(SLOTS));
     assert_no_equivocation(&swarm);
+    let votes = votes.lock().expect("not poisoned");
+    let (_, slot) = votes.crash.expect("it sent the step");
+    let mut before = votes.before.iter().filter(|(key, _)| key.slot == slot);
+    let lost = before.find(|vote| !votes.repeated.contains(*vote));
+    assert_eq!(lost, None, "a vote not sent again\n{summary}");
     swarm.with_node(&NodeId::dummy(NODE), |node| {
         assert_eq!(node.incarnation(), 1, "the crash fired\n{summary}");
         // it took part in Coda before and after the crash
         let coda: Vec<_> = node
             .own_votes()
             .iter()
-            .filter(|((_, name, _), _)| name.starts_with("coda-vote"))
+            .filter(|(key, _)| key.kind.starts_with("coda-vote"))
             .collect();
-        assert!(coda.len() >= 2, "{summary}");
+        // one message votes on every lane: the lanes are one vote here
+        let votes: BTreeSet<_> = coda
+            .iter()
+            .map(|(key, _)| (key.slot, key.kind, key.view))
+            .collect();
+        assert!(votes.len() >= 2, "{summary}");
         assert!(coda.iter().all(|(_, sent)| sent.len() == 1));
         assert!(!node.committed_on(CommitPath::Coda).is_empty(), "{summary}");
         if mute {
-            assert!(node.max_coda_view() >= Some(2), "{summary}");
+            assert!(node.max_coda_view() >= Some(1), "{summary}");
         }
         let later = node.commits().range(Slot(30)..).count();
         assert!(later >= 20, "{summary}");
@@ -263,12 +317,12 @@ fn check_mid_coda(kind: &'static str, mute: bool, parallel: Option<Parallel<Node
 
 #[test]
 fn a_crash_after_a_coda_vote1_does_not_change_the_votes() {
-    assert_parallel_matches(|parallel| check_mid_coda("coda-vote1", false, parallel));
+    assert_parallel_matches(|parallel| check_mid_coda(Step::Vote1, false, parallel));
 }
 
 #[test]
 fn a_crash_after_a_coda_vote2_before_a_view_change() {
-    assert_parallel_matches(|parallel| check_mid_coda("coda-vote2", true, parallel));
+    assert_parallel_matches(|parallel| check_mid_coda(Step::Vote2, true, parallel));
 }
 
 // One restart beside f silent validators. n = 8, f = 2: validators 6 and 7
@@ -380,4 +434,56 @@ fn a_validator_crashing_before_its_first_chained_slot_catches_up() {
         assert!(!node.blocks().is_empty(), "no block emitted\n{summary}");
     });
     assert_blocks_agree(&swarm, Slot(SLOTS));
+}
+
+const ALL_DOWN_SLOT: u64 = 20;
+const ALL_DOWN_FOR: Duration = Duration::from_millis(300);
+
+// The nodes that did not emit every slot after all crashed `offset_ms` from
+// the deadline of `ALL_DOWN_SLOT`, with the last slot they emitted.
+fn stuck_after_a_restart_of_all(offset_ms: i64) -> Vec<(NodeId, Option<Slot>)> {
+    let mut swarm = swarm(false, None);
+    let offset = Duration::from_millis(offset_ms.unsigned_abs());
+    let down = if offset_ms < 0 {
+        at_deadline(ALL_DOWN_SLOT) - offset
+    } else {
+        at_deadline(ALL_DOWN_SLOT) + offset
+    };
+    for id in swarm.node_ids() {
+        crash_at(&mut swarm, id, down);
+        restart_at(&mut swarm, id, down + ALL_DOWN_FOR);
+    }
+    swarm.run_until_time(end_of(SLOTS));
+    assert_commits_agree(&swarm);
+    assert_emitted_blocks_agree(&swarm);
+    assert_no_equivocation(&swarm);
+    let nodes = swarm.node_ids().into_iter();
+    nodes
+        .filter_map(|id| {
+            swarm.with_node(&id, |node| {
+                assert_eq!(node.incarnation(), 1, "{id:?}");
+                let complete = (0..SLOTS).all(|slot| node.blocks().contains_key(&Slot(slot)));
+                (!complete).then(|| (id, node.blocks().keys().next_back().copied()))
+            })
+        })
+        .collect()
+}
+
+// Votes go out about 500 ms before their slot's deadline, so the slots that
+// stall are 24 and 25; F-da-replay lists the offsets.
+#[test]
+#[ignore = "F-da-replay: DA persists nothing, so after a restart of all validators nobody holds the chunks behind their votes and the chain stops for good"]
+fn a_restart_of_all_validators_around_a_deadline_recovers() {
+    let offsets = (-90..=40).step_by(2);
+    let stuck: Vec<String> = offsets
+        .map(|offset| (offset, stuck_after_a_restart_of_all(offset)))
+        .filter(|(_, stuck)| !stuck.is_empty())
+        .map(|(offset, stuck)| format!("{offset} ms: {stuck:?}"))
+        .collect();
+    assert!(
+        stuck.is_empty(),
+        "no recovery from a crash at these offsets from the deadline of slot {ALL_DOWN_SLOT}, \
+         with the last slot emitted:\n{}",
+        stuck.join("\n")
+    );
 }

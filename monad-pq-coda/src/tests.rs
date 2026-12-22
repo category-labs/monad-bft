@@ -13,1332 +13,2121 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! A deterministic harness that runs N Coda instances over a lossy network
-//! with retransmission, crashes and Byzantine rewriting, and the tests on it.
+//! The rules on one instance, and whole networks in a seeded simulation.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
-
-use alloy_rlp::{Decodable, Encodable};
-use monad_mcp_common::stub::ValidatorData;
-use monad_pq_api::{Lane, Slot, Timestamp, TimestampDelta, ValidatorIndex};
-use monad_pq_test_util::{epoch_with_stakes, pid};
+use monad_pq_api::{Timestamp, TimestampDelta};
 
 use super::{
-    Coda, CodaConfig, CodaMessage, CodaMetablock, CodaOutput, CodaPersist, CodaValue,
-    CodaViewPersist, View,
+    coda::CodaConfig,
+    message::{CodaMessage, Step, View},
+    quorum::tests::{index, quorums},
 };
 
-// one tick is Δ; the view timeout is 5Δ
-const DELTA_MS: u64 = 1;
-const RETRANSMIT_EVERY: u64 = 2;
+const DELTA_MS: u64 = 100;
 
-fn some(byte: u8) -> CodaValue {
-    CodaValue::Value(Some(pid(byte)))
+fn ms(millis: u64) -> Timestamp {
+    Timestamp::from_millis(millis)
 }
 
-const BOT: CodaValue = CodaValue::Value(None);
-
-fn mb(values: &[CodaValue]) -> CodaMetablock {
-    CodaMetablock::from_vec(values.to_vec()).unwrap()
-}
-
-fn v(index: usize) -> ValidatorIndex {
-    ValidatorIndex::new_unchecked(index)
-}
-
-fn at(tick: u64) -> Timestamp {
-    Timestamp::from_millis(tick * DELTA_MS)
-}
-
-// validator i of stake stakes[i]
-fn validators(stakes: &[u64]) -> Arc<ValidatorData> {
-    epoch_with_stakes(stakes, 1).validators_at(Slot(0)).unwrap()
-}
-
-fn config_of(validators: &Arc<ValidatorData>, me: usize, lanes: usize) -> CodaConfig {
+fn config(stakes: &[u64], me: usize) -> CodaConfig {
     CodaConfig {
-        validators: validators.clone(),
-        me: v(me),
-        num_lanes: lanes,
-        view_timeout: TimestampDelta::from_millis(5 * DELTA_MS),
+        quorums: quorums(stakes),
+        me: index(me),
+        delta: TimestampDelta::from_millis(DELTA_MS),
     }
 }
 
-// n validators of equal stake
-fn config(n: usize, me: usize, lanes: usize) -> CodaConfig {
-    config_of(&validators(&vec![1; n]), me, lanes)
+fn message<V>(step: Step, view: View, value: V) -> CodaMessage<V> {
+    CodaMessage { step, view, value }
 }
 
-// what a link does with a message: None drops it
-type LinkFn = Box<dyn FnMut(u64, usize, usize, &CodaMessage) -> Option<u64>>;
-// a Byzantine sender's rewrite of its own broadcast: None suppresses it
-type RewriteFn = Box<dyn FnMut(usize, CodaMessage) -> Option<CodaMessage>>;
+mod rules {
+    use super::*;
+    use crate::{
+        coda::{Coda, CodaOutput},
+        message::{
+            Choice, CodaPersist, CountedVote, DUMMY_VIEW,
+            Step::{Candidate, Proposal, Safe, Vote1, Vote2},
+        },
+        rule::{Exact, InRange, Rule},
+    };
 
-struct Node {
-    coda: Option<Coda>,
-    config: CodaConfig,
-    // the last persist the node released outputs after
-    persist: Option<CodaPersist>,
-    alive: Vec<CodaMessage>,
-    decided: Option<(u64, View, CodaMetablock)>,
-    views: Vec<(u64, View)>,
-    // every broadcast, also across crashes
-    sent: Vec<CodaMessage>,
-}
+    const A: Choice<u64> = Choice::Value(1);
+    const B: Choice<u64> = Choice::Value(2);
+    const C: Choice<u64> = Choice::Value(3);
+    const EMPTY: Choice<u64> = Choice::Empty;
 
-struct Harness {
-    n: usize,
-    tick: u64,
-    nodes: Vec<Node>,
-    inputs: Vec<CodaMetablock>,
-    // silent validators: never started, send nothing
-    silent: BTreeSet<usize>,
-    byzantine: BTreeSet<usize>,
-    in_flight: Vec<(u64, usize, usize, CodaMessage)>,
-    link: LinkFn,
-    rewrite: RewriteFn,
-}
+    type Sent<V> = Vec<CodaMessage<V>>;
 
-impl Harness {
-    fn new(inputs: Vec<CodaMetablock>) -> Self {
-        let stakes = vec![1; inputs.len()];
-        Self::with_stakes(inputs, &stakes)
+    // One instance and its clock. The leader of view v is validator v - 1.
+    struct Probe<R: Rule> {
+        coda: Coda<R>,
+        now: Timestamp,
     }
 
-    fn with_stakes(inputs: Vec<CodaMetablock>, stakes: &[u64]) -> Self {
-        let n = inputs.len();
-        assert_eq!(stakes.len(), n);
-        let validators = validators(stakes);
-        let lanes = inputs[0].as_slice().len();
-        let nodes = (0..n)
-            .map(|me| Node {
-                coda: Some(Coda::new(config_of(&validators, me, lanes))),
-                config: config_of(&validators, me, lanes),
-                persist: None,
-                alive: Vec::new(),
-                decided: None,
-                views: Vec::new(),
-                sent: Vec::new(),
-            })
-            .collect();
-        Self {
-            n,
-            tick: 0,
-            nodes,
-            inputs,
-            silent: BTreeSet::new(),
-            byzantine: BTreeSet::new(),
-            in_flight: Vec::new(),
-            link: Box::new(|_, _, _, _| Some(1)),
-            rewrite: Box::new(|_, m| Some(m)),
-        }
-    }
-
-    fn correct(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.n).filter(|i| !self.silent.contains(i) && !self.byzantine.contains(i))
-    }
-
-    fn start_all(&mut self) {
-        for i in 0..self.n {
-            if !self.silent.contains(&i) {
-                self.start(i);
+    impl<R: Rule> Probe<R> {
+        fn with_stakes(stakes: &[u64], me: usize) -> Self {
+            Self {
+                coda: Coda::new(config(stakes, me)),
+                now: ms(0),
             }
         }
-    }
 
-    fn start(&mut self, i: usize) {
-        let input = self.inputs[i].clone();
-        self.nodes[i]
-            .coda
-            .as_mut()
-            .unwrap()
-            .start(at(self.tick), input);
-        self.drain(i);
-    }
+        // PersistChanged is first, and there exactly if the record changed
+        fn call(&mut self, call: impl FnOnce(&mut Coda<R>, Timestamp)) -> Sent<R::Value> {
+            let before = self.coda.persistent().clone();
+            call(&mut self.coda, self.now);
+            let outputs: Vec<_> = std::iter::from_fn(|| self.coda.poll()).collect();
+            let changed = before != *self.coda.persistent();
+            assert_eq!(outputs.is_empty(), !changed);
 
-    fn drain(&mut self, i: usize) {
-        loop {
-            let Some(coda) = self.nodes[i].coda.as_mut() else {
-                return;
-            };
-            let Some(output) = coda.poll() else {
-                break;
-            };
-            let decided_in = coda.decided_in();
-            let persist = matches!(output, CodaOutput::PersistChanged).then(|| coda.persistent());
-            match output {
-                CodaOutput::Broadcast(message) => {
-                    let Some(message) = (if self.byzantine.contains(&i) {
-                        (self.rewrite)(i, message)
-                    } else {
-                        Some(message)
-                    }) else {
-                        continue;
-                    };
-                    self.nodes[i].sent.push(message.clone());
-                    self.nodes[i].alive.push(message.clone());
-                    self.send_all(i, message);
+            let mut sent = Vec::new();
+            let mut decided = Vec::new();
+            for (position, output) in outputs.into_iter().enumerate() {
+                match output {
+                    CodaOutput::PersistChanged => assert_eq!(position, 0),
+                    CodaOutput::Broadcast(message) => sent.push(message),
+                    CodaOutput::Decide(value) => decided.push(value),
                 }
-                CodaOutput::Abandon { below_view } => {
-                    self.nodes[i].alive.retain(|m| m.view() >= below_view);
-                }
-                CodaOutput::Decide(x) => {
-                    let node = &mut self.nodes[i];
-                    assert!(node.decided.is_none(), "v{i} decided twice");
-                    node.decided = Some((self.tick, decided_in.unwrap(), x));
-                }
-                CodaOutput::PersistChanged => {
-                    let persist = persist.unwrap();
-                    check_persist(&persist);
-                    self.nodes[i].persist = Some(persist);
-                }
+                assert!(changed);
             }
+            let recorded = &self.coda.persistent().sent;
+            assert_eq!(recorded[before.sent.len()..], sent);
+            let newly_decided = self.coda.decided().filter(|_| before.decided.is_none());
+            assert_eq!(
+                decided.iter().collect::<Vec<_>>(),
+                Vec::from_iter(newly_decided)
+            );
+            sent
         }
-        let Some(view) = self.nodes[i].coda.as_ref().and_then(Coda::view) else {
-            return;
-        };
-        if self.nodes[i]
-            .views
-            .last()
-            .is_none_or(|&(_, last)| last != view)
-        {
-            self.nodes[i].views.push((self.tick, view));
+
+        fn start(&mut self, input: R::Input) -> Sent<R::Value> {
+            self.call(|coda, now| coda.start(now, input))
         }
-    }
 
-    fn send_all(&mut self, from: usize, message: CodaMessage) {
-        for to in 0..self.n {
-            if let Some(delay) = (self.link)(self.tick, from, to, &message) {
-                self.in_flight
-                    .push((self.tick + delay, from, to, message.clone()));
-            }
-        }
-    }
-
-    fn inject(&mut self, from: usize, to: usize, message: CodaMessage) {
-        self.in_flight.push((self.tick + 1, from, to, message));
-    }
-
-    fn crash(&mut self, i: usize) {
-        self.nodes[i].coda = None;
-        self.nodes[i].alive.clear();
-    }
-
-    fn recover(&mut self, i: usize) {
-        let persist = self.nodes[i].persist.clone().expect("a persist to recover");
-        let config = self.nodes[i].config.clone();
-        self.nodes[i].coda = Some(Coda::recover(config, persist, at(self.tick)));
-        self.drain(i);
-    }
-
-    fn step(&mut self) {
-        self.tick += 1;
-        let now = at(self.tick);
-        let tick = self.tick;
-        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.in_flight)
-            .into_iter()
-            .partition(|(t, ..)| *t <= tick);
-        self.in_flight = later;
-        for (_, from, to, message) in due {
-            if let Some(coda) = self.nodes[to].coda.as_mut() {
-                coda.handle_message(now, v(from), message);
-                self.drain(to);
-            }
-        }
-        for i in 0..self.n {
-            let Some(coda) = self.nodes[i].coda.as_mut() else {
-                continue;
-            };
-            if coda.next_due().is_some_and(|due| due <= now) {
-                coda.handle_due(now);
-                self.drain(i);
-                assert!(
-                    self.nodes[i].coda.as_ref().unwrap().next_due() != Some(now),
-                    "timer re-armed in the past"
+        fn hear(
+            &mut self,
+            senders: impl IntoIterator<Item = usize>,
+            step: Step,
+            view: View,
+            value: R::Value,
+        ) -> Sent<R::Value> {
+            let mut sent = Vec::new();
+            for sender in senders {
+                let message = message(step, view, value.clone());
+                sent.extend(
+                    self.call(|coda, now| coda.handle_message(now, index(sender), message)),
                 );
             }
+            sent
         }
-        if self.tick.is_multiple_of(RETRANSMIT_EVERY) {
-            for i in 0..self.n {
-                if self.nodes[i].coda.is_none() {
-                    continue;
-                }
-                for message in self.nodes[i].alive.clone() {
-                    self.send_all(i, message);
-                }
-            }
+
+        fn fire(&mut self, at: u64) -> Sent<R::Value> {
+            self.now = ms(at);
+            self.call(|coda, now| coda.handle_due(now))
         }
-    }
 
-    fn run_until(&mut self, max_tick: u64, mut done: impl FnMut(&Self) -> bool) {
-        while !done(self) {
-            assert!(self.tick < max_tick, "no progress by tick {max_tick}");
-            self.step();
+        // what the recovered instance puts out: everything again
+        fn restart(&mut self) {
+            let record = self.coda.persistent().clone();
+            self.recover(record);
         }
-    }
 
-    fn all_correct_decided(&self) -> bool {
-        self.correct().all(|i| self.nodes[i].decided.is_some())
-    }
+        fn restart_without_counted_votes(&mut self) {
+            let mut record = self.coda.persistent().clone();
+            record.counted.clear();
+            self.recover(record);
+        }
 
-    fn decision(&self, i: usize) -> &CodaMetablock {
-        &self.nodes[i].decided.as_ref().unwrap().2
-    }
-
-    // agreement, and no correct validator sent two different votes in a view
-    fn check_safety(&self) {
-        let decisions: BTreeSet<Vec<CodaValue>> = self
-            .correct()
-            .filter_map(|i| self.nodes[i].decided.as_ref())
-            .map(|(_, _, x)| x.as_slice().to_vec())
-            .collect();
-        assert!(decisions.len() <= 1, "disagreement: {decisions:?}");
-        for i in self.correct() {
-            let mut vote1: BTreeMap<View, &CodaMetablock> = BTreeMap::new();
-            let mut vote2: BTreeMap<View, (&Option<CodaMetablock>, &CodaMetablock)> =
-                BTreeMap::new();
-            for message in &self.nodes[i].sent {
-                match message {
-                    CodaMessage::Vote1 { view, value } => {
-                        let first = *vote1.entry(*view).or_insert(value);
-                        assert_eq!(first, value, "v{i} sent two VOTE-1 in view {view}");
-                    }
-                    CodaMessage::Vote2 { view, lock, guard } => {
-                        let first = *vote2.entry(*view).or_insert((lock, guard));
-                        assert_eq!(first, (lock, guard), "v{i} sent two VOTE-2 in view {view}");
-                    }
-                    _ => {}
-                }
-            }
+        fn recover(&mut self, record: CodaPersist<R::Value>) {
+            let config = self.coda.config().clone();
+            self.coda = Coda::recover(config, record.clone(), self.now);
+            let outputs: Vec<_> = std::iter::from_fn(|| self.coda.poll()).collect();
+            let sent = record.sent.iter().cloned().map(CodaOutput::Broadcast);
+            let decided = record.decided.clone().map(CodaOutput::Decide);
+            assert_eq!(outputs, Vec::from_iter(sent.chain(decided)));
+            assert_eq!(self.coda.persistent(), &record);
         }
     }
 
-    // obligation and strong unanimity, per lane
-    fn check_validity(&self) {
-        let lanes = self.inputs[0].as_slice().len();
-        for i in self.correct() {
-            let Some((_, _, x)) = &self.nodes[i].decided else {
-                continue;
-            };
-            for lane in 0..lanes {
-                let lane = Lane::new_unchecked(lane as u8);
-                let inputs: BTreeSet<CodaValue> =
-                    self.correct().map(|j| self.inputs[j][lane]).collect();
-                if x[lane] != CodaValue::Empty {
-                    assert!(inputs.contains(&x[lane]), "obligation on {lane:?}");
-                }
-                if inputs.len() == 1 {
-                    assert_ne!(x[lane], CodaValue::Empty, "strong unanimity on {lane:?}");
-                }
-            }
-        }
+    fn exact(n: usize, me: usize) -> Probe<Exact<u64>> {
+        Probe::with_stakes(&vec![1; n], me)
     }
-}
 
-// persistent memory holds at most the current and the previous view
-fn check_persist(persist: &CodaPersist) {
-    assert!(
-        persist.views.len() <= 2,
-        "persist holds {} views",
-        persist.views.len()
-    );
-    for state in &persist.views {
-        assert!(state.view + 1 >= persist.view && state.view <= persist.view);
+    #[test]
+    fn the_input_is_voted_for_once() {
+        let mut probe = exact(4, 3);
+        assert_eq!(probe.start(1), [message(Vote1, DUMMY_VIEW, A)]);
+        assert_eq!(probe.start(2), []);
+        probe.restart();
+        assert_eq!(probe.start(2), []);
     }
-}
 
-// the fewest equal-stake validators that are a quorum and a small set: n - f
-// and f + 1 at n = 3f + 1 (and 8, 10); at n = 6 and 9 more than a third of
-// the stake takes one more than f + 1
-#[test]
-fn thresholds() {
-    for (n, quorum, small) in [
-        (4, 3, 2),
-        (6, 5, 3),
-        (7, 5, 3),
-        (8, 6, 3),
-        (9, 7, 4),
-        (10, 7, 4),
-    ] {
-        let config = config(n, 0, 1);
-        let stake = |k: usize| config.stake_of(&(0..k).map(v).collect::<Vec<_>>());
-        let least = |reach: fn(&CodaConfig, _) -> bool| {
-            (1..=n).find(|&k| reach(&config, stake(k))).unwrap()
-        };
+    #[test]
+    fn a_node_takes_part_before_its_start() {
+        let mut probe = exact(4, 3);
+        assert_eq!(probe.hear([0], Vote1, 0, A), []);
+        assert_eq!(probe.hear([1], Vote1, 0, A), [message(Candidate, 1, A)]);
+        assert_eq!(probe.hear([2], Vote1, 0, A), [message(Vote2, 0, A)]);
+        probe.hear([1, 2], Safe, 1, A);
+        assert_eq!(probe.fire(200), [message(Vote1, 1, A)]);
+        assert_eq!(probe.start(2), [message(Vote1, 0, B)]);
+    }
+
+    #[test]
+    fn a_late_start_still_votes_and_decides_in_the_dummy_view() {
+        let mut probe = exact(4, 3);
+        probe.hear([0, 1], Safe, 5, A);
+        probe.hear([0], Vote1, 0, B);
         assert_eq!(
-            (least(CodaConfig::is_quorum), least(CodaConfig::is_small)),
-            (quorum, small),
-            "n = {n}"
+            probe.start(2),
+            [message(Vote1, 0, B), message(Candidate, 1, B)]
+        );
+        assert_eq!(probe.hear([1], Vote1, 0, B), [message(Vote2, 0, B)]);
+        probe.hear([0, 1], Vote2, 0, B);
+        assert_eq!(probe.coda.decided(), Some(&B));
+    }
+
+    #[test]
+    fn matching_second_votes_decide_once() {
+        let mut probe = exact(4, 3);
+        probe.start(1);
+        assert_eq!(probe.hear([0], Vote1, 0, A), [message(Candidate, 1, A)]);
+        // the own first and second vote count
+        assert_eq!(probe.hear([1], Vote1, 0, A), [message(Vote2, 0, A)]);
+        probe.hear([0], Vote2, 0, A);
+        assert_eq!(probe.coda.decided(), None);
+        probe.hear([2], Vote2, 0, B);
+        assert_eq!(probe.coda.decided(), None);
+        probe.hear([1], Vote2, 0, A);
+        assert_eq!(probe.coda.decided(), Some(&A));
+
+        // a second quorum, of a later view, is no second decision
+        probe.hear([0, 1], Safe, 1, A);
+        probe.hear([0, 1, 2], Vote2, 1, A);
+        assert_eq!(probe.coda.decided(), Some(&A));
+    }
+
+    #[test]
+    fn second_votes_of_different_views_do_not_add_up() {
+        let mut probe = exact(4, 3);
+        probe.hear([0, 1], Vote2, 0, A);
+        probe.hear([2], Vote2, 1, A);
+        assert_eq!(probe.coda.decided(), None);
+    }
+
+    #[test]
+    fn different_inputs_support_empty() {
+        let mut probe = exact(4, 3);
+        probe.start(1);
+        assert_eq!(probe.hear([0], Vote1, 0, B), []);
+        assert_eq!(probe.hear([1], Vote1, 0, C), [message(Candidate, 1, EMPTY)]);
+        let last = Choice::Value(4);
+        assert_eq!(probe.hear([2], Vote1, 0, last), [message(Vote2, 0, EMPTY)]);
+    }
+
+    #[test]
+    fn the_range_rule_suggests_the_middle() {
+        let mut probe = Probe::<InRange<u64>>::with_stakes(&[1; 4], 3);
+        probe.start(3);
+        assert_eq!(probe.hear([0], Vote1, 0, 8), []);
+        assert_eq!(probe.hear([1], Vote1, 0, 5), [message(Candidate, 1, 5)]);
+        // 8 qualifies as the votes grow
+        assert_eq!(probe.hear([2], Vote1, 0, 9), [message(Candidate, 1, 8)]);
+    }
+
+    #[test]
+    fn stake_counts_and_not_heads() {
+        // total 10: f+1 is above 3, 2f+1 above 6
+        let stakes = [4, 1, 1, 1, 3];
+        let mut probe = Probe::<Exact<u64>>::with_stakes(&stakes, 1);
+        assert_eq!(probe.hear([2, 3], Vote1, 0, B), []);
+        assert_eq!(probe.hear([0], Vote1, 0, A), [message(Candidate, 1, A)]);
+        assert_eq!(probe.hear([4], Vote1, 0, A), [message(Vote2, 0, A)]);
+        probe.hear([2, 3], Vote2, 0, A);
+        assert_eq!(probe.coda.decided(), None);
+        probe.hear([0], Vote2, 0, A);
+        assert_eq!(probe.coda.decided(), Some(&A));
+    }
+
+    #[test]
+    fn a_validator_alone_decides_and_stops() {
+        for stakes in [vec![1], vec![9, 1, 1]] {
+            let mut probe = Probe::<Exact<u64>>::with_stakes(&stakes, 0);
+            let sent = probe.start(1);
+            assert!(sent.contains(&message(Vote2, 0, A)));
+            assert_eq!(probe.coda.decided(), Some(&A));
+            assert_eq!(probe.coda.next_due(), None);
+            probe.restart();
+        }
+    }
+
+    #[test]
+    fn safe_follows_2f_plus_1_candidates() {
+        let mut probe = exact(4, 3);
+        assert_eq!(probe.hear([0, 1], Candidate, 1, A), []);
+        assert_eq!(probe.hear([2], Candidate, 1, B), []);
+        assert_eq!(probe.hear([2], Candidate, 1, A), [message(Safe, 1, A)]);
+        // several values may be safe, each is said once
+        assert_eq!(probe.hear([0, 1], Candidate, 1, B), [message(Safe, 1, B)]);
+        assert_eq!(probe.hear([1, 2], Safe, 1, A), []);
+    }
+
+    #[test]
+    fn safe_follows_f_plus_1_safe() {
+        let mut probe = exact(7, 6);
+        assert_eq!(probe.hear([0, 1], Safe, 1, A), []);
+        assert_eq!(probe.hear([2, 3], Safe, 1, B), []);
+        assert_eq!(probe.hear([2], Safe, 1, A), [message(Safe, 1, A)]);
+        assert_eq!(probe.coda.next_due(), None);
+        // the own SAFE is the fifth
+        probe.hear([3], Safe, 1, A);
+        assert_eq!(probe.coda.next_due(), Some(ms(400)));
+    }
+
+    #[test]
+    fn the_leader_proposes_and_votes_at_the_entry() {
+        let mut probe = exact(4, 0);
+        assert_eq!(probe.hear([1], Safe, 1, A), []);
+        let expected = [Safe, Proposal, Vote1].map(|step| message(step, 1, A));
+        assert_eq!(probe.hear([2], Safe, 1, A), expected);
+        assert_eq!(probe.coda.next_due(), None);
+        // a second safe value is not proposed
+        assert_eq!(probe.hear([1, 2, 3], Safe, 1, B), [message(Safe, 1, B)]);
+    }
+
+    #[test]
+    fn a_proposal_and_its_safe_messages_come_in_any_order() {
+        // before the entry, for which the seven validators need five SAFE
+        let voted = [message(Safe, 1, A), message(Vote1, 1, A)];
+        let mut probe = exact(7, 6);
+        probe.hear([0], Proposal, 1, A);
+        assert_eq!(probe.hear([1, 2], Safe, 1, A), []);
+        assert_eq!(probe.hear([3], Safe, 1, A), voted);
+
+        let mut probe = exact(7, 6);
+        assert_eq!(probe.hear([1, 2, 3], Safe, 1, A), voted[..1]);
+        assert_eq!(probe.hear([0], Proposal, 1, A), voted[1..]);
+
+        // no timer after the first vote
+        probe.hear([4, 5], Safe, 1, A);
+        assert_eq!(probe.coda.next_due(), None);
+    }
+
+    #[test]
+    fn a_proposal_without_safe_messages_gets_no_vote() {
+        let mut probe = exact(4, 3);
+        assert_eq!(probe.hear([0], Proposal, 1, B), []);
+        assert_eq!(probe.hear([1, 2], Safe, 1, A), [message(Safe, 1, A)]);
+        assert_eq!(probe.fire(400), [message(Vote1, 1, A)]);
+    }
+
+    #[test]
+    fn only_the_leader_proposes_and_only_once() {
+        let mut probe = exact(4, 3);
+        probe.hear([1, 2], Safe, 1, A);
+        assert_eq!(probe.hear([1, 2], Proposal, 1, A), []);
+        // the first proposal counts, whatever follows
+        assert_eq!(probe.hear([0], Proposal, 1, B), []);
+        assert_eq!(probe.hear([0], Proposal, 1, A), []);
+        assert_eq!(
+            probe.hear([1, 2], Safe, 1, B),
+            [message(Safe, 1, B), message(Vote1, 1, B)]
         );
     }
-}
 
-// stakes 4, 1, 1, 1, 1, 1, 1 (total 10: a quorum is more than 6): with the
-// heavy validator, 4 of 7 validators decide, where a count of n - f = 5
-// would be needed
-#[test]
-fn a_stake_quorum_of_few_validators_decides() {
-    let stakes = [4, 1, 1, 1, 1, 1, 1];
-    let x = mb(&[some(1), BOT]);
-    let mut h = Harness::with_stakes(same_inputs(7, &x), &stakes);
-    h.silent = (4..7).collect();
-    h.start_all();
-    h.run_until(10, Harness::all_correct_decided);
-    h.check_safety();
-    h.check_validity();
-    for i in h.correct() {
-        let (_, view, decided) = h.nodes[i].decided.as_ref().unwrap();
-        assert_eq!((*view, decided), (1, &x));
+    #[test]
+    fn one_first_vote_per_view() {
+        let mut probe = exact(4, 3);
+        probe.hear([1, 2], Safe, 1, A);
+        assert_eq!(probe.fire(200), [message(Vote1, 1, A)]);
+        assert_eq!(probe.coda.next_due(), None);
+        assert_eq!(probe.fire(400), []);
+        assert_eq!(probe.hear([0], Proposal, 1, A), []);
+
+        // and none after a restart, though the view is entered again
+        probe.restart();
+        assert_eq!(probe.hear([0], Proposal, 1, B), []);
+        assert_eq!(probe.hear([1, 2], Safe, 1, B), [message(Safe, 1, B)]);
+        assert_eq!(probe.coda.next_due(), None);
+        assert_eq!(probe.fire(1000), []);
     }
-    // without the heavy validator, 6 light ones are not a quorum (6 of 9)
-    let mut h = Harness::with_stakes(same_inputs(7, &x), &stakes);
-    h.silent = BTreeSet::from([0]);
-    h.start_all();
-    for _ in 0..50 {
-        h.step();
+
+    #[test]
+    fn a_silent_leader_costs_two_delta() {
+        let mut probe = exact(4, 3);
+        assert_eq!(probe.coda.next_due(), None);
+        assert_eq!(probe.fire(50), []);
+        probe.hear([1, 2], Safe, 1, A);
+        assert_eq!(probe.coda.next_due(), Some(ms(250)));
+        // a later safe value does not replace the one of the entry
+        probe.hear([1, 2], Safe, 1, B);
+        assert_eq!(probe.fire(249), []);
+        assert_eq!(probe.fire(250), [message(Vote1, 1, A)]);
+        assert_eq!(probe.coda.next_due(), None);
     }
-    assert!(h.correct().all(|i| h.nodes[i].decided.is_none()));
-}
 
-// unequal stakes, split guards and a Byzantine validator of stake 2 (< 1/3
-// of 9) rewriting its values: agreement, obligation and strong unanimity
-#[test]
-fn unequal_stakes_keep_agreement_and_strong_unanimity() {
-    let stakes = [2, 2, 2, 2, 1];
-    // lane 0 unanimous among the correct; lane 1 split
-    let inputs: Vec<CodaMetablock> = (0..5)
-        .map(|i| mb(&[some(1), if i % 2 == 0 { some(2) } else { BOT }]))
-        .collect();
-    let mut h = Harness::with_stakes(inputs, &stakes);
-    h.byzantine.insert(3);
-    h.rewrite = Box::new(|_, message| {
-        let forge = |x: &CodaMetablock| x.clone().map(|_| some(99));
-        Some(match message {
-            CodaMessage::Prepare { view, value } => CodaMessage::Prepare {
-                view,
-                value: forge(&value),
-            },
-            CodaMessage::Vote1 { view, value } => CodaMessage::Vote1 {
-                view,
-                value: forge(&value),
-            },
-            CodaMessage::Vote2 { view, guard, .. } => CodaMessage::Vote2 {
-                view,
-                lock: None,
-                guard: forge(&guard),
-            },
-            CodaMessage::Echo { view, lane, .. } => CodaMessage::Echo {
-                view,
-                lane,
-                value: some(99),
-            },
-        })
-    });
-    h.start_all();
-    h.run_until(300, Harness::all_correct_decided);
-    h.check_safety();
-    h.check_validity();
-    assert_eq!(h.decision(0)[Lane::new_unchecked(0)], some(1));
-}
+    #[test]
+    fn a_leader_heard_in_the_view_has_four_delta() {
+        for step in [Proposal, Vote1, Vote2, Safe] {
+            // C is not safe, so that a proposal of it gets no vote
+            let mut after = exact(4, 3);
+            after.hear([1, 2], Safe, 1, A);
+            assert_eq!(after.coda.next_due(), Some(ms(200)));
+            after.hear([0], step, 1, C);
+            assert_eq!(after.coda.next_due(), Some(ms(400)), "{step:?}");
+            assert_eq!(after.fire(399), []);
+            assert_eq!(after.fire(400), [message(Vote1, 1, A)]);
 
-fn same_inputs(n: usize, x: &CodaMetablock) -> Vec<CodaMetablock> {
-    vec![x.clone(); n]
-}
-
-#[test]
-fn unanimous_inputs_decide_in_view_one_within_two_delays() {
-    for n in [4, 7, 8] {
-        let x = mb(&[some(1), BOT, some(3)]);
-        let mut h = Harness::new(same_inputs(n, &x));
-        h.start_all();
-        h.run_until(10, Harness::all_correct_decided);
-        h.check_safety();
-        h.check_validity();
-        for i in 0..n {
-            let (tick, view, decided) = h.nodes[i].decided.as_ref().unwrap();
-            assert!(*tick <= 2, "n={n} v{i} decided at {tick}");
-            assert_eq!(*view, 1);
-            assert_eq!(decided, &x);
+            let mut before = exact(4, 3);
+            before.hear([0], step, 1, C);
+            before.hear([1, 2], Safe, 1, A);
+            assert_eq!(before.coda.next_due(), Some(ms(400)), "{step:?}");
         }
     }
-}
 
-#[test]
-fn split_inputs_decide_with_obligation() {
-    for n in [4, 7, 8] {
-        // lane 0 unanimous; lane 1 split root/⊥; lane 2 split between roots
-        let inputs: Vec<CodaMetablock> = (0..n)
-            .map(|i| {
-                let lane1 = if i % 2 == 0 { some(2) } else { BOT };
-                let lane2 = some(10 + (i % 3) as u8);
-                mb(&[some(1), lane1, lane2])
-            })
-            .collect();
-        let mut h = Harness::new(inputs);
-        h.start_all();
-        h.run_until(200, Harness::all_correct_decided);
-        h.check_safety();
-        h.check_validity();
-        assert_eq!(h.decision(0)[Lane::new_unchecked(0)], some(1));
+    #[test]
+    fn a_leader_heard_only_outside_the_view_is_silent() {
+        let mut probe = exact(4, 3);
+        probe.hear([0], Vote1, 0, A);
+        probe.hear([0], Vote2, 0, A);
+        probe.hear([0], Candidate, 1, A);
+        probe.hear([0], Safe, 2, A);
+        probe.hear([1, 2], Safe, 1, A);
+        assert_eq!(probe.coda.next_due(), Some(ms(200)));
     }
-}
 
-#[test]
-fn split_inputs_with_silent_validators_decide_in_a_later_view() {
-    for n in [4, 7, 8] {
-        let f = (n - 1) / 3;
-        let inputs: Vec<CodaMetablock> = (0..n)
-            .map(|i| mb(&[some(1), if i % 2 == 0 { some(2) } else { BOT }]))
-            .collect();
-        let mut h = Harness::new(inputs);
-        // the last f are silent; the leader of view 2 (v0) is correct
-        h.silent = (n - f..n).collect();
-        h.start_all();
-        h.run_until(300, Harness::all_correct_decided);
-        h.check_safety();
-        h.check_validity();
-        for i in h.correct() {
-            assert!(h.nodes[i].decided.as_ref().unwrap().1 >= 2);
+    #[test]
+    fn the_previous_view_stays_live() {
+        let mut probe = exact(4, 3);
+        probe.hear([1, 2], Safe, 1, A);
+        probe.now = ms(50);
+        probe.hear([2, 0], Safe, 2, B);
+        assert_eq!(probe.coda.next_due(), Some(ms(200)));
+        assert_eq!(probe.fire(200), [message(Vote1, 1, A)]);
+        assert_eq!(probe.coda.next_due(), Some(ms(250)));
+        assert_eq!(
+            probe.hear([0, 1], Vote1, 1, A),
+            [message(Candidate, 2, A), message(Vote2, 1, A)]
+        );
+        probe.hear([0, 1], Vote2, 1, A);
+        assert_eq!(probe.coda.decided(), Some(&A));
+    }
+
+    #[test]
+    fn the_previous_view_may_be_entered_late() {
+        let mut probe = exact(4, 0);
+        probe.hear([1, 2], Safe, 2, A);
+        let expected = [Safe, Proposal, Vote1].map(|step| message(step, 1, B));
+        assert_eq!(probe.hear([1, 2], Safe, 1, B), expected);
+        // the current view is still 2: a message for view 1 counts
+        assert_eq!(probe.hear([1], Vote1, 1, B), [message(Candidate, 2, B)]);
+    }
+
+    #[test]
+    fn a_view_far_behind_stays_open() {
+        let mut probe = exact(4, 3);
+        probe.hear([1, 2], Safe, 1, A);
+        probe.now = ms(10);
+        for view in [2, 3, 50] {
+            probe.hear([0, 1], Safe, view, B);
+        }
+        // its timer runs, its votes count, and it decides
+        assert_eq!(probe.coda.next_due(), Some(ms(200)));
+        assert_eq!(probe.fire(200), [message(Vote1, 1, A)]);
+        assert_eq!(probe.coda.next_due(), Some(ms(210)));
+        assert_eq!(
+            probe.hear([0, 1], Vote1, 1, A),
+            [message(Candidate, 2, A), message(Vote2, 1, A)]
+        );
+        probe.hear([0, 1], Vote2, 1, A);
+        assert_eq!(probe.coda.decided(), Some(&A));
+    }
+
+    #[test]
+    fn a_view_jumped_over_works_like_any_other() {
+        let mut probe = exact(4, 3);
+        probe.hear([0, 1], Safe, 50, A);
+        // this node leads view 4
+        let expected = [Safe, Proposal, Vote1].map(|step| message(step, 4, B));
+        assert_eq!(probe.hear([0, 1], Safe, 4, B), expected);
+        probe.hear([1], Proposal, 6, B);
+        let expected = [Safe, Vote1].map(|step| message(step, 6, B));
+        assert_eq!(probe.hear([0, 1], Safe, 6, B), expected);
+        assert_eq!(probe.hear([0], Vote1, 20, B), []);
+        assert_eq!(probe.hear([1], Vote1, 20, B), [message(Candidate, 21, B)]);
+        assert_eq!(probe.coda.current_view(), 50);
+        // and has no limit of views per sender
+        for view in 1..50 {
+            probe.hear([0], Vote2, view, A);
+        }
+        probe.hear([1, 2], Vote2, 1, A);
+        assert_eq!(probe.coda.decided(), Some(&A));
+    }
+
+    #[test]
+    fn a_view_that_was_reached_is_not_evicted() {
+        let mut probe = exact(4, 3);
+        for view in 1..=4 {
+            probe.hear([0], Vote2, view, A);
+        }
+        probe.hear([1, 2], Safe, 4, A);
+        for view in 5..=9 {
+            probe.hear([0], Vote2, view, A);
+        }
+        probe.hear([1, 2], Vote2, 1, A);
+        assert_eq!(probe.coda.decided(), Some(&A));
+    }
+
+    #[test]
+    fn a_jump_frees_every_vote_up_to_the_next_view() {
+        let mut probe = exact(4, 3);
+        for view in [3, 4, 5, 6] {
+            assert_eq!(probe.hear(0..3, Vote1, view, A), []);
+        }
+        let voted = |view| [message(Vote2, view, A), message(Candidate, view + 1, A)];
+        let sent = probe.hear([0, 1], Safe, 4, A);
+        // this node leads view 4
+        let entered = [Safe, Proposal, Vote1].map(|step| message(step, 4, A));
+        assert_eq!(sent.len(), entered.len() + 6);
+        for said in [&entered[..], &voted(3), &voted(4), &voted(5)].concat() {
+            assert!(sent.contains(&said), "{said:?}");
         }
     }
-}
 
-#[test]
-fn dropped_view_one_vote2_decides_in_view_two() {
-    for n in [4, 7, 8] {
-        let x = mb(&[some(1), some(2)]);
-        let mut h = Harness::new(same_inputs(n, &x));
-        let last = n - 1;
-        h.link = Box::new(move |_, _, to, m| match m {
-            CodaMessage::Vote2 { view: 1, .. } if to == last => None,
-            _ => Some(1),
-        });
-        h.start_all();
-        h.run_until(200, Harness::all_correct_decided);
-        h.check_safety();
-        h.check_validity();
-        let (_, view, decided) = h.nodes[last].decided.as_ref().unwrap();
-        assert!(*view >= 2);
-        assert_eq!(decided, &x);
-        assert_eq!(h.nodes[0].decided.as_ref().unwrap().1, 1);
+    #[test]
+    fn a_node_jumps_to_the_newest_view() {
+        let mut probe = exact(4, 3);
+        probe.start(1);
+        for view in 1..9 {
+            probe.hear([0], Safe, view, A);
+        }
+        assert_eq!(probe.hear([0], Safe, 9, A), []);
+        assert_eq!(probe.hear([1], Safe, 9, A), [message(Safe, 9, A)]);
+        // validator 0 leads view 9 and was heard
+        assert_eq!(probe.coda.next_due(), Some(ms(400)));
+        // view 8 is led by this node
+        let expected = [Safe, Proposal, Vote1].map(|step| message(step, 8, A));
+        assert_eq!(probe.hear([1], Safe, 8, A), expected);
+        // what was evicted counts when it is repeated
+        assert_eq!(probe.hear([1], Safe, 2, A), []);
+        assert_eq!(probe.hear([0], Safe, 2, A), [message(Safe, 2, A)]);
     }
-}
 
-#[test]
-fn unjustified_prepare_is_not_voted_for() {
-    for n in [4, 7, 8] {
-        let inputs: Vec<CodaMetablock> = (0..n)
-            .map(|i| mb(&[if i % 2 == 0 { some(2) } else { BOT }]))
-            .collect();
-        let forged = mb(&[some(99)]);
-        let mut h = Harness::new(inputs);
-        // v0 leads view 2 and proposes a value nobody input
-        h.byzantine.insert(0);
-        let forged_prepare = forged.clone();
-        h.rewrite = Box::new(move |_, m| match m {
-            CodaMessage::Prepare { view, .. } => Some(CodaMessage::Prepare {
-                view,
-                value: forged_prepare.clone(),
-            }),
-            m => Some(m),
+    #[test]
+    fn the_highest_four_future_views_of_a_sender_are_kept() {
+        let heard_five = || {
+            let mut probe = exact(4, 3);
+            for view in [3, 2, 5, 6, 4] {
+                assert_eq!(probe.hear([0], Safe, view, A), []);
+            }
+            assert_eq!(probe.coda.num_views(), 4);
+            probe
+        };
+        for view in 3..=6 {
+            let sent = heard_five().hear([1], Safe, view, A);
+            assert_eq!(sent[0], message(Safe, view, A));
+        }
+        // view 2 was evicted, and is refused while the others are kept
+        assert_eq!(heard_five().hear([1, 0], Safe, 2, A), []);
+
+        // the limit is on views, not on messages, and on each sender
+        let mut probe = heard_five();
+        assert_eq!(probe.hear([0, 1], Candidate, 3, A), []);
+        assert_eq!(probe.hear([2], Candidate, 3, A)[0], message(Safe, 3, A));
+    }
+
+    #[test]
+    fn votes_reach_one_view_above_the_current_one() {
+        let mut probe = exact(4, 3);
+        // in view 1 before any entry
+        let sent = probe.hear(0..3, Vote1, 1, A);
+        assert_eq!(sent, [message(Candidate, 2, A), message(Vote2, 1, A)]);
+
+        // in view 2 everything waits
+        assert_eq!(probe.hear(0..3, Vote1, 2, A), []);
+        assert_eq!(probe.hear([1], Proposal, 2, B), []);
+        assert_eq!(probe.hear([1], Safe, 1, A), []);
+        // until view 1 is entered
+        assert_eq!(
+            probe.hear([2], Safe, 1, A),
+            [
+                message(Safe, 1, A),
+                message(Vote2, 2, A),
+                message(Candidate, 3, A),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_vote_for_a_proposal_two_views_ahead() {
+        let mut probe = exact(7, 6);
+        probe.hear([1], Proposal, 2, A);
+        assert_eq!(probe.hear([1, 2, 3], Safe, 2, A), [message(Safe, 2, A)]);
+        // the entry of view 1, whose leader is silent, frees the vote
+        assert_eq!(probe.hear([1, 2, 3], Safe, 1, B), [message(Safe, 1, B)]);
+        assert_eq!(probe.hear([4], Safe, 1, B), [message(Vote1, 2, A)]);
+    }
+
+    #[test]
+    fn second_votes_decide_in_any_view_kept() {
+        let mut probe = exact(4, 3);
+        probe.hear(0..3, Vote2, 4, A);
+        assert_eq!(probe.coda.decided(), Some(&A));
+    }
+
+    #[test]
+    fn an_eviction_takes_every_message_of_the_sender() {
+        let mut probe = exact(4, 3);
+        for step in [Proposal, Vote1, Vote2, Candidate, Safe] {
+            probe.hear([0], step, 1, A);
+        }
+        probe.hear([2], Vote1, 1, B);
+        for view in 2..=5 {
+            probe.hear([0], Safe, view, A);
+        }
+        for step in [Vote1, Candidate, Safe] {
+            assert_eq!(probe.hear([1], step, 1, A), []);
+        }
+        // the proposal is gone, and the leader is not heard
+        assert_eq!(probe.hear([2], Safe, 1, A), [message(Safe, 1, A)]);
+        assert_eq!(probe.coda.next_due(), Some(ms(200)));
+    }
+
+    #[test]
+    fn a_sender_that_names_ever_higher_views_takes_no_more_memory() {
+        let mut probe = exact(4, 3);
+        for view in 1..2000 {
+            for step in [Vote1, Vote2, Candidate, Safe] {
+                probe.hear([0], step, view, A);
+            }
+            assert!(probe.coda.num_views() <= 4);
+        }
+        assert!(probe.coda.persistent().sent.is_empty());
+    }
+
+    #[test]
+    fn the_last_view_overflows_nothing() {
+        let last = View::MAX;
+        let mut probe = exact(4, 3);
+        for step in [Proposal, Vote1, Vote2, Candidate, Safe] {
+            probe.hear([0], step, last, A);
+        }
+        assert_eq!(probe.hear([1, 2], Vote1, last, A), []);
+        // the entry; there is no next view for a CANDIDATE
+        let expected = [Safe, Vote2].map(|step| message(step, last, A));
+        assert_eq!(probe.hear([1], Safe, last, A), expected);
+        assert!(probe.coda.next_due().is_some());
+        assert_eq!(probe.fire(400), [message(Vote1, last, A)]);
+        assert_eq!(probe.hear([1], Vote1, 1, A), []);
+        probe.hear([1], Vote2, last, A);
+        assert_eq!(probe.coda.decided(), Some(&A));
+        probe.restart();
+    }
+
+    #[test]
+    fn malformed_messages_of_the_dummy_view_are_ignored() {
+        let mut probe = exact(4, 3);
+        for step in [Proposal, Candidate, Safe] {
+            assert_eq!(probe.hear(0..3, step, 0, A), []);
+        }
+        assert_eq!(probe.hear(0..3, Vote1, 0, EMPTY), []);
+        // and use up no vote
+        assert_eq!(probe.hear([0, 1], Vote1, 0, A), [message(Candidate, 1, A)]);
+        // EMPTY is a value in every other place
+        assert_eq!(
+            probe.hear(0..2, Vote1, 1, EMPTY),
+            [message(Candidate, 2, EMPTY)]
+        );
+        probe.hear(0..3, Vote2, 0, EMPTY);
+        assert_eq!(probe.coda.decided(), Some(&EMPTY));
+    }
+
+    #[test]
+    fn the_first_message_of_a_sender_wins() {
+        let mut probe = exact(4, 3);
+        assert_eq!(probe.hear([0, 0, 0], Vote1, 0, A), []);
+        assert_eq!(probe.hear([0], Vote1, 0, B), []);
+        assert_eq!(probe.hear([1], Vote1, 0, B), []);
+        assert_eq!(probe.hear([2], Vote1, 0, B), [message(Candidate, 1, B)]);
+
+        probe.hear([0, 0, 0], Vote2, 0, A);
+        probe.hear([1, 2], Vote2, 0, B);
+        probe.hear([0], Vote2, 0, B);
+        assert_eq!(probe.coda.decided(), None);
+
+        assert_eq!(probe.hear([0, 0, 0], Candidate, 1, A), []);
+        assert_eq!(probe.hear([0, 0, 0], Safe, 1, A), []);
+    }
+
+    #[test]
+    fn own_messages_are_not_counted_twice() {
+        let mut probe = exact(4, 3);
+        probe.start(1);
+        assert_eq!(probe.hear([3], Vote1, 0, A), []);
+        assert_eq!(probe.hear([3], Vote1, 1, B), []);
+        assert_eq!(probe.hear([0], Vote1, 1, B), []);
+        assert_eq!(probe.hear([0], Vote1, 0, A), [message(Candidate, 1, A)]);
+    }
+
+    // The conflict takes a first vote that changes at a restart, one behind
+    // no CANDIDATE. The short way there is to lose all the counted votes.
+    #[test]
+    fn no_second_vote_against_an_own_candidate() {
+        let mut probe = exact(4, 3);
+        assert_eq!(probe.hear([0, 1], Vote1, 0, B), [message(Candidate, 1, B)]);
+        probe.restart_without_counted_votes();
+        // two candidates are allowed, the VOTE-2 is not
+        assert_eq!(probe.hear(0..3, Vote1, 0, A), [message(Candidate, 1, A)]);
+
+        // now every value has another one against it
+        probe.restart_without_counted_votes();
+        assert_eq!(probe.hear(0..3, Vote1, 0, B), []);
+    }
+
+    #[test]
+    fn a_vote_behind_a_candidate_survives_a_restart() {
+        let vote = |view, sender, value| CountedVote {
+            view,
+            sender: index(sender),
+            value,
+        };
+        let mut probe = exact(4, 3);
+        probe.start(3);
+        probe.hear([0], Vote1, 0, A);
+        assert!(probe.coda.persistent().counted.is_empty());
+        // the own vote is among the messages sent
+        assert_eq!(probe.hear([1], Vote1, 0, A), [message(Candidate, 1, A)]);
+        let recorded = [vote(0, 0, A), vote(0, 1, A)];
+        assert_eq!(probe.coda.persistent().counted, recorded);
+
+        // what the senders say now does not count
+        probe.restart();
+        assert_eq!(probe.hear([0, 1], Vote1, 0, B), []);
+        assert_eq!(probe.coda.persistent().counted, recorded);
+        // a vote without a CANDIDATE is not recorded, and may change
+        assert_eq!(probe.hear([2], Vote1, 0, B), [message(Candidate, 1, EMPTY)]);
+        let recorded = [&recorded[..], &[vote(0, 2, B)]].concat();
+        assert_eq!(probe.coda.persistent().counted, recorded);
+        // other views are not concerned
+        assert_eq!(probe.hear([0, 1], Vote1, 1, B), [message(Candidate, 2, B)]);
+        let recorded = [&recorded[..], &[vote(1, 0, B), vote(1, 1, B)]].concat();
+        assert_eq!(probe.coda.persistent().counted, recorded);
+    }
+
+    #[test]
+    fn a_recorded_vote_counts_though_its_sender_is_silent() {
+        let mut probe = exact(4, 3);
+        assert_eq!(probe.hear([0, 1], Vote1, 0, A), [message(Candidate, 1, A)]);
+        probe.restart();
+        assert_eq!(probe.hear([2], Vote1, 0, A), [message(Vote2, 0, A)]);
+    }
+
+    #[test]
+    fn a_recorded_vote_survives_an_eviction() {
+        let mut probe = exact(4, 3);
+        assert_eq!(probe.hear([0, 1], Vote1, 1, A), [message(Candidate, 2, A)]);
+        for view in 2..=5 {
+            probe.hear([0], Vote1, view, A);
+        }
+        // the entry of view 1 makes room for its votes again
+        probe.hear([1, 2], Safe, 1, A);
+        assert_eq!(probe.hear([0], Vote1, 1, B), []);
+        assert_eq!(probe.hear([2], Vote1, 1, A), [message(Vote2, 1, A)]);
+        assert_eq!(probe.coda.persistent().counted.len(), 2);
+    }
+
+    #[test]
+    fn a_recorded_vote_of_an_unknown_validator_is_ignored() {
+        let mut probe = exact(4, 3);
+        probe.recover(CodaPersist {
+            counted: vec![CountedVote {
+                view: 0,
+                sender: index(4),
+                value: A,
+            }],
+            ..CodaPersist::default()
         });
-        h.start_all();
-        h.run_until(300, Harness::all_correct_decided);
-        h.check_safety();
-        h.check_validity();
-        for i in h.correct() {
-            for m in &h.nodes[i].sent {
-                if let CodaMessage::Vote1 { value, .. } = m {
-                    assert_ne!(value, &forged, "v{i} voted for the forged proposal");
+        assert_eq!(probe.coda.num_views(), 0);
+    }
+
+    // Validator 3 is faulty and votes differently after each restart of
+    // validator 0, then goes silent. The CANDIDATE that the others need must
+    // not be behind more values than they keep.
+    #[test]
+    fn restarts_do_not_add_candidates() {
+        let mut nodes: Vec<_> = (0..3)
+            .map(|me| Probe::<InRange<u64>>::with_stakes(&[1; 4], me))
+            .collect();
+        for (node, input) in [(0, 10), (1, 50), (2, 100)] {
+            nodes[node].start(input);
+        }
+        for lie in 0..12 {
+            nodes[0].hear([3], Vote1, 0, 60 + lie);
+            nodes[0].hear([2], Vote1, 0, 100);
+            nodes[0].restart();
+        }
+        for round in 1..=20 {
+            for from in 0..3 {
+                for said in nodes[from].coda.persistent().sent.clone() {
+                    for node in &mut nodes {
+                        node.hear([from], said.step, said.view, said.value);
+                    }
                 }
             }
-            assert!(h.nodes[i].decided.as_ref().unwrap().1 >= 3);
-        }
-    }
-}
-
-#[test]
-fn an_unaccepted_lock_is_not_echoed() {
-    for n in [4, 7, 8] {
-        let f = (n - 1) / 3;
-        let inputs: Vec<CodaMetablock> = (0..n)
-            .map(|i| mb(&[if i % 2 == 0 { some(2) } else { BOT }]))
-            .collect();
-        let forged = mb(&[some(99)]);
-        let mut h = Harness::new(inputs);
-        h.silent = (n - f..n).collect();
-        h.start_all();
-        // the faulty ones claim a lock nobody sent VOTE-1 for, and echo it
-        for from in n - f..n {
-            for to in 0..n {
-                h.inject(
-                    from,
-                    to,
-                    CodaMessage::Vote2 {
-                        view: 1,
-                        lock: Some(forged.clone()),
-                        guard: forged.clone(),
-                    },
-                );
-                h.inject(
-                    from,
-                    to,
-                    CodaMessage::Echo {
-                        view: 1,
-                        lane: Lane::new_unchecked(0),
-                        value: some(99),
-                    },
-                );
+            for node in &mut nodes {
+                node.fire(round * 1000);
             }
         }
-        h.run_until(300, Harness::all_correct_decided);
-        h.check_safety();
-        h.check_validity();
-        for i in h.correct() {
-            assert!(!h.nodes[i].sent.iter().any(|m| matches!(
-                m,
-                CodaMessage::Echo { value, .. } if *value == some(99)
-            )));
+        for node in &nodes {
+            assert_eq!(node.coda.decided(), Some(&50));
         }
+        let sent = &nodes[0].coda.persistent().sent;
+        let candidates = sent
+            .iter()
+            .filter(|said| (said.step, said.view) == (Candidate, 1));
+        assert!(candidates.count() <= 4);
     }
-}
 
-#[test]
-fn recovery_in_view_one_does_not_vote_twice() {
-    for n in [4, 7, 8] {
-        let x = mb(&[some(1), some(2)]);
-        let mut h = Harness::new(same_inputs(n, &x));
-        let last = n - 1;
-        // `last` gets no VOTE-1 before tick 8, so it times out (VOTE-2
-        // without lock at 5) before the VOTE-1 quorum reaches it
-        h.link = Box::new(move |tick, _, to, m| match m {
-            CodaMessage::Vote1 { .. } if to == last && tick < 8 => None,
-            _ => Some(1),
-        });
-        h.start_all();
-        // v0 sent a VOTE-2 with a lock by tick 2 and crashes in view 1; it
-        // recovers after its view-1 deadline
-        h.run_until(2, |h| h.tick >= 2);
-        assert!(h.nodes[0].sent.iter().any(|m| matches!(
-            m,
-            CodaMessage::Vote2 {
-                view: 1,
-                lock: Some(_),
-                ..
-            }
-        )));
-        h.crash(0);
-        h.run_until(6, |h| h.tick >= 6);
-        assert!(h.nodes[last].sent.iter().any(|m| matches!(
-            m,
-            CodaMessage::Vote2 {
-                view: 1,
-                lock: None,
-                ..
-            }
-        )));
-        h.crash(last);
-        h.run_until(9, |h| h.tick >= 9);
-        h.recover(last);
-        h.recover(0);
-        h.run_until(200, Harness::all_correct_decided);
-        h.check_safety();
-        h.check_validity();
+    #[test]
+    fn a_sender_names_at_most_2n_values() {
+        let mut probe = exact(4, 3);
+        for value in 0..9 {
+            probe.hear([0], Safe, 1, Choice::Value(value));
+        }
+        let last = Choice::Value(7);
+        assert_eq!(probe.hear([1], Safe, 1, last)[0], message(Safe, 1, last));
+        assert_eq!(probe.hear([1], Safe, 1, Choice::Value(8)), []);
     }
-}
 
-#[test]
-fn recovery_in_view_two_does_not_vote_twice() {
-    for n in [4, 7, 8] {
-        let inputs: Vec<CodaMetablock> = (0..n)
-            .map(|i| mb(&[if i % 2 == 0 { some(2) } else { BOT }]))
-            .collect();
-        let mut h = Harness::new(inputs);
-        let victim = 1;
-        h.start_all();
-        // crash right after the victim's VOTE-1 of view 2
-        h.run_until(100, |h| {
-            h.nodes[victim]
-                .sent
-                .iter()
-                .any(|m| matches!(m, CodaMessage::Vote1 { view: 2, .. }))
-        });
-        assert!(h.nodes[victim].decided.is_none());
-        h.crash(victim);
-        let crashed_at = h.tick;
-        h.run_until(crashed_at + 2, |h| h.tick >= crashed_at + 2);
-        h.recover(victim);
-        assert_eq!(h.nodes[victim].coda.as_ref().unwrap().view(), Some(2));
-        // the recovered node re-sent its VOTE-1 of view 2, unchanged
-        let vote1s: BTreeSet<Vec<CodaValue>> = h.nodes[victim]
+    #[test]
+    fn a_second_vote_for_the_own_candidate_is_allowed() {
+        let mut probe = exact(4, 3);
+        assert_eq!(probe.hear([0, 1], Vote1, 0, B), [message(Candidate, 1, B)]);
+        probe.restart();
+        assert_eq!(probe.hear(0..3, Vote1, 0, B), [message(Vote2, 0, B)]);
+    }
+
+    #[test]
+    fn no_candidate_against_the_own_second_vote() {
+        let mut probe = exact(4, 3);
+        let sent = probe.hear(0..3, Vote1, 0, A);
+        assert_eq!(sent, [message(Candidate, 1, A), message(Vote2, 0, A)]);
+        probe.restart_without_counted_votes();
+        assert_eq!(probe.hear(0..3, Vote1, 0, B), []);
+
+        // EMPTY is another value too
+        probe.restart_without_counted_votes();
+        probe.hear([0], Vote1, 0, A);
+        probe.hear([1], Vote1, 0, B);
+        assert_eq!(probe.hear([2], Vote1, 0, C), []);
+    }
+
+    #[test]
+    fn the_conflict_is_between_neighbouring_views_only() {
+        let mut probe = exact(4, 3);
+        probe.hear(0..3, Vote1, 0, A);
+        assert_eq!(probe.hear([0, 1], Vote1, 1, B), [message(Candidate, 2, B)]);
+        let mut probe = exact(4, 3);
+        assert_eq!(probe.hear([0, 1], Vote1, 0, B), [message(Candidate, 1, B)]);
+        let sent = probe.hear(0..3, Vote1, 1, A);
+        assert_eq!(sent, [message(Candidate, 2, A), message(Vote2, 1, A)]);
+    }
+
+    #[test]
+    fn a_restart_repeats_no_statement() {
+        let mut probe = exact(4, 0);
+        probe.start(1);
+        probe.hear([1, 2], Vote1, 0, A);
+        probe.hear([1, 2], Vote2, 0, A);
+        probe.hear([1, 2], Candidate, 1, A);
+        probe.hear([1, 2], Safe, 1, A);
+        let steps: Vec<_> = probe
+            .coda
+            .persistent()
             .sent
             .iter()
-            .filter_map(|m| match m {
-                CodaMessage::Vote1 { view: 2, value } => Some(value.as_slice().to_vec()),
-                _ => None,
-            })
+            .map(|m| m.step)
             .collect();
-        assert_eq!(vote1s.len(), 1);
-        h.run_until(300, Harness::all_correct_decided);
-        h.check_safety();
-        h.check_validity();
-    }
-}
+        assert_eq!(steps, [Vote1, Candidate, Vote2, Safe, Proposal, Vote1]);
+        assert_eq!(probe.coda.decided(), Some(&A));
 
-#[test]
-fn a_partitioned_validator_catches_up() {
-    for n in [4, 7, 8] {
-        let x = mb(&[some(1), some(2)]);
-        let mut h = Harness::new(same_inputs(n, &x));
-        let last = n - 1;
-        let f = (n - 1) / 3;
-        // isolated until 40; then it hears only f+1 senders until 50, so
-        // only the catch-up rule (not the quorum entry rule) can move it
-        h.link = Box::new(move |tick, from, to, _| {
-            let linked = from == to
-                || (from != last && to != last)
-                || tick >= 50
-                || (tick >= 40 && to == last && from <= f);
-            linked.then_some(1)
-        });
-        h.start_all();
-        h.run_until(40, |h| h.tick >= 40);
-        assert_eq!(h.nodes[last].coda.as_ref().unwrap().view(), Some(1));
-        let others = h.nodes[0].coda.as_ref().unwrap().view().unwrap();
-        assert!(others >= 4, "others only reached view {others}");
-        h.run_until(50, |h| h.tick >= 50);
-        let caught_up = h.nodes[last].coda.as_ref().unwrap().view().unwrap();
-        assert!(caught_up >= 4, "laggard at view {caught_up}");
-        h.run_until(200, Harness::all_correct_decided);
-        h.check_safety();
-        h.check_validity();
-        // the laggard skipped the views it missed
-        let views: Vec<View> = h.nodes[last].views.iter().map(|&(_, v)| v).collect();
-        assert!(views[1] >= 4, "laggard views {views:?}");
-        assert_eq!(h.decision(last), &x);
+        // the same messages again, and a quorum for another proposal
+        probe.restart();
+        assert_eq!(probe.hear([1, 2], Vote1, 0, A), []);
+        assert_eq!(probe.hear([1, 2], Vote2, 0, A), []);
+        assert_eq!(probe.hear([1, 2], Candidate, 1, A), []);
+        assert_eq!(probe.hear(1..4, Safe, 1, B), [message(Safe, 1, B)]);
     }
-}
 
-#[test]
-fn persistent_memory_holds_two_views() {
-    let x = mb(&[some(1), some(2)]);
-    let mut h = Harness::new(same_inputs(4, &x));
-    h.start_all();
-    // views keep changing after the decision (no stopping rule)
-    h.run_until(200, |h| h.tick >= 200);
-    for node in &h.nodes {
-        let persist = node.coda.as_ref().unwrap().persistent();
-        assert!(persist.view >= 10, "view {}", persist.view);
-        assert_eq!(persist.views.len(), 2);
-        check_persist(&persist);
-        for state in &persist.views {
-            assert!(state.echoes.len() <= 2 * 2, "echoes {:?}", state.echoes);
+    #[test]
+    fn a_restart_counts_the_own_messages_and_the_time_from_the_new_entry() {
+        let mut probe = exact(4, 3);
+        probe.hear([1, 2], Safe, 1, A);
+        probe.now = ms(150);
+        probe.restart();
+        assert_eq!(probe.coda.next_due(), None);
+        probe.now = ms(170);
+        // with the own SAFE there are three
+        probe.hear([1, 2], Safe, 1, A);
+        assert_eq!(probe.coda.next_due(), Some(ms(370)));
+    }
+
+    #[test]
+    fn a_restart_far_from_the_dummy_view_catches_up() {
+        let mut probe = exact(4, 3);
+        probe.hear([1, 2], Safe, 5, A);
+        assert_eq!(probe.fire(400), [message(Vote1, 5, A)]);
+        probe.restart();
+        assert_eq!(probe.coda.current_view(), 0);
+        // view 5 is out of reach of its votes until it is entered again
+        assert_eq!(probe.hear([1, 2], Vote1, 5, A), []);
+        assert_eq!(probe.hear([1], Safe, 5, A), []);
+        // then the own VOTE-1 counts, and is not repeated
+        let expected = [message(Vote2, 5, A), message(Candidate, 6, A)];
+        assert_eq!(probe.hear([2], Safe, 5, A), expected);
+        assert_eq!(probe.coda.next_due(), None);
+    }
+
+    // Validators 1, 2, 3 and 12 are faulty and lead views 2 to 4. They let
+    // validator 4 alone pass those views, and then go silent. If votes ran
+    // ahead with it, their senders would fill the four views that are kept,
+    // and the validators behind would drop the SAFE of view 1.
+    #[test]
+    fn validators_behind_faulty_leaders_in_a_row_catch_up() {
+        let ahead = [0, 4, 5, 6, 7];
+        let behind = [8, 9, 10, 11];
+        let faulty = [1, 2, 3, 12];
+        let favoured = 4;
+        let mut nodes: Vec<_> = (0..13).map(|me| exact(13, me)).collect();
+        for node in ahead {
+            nodes[node].start(1);
         }
-        assert!(node.alive.iter().all(|m| m.view() + 1 >= persist.view));
-        // the previous view's echoes stay alive for laggards
-        assert!(node.alive.iter().any(|m| m.view() + 1 == persist.view));
-    }
-    h.check_safety();
-}
+        for node in behind {
+            nodes[node].start(2);
+        }
+        // each sender repeats all it sent, in order
+        let repeat = |nodes: &mut Vec<Probe<Exact<u64>>>, among: &[usize]| {
+            for from in among {
+                for said in nodes[*from].coda.persistent().sent.clone() {
+                    for to in among {
+                        nodes[*to].hear([*from], said.step, said.view, said.value);
+                    }
+                }
+            }
+        };
 
-#[test]
-fn malformed_messages_are_dropped() {
-    let x = mb(&[some(1), some(2)]);
-    let mut coda = Coda::new(config(4, 0, 2));
-    coda.start(at(0), x.clone());
-    while coda.poll().is_some() {}
-    let short = mb(&[some(1)]);
-    for sender in 1..4 {
-        coda.handle_message(
-            at(1),
-            v(sender),
-            CodaMessage::Vote1 {
-                view: 1,
-                value: short.clone(),
-            },
-        );
-        coda.handle_message(
-            at(1),
-            v(sender),
-            CodaMessage::Echo {
-                view: 1,
-                lane: Lane::new_unchecked(3),
-                value: BOT,
-            },
-        );
-    }
-    // the last view: a quorum of echoes would have no view to enter
-    for sender in 0..4 {
-        for lane in 0..2 {
-            coda.handle_message(
-                at(1),
-                v(sender),
-                CodaMessage::Echo {
-                    view: View::MAX,
-                    lane: Lane::new_unchecked(lane),
-                    value: BOT,
-                },
-            );
+        for _ in 0..10 {
+            repeat(&mut nodes, &ahead);
+            for to in ahead {
+                nodes[to].hear(behind, Vote1, 0, B);
+                for view in 0..=4 {
+                    nodes[to].hear(faulty, Vote1, view, A);
+                }
+                nodes[to].hear(faulty, Candidate, 1, A);
+                nodes[to].hear(faulty, Safe, 1, A);
+            }
+            for view in 2..=4 {
+                nodes[favoured].hear(faulty, Candidate, view, A);
+                nodes[favoured].hear(faulty, Safe, view, A);
+                nodes[favoured].hear([view as usize - 1], Proposal, view, A);
+            }
+        }
+        for node in ahead {
+            assert_eq!(nodes[node].coda.current_view(), 1);
+        }
+        for node in behind {
+            assert_eq!(nodes[node].coda.current_view(), 0);
+        }
+
+        let correct = [ahead.as_slice(), &behind].concat();
+        for round in 1..=20 {
+            repeat(&mut nodes, &correct);
+            for node in &correct {
+                nodes[*node].fire(round * 1000);
+            }
+        }
+        for node in correct {
+            assert_eq!(nodes[node].coda.decided(), Some(&A), "validator {node}");
         }
     }
-    // an out-of-range sender
-    coda.handle_message(at(1), v(9), CodaMessage::Vote1 { view: 1, value: x });
-    assert_eq!(coda.poll(), None);
-    assert_eq!(coda.view(), Some(1));
 }
 
-#[test]
-fn catch_up_on_f_plus_one_and_entry_on_a_quorum_of_echoes() {
-    let mut coda = Coda::new(config(4, 3, 1));
-    coda.start(at(0), mb(&[some(1)]));
-    let echo = |view| CodaMessage::Echo {
-        view,
-        lane: Lane::new_unchecked(0),
-        value: some(5),
-    };
-    coda.handle_message(at(1), v(0), echo(7));
-    assert_eq!(coda.view(), Some(1));
-    // f+1 echoes of view 7: catch up into 7 with the echoed guard
-    coda.handle_message(at(1), v(1), echo(7));
-    assert_eq!(coda.view(), Some(7));
-    // a quorum of echoes of view 7: enter 8
-    coda.handle_message(at(2), v(2), echo(7));
-    assert_eq!(coda.view(), Some(8));
-    let persist = coda.persistent();
-    assert_eq!(persist.views.last().unwrap().guard, Some(mb(&[some(5)])));
-    // amplified the echo of view 7 (the previous view) once
-    let echoes: Vec<CodaMessage> = std::iter::from_fn(|| coda.poll())
-        .filter_map(|o| match o {
-            CodaOutput::Broadcast(m @ CodaMessage::Echo { .. }) => Some(m),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(echoes, vec![echo(7)]);
-}
+mod network {
+    use std::collections::BTreeMap;
 
-#[test]
-fn recovery_under_an_equivocating_leader_does_not_vote_twice() {
-    let cfg = config(4, 1, 1);
-    let echo = |value| CodaMessage::Echo {
-        view: 1,
-        lane: Lane::new_unchecked(0),
-        value,
+    use monad_pq_api::ValidatorSet;
+
+    use super::*;
+    use crate::{
+        coda::{Coda, CodaOutput},
+        message::{Choice, CodaPersist, DUMMY_VIEW},
+        rule::{Exact, InRange, Rule},
     };
-    // view-1 echoes: a quorum for the root, f+1 for ⊥, so both are justified
-    let feed = |coda: &mut Coda, now| {
-        for sender in [0, 2, 3] {
-            coda.handle_message(now, v(sender), echo(some(2)));
+
+    const EQUAL_4: [u64; 4] = [1; 4];
+    const EQUAL_7: [u64; 7] = [1; 7];
+    const WEIGHTED: [u64; 6] = [3, 2, 2, 1, 1, 1];
+
+    // SplitMix64
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
         }
-        for sender in [0, 2] {
-            coda.handle_message(now, v(sender), echo(BOT));
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
         }
-    };
-    let prepare = |value: CodaValue| CodaMessage::Prepare {
-        view: 2,
-        value: mb(&[value]),
-    };
-    let vote1s = |coda: &mut Coda| -> Vec<CodaMetablock> {
-        std::iter::from_fn(|| coda.poll())
-            .filter_map(|o| match o {
-                CodaOutput::Broadcast(CodaMessage::Vote1 { view: 2, value }) => Some(value),
+
+        fn one_in(&mut self, n: u64) -> bool {
+            self.below(n) == 0
+        }
+
+        fn pick<T: Clone>(&mut self, items: &[T]) -> T {
+            items[self.below(items.len() as u64) as usize].clone()
+        }
+    }
+
+    #[derive(Clone)]
+    enum Role<T> {
+        Correct(T),
+        Faulty,
+        Offline,
+    }
+
+    // Before the stabilization the faulty validators bring f+1 correct ones,
+    // whom no other hears, to a view, and one of them as far as they can.
+    // Then they go silent.
+    #[derive(Clone)]
+    struct Push<V> {
+        ahead: Vec<usize>,
+        favoured: usize,
+        to: View,
+        value: V,
+    }
+
+    // Before the stabilization the victim restarts again and again in the
+    // dummy view and hears only f correct validators and the faulty ones, who
+    // change their VOTE-1 each time. Then they go silent.
+    #[derive(Clone)]
+    struct Flap<V> {
+        victim: usize,
+        near: Vec<usize>,
+        lies: Vec<V>,
+    }
+
+    // The faulty validators and f+1 correct ones are close to each other, and
+    // all other links are slow. The faulty ones help the group to pass its
+    // views and vote for nothing. In each three validators from 1 on one is
+    // close, one is not, and one is faulty.
+    #[derive(Clone, Copy, Debug)]
+    struct Near {
+        // the correct ones of a view are its leader and those after it
+        rotates: bool,
+        // ms
+        close: u64,
+        far: u64,
+        // the slow links of a sender take their own part of `far`, so that the
+        // views in which a far receiver hears two senders do not overlap
+        uneven: bool,
+    }
+
+    impl Near {
+        fn is_near(self, n: usize, node: usize, view: View) -> bool {
+            let is_faulty = |node: usize| node > 0 && node.is_multiple_of(3);
+            if !self.rotates || is_faulty(node) {
+                return node % 3 != 2;
+            }
+            let leader = view.saturating_sub(1) as usize % n;
+            let correct = (leader..leader + n)
+                .map(|i| i % n)
+                .filter(|i| !is_faulty(*i));
+            correct.take(n / 3 + 1).any(|near| near == node)
+        }
+
+        // the group of a view also hears the one before
+        fn is_close(self, n: usize, from: usize, to: usize, view: View) -> bool {
+            let is_sender = |view| self.is_near(n, from, view);
+            self.is_near(n, to, view) && (is_sender(view) || is_sender(view.saturating_sub(1)))
+        }
+    }
+
+    // what the faulty validators and the network do
+    #[derive(Clone)]
+    enum Attack<V> {
+        Equivocate,
+        Push(Push<V>),
+        Flap(Flap<V>),
+        Near(Near),
+    }
+
+    #[derive(Clone)]
+    struct Setup<R: Rule> {
+        attack: Attack<R::Value>,
+        stakes: Vec<u64>,
+        roles: Vec<Role<R::Input>>,
+        // the values the faulty validators name
+        palette: Vec<R::Value>,
+        // ms; before it messages are lost or slow
+        stabilization: u64,
+        // ms; random up to Delta if None
+        delay: Option<u64>,
+        crashes: bool,
+        late_starts: bool,
+        // slow: every rule on every view after every call
+        checks_rules: bool,
+        seed: u64,
+    }
+
+    enum Event<V> {
+        Start(usize),
+        Deliver {
+            from: usize,
+            to: usize,
+            message: CodaMessage<V>,
+        },
+        Repeat(usize),
+        // around the next change of the record
+        Crash(usize),
+        // at once
+        Kill(usize),
+        Recover(usize),
+    }
+
+    #[derive(Clone, Copy)]
+    enum CrashPoint {
+        // the change is lost, and so is every output of the call
+        BeforeWrite,
+        AfterWrite,
+        // the call may have more to send
+        AfterBroadcast,
+    }
+
+    struct Node<R: Rule> {
+        // None while it is down
+        coda: Option<Coda<R>>,
+        disk: CodaPersist<R::Value>,
+        input: R::Input,
+        crash_next: Option<CrashPoint>,
+        // Decide came out of the running process
+        announced: bool,
+        decision: Option<(Timestamp, R::Value)>,
+    }
+
+    struct Network<R: Rule> {
+        setup: Setup<R>,
+        rng: Rng,
+        now: Timestamp,
+        next_event: u64,
+        queue: BTreeMap<(Timestamp, u64), Event<R::Value>>,
+        nodes: Vec<Option<Node<R>>>,
+        restarts: usize,
+        // crashes that lost a change, and that cut the messages of a call
+        lost_writes: usize,
+        cut_calls: usize,
+        // the highest view a correct validator ever entered, and the same at
+        // the stabilization
+        entered: View,
+        entered_unstable: View,
+    }
+
+    impl<R: Rule> Network<R> {
+        fn new(setup: Setup<R>) -> Self {
+            let nodes = setup.roles.iter().enumerate().map(|(me, role)| {
+                let Role::Correct(input) = role else {
+                    return None;
+                };
+                Some(Node {
+                    coda: Some(Coda::new(config(&setup.stakes, me))),
+                    disk: CodaPersist::default(),
+                    input: input.clone(),
+                    crash_next: None,
+                    announced: false,
+                    decision: None,
+                })
+            });
+            let mut network = Self {
+                nodes: nodes.collect(),
+                rng: Rng(setup.seed),
+                now: ms(0),
+                next_event: 0,
+                queue: BTreeMap::new(),
+                restarts: 0,
+                lost_writes: 0,
+                cut_calls: 0,
+                entered: DUMMY_VIEW,
+                entered_unstable: DUMMY_VIEW,
+                setup,
+            };
+            for node in 0..network.nodes.len() {
+                if network.nodes[node].is_some() {
+                    network.schedule_node(node);
+                }
+            }
+            network
+        }
+
+        fn schedule_node(&mut self, node: usize) {
+            let start = if self.setup.late_starts {
+                self.rng.below(5 * DELTA_MS)
+            } else {
+                0
+            };
+            self.schedule(start, Event::Start(node));
+            let phase = match self.setup.attack {
+                Attack::Near(Near { uneven: true, .. }) => node * 100 / self.nodes.len(),
+                _ => 0,
+            };
+            let repeat = 3 * DELTA_MS * (100 + phase as u64) / 100;
+            self.schedule(repeat, Event::Repeat(node));
+            // the others repeat their VOTE-1 within each of these periods
+            if matches!(&self.setup.attack, Attack::Flap(flap) if flap.victim == node) {
+                for at in (0..self.setup.stabilization).step_by(4 * DELTA_MS as usize) {
+                    self.schedule(at, Event::Kill(node));
+                }
+            }
+            if self.setup.crashes {
+                for _ in 0..self.rng.below(3) {
+                    let at = self.rng.below(self.setup.stabilization + 10 * DELTA_MS);
+                    self.schedule(at, Event::Crash(node));
+                }
+            }
+        }
+
+        fn schedule(&mut self, after_ms: u64, event: Event<R::Value>) {
+            let at = self.now + TimestampDelta::from_millis(after_ms);
+            self.queue.insert((at, self.next_event), event);
+            self.next_event += 1;
+        }
+
+        fn transmit(&mut self, from: usize, to: usize, message: CodaMessage<R::Value>) {
+            let unstable = self.is_unstable();
+            let is_faulty = |node: usize| self.nodes[node].is_none();
+            // before the stabilization the links that an attack leaves
+            let is_up = match &self.setup.attack {
+                Attack::Push(push) if unstable => {
+                    let is_near = |node| push.ahead.contains(&node) || is_faulty(node);
+                    Some(is_near(from) && is_near(to))
+                }
+                Attack::Flap(flap) if unstable => {
+                    let is_heard = flap.near.contains(&from) || is_faulty(from);
+                    Some(to == flap.victim && is_heard)
+                }
                 _ => None,
-            })
-            .collect()
-    };
-    let mut coda = Coda::new(cfg.clone());
-    coda.start(at(0), mb(&[BOT]));
-    feed(&mut coda, at(1));
-    assert_eq!(coda.view(), Some(2));
-    // the leader v0 sends ⊥ before the crash, the root after it
-    coda.handle_message(at(1), v(0), prepare(BOT));
-    assert_eq!(vote1s(&mut coda), vec![mb(&[BOT])]);
-    let persist = coda.persistent();
-    let mut coda = Coda::recover(cfg, persist, at(2));
-    feed(&mut coda, at(2));
-    coda.handle_message(at(2), v(0), prepare(some(2)));
-    // only the re-sent VOTE-1 for ⊥
-    assert_eq!(vote1s(&mut coda), vec![mb(&[BOT])]);
-}
+            };
+            let delay = match (is_up, &self.setup.attack) {
+                (Some(false), _) => return,
+                (Some(true), _) => 1 + self.rng.below(DELTA_MS / 4),
+                (None, Attack::Near(near)) => {
+                    let n = self.nodes.len();
+                    if near.is_close(n, from, to, message.view) {
+                        near.close
+                    } else if unstable {
+                        return;
+                    } else if near.uneven {
+                        near.far * (from as u64 + 1) / n as u64
+                    } else {
+                        near.far
+                    }
+                }
+                _ if unstable && self.rng.one_in(3) => return,
+                _ => match self.setup.delay {
+                    Some(delay) => delay,
+                    None if unstable => 1 + self.rng.below(8 * DELTA_MS),
+                    None => 1 + self.rng.below(DELTA_MS),
+                },
+            };
+            self.schedule(delay, Event::Deliver { from, to, message });
+        }
 
-#[test]
-fn diverging_guards_decide_empty() {
-    for n in [4, 7, 8] {
-        let f = (n - 1) / 3;
-        // lane 1: every correct validator inputs a different root
-        let inputs: Vec<CodaMetablock> =
-            (0..n).map(|i| mb(&[some(1), some(20 + i as u8)])).collect();
-        let mut h = Harness::new(inputs);
-        h.silent = (n - f..n).collect();
-        h.start_all();
-        h.run_until(300, Harness::all_correct_decided);
-        h.check_safety();
-        h.check_validity();
-        let decided = h.decision(0);
-        assert_eq!(decided[Lane::new_unchecked(0)], some(1));
-        assert_eq!(decided[Lane::new_unchecked(1)], CodaValue::Empty);
+        fn broadcast(&mut self, from: usize, message: &CodaMessage<R::Value>) {
+            for to in 0..self.nodes.len() {
+                if to != from {
+                    self.transmit(from, to, message.clone());
+                }
+            }
+        }
+
+        fn is_unstable(&self) -> bool {
+            self.now < ms(self.setup.stabilization)
+        }
+
+        // what the faulty validators do about a message of a correct one
+        fn answer(&mut self, author: usize, seen: &CodaMessage<R::Value>) {
+            let unstable = self.is_unstable();
+            match self.setup.attack.clone() {
+                Attack::Equivocate => self.equivocate(seen),
+                Attack::Flap(flap) => {
+                    let is_vote = (seen.step, seen.view) == (Step::Vote1, DUMMY_VIEW);
+                    if unstable && author == flap.victim && is_vote {
+                        self.change_votes(&flap);
+                    }
+                }
+                Attack::Push(push) => {
+                    if unstable && push.ahead.contains(&author) {
+                        self.push(&push, seen);
+                    }
+                }
+                Attack::Near(near) => {
+                    if seen.step == Step::Candidate {
+                        self.help(near, seen);
+                    }
+                }
+            }
+        }
+
+        // all that the group needs to pass the view, but no vote
+        fn help(&mut self, near: Near, seen: &CodaMessage<R::Value>) {
+            let n = self.nodes.len();
+            let leader = config(&self.setup.stakes, 0).leader(seen.view);
+            for from in 0..n {
+                if !matches!(self.setup.roles[from], Role::Faulty) {
+                    continue;
+                }
+                let proposal = (leader == Some(index(from))).then_some(Step::Proposal);
+                for step in [Step::Candidate, Step::Safe].into_iter().chain(proposal) {
+                    for to in (0..n).filter(|to| near.is_near(n, *to, seen.view)) {
+                        self.transmit(from, to, message(step, seen.view, seen.value.clone()));
+                    }
+                }
+            }
+        }
+
+        fn change_votes(&mut self, flap: &Flap<R::Value>) {
+            for from in 0..self.nodes.len() {
+                if matches!(self.setup.roles[from], Role::Faulty) {
+                    let lie = self.rng.pick(&flap.lies);
+                    let vote = message(Step::Vote1, DUMMY_VIEW, lie);
+                    self.transmit(from, flap.victim, vote);
+                }
+            }
+        }
+
+        // the votes that are missing for a quorum of the f+1 ahead
+        fn push(&mut self, push: &Push<R::Value>, seen: &CodaMessage<R::Value>) {
+            let config = config(&self.setup.stakes, 0);
+            let (steps, receivers): (&[Step], _) = match seen.step {
+                Step::Vote1 => (&[Step::Vote1], push.ahead.clone()),
+                Step::Candidate if seen.view <= push.to => {
+                    (&[Step::Candidate, Step::Safe], push.ahead.clone())
+                }
+                Step::Candidate => (&[Step::Candidate, Step::Safe], vec![push.favoured]),
+                _ => return,
+            };
+            for from in 0..self.nodes.len() {
+                if !matches!(self.setup.roles[from], Role::Faulty) {
+                    continue;
+                }
+                let leads = config.leader(seen.view) == Some(index(from));
+                let proposal = (leads && seen.step == Step::Candidate).then_some(Step::Proposal);
+                for step in steps.iter().copied().chain(proposal) {
+                    for to in &receivers {
+                        self.transmit(from, *to, message(step, seen.view, push.value.clone()));
+                    }
+                }
+            }
+        }
+
+        // Every message of a correct validator is answered with another
+        // value to each validator, in the same step and view.
+        fn equivocate(&mut self, seen: &CodaMessage<R::Value>) {
+            let config = config(&self.setup.stakes, 0);
+            for from in 0..self.nodes.len() {
+                if !matches!(self.setup.roles[from], Role::Faulty) {
+                    continue;
+                }
+                let leads = config.leader(seen.view) == Some(index(from));
+                for to in 0..self.nodes.len() {
+                    let mut lie = |step, view| {
+                        let value = self.rng.pick(&self.setup.palette);
+                        self.transmit(from, to, message(step, view, value));
+                    };
+                    lie(seen.step, seen.view);
+                    if leads {
+                        lie(Step::Proposal, seen.view);
+                    }
+                    if self.rng.one_in(4) {
+                        let steps = [Step::Vote1, Step::Vote2, Step::Candidate, Step::Safe];
+                        let step = self.rng.pick(&steps);
+                        let ahead = self.rng.below(8);
+                        let view = self
+                            .rng
+                            .pick(&[seen.view + 1, seen.view + ahead, View::MAX]);
+                        let value = self.rng.pick(&self.setup.palette);
+                        self.transmit(from, to, message(step, view, value));
+                    }
+                }
+            }
+        }
+
+        fn call(&mut self, node: usize, call: impl FnOnce(&mut Coda<R>, Timestamp)) {
+            let now = self.now;
+            let checks_rules = self.setup.checks_rules;
+            if let Some(coda) = self.node(node).coda.as_mut() {
+                // a restarted one is new
+                if checks_rules {
+                    coda.check_rules(now);
+                }
+                call(coda, now);
+                self.release(node);
+            }
+        }
+
+        fn node(&mut self, node: usize) -> &mut Node<R> {
+            self.nodes[node].as_mut().expect("a correct validator")
+        }
+
+        // writes the record, then lets the other outputs out
+        fn release(&mut self, index: usize) {
+            let now = self.now;
+            let coda = self.node(index).coda.as_ref();
+            let current = coda.map(Coda::current_view).expect("it is up");
+            self.entered = self.entered.max(current);
+            if self.is_unstable() {
+                self.entered_unstable = self.entered;
+            }
+            while let Some(output) = self.node(index).coda.as_mut().and_then(Coda::poll) {
+                let node = self.node(index);
+                let crash = node.crash_next;
+                match output {
+                    CodaOutput::PersistChanged => {
+                        if matches!(crash, Some(CrashPoint::BeforeWrite)) {
+                            self.lost_writes += 1;
+                            self.crash(index);
+                            continue;
+                        }
+                        let coda = node.coda.as_ref().expect("it is up");
+                        node.disk = coda.persistent().clone();
+                        if matches!(crash, Some(CrashPoint::AfterWrite)) {
+                            self.crash(index);
+                        }
+                    }
+                    CodaOutput::Broadcast(message) => {
+                        assert!(node.disk.sent.contains(&message), "sent before written");
+                        // so four future views hold all that matters
+                        assert!(message.view <= self.entered + 2, "{message:?} runs ahead");
+                        self.broadcast(index, &message);
+                        self.answer(index, &message);
+                        if matches!(crash, Some(CrashPoint::AfterBroadcast)) {
+                            let next = self.node(index).coda.as_mut().and_then(Coda::poll);
+                            self.cut_calls += usize::from(next.is_some());
+                            self.crash(index);
+                        }
+                    }
+                    CodaOutput::Decide(value) => {
+                        assert_eq!(node.disk.decided.as_ref(), Some(&value));
+                        assert!(!node.announced, "decided twice");
+                        node.announced = true;
+                        let decision = node.decision.get_or_insert((now, value.clone()));
+                        assert_eq!(decision.1, value);
+                    }
+                }
+            }
+        }
+
+        fn crash(&mut self, index: usize) {
+            let node = self.node(index);
+            node.crash_next = None;
+            node.coda = None;
+            let downtime = 1 + self.rng.below(5 * DELTA_MS);
+            self.schedule(downtime, Event::Recover(index));
+        }
+
+        fn recover(&mut self, index: usize) {
+            let now = self.now;
+            let config = config(&self.setup.stakes, index);
+            let node = self.node(index);
+            let bytes = alloy_rlp::encode(&node.disk);
+            let record = alloy_rlp::decode_exact(&bytes).expect("a record");
+            node.coda = Some(Coda::recover(config, record, now));
+            node.announced = false;
+            let input = node.input.clone();
+            self.restarts += 1;
+            self.release(index);
+            self.call(index, |coda, now| coda.start(now, input));
+        }
+
+        fn handle(&mut self, event: Event<R::Value>) {
+            match event {
+                Event::Start(node) => {
+                    let input = self.node(node).input.clone();
+                    self.call(node, |coda, now| coda.start(now, input));
+                }
+                Event::Deliver { from, to, message } => {
+                    if self.nodes[to].is_some() {
+                        self.call(to, |coda, now| {
+                            coda.handle_message(now, index(from), message);
+                        });
+                    }
+                }
+                Event::Repeat(node) => {
+                    if self.node(node).coda.is_some() {
+                        for message in self.node(node).disk.sent.clone() {
+                            self.broadcast(node, &message);
+                        }
+                    }
+                    self.schedule(3 * DELTA_MS, Event::Repeat(node));
+                }
+                Event::Crash(node) => {
+                    let point = self.rng.pick(&[
+                        CrashPoint::BeforeWrite,
+                        CrashPoint::AfterWrite,
+                        CrashPoint::AfterBroadcast,
+                    ]);
+                    self.node(node).crash_next = Some(point);
+                }
+                Event::Kill(node) => {
+                    self.node(node).coda = None;
+                    self.schedule(1, Event::Recover(node));
+                }
+                Event::Recover(node) => self.recover(node),
+            }
+        }
+
+        fn first_due(&self) -> Option<(Timestamp, usize)> {
+            let nodes = self.nodes.iter().enumerate();
+            nodes
+                .filter_map(|(index, node)| {
+                    let due = node.as_ref()?.coda.as_ref()?.next_due()?;
+                    Some((due, index))
+                })
+                .min()
+        }
+
+        // One event; a delivery goes before a timer of the same time.
+        fn step(&mut self) {
+            let (at, _) = *self.queue.keys().next().expect("nodes repeat forever");
+            if let Some((due, node)) = self.first_due().filter(|(due, _)| *due < at) {
+                self.now = self.now.max(due);
+                self.call(node, |coda, now| coda.handle_due(now));
+                return;
+            }
+            let (_, event) = self.queue.pop_first().expect("it has a key");
+            self.now = at;
+            self.handle(event);
+        }
+
+        fn all_decided(&self) -> bool {
+            self.nodes
+                .iter()
+                .flatten()
+                .all(|node| node.decision.is_some())
+        }
+
+        // until every correct validator decided, and for some views more
+        fn run(mut self) -> Outcome<R::Value> {
+            let seed = self.setup.seed;
+            let horizon = ms(self.setup.stabilization + 100 * DELTA_MS);
+            while !self.all_decided() {
+                assert!(self.now < horizon, "seed {seed}: no decision");
+                self.step();
+            }
+            let last_view = self.last_view();
+            let end = self.now + TimestampDelta::from_millis(10 * DELTA_MS);
+            let end_view = self.entered + 10;
+            while self.now < end && self.entered < end_view {
+                self.step();
+            }
+            let nodes = self.nodes.iter().flatten();
+            let decisions: Vec<_> = nodes
+                .clone()
+                .filter_map(|node| node.decision.clone())
+                .collect();
+            for node in nodes {
+                check_sending_rules(&node.disk.sent);
+            }
+            let (_, value) = decisions[0].clone();
+            for (_, other) in &decisions {
+                assert_eq!(*other, value, "seed {seed}: two decisions");
+            }
+            self.check_quorums(&value);
+            let last = decisions.iter().map(|(at, _)| *at).max();
+            Outcome {
+                value,
+                last: last.expect("a correct validator"),
+                last_view,
+                views_after: self.last_view() - last_view,
+                restarts: self.restarts,
+                lost_writes: self.lost_writes,
+                cut_calls: self.cut_calls,
+                entered_unstable: self.entered_unstable,
+            }
+        }
+
+        // No view has VOTE-2 for another value that a quorum could complete:
+        // the faulty validators may vote for anything, at any time.
+        fn check_quorums(&self, decided: &R::Value) {
+            let quorums = config(&self.setup.stakes, 0).quorums;
+            let faulty = (0..self.nodes.len()).filter(|node| self.nodes[*node].is_none());
+            let faulty: ValidatorSet = faulty.map(index).collect();
+            let mut votes: Vec<((View, &R::Value), ValidatorSet)> = Vec::new();
+            for (node, state) in self.nodes.iter().enumerate() {
+                let sent = state.iter().flat_map(|state| &state.disk.sent);
+                for vote in sent.filter(|message| message.step == Step::Vote2) {
+                    let key = (vote.view, &vote.value);
+                    match votes.iter_mut().find(|(seen, _)| *seen == key) {
+                        Some((_, voters)) => {
+                            voters.insert(index(node));
+                        }
+                        None => {
+                            let voters = faulty.iter().chain([index(node)]);
+                            votes.push((key, voters.collect()));
+                        }
+                    }
+                }
+            }
+            for ((view, value), voters) in votes {
+                assert!(
+                    value == decided || !quorums.is_strong(&voters),
+                    "{decided:?} is decided, and view {view} may decide {value:?}"
+                );
+            }
+        }
+
+        fn last_view(&self) -> View {
+            let sent = self.nodes.iter().flatten().flat_map(|node| &node.disk.sent);
+            let votes = sent.filter(|message| message.step == Step::Vote2);
+            votes.map(|message| message.view).max().unwrap_or(0)
+        }
     }
-}
 
-#[test]
-fn messages_are_ignored_before_start() {
-    let x = mb(&[some(1)]);
-    let mut coda = Coda::new(config(4, 0, 1));
-    for sender in 0..4 {
-        coda.handle_message(
-            at(0),
-            v(sender),
-            CodaMessage::Vote1 {
-                view: 1,
-                value: x.clone(),
-            },
-        );
+    struct Outcome<V> {
+        value: V,
+        // when the last correct validator decided
+        last: Timestamp,
+        // the highest view with a VOTE-2 of a correct validator then
+        last_view: View,
+        // how many views the run went on
+        views_after: View,
+        restarts: usize,
+        lost_writes: usize,
+        cut_calls: usize,
+        entered_unstable: View,
     }
-    assert_eq!(coda.view(), None);
-    assert_eq!(coda.next_due(), None);
-    assert_eq!(coda.poll(), None);
-}
 
-#[test]
-fn byzantine_echo_values_are_capped() {
-    let mut coda = Coda::new(config(4, 0, 1));
-    coda.start(at(0), mb(&[some(1)]));
-    for value in 0..20u8 {
-        coda.handle_message(
-            at(1),
-            v(3),
-            CodaMessage::Echo {
-                view: 1,
-                lane: Lane::new_unchecked(0),
-                value: some(value),
-            },
-        );
+    // the last rules of the sheet, on everything one validator ever sent
+    fn check_sending_rules<V: PartialEq + std::fmt::Debug>(sent: &[CodaMessage<V>]) {
+        for (position, one) in sent.iter().enumerate() {
+            for other in &sent[position + 1..] {
+                assert_ne!(one, other, "sent twice");
+                let once = matches!(one.step, Step::Proposal | Step::Vote1 | Step::Vote2);
+                let same = one.step == other.step && one.view == other.view;
+                assert!(!(once && same), "{one:?} and {other:?}");
+                for (vote, candidate) in [(one, other), (other, one)] {
+                    let conflict = vote.step == Step::Vote2
+                        && candidate.step == Step::Candidate
+                        && candidate.view == vote.view + 1
+                        && candidate.value != vote.value;
+                    assert!(!conflict, "{vote:?} and {candidate:?}");
+                }
+            }
+        }
     }
-    // a second sender completes f+1 for one of the first n+1 values only:
-    // some(10) was dropped, some(0) was kept
-    let echo = |value| CodaMessage::Echo {
-        view: 1,
-        lane: Lane::new_unchecked(0),
-        value,
-    };
-    coda.handle_message(at(1), v(2), echo(some(10)));
-    coda.handle_message(at(1), v(2), echo(some(0)));
-    assert_eq!(echoes_of(&mut coda), vec![echo(some(0))]);
-}
 
-fn echoes_of(coda: &mut Coda) -> Vec<CodaMessage> {
-    std::iter::from_fn(|| coda.poll())
-        .filter_map(|o| match o {
-            CodaOutput::Broadcast(m @ CodaMessage::Echo { .. }) => Some(m),
+    fn random_inputs(rng: &mut Rng, n: usize) -> Vec<u64> {
+        match rng.below(3) {
+            0 => vec![20; n],
+            1 => (0..n).map(|_| 20 + rng.below(2)).collect(),
+            _ => (0..n as u64).map(|i| 20 + 2 * i).collect(),
+        }
+    }
+
+    // as many faulty validators as the stake allows, at random places
+    fn random_roles(rng: &mut Rng, stakes: &[u64]) -> Vec<Role<u64>> {
+        let inputs = random_inputs(rng, stakes.len());
+        let mut roles: Vec<_> = inputs.into_iter().map(Role::Correct).collect();
+        let most = stakes.iter().sum::<u64>().div_ceil(3) - 1;
+        let mut faulty = 0;
+        for _ in 0..2 * stakes.len() {
+            let place = rng.below(stakes.len() as u64) as usize;
+            if matches!(roles[place], Role::Correct(_)) && faulty + stakes[place] <= most {
+                faulty += stakes[place];
+                roles[place] = if rng.one_in(4) {
+                    Role::Offline
+                } else {
+                    Role::Faulty
+                };
+            }
+        }
+        roles
+    }
+
+    fn random_setup<R: Rule<Input = u64>>(
+        stakes: &[u64],
+        palette: &[R::Value],
+        seed: u64,
+    ) -> Setup<R> {
+        let mut rng = Rng(!seed);
+        Setup {
+            attack: Attack::Equivocate,
+            stakes: stakes.to_vec(),
+            roles: random_roles(&mut rng, stakes),
+            palette: palette.to_vec(),
+            stabilization: rng.pick(&[0, 5, 20]) * DELTA_MS,
+            delay: None,
+            crashes: rng.one_in(2),
+            late_starts: rng.one_in(2),
+            checks_rules: false,
+            seed,
+        }
+    }
+
+    fn correct_inputs<R: Rule<Input = u64>>(setup: &Setup<R>) -> Vec<u64> {
+        let correct = setup.roles.iter().filter_map(|role| match role {
+            Role::Correct(input) => Some(*input),
             _ => None,
-        })
-        .collect()
-}
-
-// a started node past its view-1 deadline, outputs drained
-fn timed_out(n: usize, me: usize, input: CodaMetablock) -> Coda {
-    timed_out_with(config(n, me, input.as_slice().len()), input)
-}
-
-fn timed_out_with(config: CodaConfig, input: CodaMetablock) -> Coda {
-    let mut coda = Coda::new(config);
-    coda.start(at(0), input);
-    coda.handle_due(at(5));
-    while coda.poll().is_some() {}
-    coda
-}
-
-fn vote2(lock: Option<&CodaMetablock>, guard: &CodaMetablock) -> CodaMessage {
-    CodaMessage::Vote2 {
-        view: 1,
-        lock: lock.cloned(),
-        guard: guard.clone(),
+        });
+        correct.collect()
     }
-}
 
-fn lane0_echo(view: View, value: CodaValue) -> CodaMessage {
-    CodaMessage::Echo {
-        view,
-        lane: Lane::new_unchecked(0),
-        value,
+    fn all_equal(inputs: &[u64]) -> bool {
+        inputs.iter().all(|input| *input == inputs[0])
     }
-}
 
-#[test]
-fn view_change_echoes_the_f_plus_one_guard_entry_not_empty() {
-    // n=4: three unlocked guards v and one w: echo v only (no EMPTY set
-    // of 2f+1 exists with every entry below f+1)
-    let (gv, gw) = (mb(&[some(1)]), mb(&[some(2)]));
-    let mut coda = timed_out(4, 0, gv.clone());
-    for sender in 0..3 {
-        coda.handle_message(at(6), v(sender), vote2(None, &gv));
+    // the inputs of random_inputs, EMPTY, and a value no correct one has
+    fn exact_palette() -> Vec<Choice<u64>> {
+        let values = [20, 21, 22, 24, 99].map(Choice::Value);
+        values.into_iter().chain([Choice::Empty]).collect()
     }
-    coda.handle_message(at(6), v(3), vote2(None, &gw));
-    assert_eq!(echoes_of(&mut coda), vec![lane0_echo(1, some(1))]);
-}
 
-#[test]
-fn view_change_never_mixes_two_locks() {
-    // n=7: accepted locks x and y (f+1 VOTE-1 each) and three unlocked
-    let (x, y, g) = (mb(&[some(1)]), mb(&[some(2)]), mb(&[some(3)]));
-    let mut coda = timed_out(7, 6, g.clone());
-    for sender in 0..3 {
-        coda.handle_message(
-            at(6),
-            v(sender),
-            CodaMessage::Vote1 {
-                view: 1,
-                value: x.clone(),
-            },
-        );
-    }
-    for sender in 3..6 {
-        coda.handle_message(
-            at(6),
-            v(sender),
-            CodaMessage::Vote1 {
-                view: 1,
-                value: y.clone(),
-            },
-        );
-    }
-    coda.handle_message(at(6), v(0), vote2(Some(&x), &g));
-    coda.handle_message(at(6), v(1), vote2(Some(&y), &g));
-    for sender in 2..5 {
-        coda.handle_message(at(6), v(sender), vote2(None, &g));
-    }
-    assert_eq!(echoes_of(&mut coda), vec![]);
-    // one more unlocked VOTE-2 completes a set with lock x only (and one with y)
-    coda.handle_message(at(6), v(5), vote2(None, &g));
-    assert_eq!(
-        echoes_of(&mut coda),
-        vec![lane0_echo(1, some(1)), lane0_echo(1, some(2))]
-    );
-}
+    const RANGE_PALETTE: [u64; 7] = [0, 19, 20, 21, 23, 25, 99];
 
-#[test]
-fn view_change_echoes_both_entries_with_f_plus_one_at_n_8() {
-    // n=8 (f=2, quorum 6): three guards v and three w; both reach f+1
-    let (gv, gw) = (mb(&[some(1)]), mb(&[some(2)]));
-    let mut coda = timed_out(8, 0, gv.clone());
-    for sender in 0..3 {
-        coda.handle_message(at(6), v(sender), vote2(None, &gv));
-    }
-    for sender in 3..6 {
-        coda.handle_message(at(6), v(sender), vote2(None, &gw));
-    }
-    assert_eq!(
-        echoes_of(&mut coda),
-        vec![lane0_echo(1, some(1)), lane0_echo(1, some(2))]
-    );
-}
-
-// stakes 5, 1, 1, 1, 1 (F=3, Q=6), unlocked guards a..e: min(5, 3) + 4 = 7 > Q
-// fires condition 3, which the paper's whole-validator rule would not. P-coda-stake-cond3
-#[test]
-fn view_change_condition_three_caps_a_heavy_entry_by_stake() {
-    let guards: Vec<CodaMetablock> = (1..=5).map(|byte| mb(&[some(byte)])).collect();
-    let config = config_of(&validators(&[5, 1, 1, 1, 1]), 4, 1);
-    let mut coda = timed_out_with(config, guards[4].clone());
-    for (sender, guard) in guards.iter().enumerate() {
-        coda.handle_message(at(6), v(sender), vote2(None, guard));
-    }
-    assert_eq!(
-        echoes_of(&mut coda),
-        vec![lane0_echo(1, some(1)), lane0_echo(1, CodaValue::Empty)]
-    );
-}
-
-// a node of n=4 (me=3) that entered view 2 with guard [some(5)]
-fn in_view_two() -> Coda {
-    let mut coda = Coda::new(config(4, 3, 1));
-    coda.start(at(0), mb(&[some(5)]));
-    for sender in 0..3 {
-        coda.handle_message(at(1), v(sender), lane0_echo(1, some(5)));
-    }
-    assert_eq!(coda.view(), Some(2));
-    while coda.poll().is_some() {}
-    coda
-}
-
-#[test]
-fn decides_on_a_quorum_of_the_previous_view() {
-    let mut coda = in_view_two();
-    let x = mb(&[some(5)]);
-    for sender in 0..3 {
-        coda.handle_message(at(2), v(sender), vote2(Some(&x), &x));
-    }
-    assert_eq!(coda.decision(), Some(&x));
-    assert_eq!(coda.decided_in(), Some(1));
-}
-
-#[test]
-fn amplifies_echoes_of_the_previous_view() {
-    let mut coda = in_view_two();
-    for sender in 0..2 {
-        coda.handle_message(at(2), v(sender), lane0_echo(1, BOT));
-    }
-    assert_eq!(echoes_of(&mut coda), vec![lane0_echo(1, BOT)]);
-}
-
-#[test]
-fn view_entry_abandons_below_the_previous_view_and_forgets_older_messages() {
-    let mut coda = in_view_two();
-    // a message of view 2 that must be forgotten on entering 4
-    coda.handle_message(
-        at(2),
-        v(0),
-        CodaMessage::Vote1 {
-            view: 2,
-            value: mb(&[BOT]),
-        },
-    );
-    for sender in 0..3 {
-        coda.handle_message(at(2), v(sender), lane0_echo(3, some(5)));
-    }
-    assert_eq!(coda.view(), Some(4));
-    let outputs: Vec<CodaOutput> = std::iter::from_fn(|| coda.poll()).collect();
-    // entering 3 then 4 keeps the own messages of views 2 then 3 alive
-    let abandons: Vec<&CodaOutput> = outputs
-        .iter()
-        .filter(|o| matches!(o, CodaOutput::Abandon { .. }))
-        .collect();
-    assert_eq!(
-        abandons,
-        vec![
-            &CodaOutput::Abandon { below_view: 2 },
-            &CodaOutput::Abandon { below_view: 3 }
-        ]
-    );
-    assert_eq!(coda.kept_views(), vec![3]);
-}
-
-#[test]
-fn recover_resends_the_prepare_of_a_led_view() {
-    // v0 leads view 2
-    let cfg = config(4, 0, 1);
-    let mut coda = Coda::new(cfg.clone());
-    coda.start(at(0), mb(&[BOT]));
-    for sender in 1..4 {
-        coda.handle_message(at(1), v(sender), lane0_echo(1, some(5)));
-    }
-    assert_eq!(coda.view(), Some(2));
-    let prepare = CodaMessage::Prepare {
-        view: 2,
-        value: mb(&[some(5)]),
-    };
-    let outputs: Vec<CodaOutput> = std::iter::from_fn(|| coda.poll()).collect();
-    assert!(outputs.contains(&CodaOutput::Broadcast(prepare.clone())));
-    let mut coda = Coda::recover(cfg, coda.persistent(), at(2));
-    let outputs: Vec<CodaOutput> = std::iter::from_fn(|| coda.poll()).collect();
-    assert!(outputs.contains(&CodaOutput::Broadcast(prepare)));
-}
-
-#[test]
-fn invalid_persists_do_not_decode() {
-    let x = mb(&[some(1)]);
-    let state = |view, guard: Option<&CodaMetablock>| CodaViewPersist {
-        view,
-        guard: guard.cloned(),
-        lock: None,
-        vote1: None,
-        vote2: None,
-        echoes: vec![],
-    };
-    let persist = |view, views| CodaPersist {
-        view,
-        entered_at: at(0),
-        decided: None,
-        views,
-    };
-    let invalid = [
-        // the current view without a guard, or missing
-        persist(3, vec![state(3, None)]),
-        persist(3, vec![state(2, Some(&x))]),
-        // a view outside {view - 1, view}, or out of order
-        persist(3, vec![state(1, Some(&x)), state(3, Some(&x))]),
-        persist(3, vec![state(3, Some(&x)), state(2, Some(&x))]),
-        // not started but holding state
-        persist(0, vec![state(1, Some(&x))]),
+    // stakes, and the number of seeds
+    const TABLES: [(&[u64], u64); 5] = [
+        (&EQUAL_4, 400),
+        (&EQUAL_7, 400),
+        (&WEIGHTED, 400),
+        (&[1; 10], 60),
+        (&[1; 13], 30),
     ];
-    for persist in invalid {
-        assert!(!persist.is_valid(), "{persist:?}");
-        let bytes = alloy_rlp::encode(&persist);
-        assert!(CodaPersist::decode(&mut bytes.as_slice()).is_err());
+
+    // Of n = 3f+1 validators f are faulty. They lead the views after `to`,
+    // as far as they are enough for that.
+    fn push_setup<R: Rule<Input = u64>>(f: usize, to: View, seed: u64) -> Setup<R> {
+        let mut rng = Rng(!seed);
+        let n = 3 * f + 1;
+        let mut roles: Vec<_> = (0..n as u64)
+            .map(|i| Role::Correct(20 + 2 * (1 + i) * rng.below(2)))
+            .collect();
+        let first = to as usize;
+        roles[first..]
+            .iter_mut()
+            .take(f)
+            .for_each(|role| *role = Role::Faulty);
+
+        let correct = (0..n).filter(|node| !matches!(roles[*node], Role::Faulty));
+        let mut ahead: Vec<_> = correct.collect();
+        while ahead.len() > f + 1 {
+            ahead.remove(rng.below(ahead.len() as u64) as usize);
+        }
+        let favoured = rng.pick(&ahead);
+        roles[favoured] = Role::Correct(20);
+        Setup {
+            attack: Attack::Push(Push {
+                ahead,
+                favoured,
+                to,
+                value: R::from_input(20),
+            }),
+            stakes: vec![1; n],
+            roles,
+            palette: Vec::new(),
+            stabilization: 30 * DELTA_MS,
+            delay: None,
+            crashes: rng.one_in(3),
+            late_starts: false,
+            checks_rules: false,
+            seed,
+        }
     }
-    assert!(persist(3, vec![state(2, None), state(3, Some(&x))]).is_valid());
+
+    fn check_push<R: Rule<Input = u64>>(is_valid: impl Fn(&R::Value, &[u64]) -> bool) {
+        let mut pushed = [0; 4];
+        for f in 1..=4 {
+            for to in 1..=3 {
+                for seed in 0..20 {
+                    let setup = push_setup::<R>(f, to, seed);
+                    let inputs = correct_inputs(&setup);
+                    let outcome = Network::new(setup).run();
+                    assert!(
+                        is_valid(&outcome.value, &inputs),
+                        "f {f} to {to} seed {seed}"
+                    );
+                    pushed[to as usize] += usize::from(outcome.entered_unstable >= to);
+                }
+            }
+        }
+        // the push succeeds in most of the 80 runs each
+        assert!(pushed[1..].iter().all(|runs| *runs > 40), "{pushed:?}");
+    }
+
+    // More than one view behind the others, a validator gets no CANDIDATE
+    // for its inputs from them: only SAFE brings it on.
+    #[test]
+    fn validators_left_behind_catch_up() {
+        check_push::<Exact<u64>>(|value, inputs| match value {
+            Choice::Value(value) => inputs.contains(value),
+            Choice::Empty => !all_equal(inputs),
+        });
+        check_push::<InRange<u64>>(|value, inputs| {
+            (inputs.iter().min()..=inputs.iter().max()).contains(&Some(value))
+        });
+    }
+
+    // The victim has the lowest input, and the lies lie between it and the
+    // others: with f higher votes the highest lie is the middle.
+    fn flap_setup(f: usize, seed: u64) -> Setup<InRange<u64>> {
+        let mut rng = Rng(!seed);
+        let n = 3 * f + 1;
+        let mut order: Vec<_> = (0..n).collect();
+        for last in (1..n).rev() {
+            order.swap(last, rng.below(last as u64 + 1) as usize);
+        }
+        let mut roles: Vec<_> = (0..n as u64).map(|i| Role::Correct(1000 + i)).collect();
+        let victim = order[0];
+        roles[victim] = Role::Correct(0);
+        for faulty in &order[1..=f] {
+            roles[*faulty] = Role::Faulty;
+        }
+        Setup {
+            attack: Attack::Flap(Flap {
+                victim,
+                near: order[f + 1..=2 * f].to_vec(),
+                lies: (1..1000).collect(),
+            }),
+            stakes: vec![1; n],
+            roles,
+            palette: Vec::new(),
+            stabilization: 4 * DELTA_MS * (3 * n as u64),
+            delay: None,
+            crashes: false,
+            late_starts: false,
+            checks_rules: false,
+            seed,
+        }
+    }
+
+    #[test]
+    fn restarts_under_changing_votes_do_not_stall() {
+        for f in 1..=3 {
+            for seed in 0..20 {
+                let setup = flap_setup(f, seed);
+                let inputs = correct_inputs(&setup);
+                let outcome = Network::new(setup).run();
+                let range = inputs.iter().min()..=inputs.iter().max();
+                assert!(range.contains(&Some(&outcome.value)), "f {f} seed {seed}");
+                // more often than a sender may name values
+                assert!(outcome.restarts > 2 * (3 * f + 1));
+                assert_eq!(outcome.entered_unstable, DUMMY_VIEW);
+            }
+        }
+    }
+
+    // Every link is within Delta all the time, or from the stabilization on.
+    fn check_near<R: Rule<Input = u64>>(attack: Near) {
+        for f in 1..=4 {
+            // equal inputs, others from afar, two camps, all different
+            let patterns = [|_| 0, |i| i % 3 / 2, |i| i % 2, |i| i];
+            for (pattern, input) in patterns.into_iter().enumerate() {
+                for stabilization in [0, 2 * DELTA_MS] {
+                    let mut roles: Vec<_> = (0..3 * f as u64 + 1)
+                        .map(|i| Role::Correct(20 + input(i)))
+                        .collect();
+                    for i in 1..=f {
+                        roles[3 * i] = Role::Faulty;
+                    }
+                    let mut setup = steady::<R>(roles, &[], attack.far);
+                    setup.attack = Attack::Near(attack);
+                    setup.stabilization = stabilization;
+                    let outcome = Network::new(setup).run();
+                    assert!(
+                        outcome.last <= ms(stabilization + 10 * DELTA_MS),
+                        "{attack:?} f {f} pattern {pattern}: decided at {:?}",
+                        outcome.last
+                    );
+                    if pattern == 0 {
+                        assert!(outcome.value == R::from_input(20));
+                    }
+                }
+            }
+        }
+    }
+
+    // The group passes views before the votes of the others arrive.
+    #[test]
+    fn votes_from_afar_decide_past_views() {
+        check_far_votes(false);
+    }
+
+    #[test]
+    fn votes_from_afar_decide_past_views_of_changing_groups() {
+        check_far_votes(true);
+    }
+
+    fn check_far_votes(rotates: bool) {
+        for uneven in [false, true] {
+            for (close, far) in [(1, 60), (1, DELTA_MS), (5, DELTA_MS)] {
+                let near = Near {
+                    rotates,
+                    close,
+                    far,
+                    uneven,
+                };
+                check_near::<Exact<u64>>(near);
+                check_near::<InRange<u64>>(near);
+            }
+        }
+    }
+
+    // what the random runs covered, so that they cannot go soft unnoticed
+    #[derive(Default)]
+    struct Coverage {
+        restarts: usize,
+        lost_writes: usize,
+        cut_calls: usize,
+        decided_late: usize,
+        decided_empty: usize,
+        views_after: View,
+    }
+
+    impl Coverage {
+        fn add<V>(&mut self, outcome: &Outcome<V>) {
+            self.restarts += outcome.restarts;
+            self.lost_writes += outcome.lost_writes;
+            self.cut_calls += outcome.cut_calls;
+            self.decided_late += usize::from(outcome.last_view > 1);
+            self.views_after += outcome.views_after;
+        }
+
+        // of 1290 runs
+        fn check(&self) {
+            assert!(self.restarts > 100);
+            assert!(self.lost_writes > 100);
+            assert!(self.cut_calls > 100);
+            assert!(self.decided_late > 100);
+            assert!(self.views_after > 1290);
+        }
+    }
+
+    #[test]
+    fn exact_agrees_terminates_and_is_valid() {
+        let mut coverage = Coverage::default();
+        for (stakes, seeds) in TABLES {
+            for seed in 0..seeds {
+                let setup = random_setup::<Exact<u64>>(stakes, &exact_palette(), seed);
+                let inputs = correct_inputs(&setup);
+                let outcome = Network::new(setup).run();
+                match outcome.value {
+                    // a value has f+1 first votes in its view, so one of a
+                    // correct validator, and so on down to the inputs
+                    Choice::Value(value) => assert!(inputs.contains(&value), "seed {seed}"),
+                    Choice::Empty => {
+                        assert!(!all_equal(&inputs), "seed {seed}");
+                        coverage.decided_empty += 1;
+                    }
+                }
+                coverage.add(&outcome);
+            }
+        }
+        coverage.check();
+        assert!(coverage.decided_empty > 100);
+    }
+
+    #[test]
+    fn in_range_agrees_terminates_and_stays_in_the_range() {
+        let mut coverage = Coverage::default();
+        for (stakes, seeds) in TABLES {
+            for seed in 0..seeds {
+                let setup = random_setup::<InRange<u64>>(stakes, &RANGE_PALETTE, seed);
+                let inputs = correct_inputs(&setup);
+                let outcome = Network::new(setup).run();
+                let range = inputs.iter().min()..=inputs.iter().max();
+                assert!(range.contains(&Some(&outcome.value)), "seed {seed}");
+                coverage.add(&outcome);
+            }
+        }
+        coverage.check();
+    }
+
+    fn check_rules<R: Rule<Input = u64>>(palette: &[R::Value]) {
+        let mut restarts = 0;
+        for (stakes, _) in TABLES {
+            for seed in 0..12 {
+                let mut setup = random_setup::<R>(stakes, palette, seed);
+                setup.checks_rules = true;
+                restarts += Network::new(setup).run().restarts;
+            }
+        }
+        for seed in 0..4 {
+            let mut setup = push_setup::<R>(2, 3, seed);
+            setup.checks_rules = true;
+            restarts += Network::new(setup).run().restarts;
+        }
+        assert!(restarts > 20);
+    }
+
+    #[test]
+    fn a_view_that_is_not_marked_has_nothing_to_do() {
+        check_rules::<Exact<u64>>(&exact_palette());
+        check_rules::<InRange<u64>>(&RANGE_PALETTE);
+    }
+
+    #[test]
+    #[should_panic(expected = "view 3 may decide")]
+    fn a_faulty_validator_may_complete_a_quorum() {
+        let mut roles = vec![Role::Correct(20); 4];
+        roles[0] = Role::Faulty;
+        let mut network = Network::new(steady::<InRange<u64>>(roles, &[], 1));
+        for node in [1, 2] {
+            let vote = message(Step::Vote2, 3, 21);
+            network.node(node).disk.sent.push(vote);
+        }
+        network.check_quorums(&20);
+    }
+
+    #[test]
+    fn a_run_is_deterministic() {
+        let run = || {
+            let setup = random_setup::<Exact<u64>>(&EQUAL_7, &exact_palette(), 5);
+            let outcome = Network::new(setup).run();
+            (outcome.value, outcome.last)
+        };
+        assert_eq!(run(), run());
+    }
+
+    fn steady<R: Rule>(roles: Vec<Role<R::Input>>, palette: &[R::Value], delay: u64) -> Setup<R> {
+        Setup {
+            attack: Attack::Equivocate,
+            stakes: vec![1; roles.len()],
+            roles,
+            palette: palette.to_vec(),
+            stabilization: 0,
+            delay: Some(delay),
+            crashes: false,
+            late_starts: false,
+            checks_rules: false,
+            seed: 1,
+        }
+    }
+
+    #[test]
+    fn equal_inputs_decide_after_two_message_delays() {
+        for (n, f) in [(4, 1), (7, 2)] {
+            let mut roles = vec![Role::Correct(20); n];
+            roles[..f].fill(Role::Faulty);
+            for delay in [1, DELTA_MS] {
+                let exact = steady::<Exact<u64>>(roles.clone(), &exact_palette(), delay);
+                let outcome = Network::new(exact).run();
+                assert_eq!(outcome.value, Choice::Value(20));
+                assert_eq!(
+                    (outcome.last, outcome.last_view),
+                    (ms(2 * delay), DUMMY_VIEW)
+                );
+
+                let range = steady::<InRange<u64>>(roles.clone(), &RANGE_PALETTE, delay);
+                let outcome = Network::new(range).run();
+                assert_eq!(outcome.value, 20);
+                assert_eq!(
+                    (outcome.last, outcome.last_view),
+                    (ms(2 * delay), DUMMY_VIEW)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_offline_leader_costs_two_delta() {
+        let delay = 10;
+        // VOTE-1, CANDIDATE and SAFE lead to the entry of view 1
+        let entry = 3 * delay;
+        let decided_at = |offline: usize| {
+            let mut roles = vec![Role::Correct(20); 4];
+            roles[3] = Role::Correct(21);
+            roles[offline] = Role::Offline;
+            let setup = steady::<Exact<u64>>(roles, &[], delay);
+            let outcome = Network::new(setup).run();
+            assert_eq!(outcome.value, Choice::Value(20));
+            assert_eq!(outcome.last_view, 1);
+            outcome.last
+        };
+        // VOTE-1 at the quick timeout, and VOTE-2
+        assert_eq!(decided_at(0), ms(entry + 2 * DELTA_MS + 2 * delay));
+        // with its leader: PROPOSAL, VOTE-1 and VOTE-2
+        assert_eq!(decided_at(1), ms(entry + 3 * delay));
+    }
 }
 
-#[test]
-fn a_far_view_one_below_the_senders_top_is_kept() {
-    // n=7 (f+1 = 3): s3 is already in view 11 but still retransmits view 10
-    let mut coda = Coda::new(config(7, 0, 1));
-    coda.start(at(0), mb(&[BOT]));
-    for sender in 1..3 {
-        coda.handle_message(at(1), v(sender), lane0_echo(10, some(4)));
-    }
-    coda.handle_message(at(1), v(3), lane0_echo(11, some(4)));
-    assert_eq!(coda.view(), Some(1));
-    coda.handle_message(at(1), v(3), lane0_echo(10, some(4)));
-    assert_eq!(coda.view(), Some(10));
-}
+mod cost {
+    use std::time::{Duration, Instant};
 
-#[test]
-fn far_future_views_are_bounded_per_sender() {
-    let mut coda = Coda::new(config(4, 0, 1));
-    coda.start(at(0), mb(&[BOT]));
-    // a Byzantine sender sprays ever higher views
-    for view in 3..2000 {
-        coda.handle_message(at(1), v(3), lane0_echo(view, some(9)));
-        coda.handle_message(
-            at(1),
-            v(3),
-            CodaMessage::Vote1 {
-                view,
-                value: mb(&[BOT]),
-            },
-        );
-        assert!(coda.kept_views().len() <= 2, "{:?}", coda.kept_views());
-    }
-    assert_eq!(coda.kept_views(), vec![1998, 1999]);
-    // a lower far view of that sender is dropped; near views are kept
-    coda.handle_message(at(1), v(3), lane0_echo(50, some(9)));
-    coda.handle_message(at(1), v(3), lane0_echo(2, some(9)));
-    assert_eq!(coda.kept_views(), vec![2, 1998, 1999]);
-    // f+1 correct senders in a far view still make it catch up
-    for sender in 1..3 {
-        coda.handle_message(at(2), v(sender), lane0_echo(70, some(4)));
-    }
-    assert_eq!(coda.view(), Some(70));
-    assert_eq!(coda.kept_views(), vec![70, 1998, 1999]);
-}
-
-#[test]
-fn a_late_starter_catches_up() {
-    for n in [4, 7, 8] {
-        let x = mb(&[some(1), some(2)]);
-        let mut h = Harness::new(same_inputs(n, &x));
-        let late = n - 1;
-        h.silent.insert(late);
-        h.start_all();
-        h.run_until(40, |h| h.tick >= 40);
-        let others = h.nodes[0].coda.as_ref().unwrap().view().unwrap();
-        assert!(others >= 4, "others only reached view {others}");
-        h.silent.remove(&late);
-        h.start(late);
-        h.run_until(200, Harness::all_correct_decided);
-        h.check_safety();
-        h.check_validity();
-        let views: Vec<View> = h.nodes[late].views.iter().map(|&(_, v)| v).collect();
-        // the others' alive messages are of their previous and current view
-        assert!(views[1] + 1 >= others, "late views {views:?}");
-        assert_eq!(h.decision(late), &x);
-    }
-}
-
-fn round_trip<T: Encodable + Decodable + PartialEq + std::fmt::Debug>(value: &T) {
-    let bytes = alloy_rlp::encode(value);
-    assert_eq!(value.length(), bytes.len());
-    let mut buf = bytes.as_slice();
-    assert_eq!(&T::decode(&mut buf).unwrap(), value);
-    assert!(buf.is_empty());
-}
-
-#[test]
-fn codec_round_trips() {
-    let x = mb(&[some(1), BOT, CodaValue::Empty]);
-    let y = mb(&[BOT, some(7), some(1)]);
-    for value in [some(1), BOT, CodaValue::Empty] {
-        round_trip(&value);
-    }
-    let messages = [
-        CodaMessage::Prepare {
-            view: 2,
-            value: x.clone(),
-        },
-        CodaMessage::Vote1 {
-            view: 1,
-            value: y.clone(),
-        },
-        CodaMessage::Vote2 {
-            view: 3,
-            lock: Some(x.clone()),
-            guard: y.clone(),
-        },
-        CodaMessage::Vote2 {
-            view: u64::MAX,
-            lock: None,
-            guard: x.clone(),
-        },
-        CodaMessage::Echo {
-            view: 5,
-            lane: Lane::new_unchecked(2),
-            value: CodaValue::Empty,
-        },
-        CodaMessage::Echo {
-            view: 5,
-            lane: Lane::new_unchecked(0),
-            value: some(4),
-        },
-        CodaMessage::Echo {
-            view: 5,
-            lane: Lane::new_unchecked(1),
-            value: BOT,
-        },
-    ];
-    for message in &messages {
-        round_trip(message);
-    }
-    let persist = CodaPersist {
-        view: 7,
-        entered_at: at(123),
-        decided: Some(x.clone()),
-        views: vec![
-            CodaViewPersist {
-                view: 6,
-                guard: Some(x.clone()),
-                lock: None,
-                vote1: Some(y.clone()),
-                vote2: Some((None, x.clone())),
-                echoes: vec![
-                    (Lane::new_unchecked(0), BOT),
-                    (Lane::new_unchecked(1), CodaValue::Empty),
-                ],
-            },
-            CodaViewPersist {
-                view: 7,
-                guard: Some(y.clone()),
-                lock: Some(y.clone()),
-                vote1: None,
-                vote2: Some((Some(y.clone()), y)),
-                echoes: vec![],
-            },
-        ],
+    use super::*;
+    use crate::{
+        coda::Coda,
+        message::Choice::{self, Value},
+        rule::Exact,
     };
-    round_trip(&persist);
-    round_trip(&CodaPersist {
-        view: 0,
-        entered_at: at(0),
-        decided: None,
-        views: vec![],
-    });
 
-    // persists of a live run, and a recovery from the decoded bytes
-    let mut h = Harness::new(same_inputs(4, &x));
-    h.start_all();
-    h.run_until(30, |h| h.tick >= 30);
-    let persist = h.nodes[2].persist.clone().unwrap();
-    round_trip(&persist);
-    let decoded = CodaPersist::decode(&mut alloy_rlp::encode(&persist).as_slice()).unwrap();
-    let recovered = Coda::recover(config(4, 2, 3), decoded, at(30));
-    assert_eq!(recovered.persistent(), persist);
-    assert_eq!(recovered.decision(), Some(&x));
+    const N: usize = 200;
+    const FAULTY: usize = 66;
+    const FAR: View = 1000;
 
-    // three views do not decode
-    let mut three = persist;
-    three.views.push(three.views[0].clone());
-    let bytes = alloy_rlp::encode(&three);
-    assert!(CodaPersist::decode(&mut bytes.as_slice()).is_err());
+    fn time_of(
+        coda: &mut Coda<Exact<u64>>,
+        sender: usize,
+        said: CodaMessage<Choice<u64>>,
+    ) -> Duration {
+        let start = Instant::now();
+        coda.handle_message(ms(0), index(sender), said);
+        start.elapsed()
+    }
+
+    // the mean over 40 correct senders
+    fn mean_time_of(coda: &mut Coda<Exact<u64>>, step: Step, view: View) -> Duration {
+        let senders = 100..140;
+        let times = senders.map(|sender| time_of(coda, sender, message(step, view, Value(7))));
+        times.sum::<Duration>() / 40
+    }
+
+    // Each faulty validator names as many values as it can in the future
+    // views it can keep, views of its own or the same for all.
+    #[test]
+    #[ignore = "a measurement: --ignored --nocapture"]
+    fn one_message_under_a_flood() {
+        for shared in [false, true] {
+            let mut coda = Coda::new(config(&[1; N], N - 1));
+            let start = Instant::now();
+            let mut flood = 0;
+            let mut last = Duration::ZERO;
+            'fill: for value in 0..2 * N {
+                for sender in 0..FAULTY {
+                    for view in 0..4 {
+                        for step in [Step::Candidate, Step::Safe] {
+                            let own = if shared { 0 } else { 4 * sender };
+                            let view = FAR + (own + view) as View;
+                            let value = Value((1000 * value + sender) as u64 + 8);
+                            last = time_of(&mut coda, sender, message(step, view, value));
+                            flood += 1;
+                        }
+                    }
+                }
+                if start.elapsed() > Duration::from_secs(60) {
+                    break 'fill;
+                }
+            }
+            println!(
+                "shared {shared}: {flood} messages in {:?}, the last {last:?}",
+                start.elapsed()
+            );
+            for (step, view) in [(Step::Vote2, 1), (Step::Safe, FAR), (Step::Candidate, FAR)] {
+                let mean = mean_time_of(&mut coda, step, view);
+                println!("  a correct {step:?} of view {view}: {mean:?}");
+            }
+        }
+    }
 }

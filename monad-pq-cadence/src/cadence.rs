@@ -17,7 +17,7 @@
 //! behind monad_pq_api::Component.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     mem,
 };
 
@@ -29,9 +29,9 @@ use monad_pq_api::{
 use tracing::warn;
 
 use super::{
-    conductor::{Conductor, ConductorConfig},
+    conductor::{Conductor, ConductorConfig, ConductorContext, ConductorProgress},
     message::CadenceWireMsg,
-    persist::{ConductorPersist, PersistKey, PersistValue, SlotPersist},
+    persist::{ConductorPersist, PersistKey, PersistValue, SlotPersist, WindowsPersist},
     runtime::{Runtime, RuntimeOutput},
     slot::chorus::{ChorusConfig, QuantumChorus},
     slot_manager::SlotManager,
@@ -58,6 +58,7 @@ pub struct Cadence {
 
     recovered_records: BTreeMap<Slot, SlotPersist>,
     recovered_cap: Slot,
+    recovered_windows: WindowsPersist,
 
     // deviation(F-persist-gate): the outputs of a call are held back until
     // its persist commands are drained by poll_persists
@@ -74,6 +75,7 @@ impl Cadence {
             runtime: None,
             recovered_records: BTreeMap::new(),
             recovered_cap: Slot::FIRST,
+            recovered_windows: WindowsPersist::default(),
             persists: Vec::new(),
             staged: VecDeque::new(),
             released: VecDeque::new(),
@@ -99,23 +101,26 @@ impl Cadence {
     }
 
     fn start(&mut self, now: Timestamp) -> Runtime<QuantumChorus> {
-        let conductor_config = self.config.conductor.clone();
-        let cap = self.recovered_cap;
+        let agreed_cap = self.recovered_cap;
         let mut records = mem::take(&mut self.recovered_records);
         // a record below the agreed cap is one Forget did not reach
-        records.retain(|slot, _| *slot >= cap);
+        records.retain(|slot, _| *slot >= agreed_cap);
         let mut slot_manager = self.slot_manager();
-        if records.is_empty() && cap == Slot::FIRST {
-            return Runtime::new(slot_manager, Conductor::genesis(conductor_config));
-        }
-        slot_manager.advance_cap(cap);
-        let halted: BTreeSet<Slot> = records
-            .iter()
-            .filter(|(_, record)| record.halted)
-            .map(|(slot, _)| *slot)
-            .collect();
-        let conductor = Conductor::recover(conductor_config, self.recovered_cap, halted);
-        Runtime::recover(slot_manager, conductor, records, now)
+        slot_manager.advance_cap(agreed_cap);
+        let halted = records.iter().filter(|(_, record)| record.halted);
+        let progress = ConductorProgress {
+            agreed_cap,
+            halted: halted.map(|(slot, _)| *slot).collect(),
+            windows: mem::take(&mut self.recovered_windows),
+        };
+        let context = ConductorContext {
+            node_id: self.config.credential.node_id,
+            delta: self.config.delta,
+            epoch_handle: self.epoch_handle.clone(),
+        };
+        let config = self.config.conductor.clone();
+        let conductor = Conductor::recover(config, context, progress, now);
+        Runtime::start(slot_manager, conductor, records, now)
     }
 
     fn collect(&mut self) {
@@ -145,6 +150,12 @@ impl Cadence {
                         .push(Command::Persist(PersistKey::Conductor, value));
                     continue;
                 }
+                RuntimeOutput::PersistWindows(windows) => {
+                    let value = PersistValue::Windows(windows);
+                    self.persists
+                        .push(Command::Persist(PersistKey::Windows, value));
+                    continue;
+                }
                 RuntimeOutput::ForgetBelow(cap) => {
                     let below = PersistKey::Slot(cap);
                     self.persists.push(Command::Forget { below });
@@ -171,7 +182,7 @@ impl Component for Cadence {
                 // not a start: the handle may precede recovery
                 self.epoch_handle = epoch_handle.clone();
                 if let Some(runtime) = self.runtime.as_mut() {
-                    runtime.slot_manager_mut().set_epoch(epoch_handle);
+                    runtime.set_epoch(epoch_handle);
                 }
             }
             CadenceInput::Message(inbound) => {
@@ -181,7 +192,7 @@ impl Component for Cadence {
             CadenceInput::DAEvent(slot, event) => self.runtime(now).handle_input(now, slot, event),
             CadenceInput::ChainCert(cert) => {
                 // deviation(F-cert-local): the signer set is not re-counted here
-                self.runtime(now).handle_chain_cert(cert.vote.cap);
+                self.runtime(now).handle_chain_cert(now, cert.vote.cap);
             }
             CadenceInput::StateCert(cert) => {
                 // the vote's slot is the last executed one: the cap is the next
@@ -218,6 +229,9 @@ impl Component for Cadence {
             }
             (PersistKey::Conductor, PersistValue::Conductor(ConductorPersist { agreed_cap })) => {
                 self.recovered_cap = agreed_cap;
+            }
+            (PersistKey::Windows, PersistValue::Windows(windows)) => {
+                self.recovered_windows = windows;
             }
             (key, _) => warn!(?key, "persisted value does not match its key"),
         }

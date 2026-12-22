@@ -20,6 +20,7 @@
 
 mod cadence;
 pub mod conductor;
+mod halting;
 mod message;
 pub mod persist;
 mod runtime;
@@ -28,8 +29,9 @@ mod slot_manager;
 #[cfg(test)]
 mod tests;
 mod timers;
+mod window;
 
 pub use self::{
     cadence::{Cadence, CadenceConfig},
-    message::{CadenceWireMsg, PathEntry},
+    message::{CadenceWireMsg, LaneMessage, PathEntry, SlotCodaMessage, WindowMessage},
 };

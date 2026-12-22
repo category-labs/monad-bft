@@ -18,23 +18,26 @@
 //! to the others for a window of slots): the proposer and one more at n = 4 (f+1
 //! holders), the proposer and three more at n = 8 (2f holders). Its lane
 //! is then positive at fewer than n - f, too few for the fast path, and the
-//! slot goes to Coda. Dropping every view-1 VOTE-1
-//! on top keeps view 1 from locking, so Coda changes view and the view-2
-//! leader's PREPARE decides.
+//! slot goes to Coda. Losing every VOTE-2 of the dummy view (view 0, which
+//! has no leader) on top keeps it from deciding, so Coda changes view and
+//! the PROPOSAL of the view-1 leader decides.
 //!
 //! deviation(F-coda-view-hidden): Cadence reports a Coda commit by its path
 //! only, not by the deciding view; the view is read from the wire (the
 //! messages each validator sent).
 
+use std::collections::BTreeSet;
+
+use monad_mcp_common::spec::ValidatorData as _;
 use monad_pq_api::{CommitPath, NodeId, Slot};
-use monad_pq_coda::CodaMessage;
+use monad_pq_coda::{DUMMY_VIEW, View};
 use monad_pq_net::wire::WireMessage;
 use monad_sim_swarm::{Parallel, Swarm};
 
 use crate::harness::{
     DropRule, SimNode, assert_blocks_agree, assert_no_equivocation, assert_parallel_matches,
-    at_deadline, coda_of, drop_any, end_of, reliable, run_digest, start_swarm, summarize,
-    validator,
+    at_deadline, drop_any, end_of, is_dummy_second_vote, node_config, reliable, run_digest,
+    start_swarm, summarize, validator,
 };
 
 const SEED: u64 = 0xC0DA;
@@ -46,8 +49,9 @@ struct Run {
     validators: u64,
     // validators that never get the proposer's signed header or chunks in the window
     withheld: u64,
-    // drop every view-1 VOTE-1, so view 1 cannot lock or decide
-    mute_view_one: bool,
+    // Lose every VOTE-2 of the dummy view, so it cannot decide. Without its
+    // VOTE-1 there is no CANDIDATE either, and no view would follow.
+    undecided_dummy: bool,
 }
 
 impl Run {
@@ -57,25 +61,24 @@ impl Run {
             .map(NodeId::dummy)
             .collect();
         let (start, end) = (at_deadline(WINDOW.0), at_deadline(WINDOW.1));
-        let mut rules: Vec<DropRule> = vec![Box::new(move |link, message| {
+        let withheld: DropRule = Box::new(move |link, message| {
             matches!(
                 message.message,
                 WireMessage::SignedHeader(_) | WireMessage::Chunk(_)
             ) && link.from == proposer
                 && starved.contains(&link.to)
                 && (start..end).contains(&link.now)
-        })];
-        if self.mute_view_one {
-            rules.push(Box::new(|_, message| {
-                matches!(
-                    coda_of(&message.message),
-                    Some((_, CodaMessage::Vote1 { view: 1, .. }))
-                )
-            }));
-        }
-        let network = drop_any(reliable(), rules);
+        });
+        let network = drop_any(reliable(), vec![withheld]);
         let nodes = (0..self.validators)
-            .map(|id| validator(SEED, id, self.validators))
+            .map(|id| {
+                let node = validator(SEED, id, self.validators);
+                if self.undecided_dummy {
+                    node.lose_coda(is_dummy_second_vote)
+                } else {
+                    node
+                }
+            })
             .collect();
         let mut swarm = start_swarm(SEED, network, nodes, parallel);
         swarm.run_until_time(end_of(SLOTS));
@@ -86,7 +89,7 @@ impl Run {
         let swarm = self.swarm(parallel);
         let name = format!(
             "coda {} {} {}",
-            self.validators, self.withheld, self.mute_view_one
+            self.validators, self.withheld, self.undecided_dummy
         );
         let summary = summarize(&name, &swarm);
         assert_blocks_agree(&swarm, Slot(SLOTS));
@@ -101,37 +104,49 @@ impl Run {
                     coda.iter().all(|slot| window.contains(slot)),
                     "Coda outside the window at {id:?}: {coda:?}"
                 );
-                let view = node.max_coda_view();
-                if self.mute_view_one {
-                    assert!(view >= Some(2), "{id:?} stayed in view {view:?}\n{summary}");
-                } else {
-                    assert_eq!(view, Some(1), "{id:?}\n{summary}");
-                }
+                // no VOTE-2 of a later view anywhere: this one decided
+                let deciding = if self.undecided_dummy { 1 } else { DUMMY_VIEW };
+                assert_eq!(node.max_coda_view(), Some(deciding), "{id:?}\n{summary}");
             });
         }
-        if self.mute_view_one {
-            // the view-2 leader (table index 0, P-coda-leader) prepared, and
-            // only it: view 1 is leaderless
-            let preparers: Vec<NodeId> = swarm
-                .node_ids()
-                .into_iter()
-                .filter(|id| {
-                    swarm.with_node(id, |node| {
-                        node.own_votes()
-                            .keys()
-                            .any(|(_, kind, _)| *kind == "coda-prepare")
-                    })
-                })
-                .collect();
-            assert_eq!(preparers.len(), 1, "preparers {preparers:?}\n{summary}");
-            let view_two = swarm.with_node(&preparers[0], |node| {
-                node.own_votes()
-                    .keys()
-                    .any(|(_, kind, view)| *kind == "coda-prepare" && *view == 2)
-            });
-            assert!(view_two, "no view-2 PREPARE\n{summary}");
+        // Only the leader of a view proposes (P-coda-leader), and the dummy
+        // view has none. The next leader may propose while a view decides.
+        let proposals = self.proposals(&swarm);
+        for (id, view) in &proposals {
+            assert_eq!(self.leader(*view), Some(*id), "view {view}\n{summary}");
+        }
+        if self.undecided_dummy {
+            let first = self.leader(1).expect("view 1 has a leader");
+            assert!(proposals.contains(&(first, 1)), "{proposals:?}\n{summary}");
         }
         run_digest(&swarm)
+    }
+
+    // who sent a PROPOSAL, and in which view
+    fn proposals(&self, swarm: &Swarm<SimNode>) -> BTreeSet<(NodeId, View)> {
+        let mut proposals = BTreeSet::new();
+        for id in swarm.node_ids() {
+            swarm.with_node(&id, |node| {
+                let keys = node.own_votes().keys();
+                let proposed = keys.filter(|key| key.kind == "coda-proposal");
+                proposals.extend(proposed.map(|key| (id, key.view)));
+            });
+        }
+        proposals
+    }
+
+    // round robin over the validator table from view 1 on; the table is not
+    // in the order of the ids
+    fn leader(&self, view: View) -> Option<NodeId> {
+        let turn = view.checked_sub(1)? % self.validators;
+        let config = node_config(SEED, 0, self.validators);
+        let epoch = config.node.epoch_manager().expect("epoch").genesis();
+        let table = epoch.validators_at(Slot::FIRST).expect("in the epoch");
+        let mut ids = (0..self.validators).map(NodeId::dummy);
+        ids.find(|id| {
+            let index = table.index_of(id).expect("a validator");
+            index.get() as u64 == turn
+        })
     }
 }
 
@@ -140,17 +155,17 @@ fn a_lane_held_by_f_plus_one_commits_on_coda() {
     let run = Run {
         validators: 4,
         withheld: 2,
-        mute_view_one: false,
+        undecided_dummy: false,
     };
     assert_parallel_matches(|parallel| run.check(parallel));
 }
 
 #[test]
-fn coda_changes_view_when_view_one_cannot_lock() {
+fn coda_changes_view_when_the_dummy_view_cannot_decide() {
     let run = Run {
         validators: 4,
         withheld: 2,
-        mute_view_one: true,
+        undecided_dummy: true,
     };
     assert_parallel_matches(|parallel| run.check(parallel));
 }
@@ -160,7 +175,7 @@ fn eight_validators_commit_a_2f_lane_on_coda() {
     let run = Run {
         validators: 8,
         withheld: 4,
-        mute_view_one: false,
+        undecided_dummy: false,
     };
     assert_parallel_matches(|parallel| run.check(parallel));
 }
@@ -170,7 +185,7 @@ fn eight_validators_change_view() {
     let run = Run {
         validators: 8,
         withheld: 4,
-        mute_view_one: true,
+        undecided_dummy: true,
     };
     assert_parallel_matches(|parallel| run.check(parallel));
 }

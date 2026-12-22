@@ -13,20 +13,19 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! The Cadence wire message: Quantum Chorus (Alg. 1) and Coda, per slot.
-//! deviation(F-no-conductor-msg): the conductor sends nothing, since its
-//! deadline agreement is a NopAcs and its cap comes from Chain Sync.
+//! The Cadence wire message: Quantum Chorus (Alg. 1) and its fallback, per
+//! slot, and the deadline agreement of the Conductor, per window.
 
 use alloy_rlp::{Decodable, Encodable, Header};
 use bytes::{BufMut, Bytes};
 use monad_mcp_cadence::spec::vote::{SigningDomain, assert_signing_prefix, signing_bytes_of};
 use monad_mcp_common::{
-    SlotScoped,
+    Lane, SlotScoped,
     spec::vote::{KeyPair as _, Signature as _},
     stub::{KeyPair, PubKey, Signature},
 };
-use monad_pq_api::{Entry, Lanes, Metablock, Slot};
-use monad_pq_coda::CodaMessage;
+use monad_pq_api::{Entry, Lanes, Metablock, Slot, Timestamp};
+use monad_pq_coda::{Choice, CodaMessage};
 
 // A second-round entry (paper Step 3): a fast entry claims a 2f+1 quorum of
 // matching deadline entries; a fallback entry is everything else. Excluded
@@ -49,6 +48,24 @@ impl PathEntry {
     }
 }
 
+// The fallback decides an entry, or EMPTY, which finalizes as ⊥.
+pub type SlotCodaMessage = CodaMessage<Choice<Entry>>;
+
+// a message of the Coda instance of one lane
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LaneMessage {
+    pub lane: Lane,
+    pub message: SlotCodaMessage,
+}
+
+// The agreement on the first deadline of a window.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum WindowMessage {
+    Coda(CodaMessage<Timestamp>),
+    // halting gadget, as for a slot
+    Finalized(Timestamp),
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum CadenceWireMsg {
     // deadline vote (Step 2); one signature over the whole vector, no chunks
@@ -68,9 +85,15 @@ pub enum CadenceWireMsg {
         slot: Slot,
         metablock: Metablock,
     },
+    // what one step of the sender produced, over all lanes
     Coda {
         slot: Slot,
-        message: CodaMessage,
+        messages: Vec<LaneMessage>,
+    },
+    // slot: the first slot of the window
+    Window {
+        slot: Slot,
+        message: WindowMessage,
     },
 }
 
@@ -80,7 +103,8 @@ impl SlotScoped for CadenceWireMsg {
             Self::Vote { slot, .. }
             | Self::PathVote { slot, .. }
             | Self::Finalized { slot, .. }
-            | Self::Coda { slot, .. } => *slot,
+            | Self::Coda { slot, .. }
+            | Self::Window { slot, .. } => *slot,
         }
     }
 }
@@ -119,7 +143,7 @@ impl CadenceWireMsg {
         Self::PathVote { slot, entries, sig }
     }
 
-    // Finalized and Coda carry no signature; the transport authenticates them
+    // the other messages carry no signature; the transport authenticates them
     pub fn signature_valid(&self, key: &PubKey) -> bool {
         match self {
             Self::Vote { slot, entries, sig } => {
@@ -128,7 +152,7 @@ impl CadenceWireMsg {
             Self::PathVote { slot, entries, sig } => {
                 sig.verify(&path_vote_signing_bytes(*slot, entries), key)
             }
-            Self::Finalized { .. } | Self::Coda { .. } => true,
+            Self::Finalized { .. } | Self::Coda { .. } | Self::Window { .. } => true,
         }
     }
 }
@@ -181,10 +205,72 @@ impl Decodable for PathEntry {
     }
 }
 
+impl Encodable for LaneMessage {
+    fn encode(&self, out: &mut dyn BufMut) {
+        encode_fields(&[&self.lane, &self.message], out);
+    }
+
+    fn length(&self) -> usize {
+        fields_length(&[&self.lane, &self.message])
+    }
+}
+
+impl Decodable for LaneMessage {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let mut payload = Header::decode_bytes(buf, true)?;
+        let message = Self {
+            lane: Lane::decode(&mut payload)?,
+            message: CodaMessage::decode(&mut payload)?,
+        };
+        if !payload.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength);
+        }
+        Ok(message)
+    }
+}
+
+const WINDOW_CODA: u8 = 1;
+const WINDOW_FINALIZED: u8 = 2;
+
+impl WindowMessage {
+    fn with_fields<R>(&self, f: impl FnOnce(&[&dyn Encodable]) -> R) -> R {
+        match self {
+            Self::Coda(message) => f(&[&WINDOW_CODA, message]),
+            Self::Finalized(deadline) => f(&[&WINDOW_FINALIZED, deadline]),
+        }
+    }
+}
+
+impl Encodable for WindowMessage {
+    fn encode(&self, out: &mut dyn BufMut) {
+        self.with_fields(|fields| encode_fields(fields, out));
+    }
+
+    fn length(&self) -> usize {
+        self.with_fields(|fields| fields_length(fields))
+    }
+}
+
+impl Decodable for WindowMessage {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let mut payload = Header::decode_bytes(buf, true)?;
+        let message = match u8::decode(&mut payload)? {
+            WINDOW_CODA => Self::Coda(CodaMessage::decode(&mut payload)?),
+            WINDOW_FINALIZED => Self::Finalized(Timestamp::decode(&mut payload)?),
+            _ => return Err(alloy_rlp::Error::Custom("unknown window message tag")),
+        };
+        if !payload.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength);
+        }
+        Ok(message)
+    }
+}
+
 const TAG_VOTE: u8 = 1;
 const TAG_PATH_VOTE: u8 = 2;
 const TAG_FINALIZED: u8 = 3;
 const TAG_CODA: u8 = 4;
+const TAG_WINDOW: u8 = 5;
 
 impl CadenceWireMsg {
     fn with_fields<R>(&self, f: impl FnOnce(&[&dyn Encodable]) -> R) -> R {
@@ -192,7 +278,8 @@ impl CadenceWireMsg {
             Self::Vote { slot, entries, sig } => f(&[&TAG_VOTE, slot, entries, sig]),
             Self::PathVote { slot, entries, sig } => f(&[&TAG_PATH_VOTE, slot, entries, sig]),
             Self::Finalized { slot, metablock } => f(&[&TAG_FINALIZED, slot, metablock]),
-            Self::Coda { slot, message } => f(&[&TAG_CODA, slot, message]),
+            Self::Coda { slot, messages } => f(&[&TAG_CODA, slot, messages]),
+            Self::Window { slot, message } => f(&[&TAG_WINDOW, slot, message]),
         }
     }
 }
@@ -229,7 +316,11 @@ impl Decodable for CadenceWireMsg {
             },
             TAG_CODA => Self::Coda {
                 slot,
-                message: CodaMessage::decode(&mut payload)?,
+                messages: Vec::decode(&mut payload)?,
+            },
+            TAG_WINDOW => Self::Window {
+                slot,
+                message: WindowMessage::decode(&mut payload)?,
             },
             _ => return Err(alloy_rlp::Error::Custom("unknown cadence message tag")),
         };
@@ -242,8 +333,7 @@ impl Decodable for CadenceWireMsg {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use monad_mcp_common::Lane;
-    use monad_pq_coda::{CodaValue, View};
+    use monad_pq_coda::Step;
     use monad_pq_test_util::pid;
 
     use super::*;
@@ -292,10 +382,21 @@ pub(crate) mod tests {
             PathEntry::Fallback(Entry::Excluded),
             PathEntry::Fast(included(9)),
         ]);
-        let coda_block = full_entries().map(|entry| CodaValue::Value(entry.pid()));
-        let mut with_empty = coda_block.clone();
-        with_empty[Lane::new_unchecked(1)] = CodaValue::Empty;
-        let view: View = 3;
+        // every lane starts its instance in the same step
+        let mut coda: Vec<LaneMessage> = full_entries()
+            .indexed_iter()
+            .map(|(lane, entry)| LaneMessage {
+                lane,
+                message: CodaMessage {
+                    step: Step::Vote1,
+                    view: 3,
+                    value: Choice::Value(*entry),
+                },
+            })
+            .collect();
+        coda[1].message.value = Choice::Empty;
+        coda[2].message.value = Choice::Value(Entry::Excluded);
+        let deadline = Timestamp::from_millis(1_700_000_000_000);
         vec![
             CadenceWireMsg::signed_vote(slot, mixed.clone(), &key),
             CadenceWireMsg::signed_vote(slot, full_entries(), &key),
@@ -310,26 +411,19 @@ pub(crate) mod tests {
             },
             CadenceWireMsg::Coda {
                 slot,
-                message: CodaMessage::Vote2 {
-                    view,
-                    lock: Some(coda_block.clone()),
-                    guard: with_empty,
-                },
+                messages: coda,
             },
-            CadenceWireMsg::Coda {
+            CadenceWireMsg::Window {
                 slot,
-                message: CodaMessage::Prepare {
-                    view,
-                    value: coda_block,
-                },
+                message: WindowMessage::Coda(CodaMessage {
+                    step: Step::Candidate,
+                    view: 1,
+                    value: deadline,
+                }),
             },
-            CadenceWireMsg::Coda {
+            CadenceWireMsg::Window {
                 slot,
-                message: CodaMessage::Echo {
-                    view,
-                    lane: Lane::new_unchecked(4),
-                    value: CodaValue::Empty,
-                },
+                message: WindowMessage::Finalized(deadline),
             },
         ]
     }
