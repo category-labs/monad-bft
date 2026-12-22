@@ -33,7 +33,7 @@ use crate::{
     offset::{Offset, WallClock},
     oracle::Verdict,
     recorder::Recorder,
-    run_record::{InjectCount, NodeFailure, RunRecords, late_unmeasured, ran_late},
+    run_record::{InjectCount, NodeFailure, RunRecords, late_unmeasured, never_ran, ran_late},
     runner::judge_and_check,
     scenario::{Change, Injection, Lifecycle, Needs, Persist, Scenario},
     select::Selection,
@@ -193,9 +193,7 @@ impl Node {
     fn unrun(&mut self, before: Offset) {
         while let Some((at, change)) = self.changes.pop_front_if(|(at, _)| *at < before) {
             if !self.gone {
-                self.failed(NodeFailure::Host(format!(
-                    "its {change:?} scheduled at {at:?} never ran before the run ended"
-                )));
+                self.failed(never_ran(&change, at));
             }
         }
     }

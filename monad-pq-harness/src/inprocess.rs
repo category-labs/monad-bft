@@ -45,7 +45,7 @@ use crate::{
     recorder::Recorder,
     run_record::{
         FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, RunRecords,
-        late_unmeasured, ran_late,
+        late_unmeasured, never_ran, ran_late,
     },
     runner::judge_and_check,
     scenario::{Change, Lifecycle, Needs, Scenario},
@@ -61,13 +61,14 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 struct Faults {
     lead: Option<Duration>,
     boot_panic: Option<u64>,
+    boot_delay: Option<(u64, Duration)>,
     router_panic: Option<(u64, Offset)>,
     port_stop: Option<(u64, Offset)>,
     port_panic: Option<(u64, Offset)>,
 }
 
 impl Faults {
-    fn at(fault: Option<(u64, Offset)>, node: u64) -> Option<Offset> {
+    fn at<T>(fault: Option<(u64, T)>, node: u64) -> Option<T> {
         fault
             .filter(|(faulted, _)| *faulted == node)
             .map(|(_, at)| at)
@@ -102,6 +103,14 @@ impl NodeEnd {
         self.late.push((at, late));
         self.failures.extend(ran_late(change, at, late));
     }
+
+    fn unrun(&mut self, changes: impl Iterator<Item = (Offset, Change)>, before: Offset) {
+        self.failures.extend(
+            changes
+                .take_while(|(at, _)| *at < before)
+                .map(|(at, change)| never_ran(&change, at)),
+        );
+    }
 }
 
 enum Joined {
@@ -120,8 +129,10 @@ struct NodeRun {
     recorder: Arc<Mutex<Recorder>>,
     clock: WallClock,
     end: Instant,
+    end_at: Offset,
     panic_at: Option<Offset>,
     boot_panics: bool,
+    boot_delay: Option<Duration>,
     port_fault: PortFault,
     behavior: Option<Behavior>,
     injections: Arc<Mutex<Injections>>,
@@ -256,8 +267,10 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
                 recorder: Arc::clone(recorder),
                 clock,
                 end,
+                end_at: needs.run_end(),
                 panic_at: Faults::at(faults.router_panic, node),
                 boot_panics: faults.boot_panic == Some(node),
+                boot_delay: Faults::at(faults.boot_delay, node),
                 port_fault: faults.port(node, &clock),
                 behavior: lowerings[node as usize].0.clone(),
                 injections: Arc::clone(injections),
@@ -530,6 +543,9 @@ impl NodeRun {
             })
         }));
         let options = host::options(config(), self.behavior.clone(), observer, transport);
+        if let Some(delay) = self.boot_delay {
+            tokio::time::sleep(delay).await;
+        }
         let harnessed = run_node_with(config(), options)
             .await
             .map_err(|error| NodeFailure::Host(format!("boot failed: {error}")))?;
@@ -561,19 +577,26 @@ impl NodeRun {
 async fn live(mut run: NodeRun) -> NodeEnd {
     let node = run.node;
     let mut end = NodeEnd::default();
-    let mut changes = std::mem::take(&mut run.life.changes).into_iter();
+    let mut changes = std::mem::take(&mut run.life.changes).into_iter().peekable();
     let mut carried = Carried::new(node);
     let mut incarnation = 0;
     let mut down = run.life.unborn;
     let mut down_since = down.then(Instant::now);
     loop {
         if down {
-            let Some((at, Change::Restart(persist))) = changes.next() else {
+            let Some((at, Change::Restart(persist))) =
+                changes.next_if(|(at, _)| *at < run.end_at && run.instant(*at) < run.end)
+            else {
+                end.unrun(changes.by_ref(), run.end_at);
                 break;
             };
             let restart = run.instant(at);
             tokio::time::sleep_until(restart.into()).await;
-            end.ran(at, &Change::Restart(persist.clone()), restart.elapsed());
+            end.ran(
+                at,
+                &Change::Restart(persist.clone()),
+                run.clock.now().since(at),
+            );
             let missed = {
                 let mut injections = lock(&run.injections);
                 injections.skip_before(restart);
@@ -600,18 +623,25 @@ async fn live(mut run: NodeRun) -> NodeEnd {
             port,
             ..
         } = up;
-        let crash = changes.next().map(|(at, change)| {
-            assert_eq!(change, Change::Crash, "node {node} restarted while up");
-            (at, run.instant(at))
-        });
-        let crashing = crash.is_some_and(|(_, at)| at < run.end);
-        let stop = crash.filter(|_| crashing).map_or(run.end, |(_, stop)| stop);
+        let due = changes
+            .peek()
+            .filter(|(at, _)| *at < run.end_at)
+            .map(|(at, _)| (*at, run.instant(*at)));
+        let crash = match due {
+            Some((at, stop)) if stop < run.end => {
+                let (_, change) = changes.next().expect("a peeked change");
+                assert_eq!(change, Change::Crash, "node {node} restarted while up");
+                Some((at, stop))
+            }
+            _ => None,
+        };
+        let stop = crash.map_or(run.end, |(_, stop)| stop);
         let ended_early = tokio::select! {
             () = &mut future => true,
             () = tokio::time::sleep_until(stop.into()) => false,
         };
-        if let Some((at, _)) = crash.filter(|_| crashing && !ended_early) {
-            end.ran(at, &Change::Crash, stop.elapsed());
+        if let Some((at, _)) = crash.filter(|_| !ended_early) {
+            end.ran(at, &Change::Crash, run.clock.now().since(at));
             run.hub.down(node);
             writer_crash.crash();
             down_since = Some(stop);
@@ -638,7 +668,8 @@ async fn live(mut run: NodeRun) -> NodeEnd {
             end.failures.push(NodeFailure::EndedEarly);
             break;
         }
-        if !crashing {
+        if crash.is_none() {
+            end.unrun(changes.by_ref(), run.end_at);
             break;
         }
         carried.mover.down(node);
@@ -761,6 +792,46 @@ mod tests {
                 "{causes:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_crash_past_due_when_its_node_boots_ran_late() {
+        let mut scenario = faulted_scenario()
+            .slots(30)
+            .crash(Slot(2), 1, Loses::Memory);
+        let causes = causes(&faulted_run(
+            &mut scenario,
+            &Faults {
+                boot_delay: Some((1, Duration::from_millis(1_500))),
+                ..Faults::default()
+            },
+        ));
+        assert!(
+            of_node(&causes, 1).iter().any(|failure| {
+                failure.starts_with("host: its Crash scheduled at")
+                    && failure.contains(" late, past")
+            }),
+            "{causes:?}"
+        );
+    }
+
+    #[test]
+    fn a_crash_due_before_the_run_end_but_reached_after_it_never_ran() {
+        let mut scenario = faulted_scenario().crash(Slot(2), 1, Loses::Memory);
+        let causes = causes(&faulted_run(
+            &mut scenario,
+            &Faults {
+                boot_delay: Some((1, Duration::from_secs(3))),
+                ..Faults::default()
+            },
+        ));
+        assert!(
+            of_node(&causes, 1)
+                .iter()
+                .any(|failure| *failure
+                    == never_ran(&Change::Crash, Offset::deadline(2)).to_string()),
+            "{causes:?}"
+        );
     }
 
     #[test]

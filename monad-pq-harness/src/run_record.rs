@@ -152,6 +152,12 @@ pub(crate) fn ran_late(change: &Change, at: Offset, late: Duration) -> Option<No
     })
 }
 
+pub(crate) fn never_ran(change: &Change, at: Offset) -> NodeFailure {
+    NodeFailure::Host(format!(
+        "its {change:?} scheduled at {at:?} never ran before the run ended"
+    ))
+}
+
 impl NodeFailure {
     pub(crate) fn panicked(thread: String, message: String, harness: bool, up: bool) -> Self {
         match (harness, up) {
