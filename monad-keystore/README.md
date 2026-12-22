@@ -32,12 +32,13 @@ cargo run --release -- create --keystore-path <path_to_keystore_file> --password
 ### Recover:
 
 ```sh
-cargo run --release -- recover --keystore-path <path_to_keystore_file> --password "<password>" [--key-type [bls|secp] | --all-secrets]
+cargo run --release -- recover --keystore-path <path_to_keystore_file> --password "<password>" [--key-type [bls|secp] | --all-secrets] [--pq-key-config <path>]
 ```
 
 - The `recover` command will display the IKM stored in the keystore file (if the password is correct).
 - Since the keystore does not store the key type, providing the key type as a parameter will also display the corresponding private and public key.
-- For a v3 keystore, `recover` shows only what is asked for. With `--key-type`, it shows that key's secret, derivation, private key and public key, and nothing of the other key or the post-quantum root. With `--all-secrets`, it shows both secrets and the post-quantum root, from which every post-quantum key of the node is derived. With neither, it shows only the public keys.
+- For a v3 keystore, `recover` shows only what is asked for. With `--key-type`, it shows that key's secret, derivation, private key and public key, and nothing of the other key or the post-quantum root. With `--all-secrets`, it shows both secrets and the post-quantum root, from which every post-quantum key of the node is derived, and every public key. With neither, it shows only the public keys: SECP, BLS and those of the node's [post-quantum keys](#post-quantum-keys).
+- Pass the same `--pq-key-config` file as the node to see the selected generations and their SHA-256 fingerprints. Without a file, `recover` shows generation 0 for each role. This option requires v3 and conflicts with `--key-type`.
 
 ### Import:
 
@@ -58,6 +59,7 @@ cargo run --release -- inspect --keystore-path <path_to_keystore_file>
 ```
 
 - Shows what a keystore holds without its password. For a v3 keystore that is the scrypt cost and both public keys with their derivations; they are not authenticated until the keystore is decrypted.
+- The post-quantum public keys need the password, since the keys are made from the post-quantum root: `recover` shows them.
 
 ### Merge into v3:
 
@@ -105,3 +107,42 @@ A v3 keystore looks like this:
 - Every value other than the ciphertext is associated data, so a changed value makes decryption fail. The associated data is the parsed values, in a fixed order, not the JSON text, so reformatting the file is harmless.
 - After decrypting, the secrets must give the public keys in the file.
 - No post-quantum key is made from the root directly. Each one has its own seed: HKDF-SHA256 with the root as IKM, no salt, and as info `monad-keystore/pq-key/v1` followed by the key's algorithm, parameter set, role and generation and the seed's length (`PqKeyId` in `src/bundle.rs`). The password, salt and keystore format are not part of it, so re-encrypting the keystore never changes a key.
+
+## Post-quantum keys
+
+A node started with a v3 keystore makes these keys from its post-quantum root at startup (`src/pq_keys.rs`). No protocol uses them yet. A node started with v1 or v2 keystores has none.
+
+| Role | Algorithm | Default generation | Use |
+|------|-----------|------------|-----|
+| `node-signing` | ML-DSA-65 (FIPS 204) | 0 | signing on behalf of the node |
+| `wireauth` | ML-KEM-768 (FIPS 203) | 0 | keying and authenticating wireauth sessions |
+
+- Each key's seed is derived as above, for the key's scheme, parameter set, role and generation. ML-DSA's is the 32-byte ξ of ML-DSA.KeyGen_internal, and ML-KEM's the 64-byte d || z of ML-KEM.KeyGen_internal, so any implementation of the standards makes the same keys from them.
+- ML-DSA signatures are hedged, and a signing domain's prefix is the signature's context string.
+- The node ID remains the secp256k1 point. Rotating either post-quantum key leaves the node ID and the other key unchanged.
+- Role names never change once released: renaming one would change its key.
+
+### Rotating post-quantum keys
+
+To opt in, start `monad-node` with `--identity <v3-file> --pq-key-config <pq.toml>`. For a password-protected keystore, use `--keystore-password-file <path>` to allow the node to derive new generations online. The file should contain just the UTF-8 password and be readable only by the node user. A trailing newline is fine. The node discards the password and root after derivation. A password passed with `--keystore-password` is available only at startup.
+
+The following file stages wireauth generation 1 while keeping generation 0 active for both roles.
+
+```toml
+[node-signing]
+active = 0
+
+[wireauth]
+active = 0
+staged = [1]
+```
+
+Both roles and their `active` numbers are required. The optional `staged` and `retained` lists default to empty. A generation may occur only once per role. Keep this file with the node configuration and restrict who can write it. Startup uses the selection on disk, including after a restart.
+
+For each change, replace the complete file atomically and send the configured node `SIGHUP`. Confirm the generations and fingerprints in the node log before proceeding.
+
+1. **Stage** a new generation by adding it to `staged`. The node reopens the keystore for new keys and checks that the secp256k1 key, BLS key and PQ root still match.
+2. **Activate** a previously staged generation by changing `active` to `1` and removing `staged = [1]`. To keep the old key during the transition, add `retained = [0]`.
+3. **Retire** the old key by removing it from `retained`. The node releases it when existing users finish with the previous selection. The root can still derive it again.
+
+Activation and retirement of loaded keys work with the keystore and password file offline. A failed reload keeps both roles unchanged in memory. Correct the file before restarting. The file controls local key selection only. No network protocol advertises or accepts these credentials yet.

@@ -1,5 +1,7 @@
 # monad-node
 
+With a v3 keystore, `--pq-key-config <pq.toml>` enables [online rotation of post-quantum keys](../monad-keystore/README.md#rotating-post-quantum-keys). Only nodes started with this option handle `SIGHUP` for key rotation.
+
 Starting a Monad consensus node generates a blockdb directory, a ledger directory, a write ahead logging file, and an IPC socket:
 
 Run the following in the repo root directory:

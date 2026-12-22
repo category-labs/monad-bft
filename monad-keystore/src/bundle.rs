@@ -532,12 +532,19 @@ impl KeyBundle {
         &self,
         id: &PqKeyId,
     ) -> Result<Zeroizing<[u8; N]>, KeystoreError> {
-        let info = id.hkdf_info(N)?;
         let mut seed = Zeroizing::new([0_u8; N]);
-        Hkdf::<Sha256>::new(None, &self.pq_root)
-            .expand(&info, seed.as_mut_slice())
-            .map_err(|_| KeystoreError::InvalidPqKeyId("seed length"))?;
+        self.fill_pq_seed(id, seed.as_mut_slice())?;
         Ok(seed)
+    }
+
+    /// Fills `seed` with the seed for the post-quantum key `id`, as
+    /// [KeyBundle::derive_pq_seed] makes it, for a length known only at run
+    /// time.
+    pub(crate) fn fill_pq_seed(&self, id: &PqKeyId, seed: &mut [u8]) -> Result<(), KeystoreError> {
+        let info = id.hkdf_info(seed.len())?;
+        Hkdf::<Sha256>::new(None, &self.pq_root)
+            .expand(&info, seed)
+            .map_err(|_| KeystoreError::InvalidPqKeyId("seed length"))
     }
 }
 

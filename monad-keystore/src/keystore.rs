@@ -135,6 +135,13 @@ pub enum KeystoreError {
     /// A post-quantum key identifier, or the seed length asked for, is
     /// invalid; the value names the field.
     InvalidPqKeyId(&'static str),
+    /// A selection lists a generation more than once for the same role.
+    DuplicatePqGeneration {
+        role: &'static str,
+        generation: u32,
+    },
+    /// A post-quantum key could not be made from its seed.
+    PqKey(monad_pq::PqError),
 }
 
 impl From<serde_json::Error> for KeystoreError {

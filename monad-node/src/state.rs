@@ -46,8 +46,9 @@ use tracing_subscriber::{
     layer::SubscriberExt,
     Layer,
 };
+use zeroize::Zeroizing;
 
-use crate::{cli::Cli, error::NodeSetupError};
+use crate::{cli::Cli, error::NodeSetupError, pq::NodePqKeys};
 
 const REMOTE_FORKPOINT_URL_ENV: &str = "REMOTE_FORKPOINT_URL";
 const REMOTE_VALIDATORS_URL_ENV: &str = "REMOTE_VALIDATORS_URL";
@@ -68,6 +69,8 @@ pub struct NodeState {
     pub secp256k1_identity: KeyPair,
     pub router_identity: KeyPair,
     pub bls12_381_identity: BlsKeyPair,
+    /// Only a node started from a v3 keystore has post-quantum keys.
+    pub pq_keys: Option<NodePqKeys>,
 
     pub forkpoint_path: PathBuf,
     pub validators_path: PathBuf,
@@ -97,6 +100,7 @@ impl NodeState {
     pub fn setup(cmd: &mut clap::Command) -> Result<Self, NodeSetupError> {
         let Cli {
             identity,
+            pq_key_config,
             bls_identity,
             secp_identity,
             node_config: node_config_path,
@@ -115,6 +119,7 @@ impl NodeState {
             statesync_sq_thread_cpu,
             otel_endpoint,
             keystore_password,
+            keystore_password_file,
             record_metrics_interval_seconds,
             pprof,
             manytrace_socket,
@@ -134,14 +139,19 @@ impl NodeState {
         };
         let (reload_handle, agent) = NodeState::setup_tracing(manytrace_socket)?;
 
-        let keystore_password = keystore_password.as_deref().unwrap_or_default();
+        let keystore_password = match &keystore_password_file {
+            Some(path) => Zeroizing::new(std::fs::read_to_string(path)?),
+            None => Zeroizing::new(keystore_password.unwrap_or_default()),
+        };
 
         let identity = Identity::from_cli(identity, secp_identity, bls_identity)?;
         let NodeKeys {
             secp: secp_key,
             router: router_key,
             bls: bls_key,
-        } = identity.load_keys(keystore_password)?;
+            pq: pq_keys,
+        } = identity.load_keys(&keystore_password, pq_key_config, keystore_password_file)?;
+        drop(keystore_password);
         let node_config: MonadNodeConfig =
             toml::from_str(&std::fs::read_to_string(&node_config_path)?)?;
         let config = &node_config.peer_discovery;
@@ -173,6 +183,10 @@ impl NodeState {
             identity.bls_path(),
             hex::encode(bls_key.pubkey().compress())
         );
+        match &pq_keys {
+            Some(keys) => keys.log_public_keys(),
+            None => info!("No post-quantum keys: they need a v3 keystore, passed with --identity"),
+        }
 
         let metrics = parse_metrics_config(&node_config.metrics)?;
 
@@ -222,6 +236,7 @@ impl NodeState {
             secp256k1_identity: secp_key,
             router_identity: router_key,
             bls12_381_identity: bls_key,
+            pq_keys,
 
             forkpoint_path: forkpoint_config_path,
             validators_path: validators_config_path,
@@ -531,6 +546,8 @@ struct NodeKeys {
     secp: KeyPair,
     router: KeyPair,
     bls: BlsKeyPair,
+    /// Only a v3 keystore holds the post-quantum root they are made from.
+    pq: Option<NodePqKeys>,
 }
 
 impl Identity {
@@ -566,17 +583,30 @@ impl Identity {
     }
 
     /// Decrypts each keystore once.
-    fn load_keys(&self, keystore_password: &str) -> Result<NodeKeys, NodeSetupError> {
+    fn load_keys(
+        &self,
+        keystore_password: &str,
+        pq_key_config: Option<PathBuf>,
+        password_file: Option<PathBuf>,
+    ) -> Result<NodeKeys, NodeSetupError> {
         match self {
             Self::Bundle(path) => {
                 let error = |err| keystore_error("--identity", err);
                 let bundle = Keystore::load_bundle(path, keystore_password).map_err(error)?;
-                // No post-quantum keys are used yet, so nothing is derived from
-                // the post-quantum root; dropping the bundle zeroizes it.
+                // dropping the bundle zeroizes its secrets, the post-quantum
+                // root included
                 Ok(NodeKeys {
                     secp: bundle.secp_keypair().map_err(error)?,
                     router: bundle.secp_keypair().map_err(error)?,
                     bls: bundle.bls_keypair().map_err(error)?,
+                    pq: Some(
+                        NodePqKeys::load(&bundle, path, pq_key_config, password_file).map_err(
+                            |msg| NodeSetupError::Custom {
+                                kind: ErrorKind::ValueValidation,
+                                msg,
+                            },
+                        )?,
+                    ),
                 })
             }
             Self::Separate { secp, bls } => {
@@ -588,6 +618,7 @@ impl Identity {
                     router: secp_secret.to_secp(version).map_err(secp_error)?,
                     bls: Keystore::load_bls_key(bls, keystore_password)
                         .map_err(|err| keystore_error("--bls-identity", err))?,
+                    pq: None,
                 })
             }
         }
@@ -609,5 +640,78 @@ fn keystore_error(flag: &str, err: KeystoreError) -> NodeSetupError {
     NodeSetupError::Custom {
         kind: ErrorKind::ValueValidation,
         msg,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use monad_keystore::keystore::{KeystoreSecret, KeystoreVersion};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    // A node's v2 keystores, and the v3 keystore merged from them: the node
+    // gets the same secp256k1 and BLS keys from either, and post-quantum keys
+    // only from the v3 keystore.
+    #[test]
+    fn test_only_a_v3_keystore_gives_post_quantum_keys() {
+        let dir = TempDir::new().unwrap();
+        let password = hex::encode(rand::random::<[u8; 16]>());
+        let secp_path = dir.path().join("id-secp");
+        let bls_path = dir.path().join("id-bls");
+        let v3_path = dir.path().join("id");
+
+        let secp_secret = rand::random::<[u8; 32]>();
+        let bls_secret = rand::random::<[u8; 32]>();
+        for (secret, path) in [(&secp_secret, &secp_path), (&bls_secret, &bls_path)] {
+            Keystore::create_keystore_json_with_version(
+                secret,
+                &password,
+                path,
+                KeystoreVersion::DirectIkm,
+            )
+            .unwrap();
+        }
+        let secp_pubkey = KeystoreSecret::new(secp_secret.to_vec())
+            .to_secp(KeystoreVersion::DirectIkm)
+            .unwrap()
+            .pubkey()
+            .bytes_compressed();
+        let bls_pubkey = KeystoreSecret::new(bls_secret.to_vec())
+            .to_bls(KeystoreVersion::DirectIkm)
+            .unwrap()
+            .pubkey()
+            .compress();
+        let bundle = Keystore::merge_into_bundle(
+            &secp_path,
+            &bls_path,
+            &v3_path,
+            &password,
+            &secp_pubkey,
+            &bls_pubkey,
+        )
+        .unwrap();
+
+        let separate = Identity::from_cli(None, Some(secp_path), Some(bls_path))
+            .unwrap()
+            .load_keys(&password, None, None)
+            .unwrap();
+        let v3 = Identity::from_cli(Some(v3_path), None, None)
+            .unwrap()
+            .load_keys(&password, None, None)
+            .unwrap();
+        for keys in [&separate, &v3] {
+            assert_eq!(keys.secp.pubkey().bytes_compressed(), secp_pubkey);
+            assert_eq!(keys.router.pubkey().bytes_compressed(), secp_pubkey);
+            assert_eq!(keys.bls.pubkey().compress(), bls_pubkey);
+        }
+        assert!(separate.pq.is_none());
+        assert_eq!(
+            v3.pq
+                .expect("a v3 keystore gives post-quantum keys")
+                .keys
+                .public_keys(),
+            bundle.pq_keys().unwrap().public_keys()
+        );
     }
 }
