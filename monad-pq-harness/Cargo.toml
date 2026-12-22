@@ -13,7 +13,7 @@ bytes = { workspace = true }
 hdrhistogram = { workspace = true }
 hex = { workspace = true }
 rapidhash = { workspace = true }
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["process", "time"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

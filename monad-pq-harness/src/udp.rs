@@ -232,7 +232,7 @@ impl Supervisor<'_> {
             node,
             state.incarnation,
             self.dir.path().to_path_buf(),
-            self.clock.genesis_deadline(),
+            &self.clock,
             self.mux.addresses().to_vec(),
         );
         spec.faults = self.faults.children.get(&node).cloned().unwrap_or_default();

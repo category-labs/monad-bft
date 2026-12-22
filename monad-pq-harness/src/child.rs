@@ -48,7 +48,10 @@ use monad_pq_node::{
     harness::{Clock, HarnessTransport, run_node_with},
 };
 use rapidhash::v3::rapidhash_v3;
-use rustix::process::{Pid, Signal, getppid, set_parent_process_death_signal};
+use rustix::{
+    process::{Pid, Signal, getppid, set_parent_process_death_signal},
+    time::{ClockId, clock_gettime},
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tracing::Instrument as _;
@@ -65,7 +68,7 @@ use crate::{
 };
 
 const PROTO: u32 = 4;
-const SPEC_VERSION: u32 = 1;
+const SPEC_VERSION: u32 = 2;
 const MARKER: &str = "@pq-child@ ";
 const TAIL: usize = 64;
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
@@ -81,6 +84,45 @@ pub(crate) struct ChildFaults {
     pub restart_ready_delay_ms: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ClockSample {
+    pub now_ns: u64,
+    pub monotonic_ns: u64,
+}
+
+impl ClockSample {
+    fn take(clock: &Clock) -> Self {
+        (0..5)
+            .map(|_| {
+                let before = monotonic_ns();
+                let now = clock.now().as_nanos();
+                let after = monotonic_ns();
+                let sample = Self {
+                    now_ns: u64::try_from(now).expect("a clock reading in u64 nanoseconds"),
+                    monotonic_ns: before + (after - before) / 2,
+                };
+                (after - before, sample)
+            })
+            .min_by_key(|(gap, _)| *gap)
+            .expect("at least one clock sample")
+            .1
+    }
+}
+
+fn monotonic_ns() -> u64 {
+    let monotonic = clock_gettime(ClockId::Monotonic);
+    u64::try_from(i128::from(monotonic.tv_sec) * 1_000_000_000 + i128::from(monotonic.tv_nsec))
+        .expect("a monotonic reading in u64 nanoseconds")
+}
+
+fn in_child_frame(parent_ns: u64, parent: ClockSample, child: ClockSample) -> Timestamp {
+    let elapsed = i128::from(child.monotonic_ns) - i128::from(parent.monotonic_ns);
+    let skew = i128::from(child.now_ns) - (i128::from(parent.now_ns) + elapsed);
+    let translated =
+        u128::try_from(i128::from(parent_ns) + skew).expect("a translated timestamp is past 1970");
+    Timestamp::from_nanos(translated)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Spec {
     pub spec_version: u32,
@@ -89,6 +131,7 @@ pub(crate) struct Spec {
     pub incarnation: u32,
     pub dir: PathBuf,
     pub genesis_deadline_ns: u64,
+    pub clock: ClockSample,
     pub addresses: Vec<SocketAddr>,
     pub needs: u64,
     pub parent: i32,
@@ -103,7 +146,7 @@ impl Spec {
         node: u64,
         incarnation: u32,
         dir: PathBuf,
-        genesis_deadline: Timestamp,
+        clock: &WallClock,
         addresses: Vec<SocketAddr>,
     ) -> Self {
         Self {
@@ -112,8 +155,9 @@ impl Spec {
             node,
             incarnation,
             dir,
-            genesis_deadline_ns: u64::try_from(genesis_deadline.as_nanos())
+            genesis_deadline_ns: u64::try_from(clock.genesis_deadline().as_nanos())
                 .expect("a genesis deadline in u64 nanoseconds"),
+            clock: ClockSample::take(&clock.node_clock()),
             addresses,
             needs: digest(needs),
             parent: i32::try_from(process::id()).expect("a pid"),
@@ -857,8 +901,13 @@ pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
     let (behaved, double_vote) = behavior::of_node(&scenario.behaviors, &needs, spec.node);
     let stream = Arc::new(Stream::new(spec.node, Arc::clone(&run), double_vote));
     let _ = streamed.set(Arc::clone(&stream));
-    let genesis = Timestamp::from_nanos(spec.genesis_deadline_ns.into());
-    let clock = WallClock::at_genesis(Clock::start(), genesis);
+    let node_clock = Clock::start();
+    let genesis = in_child_frame(
+        spec.genesis_deadline_ns,
+        spec.clock,
+        ClockSample::take(&node_clock),
+    );
+    let clock = WallClock::at_genesis(node_clock, genesis);
     if let Some(at) = spec.faults.exit_at_ns {
         let at = clock.instant_of(Offset::from_nanos(at.into()));
         thread::spawn(move || {
@@ -999,7 +1048,7 @@ mod tests {
             0,
             0,
             dir.path().to_path_buf(),
-            clock.genesis_deadline(),
+            &clock,
             addresses,
         );
         Harness {
@@ -1096,7 +1145,13 @@ mod tests {
         harness.spec.spec_version = SPEC_VERSION + 1;
         let mut child = Hosted::spawn(&harness.spec).expect("spawned");
         let error = child.ready(deadline()).expect_err("refused");
-        assert!(error.contains("spec version 2 from the harness"), "{error}");
+        assert!(
+            error.contains(&format!(
+                "spec version {} from the harness",
+                SPEC_VERSION + 1
+            )),
+            "{error}"
+        );
         let mut harness = self::harness(Duration::from_secs(1));
         harness.spec.needs ^= 1;
         let mut child = Hosted::spawn(&harness.spec).expect("spawned");
@@ -1125,7 +1180,7 @@ mod tests {
             error,
             format!(
                 "speaks child protocol 9 with spec version 1; this harness speaks {PROTO} with \
-                 spec version 1"
+                 spec version {SPEC_VERSION}"
             )
         );
     }
@@ -1203,14 +1258,50 @@ mod tests {
     }
 
     #[test]
+    fn genesis_shifts_by_the_skew_between_the_clocks() {
+        let parent = ClockSample {
+            now_ns: 1_000_000,
+            monotonic_ns: 50_000,
+        };
+        let ahead = ClockSample {
+            now_ns: 1_000_000 + 2_000 + 300,
+            monotonic_ns: 52_000,
+        };
+        let behind = ClockSample {
+            now_ns: 1_000_000 + 2_000 - 700,
+            monotonic_ns: 52_000,
+        };
+        let agrees = ClockSample {
+            now_ns: 1_002_000,
+            monotonic_ns: 52_000,
+        };
+        assert_eq!(
+            in_child_frame(5_000_000, parent, ahead),
+            Timestamp::from_nanos(5_000_300)
+        );
+        assert_eq!(
+            in_child_frame(5_000_000, parent, behind),
+            Timestamp::from_nanos(4_999_300)
+        );
+        assert_eq!(
+            in_child_frame(5_000_000, parent, agrees),
+            Timestamp::from_nanos(5_000_000)
+        );
+    }
+
+    #[test]
     fn the_protocol_lines_are_stable() {
         let spec = Spec {
-            spec_version: 1,
+            spec_version: 2,
             test: "a::test".to_owned(),
             node: 2,
             incarnation: 1,
             dir: PathBuf::from("/run/dir"),
             genesis_deadline_ns: 7,
+            clock: ClockSample {
+                now_ns: 5,
+                monotonic_ns: 11,
+            },
             addresses: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 9))],
             needs: 3,
             parent: 42,
@@ -1218,8 +1309,9 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&spec).expect("serialized"),
-            "{\"spec_version\":1,\"test\":\"a::test\",\"node\":2,\"incarnation\":1,\
-             \"dir\":\"/run/dir\",\"genesis_deadline_ns\":7,\"addresses\":[\"127.0.0.1:9\"],\
+            "{\"spec_version\":2,\"test\":\"a::test\",\"node\":2,\"incarnation\":1,\
+             \"dir\":\"/run/dir\",\"genesis_deadline_ns\":7,\"clock\":{\"now_ns\":5,\
+             \"monotonic_ns\":11},\"addresses\":[\"127.0.0.1:9\"],\
              \"needs\":3,\"parent\":42,\"faults\":{\"panic_at_ns\":null,\"exit_at_ns\":null,\
              \"boot_panic\":false}}"
         );
