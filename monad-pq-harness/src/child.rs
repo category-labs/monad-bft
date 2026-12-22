@@ -1,0 +1,1093 @@
+// Copyright (C) 2025 Category Labs, Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+use std::{
+    collections::VecDeque,
+    convert::identity,
+    env,
+    ffi::OsStr,
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, SocketAddr},
+    panic,
+    path::PathBuf,
+    process::{self, Child, ChildStdin, ExitStatus, Stdio},
+    sync::{Arc, Mutex, PoisonError, mpsc},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use alloy_rlp::Decodable as _;
+use bytes::Bytes;
+use monad_pq_api::{
+    CommitPath, Lanes, Metablock, Slot, Timestamp,
+    chain_sync::{BlockEntry, ChainHash},
+};
+use monad_pq_node::harness::{Clock, HarnessOptions, HarnessTransport, run_node_with};
+use rapidhash::v3::rapidhash_v3;
+use rustix::process::{Pid, Signal, getppid, set_parent_process_death_signal};
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+use tracing::Instrument as _;
+
+use crate::{
+    needs::Needs,
+    observe::{self, Observed, ObservedBlock, RunLog, commit_path, path_name},
+    offset::{Offset, WallClock},
+    recorder::VoteKey,
+    runner::{CHILD_ENV, DESCRIBE_ENV},
+    scenario::Scenario,
+    tap::{Observer, Record, Tap},
+};
+
+const PROTO: u32 = 1;
+const SPEC_VERSION: u32 = 1;
+const MARKER: &str = "@pq-child@ ";
+const TAIL: usize = 64;
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+const QUIESCE: Duration = Duration::from_secs(1);
+pub(crate) const WORKERS: usize = 2;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ChildFaults {
+    pub panic_at_ns: Option<i64>,
+    pub exit_at_ns: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Spec {
+    pub spec_version: u32,
+    pub test: String,
+    pub node: u64,
+    pub incarnation: u32,
+    pub dir: PathBuf,
+    pub genesis_deadline_ns: u64,
+    pub addresses: Vec<SocketAddr>,
+    pub needs: u64,
+    pub parent: i32,
+    #[serde(default)]
+    pub faults: ChildFaults,
+}
+
+impl Spec {
+    pub(crate) fn new(
+        test: &str,
+        needs: &Needs,
+        node: u64,
+        incarnation: u32,
+        dir: PathBuf,
+        genesis_deadline: Timestamp,
+        addresses: Vec<SocketAddr>,
+    ) -> Self {
+        Self {
+            spec_version: SPEC_VERSION,
+            test: test.to_owned(),
+            node,
+            incarnation,
+            dir,
+            genesis_deadline_ns: u64::try_from(genesis_deadline.as_nanos())
+                .expect("a genesis deadline in u64 nanoseconds"),
+            addresses,
+            needs: digest(needs),
+            parent: i32::try_from(process::id()).expect("a pid"),
+            faults: ChildFaults::default(),
+        }
+    }
+}
+
+fn digest(needs: &Needs) -> u64 {
+    rapidhash_v3(&serde_json::to_vec(needs).expect("needs serialize"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WireBlock {
+    slot: u64,
+    entries: String,
+    proposals: Vec<Option<String>>,
+    chain_hash: String,
+    path: String,
+}
+
+impl WireBlock {
+    fn of(entry: &BlockEntry, path: CommitPath) -> Self {
+        Self {
+            slot: entry.slot.0,
+            entries: hex::encode(alloy_rlp::encode(&entry.entries)),
+            proposals: entry
+                .proposals
+                .iter()
+                .map(|proposal| proposal.as_ref().map(hex::encode))
+                .collect(),
+            chain_hash: hex::encode(entry.chain_hash.0),
+            path: path_name(path).to_owned(),
+        }
+    }
+
+    pub(crate) fn entry(&self) -> Result<(BlockEntry, CommitPath), String> {
+        let proposals = self
+            .proposals
+            .iter()
+            .map(|proposal| proposal.as_deref().map(unhex).transpose())
+            .collect::<Result<Vec<Option<Bytes>>, String>>()?;
+        let chain_hash = unhex(&self.chain_hash)?;
+        let entry = BlockEntry {
+            slot: Slot(self.slot),
+            entries: metablock(&self.entries)?,
+            proposals: Lanes::from_vec(proposals).ok_or("no proposal lanes")?,
+            chain_hash: ChainHash(
+                chain_hash[..]
+                    .try_into()
+                    .map_err(|_| "a chain hash of 32 bytes")?,
+            ),
+        };
+        Ok((entry, path(&self.path)?))
+    }
+}
+
+fn unhex(text: &str) -> Result<Bytes, String> {
+    hex::decode(text)
+        .map(Bytes::from)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn metablock(text: &str) -> Result<Metablock, String> {
+    Metablock::decode(&mut &unhex(text)?[..]).map_err(|error| error.to_string())
+}
+
+pub(crate) fn path(text: &str) -> Result<CommitPath, String> {
+    commit_path(text).ok_or_else(|| format!("no commit path {text}"))
+}
+
+fn nanos(at: Offset) -> i64 {
+    i64::try_from(at.as_nanos()).expect("an offset in i64 nanoseconds")
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub(crate) enum Event {
+    Ready {
+        proto: u32,
+        spec_version: u32,
+        bound: SocketAddr,
+        bind_ms: f64,
+    },
+    Block {
+        block: WireBlock,
+        at_ns: i64,
+    },
+    Commit {
+        slot: u64,
+        metablock: String,
+        path: String,
+        at_ns: i64,
+    },
+    Anchor {
+        slot: u64,
+    },
+    Vote {
+        payload: String,
+        at_ns: i64,
+    },
+    TornTail {
+        file: String,
+        dropped: u64,
+    },
+    Host {
+        failure: String,
+    },
+    Flushed,
+    Stopping,
+    Ended,
+    Panicked {
+        thread: String,
+        message: String,
+    },
+    Refused {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+enum Command {
+    Flush,
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Ready {
+    pub bound: SocketAddr,
+    pub bind: Duration,
+    pub spawned_to_ready: Duration,
+    pub received: Instant,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Exit {
+    Stopped,
+    StoppedBadly(String),
+    Unresponsive,
+    Killed,
+    Early(String),
+}
+
+enum Line {
+    Event(Event, Instant),
+    Other(String),
+}
+
+pub(crate) struct Hosted {
+    process: Child,
+    stdin: Option<ChildStdin>,
+    lines: mpsc::Receiver<Line>,
+    tail: VecDeque<String>,
+    early: Vec<Event>,
+    spawned: Instant,
+}
+
+impl Hosted {
+    pub(crate) fn spawn(spec: &Spec) -> io::Result<Self> {
+        let mut command = process::Command::new(env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                &spec.test,
+                "--nocapture",
+                "--test-threads",
+                "1",
+                "--include-ignored",
+            ])
+            .env(
+                CHILD_ENV,
+                serde_json::to_string(spec).expect("a spec serializes"),
+            )
+            .env_remove(DESCRIBE_ENV);
+        Self::start(command, spec.node)
+    }
+
+    fn start(mut command: process::Command, node: u64) -> io::Result<Self> {
+        let mut process = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let spawned = Instant::now();
+        let stdout = process.stdout.take().expect("piped");
+        let (lines, received) = mpsc::channel();
+        let reader = thread::Builder::new()
+            .name(format!("pq-child-{node}"))
+            .spawn(move || read_lines(stdout, &lines));
+        if let Err(error) = reader {
+            let _ = process.kill();
+            let _ = process.wait();
+            return Err(error);
+        }
+        Ok(Self {
+            stdin: process.stdin.take(),
+            process,
+            lines: received,
+            tail: VecDeque::new(),
+            early: Vec::new(),
+            spawned,
+        })
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.process.id()
+    }
+
+    fn line(&mut self, line: Line) -> Option<(Event, Instant)> {
+        match line {
+            Line::Event(event, received) => Some((event, received)),
+            Line::Other(line) => {
+                if self.tail.len() == TAIL {
+                    self.tail.pop_front();
+                }
+                self.tail.push_back(line);
+                None
+            }
+        }
+    }
+
+    fn tail(&self) -> String {
+        self.tail.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+
+    fn next(&mut self, by: Instant) -> Option<(Event, Instant)> {
+        loop {
+            let left = by.saturating_duration_since(Instant::now());
+            let line = self.lines.recv_timeout(left).ok()?;
+            if let Some(event) = self.line(line) {
+                return Some(event);
+            }
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<Event> {
+        let mut events = std::mem::take(&mut self.early);
+        while let Ok(line) = self.lines.try_recv() {
+            events.extend(self.line(line).map(|(event, _)| event));
+        }
+        events
+    }
+
+    pub(crate) fn ready(&mut self, by: Instant) -> Result<Option<Ready>, String> {
+        loop {
+            let Some((event, received)) = self.next(by) else {
+                return match self.exited() {
+                    Some(status) => Err(format!(
+                        "exited with {status} before ready; its output ended with:\n{}",
+                        self.tail()
+                    )),
+                    None => Ok(None),
+                };
+            };
+            match event {
+                Event::Ready {
+                    proto,
+                    spec_version,
+                    bound,
+                    bind_ms,
+                } => {
+                    if (proto, spec_version) != (PROTO, SPEC_VERSION) {
+                        return Err(format!(
+                            "speaks child protocol {proto} with spec version {spec_version}; \
+                             this harness speaks {PROTO} with spec version {SPEC_VERSION}"
+                        ));
+                    }
+                    let ready = Ready {
+                        bound,
+                        bind: Duration::from_secs_f64(bind_ms / 1e3),
+                        spawned_to_ready: received - self.spawned,
+                        received,
+                    };
+                    return Ok(Some(ready));
+                }
+                Event::Refused { reason } => return Err(format!("refused: {reason}")),
+                event => self.early.push(event),
+            }
+        }
+    }
+
+    fn command(&mut self, command: Command) -> io::Result<()> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::other("stdin closed"))?;
+        let mut line = serde_json::to_string(&command).expect("a command serializes");
+        line.push('\n');
+        stdin.write_all(line.as_bytes())?;
+        stdin.flush()
+    }
+
+    #[cfg(test)]
+    fn flush(&mut self, by: Instant) -> Result<Vec<Event>, String> {
+        self.command(Command::Flush)
+            .map_err(|error| format!("the flush command: {error}"))?;
+        let mut events = Vec::new();
+        loop {
+            match self.next(by) {
+                Some((Event::Flushed, _)) => return Ok(events),
+                Some((event, _)) => events.push(event),
+                None => return Err("no flushed event by the deadline".to_owned()),
+            }
+        }
+    }
+
+    pub(crate) fn exited(&mut self) -> Option<ExitStatus> {
+        self.process.try_wait().ok().flatten()
+    }
+
+    pub(crate) fn request_stop(&mut self) {
+        if self.exited().is_none() {
+            let _ = self.command(Command::Stop);
+        }
+        self.stdin = None;
+    }
+
+    pub(crate) fn stop(mut self, by: Instant) -> (Exit, Vec<Event>) {
+        self.request_stop();
+        let status = loop {
+            match self.exited() {
+                Some(status) => break Some(status),
+                None if Instant::now() >= by => {
+                    let _ = self.process.kill();
+                    let _ = self.process.wait();
+                    break None;
+                }
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        let events = self.drain();
+        let stopping = events.contains(&Event::Stopping);
+        let exit = match status {
+            None => Exit::Unresponsive,
+            Some(status) if !stopping => Exit::Early(status.to_string()),
+            Some(status) if status.success() => Exit::Stopped,
+            Some(status) => Exit::StoppedBadly(status.to_string()),
+        };
+        (exit, events)
+    }
+
+    pub(crate) fn kill(mut self) -> (Exit, Vec<Event>) {
+        let exit = match self.exited() {
+            Some(status) => Exit::Early(status.to_string()),
+            None => {
+                let _ = self.process.kill();
+                let _ = self.process.wait();
+                Exit::Killed
+            }
+        };
+        (exit, self.drain())
+    }
+
+    fn drain(&mut self) -> Vec<Event> {
+        let by = Instant::now() + DRAIN_GRACE;
+        let mut events = std::mem::take(&mut self.early);
+        while let Some((event, _)) = self.next(by) {
+            events.push(event);
+        }
+        events
+    }
+}
+
+impl Drop for Hosted {
+    fn drop(&mut self) {
+        if self.exited().is_none() {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+}
+
+fn read_lines(stdout: impl Read, lines: &mpsc::Sender<Line>) {
+    let mut reader = BufReader::new(stdout);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&buffer);
+        let text = text.trim_end_matches(['\n', '\r']);
+        let line = match text.find(MARKER) {
+            Some(at) => {
+                let event =
+                    serde_json::from_str(&text[at + MARKER.len()..]).unwrap_or_else(|error| {
+                        Event::Host {
+                            failure: format!("an undecodable child event ({error}): {text}"),
+                        }
+                    });
+                Line::Event(event, Instant::now())
+            }
+            None => Line::Other(text.to_owned()),
+        };
+        if lines.send(line).is_err() {
+            return;
+        }
+    }
+}
+
+fn write_line(event: &Event) {
+    let mut line = String::from(MARKER);
+    line.push_str(&serde_json::to_string(event).expect("an event serializes"));
+    line.push('\n');
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(line.as_bytes());
+    let _ = out.flush();
+}
+
+fn refuse(reason: String) -> ! {
+    write_line(&Event::Refused { reason });
+    process::exit(2)
+}
+
+enum Out {
+    Event(Event),
+    Block(ObservedBlock),
+    Commit(Slot, Metablock, CommitPath, Offset),
+    Vote(Vec<u8>, Offset),
+    Last,
+}
+
+fn write_out(out: mpsc::Receiver<Out>) {
+    for out in out {
+        let event = match out {
+            Out::Event(event) => event,
+            Out::Block(ObservedBlock { entry, path, at }) => Event::Block {
+                block: WireBlock::of(&entry, path),
+                at_ns: nanos(at),
+            },
+            Out::Commit(slot, metablock, path, at) => Event::Commit {
+                slot: slot.0,
+                metablock: hex::encode(alloy_rlp::encode(&metablock)),
+                path: path_name(path).to_owned(),
+                at_ns: nanos(at),
+            },
+            Out::Vote(payload, at) => Event::Vote {
+                payload: hex::encode(payload),
+                at_ns: nanos(at),
+            },
+            Out::Last => return,
+        };
+        write_line(&event);
+    }
+}
+
+struct Stream {
+    node: u64,
+    run: Arc<RunLog>,
+    order: Mutex<()>,
+    out: mpsc::Sender<Out>,
+    writer: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Stream {
+    fn new(node: u64, run: Arc<RunLog>) -> Self {
+        let (out, events) = mpsc::channel();
+        let writer = thread::Builder::new()
+            .name("pq-child-writer".to_owned())
+            .spawn(move || write_out(events))
+            .unwrap_or_else(|error| refuse(format!("the event writer: {error}")));
+        Self {
+            node,
+            run,
+            order: Mutex::new(()),
+            out,
+            writer: Mutex::new(Some(writer)),
+        }
+    }
+
+    fn send(&self, out: Out) {
+        let _ = self.out.send(out);
+    }
+
+    fn event(&self, event: Event) {
+        self.send(Out::Event(event));
+    }
+
+    fn drain(&self) {
+        let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        for block in self.run.take_blocks(self.node) {
+            self.send(Out::Block(block));
+        }
+        for observed in self.run.take_observed(self.node) {
+            if let Observed::TornTail { file, dropped } = observed {
+                self.event(Event::TornTail { file, dropped });
+            }
+        }
+    }
+
+    fn last(&self) -> ! {
+        self.drain();
+        if let Some(unpaired) = self.run.unpaired(self.node) {
+            self.event(Event::Host {
+                failure: format!(
+                    "slot {} {:?} never paired with its other half",
+                    unpaired.slot.0, unpaired.half
+                ),
+            });
+        }
+        for error in self.run.pairing_errors(self.node) {
+            self.event(Event::Host {
+                failure: format!("block halves mispaired: {error:?}"),
+            });
+        }
+        self.send(Out::Last);
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(writer) = writer.take() {
+            let _ = writer.join();
+        }
+        let _out = io::stdout().lock();
+        process::exit(0)
+    }
+}
+
+impl Record for Stream {
+    fn commit(&self, slot: Slot, metablock: &Metablock, path: CommitPath, at: Offset) {
+        self.send(Out::Commit(slot, metablock.clone(), path, at));
+    }
+
+    fn anchor(&self, _: u32, slot: Slot) {
+        self.event(Event::Anchor { slot: slot.0 });
+    }
+
+    fn vote_sent(&self, _: VoteKey, _: u32, bytes: &[u8], at: Offset) {
+        self.send(Out::Vote(bytes.to_vec(), at));
+    }
+
+    fn routed(&self) {
+        self.drain();
+    }
+}
+
+fn watch_parent(parent: i32) {
+    if let Err(error) = set_parent_process_death_signal(Some(Signal::KILL)) {
+        refuse(format!("PR_SET_PDEATHSIG: {error}"));
+    }
+    if Pid::as_raw(getppid()) != parent {
+        process::exit(1);
+    }
+}
+
+fn serve_commands(stream: &Stream, stop: oneshot::Sender<()>) {
+    for line in io::stdin().lock().lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        match serde_json::from_str(&line) {
+            Ok(Command::Flush) => {
+                stream.drain();
+                stream.event(Event::Flushed);
+            }
+            Ok(Command::Stop) => {
+                stream.event(Event::Stopping);
+                break;
+            }
+            Err(error) => stream.event(Event::Host {
+                failure: format!("an undecodable command ({error}): {line}"),
+            }),
+        }
+    }
+    let _ = stop.send(());
+}
+
+pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
+    let started = Instant::now();
+    observe::install_panic_hook();
+    observe::abort_on_panic();
+    let recorded = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        write_line(&Event::Panicked {
+            thread: thread::current().name().unwrap_or("<unnamed>").to_owned(),
+            message: info.payload_as_str().unwrap_or("Box<dyn Any>").to_owned(),
+        });
+        recorded(info);
+    }));
+    let spec: Spec = spec
+        .to_str()
+        .ok_or_else(|| "not UTF-8".to_owned())
+        .and_then(|spec| serde_json::from_str(spec).map_err(|error| error.to_string()))
+        .unwrap_or_else(|error| refuse(format!("{CHILD_ENV} does not parse: {error}")));
+    if spec.spec_version != SPEC_VERSION {
+        refuse(format!(
+            "spec version {} from the harness; this child reads {SPEC_VERSION}",
+            spec.spec_version
+        ));
+    }
+    if spec.test != test {
+        refuse(format!("the spec is for {}, this is {test}", spec.test));
+    }
+    let needs = scenario
+        .needs()
+        .unwrap_or_else(|refusal| refuse(refusal.to_string()));
+    if digest(&needs) != spec.needs {
+        refuse(format!(
+            "the scenario value rebuilt to other needs (seed {}): it must not depend on \
+             anything but its builder",
+            needs.seed
+        ));
+    }
+    watch_parent(spec.parent);
+    assert!(
+        observe::install(),
+        "a hosted child needs the harness's tracing layer as the global subscriber"
+    );
+    let run = Arc::new(
+        RunLog::register(needs.nodes, None).unwrap_or_else(|error| panic!("the run log: {error}")),
+    );
+    let stream = Arc::new(Stream::new(spec.node, Arc::clone(&run)));
+    let genesis = Timestamp::from_nanos(spec.genesis_deadline_ns.into());
+    let clock = WallClock::at_genesis(Clock::start(), genesis);
+    if let Some(at) = spec.faults.exit_at_ns {
+        let at = clock.instant_of(Offset::from_nanos(at.into()));
+        thread::spawn(move || {
+            thread::sleep(at.map_or(Duration::ZERO, |at| {
+                at.saturating_duration_since(Instant::now())
+            }));
+            process::exit(0)
+        });
+    }
+    let generator = scenario
+        .config_gen(&needs)
+        .addresses(spec.addresses.clone())
+        .persist_under(&spec.dir)
+        .genesis_deadline(genesis);
+    let config = generator.node_incarnation(spec.node, spec.incarnation);
+    let epoch = config
+        .node
+        .epoch_manager()
+        .unwrap_or_else(|error| refuse(format!("boot failed: {error:?}")))
+        .genesis();
+    let observer = Observer {
+        node: spec.node,
+        incarnation: spec.incarnation,
+        run: Arc::clone(&run),
+        recorder: Arc::clone(&stream) as Arc<dyn Record>,
+        clock,
+        epoch,
+        panic_at: spec
+            .faults
+            .panic_at_ns
+            .map(|at| Offset::from_nanos(at.into())),
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(WORKERS)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|error| refuse(format!("the runtime: {error}")));
+    let served = Arc::clone(&stream);
+    let (stop, stopped) = oneshot::channel();
+    let node = async move {
+        let options = HarnessOptions {
+            wrap_router: |inner| Tap::new(inner, observer),
+            transport: HarnessTransport::Udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            wrap_stores: identity,
+            clock: clock.node_clock(),
+        };
+        let harnessed = run_node_with(config, options)
+            .await
+            .unwrap_or_else(|error| refuse(format!("boot failed: {error}")));
+        let bound = harnessed
+            .bound
+            .expect("a UDP transport reports its address");
+        served.event(Event::Ready {
+            proto: PROTO,
+            spec_version: SPEC_VERSION,
+            bound,
+            bind_ms: started.elapsed().as_secs_f64() * 1e3,
+        });
+        thread::spawn(move || serve_commands(&served, stop));
+        let _writer_crash = harnessed.writer_crash;
+        tokio::select! {
+            () = harnessed.node => true,
+            _ = stopped => false,
+        }
+    };
+    let ended = runtime.block_on(node.instrument(run.span()));
+    runtime.shutdown_timeout(QUIESCE);
+    if ended {
+        stream.event(Event::Ended);
+    }
+    stream.last()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::UdpSocket;
+
+    use monad_pq_api::{Entry, da::Scheme};
+
+    use super::*;
+    use crate::{files::RunDir, scenario::Question, select::Backend};
+
+    const HOSTED: &str = "child::tests::hosted";
+
+    fn hosted_scenario() -> Scenario {
+        Scenario::new(Question::Runtime, 4)
+            .seed(0xC417)
+            .slots(20)
+            .scheme(Scheme::D33LeanSig)
+            .pin(Backend::Udp)
+    }
+
+    #[test]
+    #[ignore = "the body of a hosted child, run by the tests below"]
+    fn hosted() {
+        crate::runner::run(hosted_scenario());
+    }
+
+    struct Harness {
+        _dir: RunDir,
+        _peers: Vec<UdpSocket>,
+        spec: Spec,
+    }
+
+    fn harness(lead: Duration) -> Harness {
+        let dir = RunDir::new();
+        let peers: Vec<UdpSocket> = (0..4)
+            .map(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bound"))
+            .collect();
+        let addresses = peers
+            .iter()
+            .map(|peer| peer.local_addr().expect("an address"))
+            .collect();
+        let needs = hosted_scenario().needs().expect("needs");
+        let clock = WallClock::genesis_after(Clock::start(), lead);
+        let spec = Spec::new(
+            HOSTED,
+            &needs,
+            0,
+            0,
+            dir.path().to_path_buf(),
+            clock.genesis_deadline(),
+            addresses,
+        );
+        Harness {
+            _dir: dir,
+            _peers: peers,
+            spec,
+        }
+    }
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(30)
+    }
+
+    fn fake(script: &str) -> Hosted {
+        let mut command = process::Command::new("sh");
+        command.args(["-c", script]);
+        Hosted::start(command, 0).expect("spawned")
+    }
+
+    fn wait_exit(child: &mut Hosted) {
+        let by = deadline();
+        while child.exited().is_none() && Instant::now() < by {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_hosted_child_reports_ready_flushes_and_stops_cleanly() {
+        let harness = harness(Duration::from_millis(300));
+        let mut child = Hosted::spawn(&harness.spec).expect("spawned");
+        let ready = child.ready(deadline()).expect("ready").expect("in time");
+        assert_eq!(ready.bound.ip(), Ipv4Addr::LOCALHOST);
+        assert_ne!(ready.bound.port(), 0);
+        assert!(ready.bind <= ready.spawned_to_ready, "{ready:?}");
+        thread::sleep(Duration::from_millis(1_000));
+        child.flush(deadline()).expect("flushed");
+        assert!(child.exited().is_none());
+        let (exit, events) = child.stop(deadline());
+        assert_eq!(exit, Exit::Stopped);
+        let hosts: Vec<&Event> = events
+            .iter()
+            .filter(|event| matches!(event, Event::Host { .. }))
+            .collect();
+        assert!(hosts.is_empty(), "{hosts:?}");
+    }
+
+    #[test]
+    fn a_hosted_child_that_exits_before_stop_ends_early() {
+        let mut harness = harness(Duration::from_millis(300));
+        harness.spec.faults.exit_at_ns = Some(nanos(Offset::deadline(2)));
+        let mut child = Hosted::spawn(&harness.spec).expect("spawned");
+        child.ready(deadline()).expect("ready").expect("in time");
+        wait_exit(&mut child);
+        let (exit, _) = child.stop(deadline());
+        assert_eq!(exit, Exit::Early("exit status: 0".to_owned()));
+    }
+
+    #[test]
+    fn a_hosted_child_panic_is_reported_then_aborts() {
+        let mut harness = harness(Duration::from_millis(300));
+        harness.spec.faults.panic_at_ns = Some(nanos(Offset::deadline(2)));
+        let mut child = Hosted::spawn(&harness.spec).expect("spawned");
+        child.ready(deadline()).expect("ready").expect("in time");
+        wait_exit(&mut child);
+        let (exit, events) = child.stop(deadline());
+        let Exit::Early(status) = exit else {
+            panic!("{exit:?}");
+        };
+        assert!(status.contains("SIGABRT"), "{status}");
+        let panics: Vec<&Event> = events
+            .iter()
+            .filter(|event| matches!(event, Event::Panicked { .. }))
+            .collect();
+        assert_eq!(panics.len(), 1, "{events:?}");
+        let Event::Panicked { message, .. } = panics[0] else {
+            unreachable!()
+        };
+        assert_eq!(message, "a test fault in node 0's router");
+    }
+
+    #[test]
+    fn a_hosted_child_refuses_another_spec_version_and_other_needs() {
+        let mut harness = harness(Duration::from_secs(1));
+        harness.spec.spec_version = SPEC_VERSION + 1;
+        let mut child = Hosted::spawn(&harness.spec).expect("spawned");
+        let error = child.ready(deadline()).expect_err("refused");
+        assert!(error.contains("spec version 2 from the harness"), "{error}");
+        let mut harness = self::harness(Duration::from_secs(1));
+        harness.spec.needs ^= 1;
+        let mut child = Hosted::spawn(&harness.spec).expect("spawned");
+        let error = child.ready(deadline()).expect_err("refused");
+        assert!(error.contains("rebuilt to other needs"), "{error}");
+    }
+
+    #[test]
+    fn a_hosted_child_exits_when_its_stdin_closes() {
+        let harness = harness(Duration::from_secs(1));
+        let mut child = Hosted::spawn(&harness.spec).expect("spawned");
+        child.ready(deadline()).expect("ready").expect("in time");
+        child.stdin = None;
+        wait_exit(&mut child);
+        assert!(child.exited().is_some_and(|status| status.success()));
+    }
+
+    #[test]
+    fn another_protocol_in_ready_is_refused_by_the_harness() {
+        let mut child = fake(
+            "echo '@pq-child@ {\"event\":\"ready\",\"proto\":9,\"spec_version\":1,\
+             \"bound\":\"127.0.0.1:1\",\"bind_ms\":0.5}'; exec sleep 30",
+        );
+        let error = child.ready(deadline()).expect_err("refused");
+        assert_eq!(
+            error,
+            "speaks child protocol 9 with spec version 1; this harness speaks 1 with spec \
+             version 1"
+        );
+    }
+
+    #[test]
+    fn a_child_not_ready_by_the_deadline_is_not_ready_yet() {
+        let mut child = fake("exec sleep 30");
+        let by = Instant::now() + Duration::from_millis(100);
+        assert_eq!(child.ready(by), Ok(None));
+        let (exit, _) = child.kill();
+        assert_eq!(exit, Exit::Killed);
+    }
+
+    #[test]
+    fn a_child_that_ignores_stop_is_killed_as_unresponsive() {
+        let child = fake("exec sleep 30");
+        let (exit, _) = child.stop(Instant::now() + Duration::from_millis(200));
+        assert_eq!(exit, Exit::Unresponsive);
+    }
+
+    #[test]
+    fn an_acknowledged_stop_that_exits_nonzero_stopped_badly() {
+        let child = fake("read line; echo '@pq-child@ {\"event\":\"stopping\"}'; exit 3");
+        let (exit, events) = child.stop(deadline());
+        assert_eq!(exit, Exit::StoppedBadly("exit status: 3".to_owned()));
+        assert_eq!(events, [Event::Stopping]);
+    }
+
+    #[test]
+    fn an_exit_without_acknowledging_stop_is_early() {
+        let child = fake("read line; exit 0");
+        let (exit, _) = child.stop(deadline());
+        assert_eq!(exit, Exit::Early("exit status: 0".to_owned()));
+    }
+
+    #[test]
+    fn an_undecodable_event_line_is_a_host_event() {
+        let mut child = fake("echo 'test x ... @pq-child@ {nope'; echo 'libtest noise'");
+        wait_exit(&mut child);
+        let (_, events) = child.kill();
+        let [Event::Host { failure }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert!(
+            failure.starts_with("an undecodable child event (") && failure.ends_with("{nope"),
+            "{failure}"
+        );
+    }
+
+    #[test]
+    fn an_exited_child_is_drained_to_its_end() {
+        let mut child = fake(
+            "i=0; while [ $i -lt 2000 ]; do i=$((i+1)); \
+             echo \"@pq-child@ {\\\"event\\\":\\\"anchor\\\",\\\"slot\\\":$i}\"; done",
+        );
+        wait_exit(&mut child);
+        let (exit, events) = child.kill();
+        assert_eq!(exit, Exit::Early("exit status: 0".to_owned()));
+        assert_eq!(events.len(), 2000);
+        assert_eq!(events[1999], Event::Anchor { slot: 2000 });
+    }
+
+    #[test]
+    fn the_protocol_lines_are_stable() {
+        let spec = Spec {
+            spec_version: 1,
+            test: "a::test".to_owned(),
+            node: 2,
+            incarnation: 1,
+            dir: PathBuf::from("/run/dir"),
+            genesis_deadline_ns: 7,
+            addresses: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 9))],
+            needs: 3,
+            parent: 42,
+            faults: ChildFaults::default(),
+        };
+        assert_eq!(
+            serde_json::to_string(&spec).expect("serialized"),
+            "{\"spec_version\":1,\"test\":\"a::test\",\"node\":2,\"incarnation\":1,\
+             \"dir\":\"/run/dir\",\"genesis_deadline_ns\":7,\"addresses\":[\"127.0.0.1:9\"],\
+             \"needs\":3,\"parent\":42,\"faults\":{\"panic_at_ns\":null,\"exit_at_ns\":null}}"
+        );
+        let lines = [
+            (
+                Event::Ready {
+                    proto: 1,
+                    spec_version: 1,
+                    bound: SocketAddr::from((Ipv4Addr::LOCALHOST, 9)),
+                    bind_ms: 0.5,
+                },
+                "{\"event\":\"ready\",\"proto\":1,\"spec_version\":1,\"bound\":\"127.0.0.1:9\",\
+                 \"bind_ms\":0.5}",
+            ),
+            (
+                Event::Commit {
+                    slot: 3,
+                    metablock: "c180".to_owned(),
+                    path: "Fast".to_owned(),
+                    at_ns: -5,
+                },
+                "{\"event\":\"commit\",\"slot\":3,\"metablock\":\"c180\",\"path\":\"Fast\",\
+                 \"at_ns\":-5}",
+            ),
+            (Event::Stopping, "{\"event\":\"stopping\"}"),
+            (
+                Event::Panicked {
+                    thread: "t".to_owned(),
+                    message: "m".to_owned(),
+                },
+                "{\"event\":\"panicked\",\"thread\":\"t\",\"message\":\"m\"}",
+            ),
+        ];
+        for (event, line) in lines {
+            assert_eq!(serde_json::to_string(&event).expect("serialized"), line);
+            assert_eq!(serde_json::from_str::<Event>(line).expect("parsed"), event);
+        }
+        assert_eq!(
+            serde_json::to_string(&Command::Stop).expect("serialized"),
+            "{\"command\":\"stop\"}"
+        );
+        assert_eq!(
+            serde_json::to_string(&Command::Flush).expect("serialized"),
+            "{\"command\":\"flush\"}"
+        );
+    }
+
+    #[test]
+    fn a_block_round_trips_through_its_wire_form() {
+        let entry = BlockEntry {
+            slot: Slot(3),
+            entries: Lanes::from_vec(vec![Entry::Excluded, Entry::Excluded]).expect("lanes"),
+            proposals: Lanes::from_vec(vec![Some(Bytes::from_static(b"tx")), None]).expect("lanes"),
+            chain_hash: ChainHash([7; 32]),
+        };
+        let block = WireBlock::of(&entry, CommitPath::Coda);
+        let line = serde_json::to_string(&block).expect("serialized");
+        let block: WireBlock = serde_json::from_str(&line).expect("parsed");
+        assert_eq!(block.entry(), Ok((entry.clone(), CommitPath::Coda)));
+        let encoded = hex::encode(alloy_rlp::encode(&entry.entries));
+        assert_eq!(metablock(&encoded), Ok(entry.entries));
+        assert_eq!(path("HaltingGadget"), Ok(CommitPath::HaltingGadget));
+        assert!(path("Slow").is_err());
+    }
+}

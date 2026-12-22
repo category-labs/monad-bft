@@ -16,6 +16,7 @@
 //! Whole-validator scenario harnesses for the monad-pq node.
 
 mod behavior;
+mod child;
 pub mod configgen;
 mod files;
 mod fragment_attack;
@@ -32,7 +33,9 @@ pub mod runner;
 pub mod scenario;
 pub mod select;
 pub mod sim;
+mod tap;
 mod text;
+mod udp;
 
 pub mod prelude {
     pub use std::time::Duration;

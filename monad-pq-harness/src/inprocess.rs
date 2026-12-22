@@ -14,13 +14,11 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 mod hub;
-mod tap;
 
 use std::{
     collections::BTreeMap,
     convert::identity,
-    ffi::OsStr,
-    path::{Path, PathBuf},
+    path::PathBuf,
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -42,10 +40,7 @@ use monad_pq_node::{
 use tokio::{sync::oneshot, task};
 use tracing::Instrument;
 
-use self::{
-    hub::{Carried, Due, Hub, Incarnation, Injections, PortFault, Tick},
-    tap::{Observer, Tap},
-};
+use self::hub::{Carried, Due, Hub, Incarnation, Injections, PortFault, Tick};
 use crate::{
     behavior::{Behavior, BehaviorRouter, DoubleVote},
     configgen::{ConfigGen, SLOT_INTERVAL, synthetic_address},
@@ -61,6 +56,7 @@ use crate::{
     runner::run_checks,
     scenario::{Change, Persist, PersistLog, Scenario},
     select::Selection,
+    tap::{Observer, Record, Tap, finality},
 };
 
 const INBOUND_QUEUE: usize = 4096;
@@ -391,6 +387,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
             .iter()
             .map(|fired| fired.load(Ordering::Relaxed))
             .collect(),
+        unmeasured: Vec::new(),
     };
     let verdict = judge(&records, selection);
     println!("{}", verdict.judged());
@@ -575,16 +572,7 @@ impl NodeRun {
             let Observed::TornTail { file, dropped } = observed else {
                 continue;
             };
-            let name = Path::new(&file).file_name();
-            match files::LOGS
-                .into_iter()
-                .find(|log| name == Some(OsStr::new(log.file_name())))
-            {
-                Some(log) => self.recorder().torn_tail(incarnation, log, dropped),
-                None => self.recorder().failed(NodeFailure::Host(format!(
-                    "a torn tail of {file}, which is no persist log the harness knows"
-                ))),
-            }
+            self.recorder().torn_file(incarnation, &file, dropped);
         }
     }
 
@@ -610,7 +598,7 @@ impl NodeRun {
             node,
             incarnation,
             run: Arc::clone(&self.run),
-            recorder: Arc::clone(&self.recorder),
+            recorder: Arc::clone(&self.recorder) as Arc<dyn Record>,
             clock: self.clock,
             epoch,
             panic_at: self.panic_at,
@@ -787,22 +775,10 @@ fn down_ticks(carried: &mut Carried, node: u64, missed: Vec<Tick>, since: Option
 }
 
 fn print_host(settled: &[(Recorder, Option<NodeEnd>)], proposing: Duration, wall: Duration) {
-    let mut finality: Vec<i128> = settled
-        .iter()
-        .flat_map(|(recorder, _)| recorder.commits().iter())
-        .map(|(slot, (.., at))| at.as_nanos() - (Offset::deadline(slot.0) - proposing).as_nanos())
-        .collect();
-    finality.sort_unstable();
-    let percentile = |p: usize| {
-        let at = finality.get(finality.len().saturating_sub(1) * p / 100);
-        at.map_or("-".to_owned(), |nanos| {
-            format!("{:?}", Offset::from_nanos(*nanos))
-        })
-    };
+    let recorders = settled.iter().map(|(recorder, _)| recorder);
     println!(
-        "  in-process host: wall {wall:?}, commit after its slot's proposals open: p50 {} p99 {}",
-        percentile(50),
-        percentile(99)
+        "  in-process host: wall {wall:?}, {}",
+        finality(recorders, proposing)
     );
     for (node, (recorder, end)) in settled.iter().enumerate() {
         let Some(end) = end else {

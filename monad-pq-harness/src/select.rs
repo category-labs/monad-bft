@@ -37,7 +37,8 @@ use crate::{
 };
 
 const MAX_IN_PROCESS_NODES: u64 = 32;
-const NOT_BUILT: &str = "not built yet";
+const MAX_UDP_NODES: u64 = 16;
+const NOT_LOWERED_ON_UDP: &str = "not lowered on UDP yet";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -57,10 +58,6 @@ fn is_hollow(scheme: Scheme) -> bool {
 
 impl Backend {
     const CHEAPEST_FIRST: [Self; 3] = [Self::Sim, Self::InProcess, Self::Udp];
-
-    fn built(self) -> bool {
-        self != Self::Udp
-    }
 
     fn serves(self, question: Question) -> bool {
         match question {
@@ -83,6 +80,7 @@ impl Backend {
 
     fn op_label(self, op: &Op, storage: Storage) -> Label {
         match (self, op) {
+            (Self::Udp, _) => Label::Unsupported(NOT_LOWERED_ON_UDP),
             (
                 _,
                 Op::Crash {
@@ -110,7 +108,6 @@ impl Backend {
                     loses: Loses::Fds, ..
                 },
             ) => Label::Unsupported("the node is no process of its own"),
-            (Self::Udp, Op::Crash { .. }) => Label::Native,
             (
                 Self::Sim,
                 Op::Restart {
@@ -121,13 +118,6 @@ impl Backend {
                 "the sim's stores are in memory, with no log tail to tear: run it on \
                  .storage(Storage::File)",
             ),
-            (
-                Self::Udp,
-                Op::Restart {
-                    persist: Persist::LedgerLost,
-                    ..
-                },
-            ) => Label::Unsupported("a lost ledger store is not lowered on UDP yet"),
             (_, Op::Restart { .. }) => Label::Native,
             (_, Op::Join { .. }) => Label::Native,
         }
@@ -216,13 +206,21 @@ impl Backend {
     fn tx_label(self) -> Label {
         match self {
             Self::Sim | Self::InProcess => Label::Native,
-            Self::Udp => Label::Unsupported("lands with the UDP mux"),
+            Self::Udp => Label::Unsupported(NOT_LOWERED_ON_UDP),
+        }
+    }
+
+    fn behavior_label(self) -> Label {
+        match self {
+            Self::Sim | Self::InProcess => Label::Native,
+            Self::Udp => Label::Unsupported(NOT_LOWERED_ON_UDP),
         }
     }
 
     fn inject_label(self, inject: &Inject) -> Label {
         match self {
-            Self::InProcess | Self::Udp if !inject.frameable() => Label::Unsupported(
+            Self::Udp => Label::Unsupported(NOT_LOWERED_ON_UDP),
+            Self::InProcess if !inject.frameable() => Label::Unsupported(
                 "a message over the transport's largest message cannot be framed on this backend",
             ),
             _ => Label::Native,
@@ -289,7 +287,7 @@ impl Backend {
         }));
         labels.extend(needs.behaviors.iter().map(|node| NamedLabel {
             op: format!(".behavior({node}, ..)"),
-            label: Label::Native,
+            label: self.behavior_label(),
             detail: Some(format!(
                 "node {node} is byzantine: counted toward f, scoped for the whole run, out of the \
                  clock quorum and left out of the safety oracles; what its router does is not \
@@ -298,7 +296,7 @@ impl Backend {
         }));
         labels.extend(needs.double_votes.iter().map(|op| NamedLabel {
             op: op.to_string(),
-            label: Label::Native,
+            label: self.behavior_label(),
             detail: Some(format!(
                 "node {node} sends a second, different Cadence vote (entries flipped), signed \
                  with its own key, for the first slot at or after {from} it votes in, once per \
@@ -353,14 +351,24 @@ impl Backend {
         if !self.serves(needs.question) {
             unmet.push(format!("does not serve a {} question", needs.question));
         }
-        if !self.built() {
-            unmet.push(NOT_BUILT.to_owned());
+        if self == Self::Udp && needs.question == Question::Operations {
+            unmet.push(
+                "an operations question needs the stock binary, which the UDP backend does not \
+                 run yet"
+                    .to_owned(),
+            );
         }
         if self == Self::InProcess && needs.nodes > MAX_IN_PROCESS_NODES {
             unmet.push(format!(
                 "n = {} is above the provisional in-process ceiling of {MAX_IN_PROCESS_NODES}, \
                  unmeasured: set from the stock node's tmpfs numbers (timing-faithful to about \
                  n = 40) until this backend is measured",
+                needs.nodes
+            ));
+        }
+        if self == Self::Udp && needs.nodes > MAX_UDP_NODES {
+            unmet.push(format!(
+                "n = {} is above the provisional UDP ceiling of {MAX_UDP_NODES}, unmeasured",
                 needs.nodes
             ));
         }
@@ -679,31 +687,54 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
                 env::temp_dir().display()
             ));
         }
-        (Backend::InProcess, _) => preconditions.push(format!(
+        (Backend::InProcess | Backend::Udp, _) => preconditions.push(format!(
             "persist logs and the ledger in files under {}, a dir per run and node, whatever \
              the storage op says",
             env::temp_dir().display()
         )),
-        _ => {}
     }
-    if backend == Backend::InProcess {
-        preconditions.push(
+    match backend {
+        Backend::Sim => return preconditions,
+        Backend::InProcess => preconditions.push(
             "executor: one current-thread tokio runtime per node, on its own thread, which \
              the node shares with its hub port; production runs the node on main's runtime"
                 .to_owned(),
-        );
-        preconditions.push(
-            "timing is faithful only while the run has the host to itself, not beside parallel \
-             tests"
-                .to_owned(),
-        );
-        preconditions.push(if cfg!(debug_assertions) {
-            "build: debug assertions on, so timing is not faithful".to_owned()
-        } else {
-            "build: debug assertions off".to_owned()
-        });
+        ),
+        Backend::Udp => preconditions.push(format!(
+            "node kind: a hosted child per node, this test binary re-executed, which runs the \
+             node on its test thread and its transport on {} tokio workers; production runs \
+             main's multi-thread runtime",
+            crate::child::WORKERS
+        )),
+    }
+    preconditions.push(
+        "timing is faithful only while the run has the host to itself, not beside parallel tests"
+            .to_owned(),
+    );
+    let debug = match cfg!(debug_assertions) {
+        true => "debug assertions on, so timing is not faithful",
+        false => "debug assertions off",
+    };
+    match build_profile() {
+        Some(profile) if profile == "harness" => {
+            preconditions.push(format!("build: profile {profile}, {debug}"));
+        }
+        Some(profile) => preconditions.push(format!(
+            "build: profile {profile}, {debug}; run under --cargo-profile harness for \
+             timing-faithful results"
+        )),
+        None => preconditions.push(format!(
+            "build: profile unknown, {debug}; run under --cargo-profile harness for \
+             timing-faithful results"
+        )),
     }
     preconditions
+}
+
+fn build_profile() -> Option<String> {
+    let exe = env::current_exe().ok()?;
+    let deps = exe.parent().filter(|dir| dir.ends_with("deps"))?;
+    Some(deps.parent()?.file_name()?.to_string_lossy().into_owned())
 }
 
 fn fragment_detail(inject: &InjectFragment) -> String {
@@ -1156,7 +1187,12 @@ mod tests {
                 .is_some_and(|detail| detail.starts_with("synthesized")),
             "{selection}"
         );
-        assert_eq!(Backend::Udp.unmet(&selection.needs), [NOT_BUILT]);
+        let udp = Backend::Udp.unmet(&selection.needs);
+        assert_eq!(udp.len(), 2, "{udp:?}");
+        assert!(
+            udp.iter()
+                .all(|why| why.ends_with("is unsupported: not lowered on UDP yet"))
+        );
     }
 
     #[test]
@@ -1175,10 +1211,7 @@ mod tests {
             header.contains("precondition: executor: one current-thread"),
             "{header}"
         );
-        assert!(
-            header.contains("precondition: build: debug assertions"),
-            "{header}"
-        );
+        assert!(header.contains("precondition: build: profile "), "{header}");
         let pinned = plan(&plain(4).pin(Backend::InProcess), Env::default()).expect("pinned");
         assert_eq!(pinned.backend, Backend::InProcess);
         let refusal = plan(
@@ -1190,7 +1223,7 @@ mod tests {
             unmet(&refusal, Backend::Sim),
             ["the scenario is pinned to in-process"]
         );
-        let refusal = plan(&plain(4).pin(Backend::Udp), Env::default()).expect_err("refused");
+        let refusal = plan(&plain(17).pin(Backend::Udp), Env::default()).expect_err("refused");
         assert!(unmet(&refusal, Backend::Sim)[0].contains("pinned to udp"));
         let selection = plan(&plain(4).pin(Backend::Sim), Env::default()).expect("pinned");
         assert_eq!(selection.reason, "pinned by the scenario");
@@ -1733,7 +1766,7 @@ mod tests {
         assert_eq!(label(Backend::InProcess), Label::Native);
         assert_eq!(
             label(Backend::Udp),
-            Label::Unsupported("lands with the UDP mux")
+            Label::Unsupported("not lowered on UDP yet")
         );
         let selection = plan(&scenario, Env::default()).expect("selected");
         assert!(
@@ -1788,7 +1821,7 @@ mod tests {
         );
         assert_eq!(needs["sim_hatches"][0]["name"], ".sim_check(..)");
         assert_eq!(needs["node_sources"]["1"], "mempool");
-        let refusal = plan(&plain(4).pin(Backend::Udp), Env::default()).expect_err("refused");
+        let refusal = plan(&plain(17).pin(Backend::Udp), Env::default()).expect_err("refused");
         let refusal = serde_json::to_value(&refusal).expect("serializes");
         assert_eq!(refusal["no_backend"]["backends"][0][0], "sim");
     }
@@ -1810,7 +1843,7 @@ mod tests {
         )
         .expect_err("refused");
         assert!(!refusal.to_string().contains("question alone"), "{refusal}");
-        let refusal = plan(&plain(4).pin(Backend::Udp), Env::default()).expect_err("refused");
+        let refusal = plan(&plain(17).pin(Backend::Udp), Env::default()).expect_err("refused");
         assert!(!refusal.to_string().contains("question alone"), "{refusal}");
     }
 
@@ -2819,13 +2852,8 @@ mod tests {
         assert_eq!(in_process.backend, Backend::InProcess);
         assert_eq!(in_process.labels[1].label, Label::Native);
         assert_eq!(
-            Backend::Udp.unmet(&in_process.needs),
-            [
-                NOT_BUILT.to_owned(),
-                ".restart(Slot(40), 3, Persist::LedgerLost) is unsupported: a lost ledger store \
-                 is not lowered on UDP yet"
-                    .to_owned()
-            ]
+            Backend::Udp.unmet(&in_process.needs)[1],
+            ".restart(Slot(40), 3, Persist::LedgerLost) is unsupported: not lowered on UDP yet"
         );
         let value = serde_json::to_value(&selection.needs.schedule[1]).expect("serializes");
         assert_eq!(value["op"]["persist"], "ledger_lost");
@@ -2843,7 +2871,10 @@ mod tests {
             .collect();
         assert_eq!(scopes, [(".behavior(1, ..)", "it carries a behavior")]);
         assert!(Backend::InProcess.unmet(needs).is_empty());
-        assert_eq!(Backend::Udp.unmet(needs), [NOT_BUILT]);
+        assert_eq!(
+            Backend::Udp.unmet(needs),
+            [".behavior(1, ..) is unsupported: not lowered on UDP yet"]
+        );
         let header = selection.to_string();
         assert!(
             header.contains(".behavior(1, ..): native; node 1 is byzantine"),
@@ -2961,7 +2992,10 @@ mod tests {
         assert!(needs.byzantine.is_empty());
         assert!(needs.scopes.is_empty());
         assert!(Backend::InProcess.unmet(needs).is_empty());
-        assert_eq!(Backend::Udp.unmet(needs), [NOT_BUILT]);
+        assert_eq!(
+            Backend::Udp.unmet(needs),
+            [".double_vote(1, Slot(10)) is unsupported: not lowered on UDP yet"]
+        );
         let header = selection.to_string();
         assert!(
             header.contains(

@@ -23,7 +23,7 @@ use monad_pq_coda::{CodaMessage, View};
 use monad_pq_net::wire::WireMessage;
 
 use crate::{
-    files::Tear,
+    files::{self, Tear},
     offset::Offset,
     run_record::{Equivocated, NodeFailure, OwnVote, RunRecord, TornLog, TornTail},
     scenario::PersistLog,
@@ -155,6 +155,15 @@ impl Recorder {
             log,
             dropped,
         });
+    }
+
+    pub(crate) fn torn_file(&mut self, incarnation: u32, file: &str, dropped: u64) {
+        match files::log_named(file) {
+            Some(log) => self.torn_tail(incarnation, log, dropped),
+            None => self.failed(NodeFailure::Host(format!(
+                "a torn tail of {file}, which is no persist log the harness knows"
+            ))),
+        }
     }
 
     pub(crate) fn tore(&mut self, incarnation: u32, log: PersistLog, tear: Tear) {
@@ -300,6 +309,7 @@ impl Recorder {
             restarts: self.restarts,
             failures: self.failures.clone(),
             hub: None,
+            unseen_votes: None,
         }
     }
 }

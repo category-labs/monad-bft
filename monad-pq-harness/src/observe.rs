@@ -571,7 +571,7 @@ const PATHS: [CommitPath; 4] = [
     CommitPath::ChainSync,
 ];
 
-fn path_name(path: CommitPath) -> &'static str {
+pub(crate) fn path_name(path: CommitPath) -> &'static str {
     match path {
         CommitPath::Fast => "Fast",
         CommitPath::Coda => "Coda",
@@ -580,7 +580,7 @@ fn path_name(path: CommitPath) -> &'static str {
     }
 }
 
-fn commit_path(text: &str) -> Option<CommitPath> {
+pub(crate) fn commit_path(text: &str) -> Option<CommitPath> {
     PATHS.into_iter().find(|path| path_name(*path) == text)
 }
 
@@ -665,6 +665,27 @@ pub fn node_cpu() -> BTreeMap<u64, Duration> {
 #[cfg(not(target_os = "linux"))]
 pub fn node_cpu() -> BTreeMap<u64, Duration> {
     BTreeMap::new()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_cpu(pid: u32) -> Option<Duration> {
+    let mut cpu = Duration::ZERO;
+    for task in std::fs::read_dir(format!("/proc/{pid}/task"))
+        .ok()?
+        .flatten()
+    {
+        let Ok(schedstat) = std::fs::read_to_string(task.path().join("schedstat")) else {
+            continue;
+        };
+        let nanos = schedstat.split_whitespace().next().map(str::parse);
+        cpu += Duration::from_nanos(nanos.and_then(Result::ok).unwrap_or_default());
+    }
+    Some(cpu)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn process_cpu(_pid: u32) -> Option<Duration> {
+    None
 }
 
 #[cfg(target_os = "linux")]

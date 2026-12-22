@@ -13,10 +13,14 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use monad_pq_api::{
-    EpochHandle, Timestamp, state_sync::StateSyncOutput, transport::TransportInput,
+    CommitPath, EpochHandle, Metablock, Slot, Timestamp, state_sync::StateSyncOutput,
+    transport::TransportInput,
 };
 use monad_pq_net::{network::node_ids, wire::WireMessage};
 use monad_pq_node::router::{Effect, Observation, Routed, Router, Sink};
@@ -24,29 +28,49 @@ use monad_pq_node::router::{Effect, Observation, Routed, Router, Sink};
 use crate::{
     observe::RunLog,
     offset::{Offset, WallClock},
-    recorder::{Recorder, vote_key},
+    recorder::{Recorder, VoteKey, vote_key},
 };
+
+pub(crate) trait Record: Send + Sync {
+    fn commit(&self, slot: Slot, metablock: &Metablock, path: CommitPath, at: Offset);
+    fn anchor(&self, incarnation: u32, slot: Slot);
+    fn vote_sent(&self, key: VoteKey, incarnation: u32, bytes: &[u8], at: Offset);
+    fn routed(&self) {}
+}
+
+impl Record for Mutex<Recorder> {
+    fn commit(&self, slot: Slot, metablock: &Metablock, path: CommitPath, at: Offset) {
+        let mut recorder = self.lock().unwrap_or_else(PoisonError::into_inner);
+        recorder.commit(slot, metablock.clone(), path, at);
+    }
+
+    fn anchor(&self, incarnation: u32, slot: Slot) {
+        let mut recorder = self.lock().unwrap_or_else(PoisonError::into_inner);
+        recorder.anchor(incarnation, slot);
+    }
+
+    fn vote_sent(&self, key: VoteKey, incarnation: u32, bytes: &[u8], at: Offset) {
+        let mut recorder = self.lock().unwrap_or_else(PoisonError::into_inner);
+        recorder.vote_sent(key, incarnation, bytes, at);
+    }
+}
 
 pub(crate) struct Observer {
     pub node: u64,
     pub incarnation: u32,
     pub run: Arc<RunLog>,
-    pub recorder: Arc<Mutex<Recorder>>,
+    pub recorder: Arc<dyn Record>,
     pub clock: WallClock,
     pub epoch: EpochHandle,
     pub panic_at: Option<Offset>,
 }
 
 impl Observer {
-    fn recorder(&self) -> MutexGuard<'_, Recorder> {
-        self.recorder.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn routed(&mut self, routed: &Routed<WireMessage>) {
         match routed {
             Routed::Observer(Observation::Commit(slot, metablock, path)) => {
                 let at = self.clock.now();
-                self.recorder().commit(*slot, metablock.clone(), *path, at);
+                self.recorder.commit(*slot, metablock, *path, at);
             }
             Routed::Observer(Observation::BlockEntry(entry)) => {
                 self.run
@@ -59,7 +83,7 @@ impl Observer {
                 {
                     let bytes = outbound.message.payload();
                     let at = self.clock.now();
-                    self.recorder().vote_sent(key, self.incarnation, bytes, at);
+                    self.recorder.vote_sent(key, self.incarnation, bytes, at);
                 }
             }
             _ => {}
@@ -112,9 +136,33 @@ impl<R: Router<WireMessage>> Router<WireMessage> for Tap<R> {
         }) = &effect
         {
             let incarnation = observer.incarnation;
-            observer.recorder().anchor(incarnation, *slot);
+            observer.recorder.anchor(incarnation, *slot);
         }
         let mut tapped = Tapped { sink, observer };
         self.inner.route(now, effect, &mut tapped);
+        self.observer.recorder.routed();
     }
+}
+
+pub(crate) fn finality<'a>(
+    recorders: impl IntoIterator<Item = &'a Recorder>,
+    proposing: Duration,
+) -> String {
+    let mut finality: Vec<i128> = recorders
+        .into_iter()
+        .flat_map(|recorder| recorder.commits().iter())
+        .map(|(slot, (.., at))| at.as_nanos() - (Offset::deadline(slot.0) - proposing).as_nanos())
+        .collect();
+    finality.sort_unstable();
+    let percentile = |p: usize| {
+        let at = finality.get(finality.len().saturating_sub(1) * p / 100);
+        at.map_or("-".to_owned(), |nanos| {
+            format!("{:?}", Offset::from_nanos(*nanos))
+        })
+    };
+    format!(
+        "commit after its slot's proposals open: p50 {} p99 {}",
+        percentile(50),
+        percentile(99)
+    )
 }

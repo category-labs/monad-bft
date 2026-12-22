@@ -201,6 +201,16 @@ impl ConfigGen {
         self
     }
 
+    pub(crate) fn addresses(mut self, addresses: Vec<SocketAddr>) -> Self {
+        assert_eq!(
+            addresses.len() as u64,
+            self.validators,
+            "one address per validator"
+        );
+        self.addresses = Some(addresses);
+        self
+    }
+
     pub fn synthetic_addresses(mut self) -> Self {
         self.addresses = Some((0..self.validators).map(synthetic_address).collect());
         self

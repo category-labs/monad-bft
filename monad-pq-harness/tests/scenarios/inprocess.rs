@@ -24,13 +24,16 @@ use super::{
     txs::client_txs,
 };
 
+pub(crate) fn clean_runtime() -> Scenario {
+    Scenario::new(Question::Runtime, 4)
+        .seed(0xB007)
+        .slots(30)
+        .scheme(Scheme::D33LeanSig)
+}
+
 scenario! {
     fn a_clean_runtime_run_boots_in_process_and_passes_the_floor() {
-        Scenario::new(Question::Runtime, 4)
-            .seed(0xB007)
-            .slots(30)
-            .scheme(Scheme::D33LeanSig)
-            .pin(Backend::InProcess)
+        clean_runtime().pin(Backend::InProcess)
     }
 
     fn a_muted_node_is_byzantine_in_process_and_the_rest_pass_the_floor() {

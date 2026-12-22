@@ -11,7 +11,9 @@ hollow = ["monad-mcp-node/enable_hollow"]
 alloy-rlp = { workspace = true }
 bytes = { workspace = true }
 hdrhistogram = { workspace = true }
+hex = { workspace = true }
 rapidhash = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

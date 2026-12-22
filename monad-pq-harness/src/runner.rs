@@ -34,6 +34,7 @@ use serde::Serialize;
 
 use crate::{
     behavior::DoubleVote,
+    child,
     configgen::ConfigGen,
     files::RunDir,
     inprocess,
@@ -50,6 +51,7 @@ use crate::{
         parallel_check_threads, restart_at, restart_lost_at, restart_torn_at,
         restart_without_ledger_at, run_digest, start_swarm, time_at,
     },
+    udp,
 };
 
 pub(crate) const DESCRIBE_ENV: &str = "PQ_HARNESS_DESCRIBE";
@@ -68,7 +70,7 @@ struct Description<'a> {
 pub fn run(mut scenario: Scenario) {
     let test = current_test();
     if let Some(spec) = env::var_os(CHILD_ENV) {
-        panic!("{CHILD_ENV}={spec:?} in {test}: hosted children are not implemented");
+        child::host(scenario, &test, &spec);
     }
     let env = Env::ambient();
     let needs = scenario.needs();
@@ -96,7 +98,7 @@ pub fn run(mut scenario: Scenario) {
     let verdict = match selection.backend {
         Backend::Sim => run_sim(&mut scenario, &selection),
         Backend::InProcess => inprocess::run(&mut scenario, &selection),
-        Backend::Udp => panic!("{test}: the udp backend is not built"),
+        Backend::Udp => udp::run(&mut scenario, &selection, &test),
     };
     assert!(verdict.result.passed(), "{test}: {}", verdict.result);
 }
@@ -537,6 +539,7 @@ fn sequential_swarm(
             fragments,
             txs_delivered,
             double_votes,
+            unmeasured: Vec::new(),
         },
         _store_dir: store_dir,
     }

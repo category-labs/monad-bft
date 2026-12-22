@@ -14,6 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
+    ffi::OsStr,
     fs::{self, OpenOptions},
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -29,6 +30,12 @@ pub(crate) const LOGS: [PersistLog; 3] = [
     PersistLog::ChainSync,
     PersistLog::Ledger,
 ];
+
+pub(crate) fn log_named(file: &str) -> Option<PersistLog> {
+    let name = Path::new(file).file_name();
+    LOGS.into_iter()
+        .find(|log| name == Some(OsStr::new(log.file_name())))
+}
 
 const RECORD_HEADER: usize = 16;
 const NONCE: usize = 16;

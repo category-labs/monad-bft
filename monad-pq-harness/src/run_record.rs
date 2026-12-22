@@ -131,6 +131,7 @@ pub(crate) enum NodeFailure {
     CommittedTwiceDifferently(Slot),
     Panicked { thread: String, message: String },
     EndedEarly,
+    Exited(String),
     Host(String),
 }
 
@@ -154,6 +155,9 @@ impl fmt::Display for NodeFailure {
                 write!(f, "panicked on thread {thread}: {message}")
             }
             Self::EndedEarly => f.write_str("its node future returned before the run stopped it"),
+            Self::Exited(status) => {
+                write!(f, "its process exited ({status}) before the run stopped it")
+            }
             Self::Host(why) => write!(f, "host: {why}"),
         }
     }
@@ -200,6 +204,7 @@ pub(crate) struct RunRecord {
     pub restarts: u32,
     pub failures: Vec<NodeFailure>,
     pub hub: Option<HubCounts>,
+    pub unseen_votes: Option<String>,
 }
 
 impl RunRecord {
@@ -230,6 +235,7 @@ pub(crate) struct RunRecords {
     pub fragments: Vec<FragmentCount>,
     pub txs_delivered: Vec<u64>,
     pub double_votes: Vec<u64>,
+    pub unmeasured: Vec<String>,
 }
 
 pub struct RunView<'a> {

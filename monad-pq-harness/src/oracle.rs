@@ -284,6 +284,7 @@ pub(crate) struct SafetyReport {
     pub empty: u64,
     pub violations: Vec<Violation>,
     pub exempt: Vec<Violation>,
+    pub unjudged: Vec<String>,
 }
 
 impl SafetyReport {
@@ -1084,6 +1085,9 @@ impl fmt::Display for Judged<'_> {
             for violation in &report.violations {
                 writeln!(f, "    {violation}")?;
             }
+            for why in &report.unjudged {
+                writeln!(f, "    unjudged: {why}")?;
+            }
         }
         verdict.lost_persist_revotes(f)?;
         writeln!(
@@ -1408,6 +1412,7 @@ fn agreement(records: &RunRecords, needs: &Needs) -> SafetyReport {
         empty,
         violations,
         exempt: Vec::new(),
+        unjudged: Vec::new(),
     }
 }
 
@@ -1415,9 +1420,13 @@ fn equivocation(records: &RunRecords, needs: &Needs) -> SafetyReport {
     let mut compared = 0;
     let mut violations = Vec::new();
     let mut exempt = Vec::new();
+    let mut unjudged = Vec::new();
     for node in correct(needs) {
         let record = records.node(node);
         compared += record.own_vote_keys();
+        if let Some(why) = &record.unseen_votes {
+            unjudged.push(format!("node {node}: {why}"));
+        }
         for equivocated in &record.equivocations {
             let (sent, kind) = (equivocated.sent, equivocated.kind);
             let what = match equivocated.view {
@@ -1442,6 +1451,7 @@ fn equivocation(records: &RunRecords, needs: &Needs) -> SafetyReport {
         empty: 0,
         violations,
         exempt,
+        unjudged,
     }
 }
 
@@ -2090,6 +2100,19 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         inconclusive,
         unseen,
     );
+    let mut unmeasured = records.unmeasured.clone();
+    if let Some(report) = report(&safety, Safety::NoEquivocation) {
+        let unjudged = report.unjudged.iter();
+        unmeasured.extend(unjudged.map(|why| format!("no-equivocation unjudged for {why}")));
+    }
+    let result = match result {
+        Final::Pass | Final::SafetyPassLivenessNotJudged { .. } if !unmeasured.is_empty() => {
+            Final::Inconclusive {
+                reasons: unmeasured,
+            }
+        }
+        result => result,
+    };
     let path_mix = (0..needs.nodes)
         .map(|node| (node, records.node(node).path_mix()))
         .collect();
@@ -2843,6 +2866,7 @@ mod tests {
             within_persist: true,
         });
         nodes[2] = record;
+        nodes[1].unseen_votes = Some("votes unseen".to_owned());
         let records = RunRecords {
             nodes,
             wire_counts: Vec::new(),
@@ -2850,6 +2874,7 @@ mod tests {
             fragments: Vec::new(),
             txs_delivered: Vec::new(),
             double_votes: Vec::new(),
+            unmeasured: vec!["a drop count unread".to_owned()],
         };
         let verdict = judge(&records, &selection);
         assert_eq!(
@@ -2857,6 +2882,33 @@ mod tests {
             Final::ExpectedViolationObserved {
                 oracles: vec![Safety::NoEquivocation]
             },
+            "{verdict}"
+        );
+    }
+
+    #[test]
+    fn host_gaps_make_only_a_pass_inconclusive() {
+        let mut scenario = plain().slots(20);
+        let (mut run, selection) = sequential_run(&mut scenario);
+        assert_eq!(judge(&run.records, &selection).result, Final::Pass);
+        run.records.nodes[1].unseen_votes = Some("votes unseen".to_owned());
+        run.records
+            .unmeasured
+            .push("a drop count unread".to_owned());
+        let verdict = judge(&run.records, &selection);
+        assert_eq!(
+            verdict.result,
+            Final::Inconclusive {
+                reasons: vec![
+                    "a drop count unread".to_owned(),
+                    "no-equivocation unjudged for node 1: votes unseen".to_owned()
+                ]
+            }
+        );
+        assert!(
+            verdict
+                .to_string()
+                .contains("    unjudged: node 1: votes unseen"),
             "{verdict}"
         );
     }

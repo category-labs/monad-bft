@@ -112,6 +112,15 @@ impl WallClock {
         }
     }
 
+    pub(crate) fn at_genesis(clock: Clock, genesis_deadline: Timestamp) -> Self {
+        Self {
+            clock,
+            origin: Timestamp::from_nanos(
+                genesis_deadline.as_nanos() - GENESIS_DEADLINE.as_nanos(),
+            ),
+        }
+    }
+
     pub(crate) fn node_clock(&self) -> Clock {
         self.clock
     }
