@@ -27,6 +27,7 @@ use crate::{
         refuse_existing, Keystore, KeystoreError, KeystoreInfo, KeystoreSecret, KeystoreVersion,
         LoadedKeystore,
     },
+    pq_keys::PqKeyConfig,
 };
 
 pub mod bundle;
@@ -36,6 +37,7 @@ pub mod cipher_module;
 pub mod hex_string;
 pub mod kdf_module;
 pub mod keystore;
+pub mod pq_keys;
 #[cfg(test)]
 mod test_utils;
 
@@ -78,6 +80,10 @@ enum Commands {
         /// post-quantum root
         #[arg(long, conflicts_with = "key_type")]
         all_secrets: bool,
+
+        /// Show the v3 public keys selected by this node's PQ generation file.
+        #[arg(long, conflicts_with = "key_type")]
+        pq_key_config: Option<PathBuf>,
     },
     /// Regenerate keystore from IKM
     Import {
@@ -98,7 +104,8 @@ enum Commands {
         key_type: Option<KeyType>,
     },
     /// Show what a keystore holds without its password: for a v3 keystore,
-    /// the node's public keys
+    /// the node's secp256k1 and BLS public keys. Its post-quantum public keys
+    /// need the password: `recover` shows them.
     Inspect {
         /// Path to read keystore file
         #[arg(long)]
@@ -174,12 +181,38 @@ fn print_bundle_pubkeys(out: &mut dyn Write, header: &BundleHeader) -> Result<()
     Ok(())
 }
 
+/// The public keys of the node's post-quantum keys. Only a decrypted v3
+/// keystore gives them, since the keys are made from its post-quantum root.
+fn print_pq_pubkeys(
+    out: &mut dyn Write,
+    bundle: &KeyBundle,
+    config: &PqKeyConfig,
+) -> Result<(), String> {
+    let keys = bundle
+        .pq_keys_for(config)
+        .map_err(|e| format!("failed to make the post-quantum keys: {:?}", e))?;
+    for key in keys.public_keys() {
+        say!(
+            out,
+            "Post-quantum {} public key ({}, generation {}, {}, SHA-256 {}): {}",
+            key.role,
+            key.parameter_set,
+            key.generation,
+            key.status,
+            key.fingerprint(),
+            hex::encode(&key.bytes)
+        );
+    }
+    Ok(())
+}
+
 /// `recover` for a v3 keystore: only the secrets asked for.
 fn recover_bundle(
     out: &mut dyn Write,
     bundle: &KeyBundle,
     key_type: Option<KeyType>,
     all_secrets: bool,
+    config: &PqKeyConfig,
 ) -> Result<(), String> {
     let header = bundle.header();
     say!(out, "Keystore version: {}", V3_DESCRIPTION);
@@ -228,9 +261,11 @@ fn recover_bundle(
             );
             say!(out, "Post-quantum root: {}", hex::encode(bundle.pq_root()));
             print_bundle_pubkeys(out, header)?;
+            print_pq_pubkeys(out, bundle, config)?;
         }
         None => {
             print_bundle_pubkeys(out, header)?;
+            print_pq_pubkeys(out, bundle, config)?;
             say!(
                 out,
                 "This keystore holds the node's secp and BLS secrets and its post-quantum \
@@ -317,6 +352,7 @@ fn run(args: Args, out: &mut dyn Write) -> Result<(), String> {
             password,
             key_type,
             all_secrets,
+            pq_key_config,
         } => {
             say!(out, "Recovering secret from keystore file...");
 
@@ -324,9 +360,17 @@ fn run(args: Args, out: &mut dyn Write) -> Result<(), String> {
             let loaded = Keystore::load(&keystore_path, &password)
                 .map_err(|err| format!("unable to recover keystore secret: {:?}", err))?;
             let (keystore_secret, version) = match loaded {
+                LoadedKeystore::SingleKey { .. } if pq_key_config.is_some() => {
+                    return Err("--pq-key-config requires a v3 keystore".to_owned());
+                }
                 LoadedKeystore::SingleKey { secret, version } => (secret, version),
                 LoadedKeystore::Bundle(bundle) => {
-                    return recover_bundle(out, &bundle, key_type, all_secrets)
+                    let config = pq_key_config
+                        .as_deref()
+                        .map(PqKeyConfig::load)
+                        .transpose()?
+                        .unwrap_or_default();
+                    return recover_bundle(out, &bundle, key_type, all_secrets, &config);
                 }
             };
 
@@ -543,6 +587,7 @@ mod tests {
                 password: test_password().to_string(),
                 key_type,
                 all_secrets: false,
+                pq_key_config: None,
             },
         })
         .unwrap();
@@ -586,6 +631,13 @@ mod tests {
         let header = bundle.header();
         let secp = bundle.secp_keypair().unwrap();
         let bls = bundle.bls_keypair().unwrap();
+        let pq_pubkeys: Vec<_> = bundle
+            .pq_keys()
+            .unwrap()
+            .public_keys()
+            .iter()
+            .map(|key| hex::encode(&key.bytes))
+            .collect();
         // v2 derivations, so each secret differs from its private key
         let secrets = [
             ("secp secret", hex::encode(bundle.secp_secret())),
@@ -601,6 +653,7 @@ mod tests {
                     password: test_password().to_string(),
                     key_type,
                     all_secrets,
+                    pq_key_config: None,
                 },
             })
             .unwrap()
@@ -632,9 +685,13 @@ mod tests {
                     "{case}: {name} shown wrongly in\n{output}"
                 );
             }
-            if case == "no key type" || case == "all secrets" {
+            let shows_pubkeys = case == "no key type" || case == "all secrets";
+            if shows_pubkeys {
                 assert!(output.contains(&hex::encode(header.secp_pubkey)));
                 assert!(output.contains(&hex::encode(header.bls_pubkey)));
+            }
+            for pq_pubkey in &pq_pubkeys {
+                assert_eq!(output.contains(pq_pubkey), shows_pubkeys, "{case}");
             }
         }
 
@@ -644,9 +701,46 @@ mod tests {
                 password: random_password(),
                 key_type: None,
                 all_secrets: true,
+                pq_key_config: None,
             },
         });
         assert!(wrong_password.is_err());
+    }
+
+    #[test]
+    fn test_recover_selected_pq_keys() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("id");
+        let config = dir.path().join("pq.toml");
+        let bundle = write_fast_bundle(&path);
+        std::fs::write(
+            &config,
+            "[node-signing]\nactive = 3\nstaged = [4]\n[wireauth]\nactive = 9\nretained = [8]",
+        )
+        .unwrap();
+        let args = [
+            "monad-keystore",
+            "recover",
+            "--keystore-path",
+            path.to_str().unwrap(),
+            "--password",
+            test_password(),
+            "--pq-key-config",
+            config.to_str().unwrap(),
+        ];
+        let output = run_captured(Args::try_parse_from(args).unwrap()).unwrap();
+        let keys = bundle
+            .pq_keys_for(&PqKeyConfig::load(&config).unwrap())
+            .unwrap();
+        assert_eq!(output.matches("Post-quantum ").count(), 4);
+        for key in keys.public_keys() {
+            assert!(output.contains(&key.fingerprint()));
+            assert!(output.contains(&hex::encode(key.bytes)));
+        }
+        assert!(output.contains("generation 4, staged"));
+        assert!(output.contains("generation 8, retained"));
+        assert!(!output.contains(&hex::encode(bundle.pq_root())));
+        assert!(Args::try_parse_from(args.into_iter().chain(["--key-type", "bls"])).is_err());
     }
 
     #[test]

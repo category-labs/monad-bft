@@ -36,6 +36,11 @@ pub struct Cli {
     )]
     pub identity: Option<PathBuf>,
 
+    /// Select active, staged and retained post-quantum keys from a TOML file.
+    /// Send SIGHUP to reload the selection without restarting the node.
+    #[arg(long, conflicts_with_all = ["secp_identity", "bls_identity"])]
+    pub pq_key_config: Option<PathBuf>,
+
     /// Set the bls12_381 secret key path: a v1 or v2 keystore. Needs
     /// --secp-identity.
     #[arg(long, requires = "secp_identity")]
@@ -108,10 +113,15 @@ pub struct Cli {
     #[arg(long)]
     pub otel_endpoint: Option<String>,
 
-    /// Set the password for decrypting keystore file
-    /// Default to empty string
+    /// Decrypt the keystore at startup. Defaults to an empty password.
+    /// Use --keystore-password-file to stage new keys online with a password.
     #[arg(long)]
     pub keystore_password: Option<String>,
+
+    /// Read the v3 keystore password from this file at startup and when
+    /// staging new post-quantum keys. The password is never cached for reload.
+    #[arg(long, conflicts_with_all = ["keystore_password", "secp_identity", "bls_identity"])]
+    pub keystore_password_file: Option<PathBuf>,
 
     /// Set the time interval for metrics collection
     #[arg(long, requires = "otel_endpoint")]
@@ -195,6 +205,36 @@ mod tests {
 
     fn parse(identity_flags: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(["monad-node"].iter().chain(REQUIRED).chain(identity_flags))
+    }
+
+    #[test]
+    fn pq_rotation_requires_a_bundle() {
+        let flags = [
+            "--identity",
+            "id",
+            "--pq-key-config",
+            "pq.toml",
+            "--keystore-password-file",
+            "password",
+        ];
+        let cli = parse(&flags).unwrap();
+        assert_eq!(cli.pq_key_config.as_deref(), Some(Path::new("pq.toml")));
+        assert_eq!(
+            cli.keystore_password_file.as_deref(),
+            Some(Path::new("password"))
+        );
+        assert!(parse(&[&flags[..], &["--keystore-password", ""]].concat()).is_err());
+        for option in ["--pq-key-config", "--keystore-password-file"] {
+            assert!(parse(&[
+                "--secp-identity",
+                "id-secp",
+                "--bls-identity",
+                "id-bls",
+                option,
+                "path"
+            ])
+            .is_err());
+        }
     }
 
     #[test]

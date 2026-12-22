@@ -98,6 +98,7 @@ use self::{
 mod cli;
 mod error;
 mod metrics;
+mod pq;
 mod state;
 
 #[cfg(all(not(target_env = "msvc"), feature = "jemallocator"))]
@@ -162,6 +163,14 @@ fn main() {
 }
 
 async fn run(node_state: NodeState) -> Result<(), ()> {
+    // Keep the current selection live. Protocols can clone this receiver
+    // when they start using post-quantum keys.
+    let _pq_keys = node_state
+        .pq_keys
+        .map(pq::NodePqKeys::start)
+        .transpose()
+        .map_err(|e| error!(%e, "failed to install PQ key reload handler"))?;
+
     let locked_epoch_validators = node_state
         .validators_config
         .get_locked_validator_sets(&node_state.forkpoint_config)

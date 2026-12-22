@@ -68,6 +68,7 @@ toml = { workspace = true }
 tracing = { workspace = true, features = ["log"] }
 tracing-manytrace = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
+zeroize = { workspace = true }
 [target.'cfg(not(target_env = "msvc"))'.dependencies.tikv-jemallocator]
 workspace = true
 features = ["profiling", "stats", "unprefixed_malloc_on_supported_platforms", "background_threads"]
@@ -82,3 +83,5 @@ monad-block-persist = { workspace = true }
 alloy-consensus = { workspace = true }
 inotify = { workspace = true }
 lru = { workspace = true }
+rand = { workspace = true }
+tempfile = { workspace = true }

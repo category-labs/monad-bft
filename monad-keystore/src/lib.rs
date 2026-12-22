@@ -20,5 +20,6 @@ pub mod cipher_module;
 pub mod hex_string;
 pub mod kdf_module;
 pub mod keystore;
+pub mod pq_keys;
 #[cfg(test)]
 mod test_utils;

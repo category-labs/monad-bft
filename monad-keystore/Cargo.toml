@@ -15,6 +15,7 @@ bench = false
 [dependencies]
 monad-bls = { workspace = true }
 monad-crypto = { workspace = true }
+monad-pq = { workspace = true }
 monad-secp = { workspace = true }
 monad-version = { workspace = true }
 
@@ -31,6 +32,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 subtle = { workspace = true }
+toml = { workspace = true }
 unicode-normalization = { workspace = true }
 zeroize = { workspace = true }
 
