@@ -15,7 +15,6 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    future::pending,
     net::SocketAddr,
     sync::{
         Arc, Mutex,
@@ -24,7 +23,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hdrhistogram::Histogram;
 use monad_pq_api::{
     NodeId, Timestamp,
     transport::{TransportInput, TransportOutput},
@@ -37,17 +35,15 @@ use tokio::sync::{
 
 use crate::{
     fragment_attack::{Attacker, Poison, Victim},
+    host::{Releaser, Releases, Unreleased, release_until, until},
     lock,
     mover::{Datagram, Mover},
-    mux::hold_histogram,
     offset::{Offset, WallClock},
     rules::{Armed, Board, Count, Engine, Fate, LiveBoard, Pending, Trigger, View, Wait},
     run_record::{HubCounts, InjectCounters},
     scenario::FragmentAttack,
     sim::wire_kind,
 };
-
-const IDLE_PROBE: Duration = Duration::from_millis(10);
 
 pub(crate) struct Due {
     pub at: Instant,
@@ -112,17 +108,6 @@ impl Carried {
             wire: Engine::watching(rules, board),
         }
     }
-}
-
-pub(crate) struct Releases {
-    pub lag: Histogram<u64>,
-    pub idle: Histogram<u64>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Unreleased {
-    pub due_before_end: u64,
-    pub not_due_by_end: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -415,47 +400,7 @@ impl Hub {
             .enable_time()
             .build()
             .expect("the hub's release runtime");
-        let mut releases = Releases {
-            lag: hold_histogram(),
-            idle: hold_histogram(),
-        };
-        runtime.block_on(self.release_until(&mut releases));
-        releases
-    }
-
-    async fn release_until(&self, releases: &mut Releases) {
-        let mut probe = Instant::now() + IDLE_PROBE;
-        loop {
-            let woken = self.held_changed.notified();
-            let next = {
-                let mut held = lock(&self.held);
-                self.settle(&mut held);
-                held.next_wake()
-            };
-            let ended = tokio::select! {
-                () = until(next) => false,
-                () = woken => false,
-                () = tokio::time::sleep_until(probe.into()) => {
-                    releases.idle.saturating_record(nanos(probe.elapsed()));
-                    probe = Instant::now() + IDLE_PROBE;
-                    false
-                }
-                () = tokio::time::sleep_until(self.end.into()) => true,
-            };
-            let now = Instant::now();
-            let due = {
-                let mut held = lock(&self.held);
-                self.settle(&mut held);
-                held.due.due(if ended { self.end } else { now })
-            };
-            for (at, (from, datagram)) in due {
-                releases.lag.saturating_record(nanos(now - at));
-                self.deliver(from, datagram);
-            }
-            if ended {
-                break;
-            }
-        }
+        runtime.block_on(release_until(self, &self.held_changed, self.end))
     }
 
     fn settle(&self, held: &mut Held) {
@@ -484,20 +429,30 @@ impl Hub {
 
     pub(crate) fn unreleased(&self) -> Unreleased {
         let Held { due, waiting, .. } = std::mem::take(&mut *lock(&self.held));
-        let mut unreleased = Unreleased::default();
         let caps = waiting.into_iter().map(|waiting| waiting.cap);
-        for at in caps.chain(due.unreleased().map(|(at, _)| at)) {
-            match at < self.end {
-                true => unreleased.due_before_end += 1,
-                false => unreleased.not_due_by_end += 1,
-            }
-        }
-        unreleased
+        Unreleased::of(caps.chain(due.unreleased().map(|(at, _)| at)), self.end)
     }
 }
 
-fn nanos(duration: Duration) -> u64 {
-    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+impl Releaser for Hub {
+    type Item = (u64, Datagram);
+
+    fn next_wake(&self) -> Option<Instant> {
+        let mut held = lock(&self.held);
+        self.settle(&mut held);
+        held.next_wake()
+    }
+
+    fn due(&self, by: Instant) -> Vec<(Instant, Self::Item)> {
+        let mut held = lock(&self.held);
+        self.settle(&mut held);
+        held.due.due(by)
+    }
+
+    fn release(&self, (from, datagram): Self::Item) -> bool {
+        self.deliver(from, datagram);
+        true
+    }
 }
 
 pub(crate) struct Port {
@@ -509,13 +464,6 @@ pub(crate) struct Port {
     hub: Arc<Hub>,
     incarnation: Incarnation,
     injections: Arc<Mutex<Injections>>,
-}
-
-async fn until(at: Option<Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at.into()).await,
-        None => pending().await,
-    }
 }
 
 impl Port {

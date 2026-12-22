@@ -1358,6 +1358,12 @@ pub struct Needs {
 }
 
 impl Needs {
+    pub(crate) fn delaying(&self) -> bool {
+        self.wire_rules
+            .iter()
+            .any(|scope| scope.action != WireAction::Drop)
+    }
+
     pub(crate) fn config_gen(&self) -> ConfigGen {
         let generator = ConfigGen::sim_with(self.nodes, self.seed, self.scheme)
             .timing(self.timing.timing())

@@ -71,7 +71,10 @@ pub use self::{
         sim_wire_size, wire_kind,
     },
 };
-pub(crate) use self::{network::jittered_over, wire::WIRE_KINDS};
+pub(crate) use self::{
+    network::jittered_over,
+    wire::{WIRE_KINDS, cadence_kind},
+};
 pub use crate::recorder::{VoteKey, cadence_of};
 use crate::{
     configgen::{ConfigGen, ConfigTweak, deadline_of_slot},

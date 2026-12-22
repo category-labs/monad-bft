@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+use hdrhistogram::Histogram;
 use monad_mcp_ledger::Hash;
 use monad_pq_api::{CommitPath, Entry, Metablock, Slot, chain_sync::BlockEntry};
 use monad_pq_coda::View;
@@ -30,6 +31,7 @@ use crate::{
     configgen::LATE_TOLERANCE,
     files::Tear,
     fragment_attack::{AttackTicks, Poisoned},
+    host::{Releases, Unreleased},
     offset::Offset,
     recorder::VoteKey,
     rules::{Count, TIMER_RESOLUTION},
@@ -157,12 +159,45 @@ pub(crate) struct ReleaseLag {
 }
 
 impl ReleaseLag {
+    pub(crate) fn of(releases: &Releases, unreleased: Unreleased) -> Self {
+        let at = |histogram: &Histogram<u64>, quantile| {
+            Duration::from_nanos(histogram.value_at_quantile(quantile))
+        };
+        let baseline = at(&releases.idle, 0.99).max(TIMER_RESOLUTION);
+        let excess = |raw: Duration| raw.saturating_sub(baseline);
+        Self {
+            baseline,
+            probes: releases.idle.len(),
+            p50: excess(at(&releases.lag, 0.5)),
+            p99: excess(at(&releases.lag, 0.99)),
+            max: excess(Duration::from_nanos(releases.lag.max())),
+            released: releases.lag.len(),
+            due_before_end: unreleased.due_before_end,
+            not_due_by_end: unreleased.not_due_by_end,
+        }
+    }
+
+    pub(crate) fn print(&self, host: &str) {
+        println!(
+            "  {host} release lag over idle baseline {:?} ({} probes) p50 {:?} p99 {:?} max {:?}, \
+             released {}, held at end {} ({} due before it)",
+            self.baseline,
+            self.probes,
+            self.p50,
+            self.p99,
+            self.max,
+            self.released,
+            self.due_before_end + self.not_due_by_end,
+            self.due_before_end
+        );
+    }
+
     pub(crate) fn unmeasured(&self, delta: Duration) -> Vec<String> {
         let bound = (delta / 20).max(TIMER_RESOLUTION);
         let mut reasons = Vec::new();
         if self.baseline > bound {
             reasons.push(format!(
-                "the hub's idle timer baseline was {:?}, past the {bound:?} bound (max({:?}, \
+                "the release timer's idle baseline was {:?}, past the {bound:?} bound (max({:?}, \
                  Δ/20)), so release lateness under it is unmeasured",
                 self.baseline, TIMER_RESOLUTION
             ));

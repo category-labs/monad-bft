@@ -109,21 +109,27 @@ pub(crate) const WIRE_KINDS: [&str; 22] = [
     "state-sync-malformed",
 ];
 
+pub(crate) fn cadence_kind(decoded: Option<&CadenceWireMsg>) -> &'static str {
+    match decoded {
+        Some(CadenceWireMsg::Vote { .. }) => "vote",
+        Some(CadenceWireMsg::PathVote { .. }) => "path-vote",
+        Some(CadenceWireMsg::Finalized { .. }) => "finalized",
+        Some(CadenceWireMsg::Coda { message, .. }) => match message {
+            CodaMessage::Prepare { .. } => "coda-prepare",
+            CodaMessage::Vote1 { .. } => "coda-vote1",
+            CodaMessage::Vote2 { .. } => "coda-vote2",
+            CodaMessage::Echo { .. } => "coda-echo",
+        },
+        None => "cadence-malformed",
+    }
+}
+
 // a name per message kind, for meters and drop rules
 pub fn wire_kind(message: &WireMessage) -> &'static str {
     match message {
-        WireMessage::Cadence(bytes) => match CadenceWireMsg::decode(&mut &bytes[..]) {
-            Ok(CadenceWireMsg::Vote { .. }) => "vote",
-            Ok(CadenceWireMsg::PathVote { .. }) => "path-vote",
-            Ok(CadenceWireMsg::Finalized { .. }) => "finalized",
-            Ok(CadenceWireMsg::Coda { message, .. }) => match message {
-                CodaMessage::Prepare { .. } => "coda-prepare",
-                CodaMessage::Vote1 { .. } => "coda-vote1",
-                CodaMessage::Vote2 { .. } => "coda-vote2",
-                CodaMessage::Echo { .. } => "coda-echo",
-            },
-            Err(_) => "cadence-malformed",
-        },
+        WireMessage::Cadence(bytes) => {
+            cadence_kind(CadenceWireMsg::decode(&mut &bytes[..]).ok().as_ref())
+        }
         WireMessage::SignedHeader(_) => "da-signed-header",
         WireMessage::Chunk(_) => "da-chunk",
         WireMessage::Pull(_) => "da-pull",

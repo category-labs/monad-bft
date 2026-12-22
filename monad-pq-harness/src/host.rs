@@ -16,10 +16,12 @@
 use std::{
     collections::VecDeque,
     convert::identity,
+    future::pending,
     path::Path,
     time::{Duration, Instant},
 };
 
+use hdrhistogram::Histogram;
 use monad_pq_net::wire::WireMessage;
 use monad_pq_node::{
     NodeStores,
@@ -27,6 +29,7 @@ use monad_pq_node::{
     harness::{Clock, HarnessOptions, HarnessTransport},
     router::NodeRouter,
 };
+use tokio::sync::Notify;
 
 use crate::{
     behavior::{Behavior, Lowered},
@@ -38,6 +41,91 @@ use crate::{
     scenario::{Change, Needs, Persist, PersistLog, Scenario},
     tap::{Observer, Tap},
 };
+
+const IDLE_PROBE: Duration = Duration::from_millis(10);
+
+pub(crate) struct Releases {
+    pub lag: Histogram<u64>,
+    pub idle: Histogram<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Unreleased {
+    pub due_before_end: u64,
+    pub not_due_by_end: u64,
+}
+
+impl Unreleased {
+    pub(crate) fn of(due: impl IntoIterator<Item = Instant>, end: Instant) -> Self {
+        let mut unreleased = Self::default();
+        for at in due {
+            match at < end {
+                true => unreleased.due_before_end += 1,
+                false => unreleased.not_due_by_end += 1,
+            }
+        }
+        unreleased
+    }
+}
+
+pub(crate) trait Releaser {
+    type Item;
+
+    fn next_wake(&self) -> Option<Instant>;
+
+    fn due(&self, by: Instant) -> Vec<(Instant, Self::Item)>;
+
+    fn release(&self, item: Self::Item) -> bool;
+}
+
+pub(crate) async fn until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => pending().await,
+    }
+}
+
+pub(crate) fn hold_histogram() -> Histogram<u64> {
+    Histogram::new_with_bounds(1, 60_000_000_000, 3).expect("valid bounds")
+}
+
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+pub(crate) async fn release_until(
+    releaser: &impl Releaser,
+    changed: &Notify,
+    end: Instant,
+) -> Releases {
+    let mut releases = Releases {
+        lag: hold_histogram(),
+        idle: hold_histogram(),
+    };
+    let mut probe = Instant::now() + IDLE_PROBE;
+    loop {
+        let woken = changed.notified();
+        let next = releaser.next_wake();
+        let ended = tokio::select! {
+            () = until(next) => false,
+            () = woken => false,
+            () = tokio::time::sleep_until(probe.into()) => {
+                releases.idle.saturating_record(nanos(probe.elapsed()));
+                probe = Instant::now() + IDLE_PROBE;
+                false
+            }
+            () = tokio::time::sleep_until(end.into()) => true,
+        };
+        for (at, item) in releaser.due(if ended { end } else { Instant::now() }) {
+            if releaser.release(item) {
+                releases.lag.saturating_record(nanos(at.elapsed()));
+            }
+        }
+        if ended {
+            return releases;
+        }
+    }
+}
 
 pub(crate) struct Genesis {
     pub proposing: Duration,

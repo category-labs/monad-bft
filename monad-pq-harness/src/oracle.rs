@@ -1140,8 +1140,8 @@ impl fmt::Display for Judged<'_> {
             }
         }
         let counted = match verdict.selection.backend {
-            Backend::InProcess => "datagrams",
-            Backend::Sim | Backend::Udp => "messages",
+            Backend::InProcess | Backend::Udp => "datagrams",
+            Backend::Sim => "messages",
         };
         for rule in &verdict.wire_rules {
             let past = rule.action.past();

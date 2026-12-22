@@ -26,12 +26,13 @@ use serde::Serialize;
 
 use crate::{
     configgen::{SIM_SCHEME_ENV, needs_hollow, parse_scheme, scheme_name, scheme_spellings},
+    mux::FRAGMENTED_KINDS,
     needs::{CLOCK_TAIL_DELTAS, outages},
     offset::Offset,
     rules::TIMER_RESOLUTION,
     scenario::{
-        FragmentAttack, Inject, InjectFragment, Loses, Needs, Op, Outcome, Persist, Question,
-        Storage, TimingPreset, WireAction, WireScope,
+        FragmentAttack, Inject, InjectFragment, Loses, Needs, Op, OpKind, Outcome, Persist,
+        Question, Storage, TimingPreset, WireAction, WireScope,
     },
     sim::{LATENCY, parallel_check_threads},
     text::{declared_byzantine, list, nodes},
@@ -284,15 +285,33 @@ impl Backend {
     }
 
     fn wire_label(self, scope: &WireScope) -> Label {
-        match self {
-            Self::Sim => Label::Native,
-            Self::InProcess if scope.delay.is_some_and(|by| by < TIMER_RESOLUTION) => {
+        let sub_timer = scope.delay.is_some_and(|by| by < TIMER_RESOLUTION);
+        match (self, scope.action) {
+            (Self::Sim, _) => Label::Native,
+            (Self::InProcess, _) if sub_timer => Label::Unsupported(
+                "a delay under the hub's timer resolution cannot be released on time",
+            ),
+            (Self::Udp, _)
+                if scope
+                    .kinds
+                    .iter()
+                    .any(|kind| FRAGMENTED_KINDS.contains(kind)) =>
+            {
                 Label::Unsupported(
-                    "a delay under the hub's timer resolution cannot be released on time",
+                    "a kind matcher naming proposal-resp, metablock-resp or state-resp: they \
+                     arrive on UDP as fragments the mux sees only by family",
                 )
             }
-            Self::InProcess => Label::Native,
-            Self::Udp => Label::Unsupported("wire rules land on this backend in a later step"),
+            (Self::InProcess, _) | (Self::Udp, WireAction::Drop) => Label::Native,
+            (Self::Udp, _) if sub_timer => Label::Unsupported(
+                "a delay under the mux's timer resolution cannot be released on time",
+            ),
+            (Self::Udp, WireAction::Delay) => {
+                Label::Emulated("the mux's delay path is not measured yet")
+            }
+            (Self::Udp, WireAction::Hold) => Label::Unsupported(
+                "a hold on UDP lands with the mux's boot trigger in a later step",
+            ),
         }
     }
 
@@ -309,6 +328,23 @@ impl Backend {
                  seen at once from the node thread, or the cap; its release thread then hands it \
                  to the recipient's queue, and a recipient down by then loses it",
                 scope.role
+            ),
+            (Self::Udp, WireAction::Drop | WireAction::Delay) => format!(
+                "{}; the mux judges each datagram as it arrives, after recording any vote in it \
+                 as sent, and gives every fragment of one message to one recipient the fate of \
+                 its first; a fragment of a Cadence, chain-sync or state-sync message shows only \
+                 its family (cadence-fragment, chain-sync-fragment, state-sync-fragment): a \
+                 kind matcher naming proposal-resp, metablock-resp or state-resp is refused, and \
+                 one naming another of their kinds makes the run inconclusive when a fragment it \
+                 would have matched on sender, recipient and window arrives{}",
+                scope.role,
+                match scope.action {
+                    WireAction::Delay => format!(
+                        "; one mux task, on a {TIMER_RESOLUTION:?} timer, forwards each delayed \
+                         datagram when due"
+                    ),
+                    WireAction::Drop | WireAction::Hold => String::new(),
+                }
             ),
             (Self::Sim, WireAction::Hold) => format!(
                 "{}; the trigger is the restart's scheduled time, so the release is \
@@ -514,6 +550,16 @@ impl Backend {
         for typed in self.typed(needs) {
             if let Label::Unsupported(why) = typed.label {
                 unmet.push(format!("{} is unsupported: {why}", typed.op));
+            }
+        }
+        if !needs.allow_emulated.contains(&OpKind::Delay) {
+            for scope in needs.wire_rules.iter().filter(|scope| !scope.hatch) {
+                if let Label::Emulated(why) = self.wire_label(scope) {
+                    unmet.push(format!(
+                        "{scope} runs emulated ({why}); allow it with \
+                         .allow_emulated(OpKind::Delay)"
+                    ));
+                }
             }
         }
         if self != Self::Sim {
@@ -1117,7 +1163,7 @@ mod tests {
         configgen::SyncProfile,
         needs::ClockTail,
         oracle::{Safety, Until},
-        rules::{Action, Match, Rule},
+        rules::{Action, Hold, Match, Rule, Trigger},
         runner::sequential_run,
         scenario::{
             FragmentAttack, Injection, OpKind, Outcome, PersistLog, Scenario, Source, Stores,
@@ -2244,7 +2290,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_wire_rules_count_outbound_drops_toward_f_and_run_on_the_sim_and_in_process() {
+    fn typed_wire_rules_count_outbound_drops_toward_f_and_are_labelled_per_backend() {
         let window = Slot(10)..Slot(20);
         let by = std::time::Duration::from_millis(5);
         let withheld = plan(
@@ -2280,12 +2326,84 @@ mod tests {
         let selection = plan(&typed(), Env::default()).expect("selected");
         assert_eq!(selection.backend, Backend::Sim);
         assert!(!selection.to_string().contains("exceeds f"), "{selection}");
-        let op = ".partition(Slot(10)..Slot(20), [[0, 1], [2, 3]])";
         let refusal = plan(&typed().pin(Backend::Udp), Env::default()).expect_err("refused");
+        assert_eq!(
+            unmet(&refusal, Backend::Udp),
+            [
+                ".delay(Slot(10)..Slot(20), [2], [0], {\"vote\"}, 5ms) runs emulated (the mux's \
+                 delay path is not measured yet); allow it with .allow_emulated(OpKind::Delay)",
+                ".late_votes(Slot(10)..Slot(20), 3, 5ms) runs emulated (the mux's delay path is \
+                 not measured yet); allow it with .allow_emulated(OpKind::Delay)",
+            ],
+            "{refusal}"
+        );
+        let udp = plan(
+            &typed().allow_emulated(OpKind::Delay).pin(Backend::Udp),
+            Env::default(),
+        )
+        .expect("selected");
+        let labels: Vec<Label> = udp.labels.iter().map(|named| named.label).collect();
+        let emulated = Label::Emulated("the mux's delay path is not measured yet");
+        assert_eq!(
+            labels,
+            [Label::Native, Label::Native, emulated, emulated],
+            "{udp}"
+        );
+        let held = Hold {
+            until: Trigger::Booted {
+                node: 2,
+                incarnation: 1,
+            },
+            after: by,
+            cap: Offset::deadline(19),
+        };
+        let refusal = plan(
+            &plain(4)
+                .crash(Slot(11), 2, Loses::Memory)
+                .restart(Slot(12), 2, Persist::Kept)
+                .hold_until(window.clone(), [0], [1], ["vote"], held)
+                .pin(Backend::Udp),
+            Env::default(),
+        )
+        .expect_err("refused");
+        let unheld =
+            "is unsupported: a hold on UDP lands with the mux's boot trigger in a later step";
         assert!(
-            unmet(&refusal, Backend::Udp).contains(&format!(
-                "{op} is unsupported: wire rules land on this backend in a later step"
-            )),
+            unmet(&refusal, Backend::Udp)
+                .iter()
+                .any(|why| why.ends_with(unheld)),
+            "{refusal}"
+        );
+        let large = plain(4)
+            .drop_kind(window.clone(), [1], [0], ["proposal-resp"])
+            .pin(Backend::Udp);
+        let refusal = plan(&large, Env::default()).expect_err("refused");
+        assert!(
+            unmet(&refusal, Backend::Udp).contains(
+                &".drop_kind(Slot(10)..Slot(20), [1], [0], {\"proposal-resp\"}) is unsupported: a \
+                  kind matcher naming proposal-resp, metablock-resp or state-resp: they arrive on \
+                  UDP as fragments the mux sees only by family"
+                    .to_owned()
+            ),
+            "{refusal}"
+        );
+        let sub_timer = plain(4)
+            .delay(
+                window.clone(),
+                [2],
+                [0],
+                ["vote"],
+                std::time::Duration::from_micros(900),
+            )
+            .allow_emulated(OpKind::Delay)
+            .pin(Backend::Udp);
+        let refusal = plan(&sub_timer, Env::default()).expect_err("refused");
+        assert!(
+            unmet(&refusal, Backend::Udp).contains(
+                &".delay(Slot(10)..Slot(20), [2], [0], {\"vote\"}, 900µs) is unsupported: a \
+                  delay under the mux's timer resolution cannot be released on time"
+                    .to_owned()
+            ),
             "{refusal}"
         );
         let in_process = plan(&typed().pin(Backend::InProcess), Env::default()).expect("selected");

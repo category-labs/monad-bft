@@ -27,12 +27,22 @@ use bytes::Bytes;
 use hdrhistogram::Histogram;
 use monad_pq_api::NodeId;
 use monad_pq_cadence::CadenceWireMsg;
-use monad_pq_net::wire::{CADENCE, Frame, MAX_FRAME_LEN, WireMessage, decode_any_frame};
-use tokio::{net::UdpSocket, sync::oneshot};
+use monad_pq_net::wire::{
+    CADENCE, CHAIN_SYNC, CHUNK, Frame, MAX_FRAME_LEN, PULL, SIGNED_HEADER, STATE_SYNC, TX,
+    WireMessage, decode_any_frame,
+};
+use tokio::{
+    net::UdpSocket,
+    sync::{Notify, oneshot},
+    task::JoinError,
+};
 
 use crate::{
+    host::{Releaser, Releases, Unreleased, hold_histogram, release_until},
     offset::Offset,
     recorder::{Recorder, VoteKey, cadence_vote_key},
+    rules::{Armed, Count, Engine, Fate, Pending, View},
+    sim::{cadence_kind, wire_kind},
 };
 
 const MAX_PER_WAKE: u64 = 64;
@@ -43,6 +53,34 @@ const MAX_PENDING: usize = 4096;
 const UDP_TABLE_READS: usize = 3;
 
 pub type CountKey = (u64, u32);
+
+pub(crate) type MuxRules = Arc<[Armed<Option<WireMessage>>]>;
+
+const CADENCE_KINDS: [&str; 8] = [
+    "vote",
+    "path-vote",
+    "finalized",
+    "coda-prepare",
+    "coda-vote1",
+    "coda-vote2",
+    "coda-echo",
+    "cadence-malformed",
+];
+const CHAIN_SYNC_KINDS: [&str; 6] = [
+    "chain-vote",
+    "proposal-req",
+    "proposal-resp",
+    "metablock-req",
+    "metablock-resp",
+    "chain-sync-malformed",
+];
+const STATE_SYNC_KINDS: [&str; 4] = [
+    "state-vote",
+    "state-req",
+    "state-resp",
+    "state-sync-malformed",
+];
+pub(crate) const FRAGMENTED_KINDS: [&str; 3] = ["proposal-resp", "metablock-resp", "state-resp"];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -93,6 +131,11 @@ pub struct MuxReport {
     pub hold: Histogram<u64>,
     pub votes: BTreeMap<u64, Vec<SentVote>>,
     pub reused: Vec<Reused>,
+    pub(crate) wire: Vec<Count>,
+    pub(crate) possibly_missed: Vec<u64>,
+    pub(crate) releases: Option<Result<Releases, JoinError>>,
+    pub(crate) unreleased: Unreleased,
+    pub released_after_origin_down: u64,
 }
 
 impl MuxReport {
@@ -147,23 +190,93 @@ fn proc_address(field: &str) -> Option<SocketAddr> {
 
 type Clock = Box<dyn Fn() -> Offset + Send>;
 
-type Ended = (BTreeMap<u64, String>, Vec<Option<u64>>);
+type Ended = (
+    BTreeMap<u64, String>,
+    Vec<Option<u64>>,
+    Option<Result<Releases, JoinError>>,
+);
 
-pub(crate) fn hold_histogram() -> Histogram<u64> {
-    Histogram::new_with_bounds(1, 60_000_000_000, 3).expect("valid bounds")
-}
-
-struct Pending {
+struct Unbound {
     from: SocketAddr,
     to: u64,
     datagram: Vec<u8>,
     received: Instant,
 }
 
+struct Delayed {
+    origin: (u64, u32),
+    to: u64,
+    datagram: Vec<u8>,
+    pushed: Instant,
+}
+
+struct Seen {
+    frame: Frame,
+    cadence: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MessageTo {
+    origin: u64,
+    incarnation: u32,
+    msg_id: u64,
+    dst: u64,
+}
+
+#[derive(Default)]
+struct FirstFragments {
+    first: BTreeMap<MessageTo, Offset>,
+    order: VecDeque<(Offset, MessageTo)>,
+}
+
+impl FirstFragments {
+    fn first(&mut self, message: MessageTo, at: Offset) -> Offset {
+        while let Some((_, oldest)) = self
+            .order
+            .pop_front_if(|(seen, _)| at.since(*seen) >= PENDING_TTL)
+        {
+            self.first.remove(&oldest);
+        }
+        if let Some(first) = self.first.get(&message) {
+            return *first;
+        }
+        if self.order.len() >= MAX_PENDING
+            && let Some((_, oldest)) = self.order.pop_front()
+        {
+            self.first.remove(&oldest);
+        }
+        self.first.insert(message, at);
+        self.order.push_back((at, message));
+        at
+    }
+}
+
+fn fragment_family(inner_kind: u8) -> &'static [&'static str] {
+    match inner_kind {
+        CADENCE => &CADENCE_KINDS,
+        CHAIN_SYNC => &CHAIN_SYNC_KINDS,
+        STATE_SYNC => &STATE_SYNC_KINDS,
+        _ => &[],
+    }
+}
+
+fn fragment_kind(inner_kind: u8) -> &'static str {
+    match inner_kind {
+        CADENCE => "cadence-fragment",
+        SIGNED_HEADER => "da-signed-header",
+        CHUNK => "da-chunk",
+        PULL => "da-pull",
+        TX => "tx",
+        CHAIN_SYNC => "chain-sync-fragment",
+        STATE_SYNC => "state-sync-fragment",
+        _ => "fragment",
+    }
+}
+
 struct State {
     frozen: bool,
     senders: Vec<StdUdpSocket>,
-    pending: VecDeque<Pending>,
+    pending: VecDeque<Unbound>,
     known: BTreeMap<SocketAddr, u64>,
     unclaimed: BTreeMap<SocketAddr, u64>,
     held: Histogram<u64>,
@@ -182,6 +295,12 @@ struct State {
     max_per_wake: u64,
     hold: Histogram<u64>,
     votes: BTreeMap<u64, BTreeMap<(VoteKey, u32, Bytes), Offset>>,
+    wire: Engine<Option<WireMessage>>,
+    fragments: FirstFragments,
+    possibly_missed: Vec<u64>,
+    delayed: Pending<Instant, Delayed>,
+    changed: Arc<Notify>,
+    released_after_origin_down: u64,
 }
 
 impl State {
@@ -215,19 +334,19 @@ impl State {
             self.after_quiesce += 1;
             return;
         }
-        let (origin, incarnation) = if let Some(&live) = self.live.get(&from) {
-            if self.forward(live, to, datagram) {
+        if let Some(&live) = self.live.get(&from) {
+            if self.route(live, to, datagram, received) {
                 self.hold
                     .saturating_record(received.elapsed().as_nanos() as u64);
             }
-            live
         } else if let Some(&(node, incarnation)) = self.retired.get(&from) {
             self.counts(node, incarnation).late_from_down += 1;
-            (node, incarnation)
+            let at = self.arrived(received);
+            self.observe((node, incarnation), datagram, at);
         } else {
             self.expire(PENDING_TTL);
             match self.pending.len() < MAX_PENDING {
-                true => self.pending.push_back(Pending {
+                true => self.pending.push_back(Unbound {
                     from,
                     to,
                     datagram: datagram.to_vec(),
@@ -235,9 +354,7 @@ impl State {
                 }),
                 false => self.unclaimed(from),
             }
-            return;
-        };
-        self.observe(origin, incarnation, datagram);
+        }
     }
 
     fn release_held(&mut self, (node, incarnation): (u64, u32), bound: SocketAddr) {
@@ -246,7 +363,7 @@ impl State {
             .into_iter()
             .partition(|pending| pending.from == bound);
         self.pending = rest;
-        for Pending {
+        for Unbound {
             to,
             datagram,
             received,
@@ -260,9 +377,103 @@ impl State {
             self.counts(node, incarnation).held_until_up += 1;
             self.held
                 .saturating_record(received.elapsed().as_nanos() as u64);
-            self.forward((node, incarnation), to, &datagram);
-            self.observe(node, incarnation, &datagram);
+            self.route((node, incarnation), to, &datagram, received);
         }
+    }
+
+    fn arrived(&self, received: Instant) -> Offset {
+        (self.now)() - received.elapsed()
+    }
+
+    fn route(&mut self, origin: (u64, u32), to: u64, datagram: &[u8], received: Instant) -> bool {
+        let at = self.arrived(received);
+        let seen = self.observe(origin, datagram, at);
+        match self.fate(origin, to, seen, at) {
+            Fate::Drop => false,
+            Fate::After(Duration::ZERO) => self.forward(origin, to, datagram),
+            Fate::After(by) => {
+                self.delay(received + by, origin, to, datagram);
+                false
+            }
+            Fate::Wait(_) => unreachable!("holds are refused on UDP until the boot trigger lands"),
+        }
+    }
+
+    fn fate(
+        &mut self,
+        (origin, incarnation): (u64, u32),
+        dst: u64,
+        seen: Option<Seen>,
+        at: Offset,
+    ) -> Fate {
+        if self.wire.is_empty() {
+            return Fate::After(Duration::ZERO);
+        }
+        let (kind, message, now, family) = match seen {
+            Some(Seen {
+                frame: Frame::Message(message),
+                cadence,
+            }) => {
+                let kind = cadence.unwrap_or_else(|| wire_kind(&message));
+                (kind, Some(message), at, &[][..])
+            }
+            Some(Seen {
+                frame: Frame::Fragment(fragment),
+                ..
+            }) => {
+                let message = MessageTo {
+                    origin,
+                    incarnation,
+                    msg_id: fragment.msg_id,
+                    dst,
+                };
+                let first = self.fragments.first(message, at);
+                let kind = fragment_kind(fragment.inner_kind);
+                (kind, None, first, fragment_family(fragment.inner_kind))
+            }
+            None => ("undecodable", None, at, &[][..]),
+        };
+        let view = View {
+            origin,
+            dst,
+            kind,
+            message: &message,
+            now,
+        };
+        if !family.is_empty() {
+            for rule in self.wire.blind_to(&view, family) {
+                self.possibly_missed[rule] += 1;
+            }
+        }
+        self.wire.decide(&view)
+    }
+
+    fn delay(&mut self, at: Instant, origin: (u64, u32), to: u64, datagram: &[u8]) {
+        let delayed = Delayed {
+            origin,
+            to,
+            datagram: datagram.to_vec(),
+            pushed: Instant::now(),
+        };
+        self.delayed.push(at, delayed);
+        self.changed.notify_one();
+    }
+
+    fn release(&mut self, delayed: Delayed) -> bool {
+        if self.frozen {
+            self.after_quiesce += 1;
+            return false;
+        }
+        let (origin, incarnation) = delayed.origin;
+        if self
+            .bound
+            .get(&origin)
+            .is_none_or(|(current, _)| *current != incarnation)
+        {
+            self.released_after_origin_down += 1;
+        }
+        self.forward(delayed.origin, delayed.to, &delayed.datagram);
+        true
     }
 
     fn forward(&mut self, (origin, incarnation): (u64, u32), to: u64, datagram: &[u8]) -> bool {
@@ -289,36 +500,75 @@ impl State {
         true
     }
 
-    fn observe(&mut self, origin: u64, incarnation: u32, datagram: &[u8]) {
-        let frame = (datagram.len() <= MAX_FRAME_LEN)
+    fn observe(
+        &mut self,
+        (origin, incarnation): (u64, u32),
+        datagram: &[u8],
+        at: Offset,
+    ) -> Option<Seen> {
+        let decoded = (datagram.len() <= MAX_FRAME_LEN)
             .then(|| decode_any_frame(datagram))
             .flatten();
         let counts = self.counts(origin, incarnation);
-        let Some((sender, frame)) = frame else {
+        let Some((sender, frame)) = decoded else {
             counts.unparsed += 1;
-            return;
+            return None;
         };
         if sender != NodeId::dummy(origin) {
             counts.claimed_other += 1;
         }
-        let bytes = match frame {
-            Frame::Message(WireMessage::Cadence(bytes)) => bytes,
+        let bytes = match &frame {
+            Frame::Message(WireMessage::Cadence(bytes)) => bytes.clone(),
             Frame::Fragment(fragment) if fragment.inner_kind == CADENCE => {
                 counts.cadence_fragments += 1;
-                return;
+                return Some(Seen {
+                    frame,
+                    cadence: None,
+                });
             }
-            _ => return,
+            Frame::Message(_) | Frame::Fragment(_) => {
+                return Some(Seen {
+                    frame,
+                    cadence: None,
+                });
+            }
         };
-        let Ok(message) = CadenceWireMsg::decode(&mut &bytes[..]) else {
-            counts.cadence_undecoded += 1;
-            return;
-        };
-        let Some(key) = cadence_vote_key(message) else {
-            return;
-        };
-        let at = (self.now)();
-        let sent = self.votes.entry(origin).or_default();
-        sent.entry((key, incarnation, bytes)).or_insert(at);
+        let decoded = CadenceWireMsg::decode(&mut &bytes[..]).ok();
+        let cadence = Some(cadence_kind(decoded.as_ref()));
+        match decoded {
+            None => counts.cadence_undecoded += 1,
+            Some(message) => {
+                if let Some(key) = cadence_vote_key(message) {
+                    let sent = self.votes.entry(origin).or_default();
+                    sent.entry((key, incarnation, bytes)).or_insert(at);
+                }
+            }
+        }
+        Some(Seen { frame, cadence })
+    }
+}
+
+struct Releasing(Arc<Mutex<State>>);
+
+impl Releasing {
+    fn state(&self) -> MutexGuard<'_, State> {
+        lock(&self.0).unwrap_or_else(|error| panic!("{error}"))
+    }
+}
+
+impl Releaser for Releasing {
+    type Item = Delayed;
+
+    fn next_wake(&self) -> Option<Instant> {
+        self.state().delayed.next_wake()
+    }
+
+    fn due(&self, by: Instant) -> Vec<(Instant, Delayed)> {
+        self.state().delayed.due(by)
+    }
+
+    fn release(&self, delayed: Delayed) -> bool {
+        self.state().release(delayed)
     }
 }
 
@@ -355,13 +605,16 @@ pub struct Mux {
 }
 
 impl Mux {
-    pub fn start(
+    pub(crate) fn start(
         validators: u64,
         end: Instant,
         now: impl Fn() -> Offset + Send + 'static,
+        rules: MuxRules,
+        delaying: bool,
     ) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
+            .enable_time()
             .build()?;
         let mut sockets = Vec::new();
         let mut senders = Vec::new();
@@ -376,6 +629,7 @@ impl Mux {
             .iter()
             .map(|socket| socket.local_addr())
             .collect::<io::Result<_>>()?;
+        let changed = Arc::new(Notify::new());
         let state = Arc::new(Mutex::new(State {
             frozen: false,
             senders,
@@ -398,12 +652,19 @@ impl Mux {
             max_per_wake: 0,
             hold: hold_histogram(),
             votes: BTreeMap::new(),
+            possibly_missed: vec![0; rules.len()],
+            wire: Engine::new(rules),
+            fragments: FirstFragments::default(),
+            delayed: Pending::default(),
+            changed: Arc::clone(&changed),
+            released_after_origin_down: 0,
         }));
         let (shutdown, stopped) = oneshot::channel();
         let shared = state.clone();
+        let releasing = delaying.then(|| (Releasing(state.clone()), changed, end));
         let thread = std::thread::Builder::new()
             .name("pq-mux".into())
-            .spawn(move || runtime.block_on(run(sockets, shared, stopped)))?;
+            .spawn(move || runtime.block_on(run(sockets, shared, stopped, releasing)))?;
         Ok(Self {
             addresses,
             state,
@@ -475,8 +736,9 @@ impl Mux {
 
     pub fn stop(mut self) -> MuxReport {
         self.quiesce();
-        let (relay_errors, kernel_drops) = self.join().expect("stopped once");
+        let (relay_errors, kernel_drops, releases) = self.join().expect("stopped once");
         let mut state = self.state();
+        let end = state.end;
         state.expire(Duration::ZERO);
         let mut foreign_by_node = BTreeMap::new();
         for (from, count) in mem::take(&mut state.unclaimed) {
@@ -512,6 +774,19 @@ impl Mux {
             hold: mem::replace(&mut state.hold, hold_histogram()),
             votes,
             reused: mem::take(&mut state.reused),
+            wire: state.wire.counts().to_vec(),
+            possibly_missed: mem::take(&mut state.possibly_missed),
+            releases,
+            unreleased: Unreleased::of(
+                mem::take(&mut state.delayed)
+                    .unreleased()
+                    .map(|(at, delayed)| match delayed.pushed < end {
+                        true => at,
+                        false => end,
+                    }),
+                end,
+            ),
+            released_after_origin_down: state.released_after_origin_down,
         }
     }
 
@@ -534,12 +809,23 @@ async fn run(
     sockets: Vec<Arc<UdpSocket>>,
     state: Arc<Mutex<State>>,
     stopped: oneshot::Receiver<()>,
+    releasing: Option<(Releasing, Arc<Notify>, Instant)>,
 ) -> Ended {
     let sockets: Arc<[Arc<UdpSocket>]> = sockets.into();
     let relays: Vec<_> = (0..sockets.len() as u64)
         .map(|to| tokio::spawn(relay(to, sockets.clone(), state.clone())))
         .collect();
+    let release = releasing.map(|(releasing, changed, end)| {
+        tokio::spawn(async move { release_until(&releasing, &changed, end).await })
+    });
     let _ = stopped.await;
+    let releases = match release {
+        Some(release) => {
+            release.abort();
+            Some(release.await)
+        }
+        None => None,
+    };
     let mut errors = BTreeMap::new();
     for (to, relay) in (0..).zip(relays) {
         if !relay.is_finished() {
@@ -557,7 +843,7 @@ async fn run(
         .iter()
         .map(|socket| socket.local_addr().ok().and_then(udp_drops))
         .collect();
-    (errors, drops)
+    (errors, drops, releases)
 }
 
 fn lock(state: &Mutex<State>) -> Result<MutexGuard<'_, State>, String> {
@@ -621,7 +907,11 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::{configgen::ConfigGen, sim::cadence_message};
+    use crate::{
+        configgen::ConfigGen,
+        rules::{Action, Match, Rule, acted},
+        sim::cadence_message,
+    };
 
     const LATER: Duration = Duration::from_secs(600);
 
@@ -631,7 +921,14 @@ mod tests {
     }
 
     fn start(validators: u64) -> Mux {
-        Mux::start(validators, Instant::now() + LATER, || Offset::ZERO).expect("binds")
+        Mux::start(
+            validators,
+            Instant::now() + LATER,
+            || Offset::ZERO,
+            Arc::new([]),
+            false,
+        )
+        .expect("binds")
     }
 
     async fn node(mux: &Mux, id: u64) -> TransportHandle {
@@ -950,7 +1247,8 @@ mod tests {
             BTreeMap::from([(1, before_end), (3, scheduled), (4, before_end)])
         );
 
-        let ended = Mux::start(2, Instant::now(), || Offset::ZERO).expect("binds");
+        let ended =
+            Mux::start(2, Instant::now(), || Offset::ZERO, Arc::new([]), false).expect("binds");
         ended.up(0, 0, address(&sender));
         sender
             .send_to(&frame(0, &tx(b"t")), ended.addresses()[1])
@@ -1043,14 +1341,220 @@ mod tests {
         assert!(report.votes.is_empty());
     }
 
+    type TestClock = Arc<Mutex<(Instant, Offset)>>;
+
+    fn ruled(validators: u64, end: Instant, rules: Vec<Rule>) -> (Mux, TestClock) {
+        let clock: TestClock = Arc::new(Mutex::new((Instant::now(), Offset::ZERO)));
+        let read = Arc::clone(&clock);
+        let now = move || {
+            let (set, at) = *read.lock().expect("unpoisoned");
+            at + set.elapsed()
+        };
+        let delaying = rules.iter().any(|rule| rule.action != Action::Drop);
+        let rules: MuxRules = rules.iter().map(Armed::typed).collect();
+        let mux = Mux::start(validators, end, now, rules, delaying).expect("binds");
+        (mux, clock)
+    }
+
+    fn set(clock: &TestClock, at: Offset) {
+        *clock.lock().expect("unpoisoned") = (Instant::now(), at);
+    }
+
+    fn rule(window: std::ops::Range<u64>, matcher: Match, action: Action) -> Rule {
+        Rule {
+            name: "test".to_owned(),
+            window: Slot(window.start)..Slot(window.end),
+            matcher,
+            action,
+        }
+    }
+
+    #[test]
+    fn fragments_share_the_first_fragments_fate_and_dropped_votes_are_still_observed() {
+        let drop = rule(0..4, Match::any().from([0]).to([1]), Action::Drop);
+        let (mux, clock) = ruled(3, Instant::now() + LATER, vec![drop]);
+        let (sender, dropped, kept) = (socket(), socket(), socket());
+        mux.up(0, 0, address(&sender));
+        mux.up(1, 0, address(&dropped));
+        mux.up(2, 0, address(&kept));
+        let large = WireMessage::ChainSync(Bytes::from(vec![9; 5_000]));
+        let fragments = frames_of(NodeId::dummy(0), 7, &large).expect("fits");
+        assert!(fragments.len() > 1);
+        set(&clock, Offset::deadline(4) - Duration::from_millis(300));
+        for to in [1, 2] {
+            sender
+                .send_to(&fragments[0], mux.addresses()[to])
+                .expect("sends");
+        }
+        let ballot = vote(1);
+        sender
+            .send_to(&frame(0, &ballot), mux.addresses()[1])
+            .expect("sends");
+        settle(&mux, |state| {
+            state.fragments.first.len() == 2 && state.votes.contains_key(&0)
+        });
+        set(&clock, Offset::deadline(4) + Duration::from_millis(1));
+        for fragment in &fragments[1..] {
+            for to in [1, 2] {
+                sender
+                    .send_to(fragment, mux.addresses()[to])
+                    .expect("sends");
+            }
+        }
+        for fragment in &fragments {
+            assert_eq!(received(&kept).as_ref(), Some(fragment));
+        }
+        sender
+            .send_to(&frame(0, &tx(b"after")), mux.addresses()[1])
+            .expect("sends");
+        assert_eq!(received(&dropped), Some(frame(0, &tx(b"after"))));
+        let report = mux.stop();
+        assert_eq!(acted(&report.wire), [fragments.len() as u64 + 1]);
+        assert_eq!(report.counts[&(1, 0)].delivered, 1);
+        let votes: Vec<(&Bytes, Offset)> = report.votes[&0]
+            .iter()
+            .map(|vote| (&vote.bytes, vote.at))
+            .collect();
+        let at = votes.first().map(|(_, at)| *at);
+        assert!(at.is_some_and(|at| at < Offset::deadline(4)), "{votes:?}");
+        assert_eq!(votes.len(), 1);
+        assert_eq!(votes[0].0, ballot.payload());
+    }
+
+    #[test]
+    fn a_datagram_held_until_its_origin_is_up_is_judged_at_its_arrival() {
+        let drop = rule(0..5, Match::any().from([0]), Action::Drop);
+        let (mux, clock) = ruled(2, Instant::now() + LATER, vec![drop]);
+        set(&clock, Offset::deadline(5) - Duration::from_millis(300));
+        let (early, peer) = (socket(), socket());
+        mux.up(1, 0, address(&peer));
+        let ballot = vote(1);
+        early
+            .send_to(&frame(0, &ballot), mux.addresses()[1])
+            .expect("sends");
+        settle(&mux, |state| state.pending.len() == 1);
+        std::thread::sleep(Duration::from_millis(400));
+        mux.up(0, 0, address(&early));
+        assert_eq!(received(&peer), None);
+        let report = mux.stop();
+        assert_eq!(acted(&report.wire), [1]);
+        assert_eq!(report.counts[&(0, 0)].held_until_up, 1);
+        assert_eq!(report.counts[&(0, 0)].forwarded, 0);
+        let votes: Vec<Offset> = report.votes[&0].iter().map(|vote| vote.at).collect();
+        assert!(
+            votes.len() == 1 && votes[0] < Offset::deadline(5),
+            "{votes:?}"
+        );
+    }
+
+    #[test]
+    fn a_family_fragment_a_kind_matcher_would_have_judged_is_counted_possibly_missed() {
+        let rules = vec![
+            rule(
+                0..10,
+                Match::any().from([0]).to([1]).kinds(["chain-vote"]),
+                Action::Drop,
+            ),
+            rule(
+                0..10,
+                Match::any().from([0]).kinds(["da-chunk"]),
+                Action::Drop,
+            ),
+        ];
+        let (mux, clock) = ruled(3, Instant::now() + LATER, rules);
+        set(&clock, Offset::deadline(1));
+        let (sender, missed, other) = (socket(), socket(), socket());
+        mux.up(0, 0, address(&sender));
+        mux.up(1, 0, address(&missed));
+        mux.up(2, 0, address(&other));
+        let large = WireMessage::ChainSync(Bytes::from(vec![9; 5_000]));
+        let fragments = frames_of(NodeId::dummy(0), 3, &large).expect("fits");
+        for fragment in &fragments {
+            for (to, peer) in [(1, &missed), (2, &other)] {
+                sender
+                    .send_to(fragment, mux.addresses()[to])
+                    .expect("sends");
+                assert_eq!(received(peer).as_ref(), Some(fragment));
+            }
+        }
+        sender
+            .send_to(&frame(0, &tx(b"t")), mux.addresses()[1])
+            .expect("sends");
+        assert_eq!(received(&missed), Some(frame(0, &tx(b"t"))));
+        let report = mux.stop();
+        assert_eq!(report.possibly_missed, [fragments.len() as u64, 0]);
+        assert_eq!(acted(&report.wire), [0, 0]);
+        let families = [&CADENCE_KINDS[..], &CHAIN_SYNC_KINDS, &STATE_SYNC_KINDS];
+        let named: Vec<&str> = families.into_iter().flatten().copied().collect();
+        let mut kinds: Vec<&str> = crate::sim::WIRE_KINDS.into_iter().collect();
+        kinds.retain(|kind| !["da-signed-header", "da-chunk", "da-pull", "tx"].contains(kind));
+        assert_eq!(named, kinds);
+        assert!(FRAGMENTED_KINDS.iter().all(|kind| named.contains(kind)));
+    }
+
+    #[test]
+    fn delayed_datagrams_are_released_when_due_even_after_their_origin_is_down() {
+        let by = Duration::from_millis(40);
+        let rules = vec![
+            rule(0..10, Match::any().from([0]).to([1]), Action::Delay(by)),
+            rule(
+                0..10,
+                Match::any().from([0]).to([2]),
+                Action::Delay(Duration::from_secs(10)),
+            ),
+        ];
+        let end = Instant::now() + Duration::from_millis(400);
+        let (mux, clock) = ruled(3, end, rules);
+        set(&clock, Offset::deadline(1));
+        let (sender, near, far, early) = (socket(), socket(), socket(), socket());
+        mux.up(0, 0, address(&sender));
+        mux.up(1, 0, address(&near));
+        mux.up(2, 0, address(&far));
+        let sent = Instant::now();
+        sender
+            .send_to(&frame(0, &tx(b"1")), mux.addresses()[1])
+            .expect("sends");
+        sender
+            .send_to(&frame(0, &tx(b"2")), mux.addresses()[2])
+            .expect("sends");
+        settle(&mux, |state| state.wire.counts()[1].acted == 1);
+        mux.down(0);
+        assert_eq!(received(&near), Some(frame(0, &tx(b"1"))));
+        assert!(sent.elapsed() >= by, "{:?}", sent.elapsed());
+        early
+            .send_to(&frame(0, &tx(b"3")), mux.addresses()[1])
+            .expect("sends");
+        settle(&mux, |state| state.pending.len() == 1);
+        std::thread::sleep(end.saturating_duration_since(Instant::now()) + by);
+        mux.up(0, 1, address(&early));
+        let report = mux.stop();
+        assert_eq!(acted(&report.wire), [2, 1]);
+        let releases = report
+            .releases
+            .expect("spawned")
+            .expect("the release task finished");
+        assert_eq!(releases.lag.len(), 1);
+        assert!(!releases.idle.is_empty());
+        let unreleased = Unreleased {
+            due_before_end: 0,
+            not_due_by_end: 2,
+        };
+        assert_eq!(report.unreleased, unreleased);
+        assert_eq!(report.released_after_origin_down, 1);
+        assert_eq!(report.counts[&(0, 0)].forwarded, 1);
+        assert_eq!(report.hold.len(), 0);
+    }
+
     #[test]
     #[should_panic(expected = "node 2 is not one of the 2 validators")]
     fn only_validators_come_up() {
         start(2).up(2, 0, address(&socket()));
     }
 
-    fn hold_under_load(validators: u64, per_second: u64, run: Duration) {
-        let mux = start(validators);
+    fn hold_under_load(validators: u64, per_second: u64, run: Duration, rules: Vec<Rule>) {
+        let armed = rules.len();
+        let (mux, clock) = ruled(validators, Instant::now() + LATER, rules);
+        set(&clock, Offset::deadline(1));
         let sockets: Vec<StdUdpSocket> = (0..validators)
             .map(|id| {
                 let socket = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("binds");
@@ -1099,7 +1603,7 @@ mod tests {
             .map(|counts| counts.send_failed)
             .sum();
         println!(
-            "n={validators} {per_second}/s/node {run:?}: forwarded={forwarded} \
+            "n={validators} rules={armed} {per_second}/s/node {run:?}: forwarded={forwarded} \
              send_failed={send_failed} kernel_drops={:?} max_per_wake={} \
              p50={}ns p99={}ns max={}ns",
             report.kernel_drops,
@@ -1113,8 +1617,17 @@ mod tests {
     #[test]
     #[ignore = "a measurement"]
     fn hold_at_4_and_16() {
+        let unmatched = Match::any().kinds(["unmatched"]);
+        let rules = || {
+            vec![
+                rule(0..1_000, unmatched.clone(), Action::Drop),
+                rule(0..1_000, unmatched.clone(), Action::Delay(LATER)),
+            ]
+        };
         for validators in [4, 16] {
-            hold_under_load(validators, 300, Duration::from_secs(10));
+            for rules in [Vec::new(), rules()] {
+                hold_under_load(validators, 300, Duration::from_secs(10), rules);
+            }
         }
     }
 }

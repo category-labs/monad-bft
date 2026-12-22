@@ -15,6 +15,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     thread,
     time::{Duration, Instant},
 };
@@ -33,7 +34,8 @@ use crate::{
     offset::{Offset, WallClock},
     oracle::Verdict,
     recorder::Recorder,
-    run_record::{InjectCount, NodeFailure, RunRecords, late_unmeasured},
+    rules::{arm_ops, summed},
+    run_record::{InjectCount, NodeFailure, ReleaseLag, RunRecords, late_unmeasured},
     runner::judge_and_check,
     scenario::{Change, Injection, Lifecycle, Needs, Persist, Scenario},
     select::Selection,
@@ -464,8 +466,17 @@ fn run_with(
         clock,
         end,
     } = host::genesis(needs, faults.lead, SPAWN_LEAD);
-    let mux = Mux::start(needs.nodes, end, move || clock.now())
-        .unwrap_or_else(|error| panic!("the mux: {error}"));
+    let mut armed = Vec::new();
+    let spans = arm_ops(&mut armed, scenario.wire_ops());
+    let delaying = needs.delaying();
+    let mux = Mux::start(
+        needs.nodes,
+        end,
+        move || clock.now(),
+        armed.into(),
+        delaying,
+    )
+    .unwrap_or_else(|error| panic!("the mux: {error}"));
     let forger = mux
         .forger()
         .unwrap_or_else(|error| panic!("the harness socket: {error}"));
@@ -562,6 +573,24 @@ fn run_with(
     unmeasured.extend(foreign(&mut nodes, &report));
     unmeasured.extend(late_unmeasured(sent.late));
     unmeasured.extend(sent.failures);
+    let lag = match &report.releases {
+        None => None,
+        Some(Ok(releases)) => Some(ReleaseLag::of(releases, report.unreleased)),
+        Some(Err(error)) => {
+            let ended = match error.is_panic() {
+                true => format!("panicked: {error}"),
+                false => "did not finish by the run's end".to_owned(),
+            };
+            unmeasured.push(format!(
+                "the mux's release task {ended}, so release lateness is unmeasured"
+            ));
+            None
+        }
+    };
+    if let Some(lag) = lag {
+        unmeasured.extend(lag.unmeasured(needs.timing.delta()));
+    }
+    unmeasured.extend(possibly_missed(scenario, &spans, &report.possibly_missed));
     reused_addresses(&mut nodes, &report.reused, &needs.restart_hazards);
     tap_only(&mut nodes, &report);
     let records = RunRecords {
@@ -574,7 +603,7 @@ fn run_with(
                 record
             })
             .collect(),
-        wire_counts: Vec::new(),
+        wire_counts: summed(spans, std::slice::from_ref(&report.wire)),
         injected: sent
             .injected
             .iter()
@@ -598,10 +627,33 @@ fn run_with(
     };
     let verdict = judge_and_check(scenario, selection, &records);
     print_host(&nodes, &report, proposing, started.elapsed());
+    if let Some(lag) = lag {
+        lag.print("mux");
+        println!(
+            "  delayed datagrams released after their origin went down: {}",
+            report.released_after_origin_down
+        );
+    }
     if injecting {
         println!("  injections and txs ran late by at most {:?}", sent.late);
     }
     verdict
+}
+
+fn possibly_missed(scenario: &Scenario, spans: &[Range<usize>], missed: &[u64]) -> Vec<String> {
+    let ops = scenario.wire_ops().iter().zip(spans);
+    ops.filter_map(|(op, span)| {
+        let count: u64 = missed[span.clone()].iter().sum();
+        (count > 0).then(|| {
+            format!(
+                "{} names a kind whose messages also arrive as fragments, which the mux sees only \
+                 by family: {count} fragments it would have matched on sender, recipient and \
+                 window may have been missed",
+                op.scope.rule
+            )
+        })
+    })
+    .collect()
 }
 
 fn mux_failures(nodes: &mut [Node], report: &MuxReport) -> Vec<String> {
@@ -814,6 +866,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        host::Unreleased,
         mux::{Counts, SentVote, ToDown},
         oracle::Final,
         scenario::{Loses, Question},
@@ -1232,6 +1285,11 @@ mod tests {
             hold: Histogram::new(3).expect("a histogram"),
             votes: BTreeMap::new(),
             reused: Vec::new(),
+            wire: Vec::new(),
+            possibly_missed: Vec::new(),
+            releases: None,
+            unreleased: Unreleased::default(),
+            released_after_origin_down: 0,
         }
     }
 

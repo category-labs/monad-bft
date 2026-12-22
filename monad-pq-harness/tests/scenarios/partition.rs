@@ -17,7 +17,7 @@
 //! commits during the split, and everything resumes, in agreement, once it
 //! heals. With a minority cut off, the majority carries on and the
 //! minority catches up after the heal. The four-validator cases also run
-//! in-process.
+//! in-process and on UDP.
 
 use monad_pq_harness::prelude::*;
 
@@ -119,5 +119,13 @@ scenario! {
 
     fn an_isolated_minority_catches_up_in_process() {
         minority().pin(Backend::InProcess)
+    }
+
+    fn halves_without_a_quorum_stall_and_resume_on_udp() {
+        halves(4, [[0, 1], [2, 3]]).pin(Backend::Udp)
+    }
+
+    fn an_isolated_minority_catches_up_on_udp() {
+        minority().pin(Backend::Udp)
     }
 }

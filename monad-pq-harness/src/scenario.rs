@@ -294,6 +294,7 @@ pub enum OpKind {
     Crash,
     Restart,
     Join,
+    Delay,
 }
 
 impl Op {
@@ -521,6 +522,8 @@ pub(crate) struct WireScope {
     pub delay: Option<Duration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held_to: Option<u64>,
+    #[serde(skip)]
+    pub kinds: BTreeSet<&'static str>,
     pub hatch: bool,
 }
 
@@ -546,6 +549,7 @@ impl WireScope {
             window: Some((window.start.0, window.end.0)),
             delay: None,
             held_to: None,
+            kinds: BTreeSet::new(),
             hatch: false,
         }
     }
@@ -591,6 +595,7 @@ impl WireScope {
             window,
             delay: None,
             held_to: None,
+            kinds: BTreeSet::new(),
             hatch: true,
         }
     }
@@ -1489,6 +1494,11 @@ impl Scenario {
                 Action::Drop | Action::Delay(_) => None,
             })
             .max();
+        scope.kinds = rules
+            .iter()
+            .flat_map(|rule| rule.matcher.kinds.iter().flatten())
+            .copied()
+            .collect();
         for rule in &rules {
             for refusal in self.rule_refusals(&scope, rule) {
                 if !refusals.contains(&refusal) {

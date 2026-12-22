@@ -162,15 +162,24 @@ impl Match {
             && meet(&self.kinds, &other.kinds)
     }
 
-    fn matches<M>(&self, view: &View<'_, M>) -> bool {
+    fn reaches<M>(&self, view: &View<'_, M>) -> bool {
         let within =
             |set: &Option<BTreeSet<u64>>, node| set.as_ref().is_none_or(|set| set.contains(&node));
-        within(&self.from, view.origin)
-            && within(&self.to, view.dst)
+        within(&self.from, view.origin) && within(&self.to, view.dst)
+    }
+
+    fn matches<M>(&self, view: &View<'_, M>) -> bool {
+        self.reaches(view)
             && self
                 .kinds
                 .as_ref()
                 .is_none_or(|kinds| kinds.contains(view.kind))
+    }
+
+    fn names_any(&self, family: &[&str]) -> bool {
+        self.kinds
+            .as_ref()
+            .is_some_and(|kinds| family.iter().any(|kind| kinds.contains(kind)))
     }
 }
 
@@ -187,6 +196,7 @@ pub(crate) type Decide<M> = Box<dyn Fn(&View<'_, M>) -> Option<Action> + Send + 
 pub(crate) struct Armed<M> {
     window: Option<Range<Offset>>,
     decide: Decide<M>,
+    matcher: Option<Match>,
 }
 
 impl<M> Armed<M> {
@@ -196,19 +206,32 @@ impl<M> Armed<M> {
         Self {
             window: Some(Offset::deadline(start.0)..Offset::deadline(end.0)),
             decide: Box::new(move |view| matcher.matches(view).then_some(action)),
+            matcher: Some(rule.matcher.clone()),
         }
     }
 
     pub(crate) fn opaque(window: Option<Range<Offset>>, decide: Decide<M>) -> Self {
-        Self { window, decide }
+        Self {
+            window,
+            decide,
+            matcher: None,
+        }
+    }
+
+    fn within(&self, now: Offset) -> bool {
+        self.window
+            .as_ref()
+            .is_none_or(|window| window.contains(&now))
     }
 
     fn act(&self, view: &View<'_, M>) -> Option<Action> {
-        let within = self
-            .window
-            .as_ref()
-            .is_none_or(|window| window.contains(&view.now));
-        within.then(|| (self.decide)(view)).flatten()
+        self.within(view.now).then(|| (self.decide)(view)).flatten()
+    }
+
+    fn blind_to(&self, view: &View<'_, M>, family: &[&str]) -> bool {
+        self.matcher.as_ref().is_some_and(|matcher| {
+            self.within(view.now) && matcher.names_any(family) && matcher.reaches(view)
+        })
     }
 }
 
@@ -359,6 +382,12 @@ impl<M> Engine<M> {
 
     pub(crate) fn counts(&self) -> &[Count] {
         &self.counts
+    }
+
+    pub(crate) fn blind_to(&self, view: &View<'_, M>, family: &[&str]) -> Vec<usize> {
+        let rules = self.rules.iter().enumerate();
+        let blind = rules.filter(|(_, rule)| rule.blind_to(view, family));
+        blind.map(|(index, _)| index).collect()
     }
 }
 

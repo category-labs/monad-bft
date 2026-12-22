@@ -27,7 +27,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hdrhistogram::Histogram;
 use monad_pq_api::Timestamp;
 use monad_pq_net::{
     transport::{Link, REASSEMBLY_TIMEOUT},
@@ -37,9 +36,7 @@ use monad_pq_node::harness::{HarnessTransport, WriterCrash, run_node_with};
 use tokio::{sync::oneshot, task};
 use tracing::Instrument;
 
-use self::hub::{
-    Carried, Due, Hub, Incarnation, Injections, PortFault, Releases, Tick, Unreleased,
-};
+use self::hub::{Carried, Due, Hub, Incarnation, Injections, PortFault, Tick};
 use crate::{
     behavior::{self, Behavior},
     configgen::{ConfigGen, SLOT_INTERVAL, synthetic_address},
@@ -52,13 +49,13 @@ use crate::{
     offset::{Offset, WallClock},
     oracle::Verdict,
     recorder::Recorder,
-    rules::{Action, Armed, Count, TIMER_RESOLUTION, Trigger, arm_ops, summed},
+    rules::{Action, Armed, Count, Trigger, arm_ops, summed},
     run_record::{
         FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, ReleaseLag, RunRecords,
         late_unmeasured,
     },
     runner::judge_and_check,
-    scenario::{Change, Lifecycle, Needs, Scenario, WireAction},
+    scenario::{Change, Lifecycle, Needs, Scenario},
     select::Selection,
     tap::{Observer, Record, finality},
 };
@@ -211,11 +208,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     let mut armed = Vec::new();
     let spans = arm_ops(&mut armed, scenario.wire_ops());
     let rules: Arc<[Armed<WireMessage>]> = armed.into();
-    let delaying = needs
-        .wire_rules
-        .iter()
-        .any(|scope| scope.action != WireAction::Drop);
-    let release = delaying.then(|| {
+    let release = needs.delaying().then(|| {
         let hub = Arc::clone(&hub);
         thread::Builder::new()
             .name("hub-release".to_owned())
@@ -385,7 +378,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     let delta = generator.node(0).node.cadence.delta.as_duration();
     let lag = match &releases {
         Some(Ok(releases)) => {
-            let lag = release_lag(releases, unreleased);
+            let lag = ReleaseLag::of(releases, unreleased);
             unmeasured.extend(lag.unmeasured(delta));
             Some(lag)
         }
@@ -416,7 +409,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     let verdict = judge_and_check(scenario, selection, &records);
     print_host(&settled, proposing, started.elapsed());
     if let Some(lag) = lag {
-        print_release_lag(lag);
+        lag.print("hub");
     }
     let awaited: Vec<Trigger> = scenario
         .wire_ops()
@@ -442,39 +435,6 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
         print_drops(node, drops);
     }
     verdict
-}
-
-fn release_lag(releases: &Releases, unreleased: Unreleased) -> ReleaseLag {
-    let at = |histogram: &Histogram<u64>, quantile| {
-        Duration::from_nanos(histogram.value_at_quantile(quantile))
-    };
-    let baseline = at(&releases.idle, 0.99).max(TIMER_RESOLUTION);
-    let excess = |raw: Duration| raw.saturating_sub(baseline);
-    ReleaseLag {
-        baseline,
-        probes: releases.idle.len(),
-        p50: excess(at(&releases.lag, 0.5)),
-        p99: excess(at(&releases.lag, 0.99)),
-        max: excess(Duration::from_nanos(releases.lag.max())),
-        released: releases.lag.len(),
-        due_before_end: unreleased.due_before_end,
-        not_due_by_end: unreleased.not_due_by_end,
-    }
-}
-
-fn print_release_lag(lag: ReleaseLag) {
-    println!(
-        "  hub release lag over idle baseline {:?} ({} probes) p50 {:?} p99 {:?} max {:?}, \
-         released {}, held at end {} ({} due before it)",
-        lag.baseline,
-        lag.probes,
-        lag.p50,
-        lag.p99,
-        lag.max,
-        lag.released,
-        lag.due_before_end + lag.not_due_by_end,
-        lag.due_before_end
-    );
 }
 
 fn fragment_counts(

@@ -13,7 +13,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! Typed wire rules: late votes on the sim and in-process, a vacuity control and the UDP refusal.
+//! Typed wire rules: late votes on the sim, in-process and UDP, a vacuity control and the UDP
+//! hold refusal.
 
 use monad_pq_harness::prelude::*;
 
@@ -43,6 +44,30 @@ fn median_lag_ms(run: &RunView<'_>, node: u64, slots: std::ops::Range<u64>) -> i
         "node {node} committed {lags:?} in {slots:?}"
     );
     lags[lags.len() / 2]
+}
+
+fn about_the_delay() -> Scenario {
+    const BY: Duration = Duration::from_millis(200);
+    base()
+        .late_votes(WINDOW, 2, BY)
+        .late_votes(WINDOW, 3, BY)
+        .check(|run, _| {
+            let by = i128::try_from(BY.as_millis()).expect("in range");
+            for node in 0..run.nodes() {
+                let before = median_lag_ms(run, node, 5..15);
+                let during = median_lag_ms(run, node, 25..40);
+                let after = median_lag_ms(run, node, 50..60);
+                let added = during - before;
+                assert!(
+                    (by * 3 / 4..=by * 3 / 2).contains(&added),
+                    "node {node}: {before} ms before, {during} ms during"
+                );
+                assert!(
+                    after - before < by / 4,
+                    "node {node}: {before} ms before, {after} ms after"
+                );
+            }
+        })
 }
 
 scenario! {
@@ -80,34 +105,29 @@ scenario! {
     }
 
     fn late_votes_from_two_nodes_delay_commits_by_about_the_delay_in_process() {
-        const BY: Duration = Duration::from_millis(200);
-        base()
-            .late_votes(WINDOW, 2, BY)
-            .late_votes(WINDOW, 3, BY)
-            .check(|run, _| {
-                let by = i128::try_from(BY.as_millis()).expect("in range");
-                for node in 0..run.nodes() {
-                    let before = median_lag_ms(run, node, 5..15);
-                    let during = median_lag_ms(run, node, 25..40);
-                    let after = median_lag_ms(run, node, 50..60);
-                    let added = during - before;
-                    assert!(
-                        (by * 3 / 4..=by * 3 / 2).contains(&added),
-                        "node {node}: {before} ms before, {during} ms during"
-                    );
-                    assert!(
-                        after - before < by / 4,
-                        "node {node}: {before} ms before, {after} ms after"
-                    );
-                }
-            })
-            .pin(Backend::InProcess)
+        about_the_delay().pin(Backend::InProcess)
     }
 
-    #[should_panic(expected = "wire rules land on this backend in a later step")]
-    fn a_partition_is_refused_on_udp() {
+    fn late_votes_from_two_nodes_delay_commits_by_about_the_delay_on_udp() {
+        about_the_delay()
+            .allow_emulated(OpKind::Delay)
+            .pin(Backend::Udp)
+    }
+
+    #[should_panic(expected = "is unsupported: a hold on UDP lands with the mux's boot trigger in a later step")]
+    fn a_hold_is_refused_on_udp() {
+        let hold = Hold {
+            until: Trigger::Booted {
+                node: 2,
+                incarnation: 1,
+            },
+            after: Duration::from_millis(50),
+            cap: Offset::deadline(39),
+        };
         base()
-            .partition(WINDOW, [[0, 1], [2, 3]])
+            .crash(Slot(20), 2, Loses::Memory)
+            .restart(Slot(22), 2, Persist::Kept)
+            .hold_until(WINDOW, [0], [1], ["vote"], hold)
             .pin(Backend::Udp)
     }
 }
