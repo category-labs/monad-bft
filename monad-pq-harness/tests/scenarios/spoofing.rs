@@ -211,6 +211,24 @@ pub(crate) fn finalized_forged_from_strangers(validators: u64) -> Scenario {
         .check(|run, _| assert_eq!(run.accepted(0), Some(0)))
 }
 
+pub(crate) fn finalized_from_strangers_and_f_senders(validators: u64) -> Scenario {
+    let message = finalized_bottom(validators);
+    let senders = f(validators);
+    finalized_forged_from_strangers(validators)
+        .inject(forge_from_validators(
+            validators,
+            senders,
+            forge_time(),
+            &message,
+        ))
+        .check(move |run, _| {
+            let members = validators * senders;
+            assert_eq!(run.delivered(0), 2 * validators * validators);
+            assert_eq!(run.delivered(1), members);
+            assert_eq!(run.accepted(1), Some(members));
+        })
+}
+
 fn finalized_from_non_validators() -> Scenario {
     let validators = 4;
     untouched(
@@ -418,6 +436,10 @@ scenario! {
 
     fn finalized_forged_from_non_validators_changes_nothing() {
         finalized_from_non_validators()
+    }
+
+    fn finalized_forged_from_strangers_is_dropped_and_from_f_senders_handed_over() {
+        finalized_from_strangers_and_f_senders(4)
     }
 
     fn forged_votes_and_path_votes_fail_their_signature_4() {

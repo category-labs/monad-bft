@@ -40,6 +40,8 @@ const MAX_PER_WAKE: u64 = 64;
 const MAX_RECV_ERRORS: u32 = 64;
 const PENDING_TTL: Duration = Duration::from_secs(1);
 const MAX_PENDING: usize = 4096;
+#[cfg(target_os = "linux")]
+const UDP_TABLE_READS: usize = 3;
 
 pub type CountKey = (u64, u32, u32);
 
@@ -104,6 +106,11 @@ impl MuxReport {
 
 #[cfg(target_os = "linux")]
 pub fn udp_drops(address: SocketAddr) -> Option<u64> {
+    (0..UDP_TABLE_READS).find_map(|_| udp_drops_once(address))
+}
+
+#[cfg(target_os = "linux")]
+fn udp_drops_once(address: SocketAddr) -> Option<u64> {
     let table = match address {
         SocketAddr::V4(_) => "/proc/net/udp",
         SocketAddr::V6(_) => "/proc/net/udp6",
@@ -316,6 +323,31 @@ impl State {
     }
 }
 
+pub struct Forger {
+    state: Arc<Mutex<State>>,
+    harness: StdUdpSocket,
+}
+
+impl Forger {
+    pub fn forge(&self, from: Option<u64>, to: u64, datagrams: &[Bytes]) -> io::Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("the mux state is poisoned"))?;
+        let Some(&(_, address)) = state.bound.get(&to).filter(|_| !state.frozen) else {
+            return Ok(false);
+        };
+        let socket = match from {
+            Some(node) => &state.senders[node as usize],
+            None => &self.harness,
+        };
+        for datagram in datagrams {
+            socket.send_to(datagram, address)?;
+        }
+        Ok(true)
+    }
+}
+
 pub struct Mux {
     addresses: Vec<SocketAddr>,
     state: Arc<Mutex<State>>,
@@ -383,6 +415,13 @@ impl Mux {
 
     pub fn addresses(&self) -> &[SocketAddr] {
         &self.addresses
+    }
+
+    pub fn forger(&self) -> io::Result<Forger> {
+        Ok(Forger {
+            state: Arc::clone(&self.state),
+            harness: StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?,
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -974,6 +1013,35 @@ mod tests {
         }
         assert!(udp_drops(address(&unread)).is_some_and(|drops| drops > 0));
         assert_eq!(udp_drops("127.0.0.1:1".parse().expect("an address")), None);
+    }
+
+    #[test]
+    fn a_forgery_leaves_by_the_claimed_member_s_socket_and_skips_the_relay() {
+        let mux = start(3);
+        let forger = mux.forger().expect("binds");
+        let forge = |from, to, datagram: &Bytes| {
+            let datagrams = std::slice::from_ref(datagram);
+            forger.forge(from, to, datagrams).expect("sends")
+        };
+        let (target, member) = (socket(), socket());
+        mux.up(1, 0, address(&target));
+        mux.up(0, 0, address(&member));
+        let forged = frame(0, &vote(1));
+        assert!(forge(Some(0), 1, &forged));
+        let mut buffer = [0u8; MAX_FRAME_LEN + 1];
+        let (len, from) = target.recv_from(&mut buffer).expect("received");
+        assert_eq!((&buffer[..len], from), (&forged[..], mux.addresses()[0]));
+        let stranger = frame(9, &tx(b"s"));
+        assert!(forge(None, 1, &stranger));
+        assert_eq!(received(&target), Some(stranger.clone()));
+        assert!(!forge(None, 2, &stranger));
+        mux.down(1);
+        assert!(!forge(Some(0), 1, &forged));
+        let report = mux.stop();
+        assert_eq!(report.foreign, 0);
+        assert_eq!(report.counts, BTreeMap::new());
+        assert_eq!(report.to_down, BTreeMap::new());
+        assert!(report.votes.is_empty());
     }
 
     #[test]

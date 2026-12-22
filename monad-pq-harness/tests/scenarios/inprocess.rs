@@ -20,7 +20,7 @@ use super::{
     fragments::headers_poisoned,
     persist::iii9_unheld,
     restart::{crash_and_restart, late_validator},
-    spoofing::finalized_forged_from_strangers,
+    spoofing::{finalized_forged_from_strangers, finalized_from_strangers_and_f_senders},
     txs::client_txs,
 };
 
@@ -94,5 +94,9 @@ scenario! {
 
     fn finalized_forged_from_strangers_is_dropped_by_the_transport_in_process() {
         finalized_forged_from_strangers(4).pin(Backend::InProcess)
+    }
+
+    fn finalized_forged_from_strangers_is_dropped_and_from_f_senders_handed_over_in_process() {
+        finalized_from_strangers_and_f_senders(4).pin(Backend::InProcess)
     }
 }

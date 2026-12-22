@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     convert::identity,
     env,
     ffi::OsStr,
@@ -37,8 +37,17 @@ use bytes::Bytes;
 use monad_pq_api::{
     CommitPath, Lanes, Metablock, Slot, Timestamp,
     chain_sync::{BlockEntry, ChainHash},
+    network::WireInbound,
+    transport::TransportOutput,
 };
-use monad_pq_node::harness::{Clock, HarnessOptions, HarnessTransport, run_node_with};
+use monad_pq_net::{
+    transport::{Link, NodeLink, TransportHandle, udp::UdpTransport},
+    wire::WireMessage,
+};
+use monad_pq_node::{
+    config::Config,
+    harness::{Clock, HarnessOptions, HarnessTransport, run_node_with},
+};
 use rapidhash::v3::rapidhash_v3;
 use rustix::process::{Pid, Signal, getppid, set_parent_process_death_signal};
 use serde::{Deserialize, Serialize};
@@ -56,7 +65,7 @@ use crate::{
     tap::{Observer, Record, Tap},
 };
 
-const PROTO: u32 = 2;
+const PROTO: u32 = 3;
 const SPEC_VERSION: u32 = 1;
 const MARKER: &str = "@pq-child@ ";
 const TAIL: usize = 64;
@@ -211,6 +220,9 @@ pub(crate) enum Event {
     DoubleVoted {
         op: usize,
         count: u64,
+    },
+    Accepted {
+        op: usize,
     },
     Host {
         failure: String,
@@ -667,6 +679,98 @@ impl Record for Stream {
     }
 }
 
+type Injected = HashMap<(u64, u8), HashMap<Bytes, VecDeque<(Offset, usize)>>>;
+
+fn injected_to(scenario: &Scenario, node: u64) -> Injected {
+    let mut sorted: Vec<_> = (0..)
+        .zip(scenario.injections())
+        .flat_map(|(op, injections)| injections.iter().map(move |injection| (op, injection)))
+        .filter(|(_, injection)| injection.to == node)
+        .collect();
+    sorted.sort_by_key(|(_, injection)| injection.at);
+    let mut injected = Injected::new();
+    for (op, injection) in sorted {
+        let message = &injection.message;
+        let payloads = injected
+            .entry((injection.claimed, message.kind()))
+            .or_default();
+        let pending = payloads.entry(message.payload().clone()).or_default();
+        pending.push_back((injection.at, op));
+    }
+    injected
+}
+
+fn accept(
+    injected: &mut Injected,
+    now: Offset,
+    inbound: &WireInbound<WireMessage>,
+) -> Option<usize> {
+    let message = &inbound.message;
+    let key = (u64::from(inbound.sender), message.kind());
+    let payloads = injected.get_mut(&key)?;
+    let pending = payloads.get_mut(message.payload())?;
+    let (_, op) = pending.pop_front_if(|(at, _)| *at <= now)?;
+    if pending.is_empty() {
+        payloads.remove(message.payload());
+        if payloads.is_empty() {
+            injected.remove(&key);
+        }
+    }
+    Some(op)
+}
+
+fn observed_udp(
+    config: &Config,
+    clock: WallClock,
+    stream: Arc<Stream>,
+    mut injected: Injected,
+    bound: oneshot::Sender<SocketAddr>,
+) -> HarnessTransport {
+    let (id, peers) = (config.node.node_id, config.peers());
+    HarnessTransport::Link(Box::new(move |epoch| {
+        let (handle, mut node): (TransportHandle, NodeLink) = Link::pair();
+        let relay = async move {
+            let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+            let udp = UdpTransport::bind(id, local, peers, epoch)
+                .await
+                .unwrap_or_else(|error| refuse(format!("boot failed: {error}")));
+            let address = udp
+                .local_addr()
+                .unwrap_or_else(|error| refuse(format!("boot failed: {error}")));
+            let _ = bound.send(address);
+            let (mut transport, link): (TransportHandle, NodeLink) = Link::pair();
+            udp.spawn(link);
+            let mut accepted = |output: &TransportOutput<WireMessage>| {
+                let TransportOutput::FromWire(inbound) = output else {
+                    return;
+                };
+                if let Some(op) = accept(&mut injected, clock.now(), inbound) {
+                    stream.event(Event::Accepted { op });
+                }
+            };
+            loop {
+                tokio::select! {
+                    input = node.recv() => {
+                        let Some(input) = input else {
+                            return;
+                        };
+                        transport.send(input);
+                    }
+                    output = transport.recv() => {
+                        let Some(output) = output else {
+                            return;
+                        };
+                        accepted(&output);
+                        node.send(output);
+                    }
+                }
+            }
+        };
+        tokio::spawn(relay.in_current_span());
+        handle
+    }))
+}
+
 fn watch_parent(parent: i32) {
     if let Err(error) = set_parent_process_death_signal(Some(Signal::KILL)) {
         refuse(format!("PR_SET_PDEATHSIG: {error}"));
@@ -798,19 +902,28 @@ pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
         .unwrap_or_else(|error| refuse(format!("the runtime: {error}")));
     let served = Arc::clone(&stream);
     let (stop, stopped) = oneshot::channel();
+    let injected = injected_to(&scenario, spec.node);
+    let (bound, observed_bound) = oneshot::channel();
+    let transport = match injected.is_empty() {
+        true => HarnessTransport::Udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        false => observed_udp(&config, clock, Arc::clone(&stream), injected, bound),
+    };
     let node = async move {
         let options = HarnessOptions {
             wrap_router: move |inner| Tap::new(lower(inner), observer),
-            transport: HarnessTransport::Udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            transport,
             wrap_stores: identity,
             clock: clock.node_clock(),
         };
         let harnessed = run_node_with(config, options)
             .await
             .unwrap_or_else(|error| refuse(format!("boot failed: {error}")));
-        let bound = harnessed
-            .bound
-            .expect("a UDP transport reports its address");
+        let bound = match harnessed.bound {
+            Some(bound) => bound,
+            None => observed_bound
+                .await
+                .unwrap_or_else(|_| refuse("the observed transport never bound".to_owned())),
+        };
         served.event(Event::Ready {
             proto: PROTO,
             spec_version: SPEC_VERSION,
@@ -1004,7 +1117,7 @@ mod tests {
         let error = child.ready(deadline()).expect_err("refused");
         assert_eq!(
             error,
-            "speaks child protocol 9 with spec version 1; this harness speaks 2 with spec \
+            "speaks child protocol 9 with spec version 1; this harness speaks 3 with spec \
              version 1"
         );
     }

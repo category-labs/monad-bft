@@ -20,6 +20,8 @@ use super::{
     inprocess::clean_runtime,
     persist::iii9_unheld,
     restart::{crash_and_restart, late_validator},
+    spoofing::{finalized_forged_from_strangers, finalized_from_strangers_and_f_senders},
+    txs::client_txs,
 };
 
 scenario! {
@@ -69,5 +71,17 @@ scenario! {
 
     fn a_late_validator_catches_up_by_chain_sync_on_udp() {
         late_validator().pin(Backend::Udp)
+    }
+
+    fn every_client_tx_commits_once_on_udp() {
+        client_txs().pin(Backend::Udp)
+    }
+
+    fn finalized_forged_from_strangers_is_dropped_by_the_transport_on_udp() {
+        finalized_forged_from_strangers(4).pin(Backend::Udp)
+    }
+
+    fn finalized_forged_from_strangers_is_dropped_and_from_f_senders_handed_over_on_udp() {
+        finalized_from_strangers_and_f_senders(4).pin(Backend::Udp)
     }
 }

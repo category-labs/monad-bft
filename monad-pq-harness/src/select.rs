@@ -38,7 +38,6 @@ use crate::{
 
 const MAX_IN_PROCESS_NODES: u64 = 32;
 const MAX_UDP_NODES: u64 = 16;
-const NOT_LOWERED_ON_UDP: &str = "not lowered on UDP yet";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -237,21 +236,16 @@ impl Backend {
                  victim's port in one burst, open only between two of its polls (UDP)",
             ),
             (Self::Sim | Self::InProcess, _) => Label::Native,
-            (Self::Udp, _) => Label::Unsupported("lands with the mux forge path"),
-        }
-    }
-
-    fn tx_label(self) -> Label {
-        match self {
-            Self::Sim | Self::InProcess => Label::Native,
-            Self::Udp => Label::Unsupported(NOT_LOWERED_ON_UDP),
+            (Self::Udp, _) => Label::Unsupported(
+                "activation needs per-id reassembly outcomes from the hosted child, whose \
+                 transport reassembles out of the harness's sight",
+            ),
         }
     }
 
     fn inject_label(self, inject: &Inject) -> Label {
         match self {
-            Self::Udp => Label::Unsupported(NOT_LOWERED_ON_UDP),
-            Self::InProcess if !inject.frameable() => Label::Unsupported(
+            Self::InProcess | Self::Udp if !inject.frameable() => Label::Unsupported(
                 "a message over the transport's largest message cannot be framed on this backend",
             ),
             _ => Label::Native,
@@ -283,10 +277,21 @@ impl Backend {
                 Some(_) => "; the receiving transport's sender check decides what reaches the node",
                 None => "",
             };
+            let observed = match self {
+                Self::Udp => format!(
+                    "; on UDP {} run their transport behind an observing relay in the child, which \
+                     counts as accepted the first message from a claimed sender equal to one of \
+                     its pending injections due by then, earliest first across ops, so a \
+                     byte-identical honest message can be counted in its place; accepted is \
+                     unknown for an op whose target crashed or did not stop cleanly",
+                    nodes(&inject.to)
+                ),
+                Self::Sim | Self::InProcess => String::new(),
+            };
             NamedLabel {
                 op: inject.to_string(),
                 label: self.inject_label(inject),
-                detail: Some(format!("{}{checked}", inject.summary())),
+                detail: Some(format!("{}{checked}{observed}", inject.summary())),
             }
         }));
         labels.extend(needs.fragment_injects.iter().map(|inject| NamedLabel {
@@ -296,7 +301,7 @@ impl Backend {
         }));
         labels.extend(needs.txs.iter().map(|txs| NamedLabel {
             op: txs.to_string(),
-            label: self.tx_label(),
+            label: Label::Native,
             detail: Some(format!(
                 "{} client txs as Tx messages to {} in turn, evenly over the window, each \
                  claiming its recipient's own id (the rpc's self-send case); committed txs are \
@@ -1792,10 +1797,7 @@ mod tests {
         let label = |backend: Backend| backend.labels(&needs)[0].label;
         assert_eq!(label(Backend::Sim), Label::Native);
         assert_eq!(label(Backend::InProcess), Label::Native);
-        assert_eq!(
-            label(Backend::Udp),
-            Label::Unsupported("not lowered on UDP yet")
-        );
+        assert_eq!(label(Backend::Udp), Label::Native);
         let selection = plan(&scenario, Env::default()).expect("selected");
         assert!(
             selection
@@ -2496,7 +2498,10 @@ mod tests {
         assert_eq!(label(Backend::InProcess), Label::Native);
         assert_eq!(
             label(Backend::Udp),
-            Label::Unsupported("lands with the mux forge path")
+            Label::Unsupported(
+                "activation needs per-id reassembly outcomes from the hosted child, whose \
+                 transport reassembles out of the harness's sight"
+            )
         );
         let selection = plan(&scenario, Env::default()).expect("selected");
         assert_eq!(selection.variant(), "sim (transport)");
@@ -3147,7 +3152,7 @@ mod tests {
     }
 
     #[test]
-    fn a_check_is_native_everywhere_and_an_oversized_injection_is_refused_in_process() {
+    fn a_check_is_native_everywhere_and_an_oversized_injection_is_refused_at_runtime() {
         let at = Offset::deadline(10);
         let checked = plain(4)
             .inject([injection(at, 2, 1)])
@@ -3167,18 +3172,21 @@ mod tests {
                 .is_some_and(|detail| detail.contains("read-only")),
             "{selection}"
         );
-        let oversized = Injection {
-            message: WireMessage::ChainSync(vec![0; MAX_MESSAGE_LEN + 1].into()),
-            ..injection(at, 2, 1)
+        let oversized = || {
+            plain(4).inject([Injection {
+                message: WireMessage::ChainSync(vec![0; MAX_MESSAGE_LEN + 1].into()),
+                ..injection(at, 2, 1)
+            }])
         };
-        let scenario = plain(4).inject([oversized]);
         assert_eq!(
-            plan(&scenario, Env::default()).expect("sim").backend,
+            plan(&oversized(), Env::default()).expect("sim").backend,
             Backend::Sim
         );
-        let refusal = plan(&scenario.pin(Backend::InProcess), Env::default()).expect_err("refused");
         let why = "a message over the transport's largest message cannot be framed on this backend";
-        let unmet = unmet(&refusal, Backend::InProcess);
-        assert!(unmet.iter().any(|line| line.ends_with(why)), "{refusal}");
+        for backend in [Backend::InProcess, Backend::Udp] {
+            let refusal = plan(&oversized().pin(backend), Env::default()).expect_err("refused");
+            let unmet = unmet(&refusal, backend);
+            assert!(unmet.iter().any(|line| line.ends_with(why)), "{refusal}");
+        }
     }
 }

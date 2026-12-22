@@ -19,19 +19,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use monad_pq_api::Slot;
+use bytes::Bytes;
+use monad_pq_api::{NodeId, Slot};
+use monad_pq_net::wire::{WireMessage, frames_of};
 use monad_pq_node::harness::Clock;
 
 use crate::{
     child::{self, ChildFaults, Event, Exit, Hosted, Ready, Spec},
     configgen::SLOT_INTERVAL,
     files::{self, RunDir},
-    mux::{Mux, MuxReport, Reused, udp_drops},
+    mux::{Forger, Mux, MuxReport, Reused, udp_drops},
     observe,
     offset::{Offset, WallClock},
     oracle::{Verdict, judge},
     recorder::Recorder,
-    run_record::{NodeFailure, RunRecords},
+    run_record::{InjectCount, NodeFailure, RunRecords},
     runner::run_checks,
     scenario::{Change, Lifecycle, Needs, Persist, PersistLog, Scenario},
     select::Selection,
@@ -65,6 +67,8 @@ struct Node {
     ended: bool,
     tap_votes: BTreeSet<String>,
     double_voted: BTreeMap<usize, u64>,
+    accepted: BTreeMap<usize, u64>,
+    lossy: bool,
     unseen_votes: Option<String>,
     kernel_drops: Vec<(u32, Option<u64>)>,
     late: Vec<(Offset, Duration)>,
@@ -107,6 +111,10 @@ impl Node {
                 }
                 Event::DoubleVoted { op, count } => {
                     *self.double_voted.entry(op).or_default() += count;
+                    Ok(())
+                }
+                Event::Accepted { op } => {
+                    *self.accepted.entry(op).or_default() += 1;
                     Ok(())
                 }
                 Event::TornTail { file, dropped } => {
@@ -157,6 +165,7 @@ impl Node {
             }
         }
         self.gone |= !matches!(exit, Exit::Stopped | Exit::Killed);
+        self.lossy |= exit != Exit::Stopped;
         self.exit = Some(exit);
     }
 
@@ -322,6 +331,125 @@ impl Supervisor<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SendOp {
+    Inject(usize),
+    Txs(usize),
+}
+
+impl SendOp {
+    fn what(self) -> &'static str {
+        match self {
+            Self::Inject(_) => "an injection",
+            Self::Txs(_) => "a tx",
+        }
+    }
+}
+
+struct Planned {
+    at: Offset,
+    op: SendOp,
+    from: Option<u64>,
+    to: u64,
+    claimed: u64,
+    message: WireMessage,
+}
+
+struct Scheduled {
+    at: Instant,
+    op: SendOp,
+    from: Option<u64>,
+    to: u64,
+    datagrams: Vec<Bytes>,
+}
+
+#[derive(Default)]
+struct Sent {
+    injected: Vec<u64>,
+    txs: Vec<u64>,
+    late: Duration,
+    failures: Vec<String>,
+}
+
+fn schedule(scenario: &Scenario, needs: &Needs, clock: WallClock) -> Vec<Scheduled> {
+    let mut planned = Vec::new();
+    for (op, injections) in scenario.injections().iter().enumerate() {
+        planned.extend(injections.iter().map(|injection| Planned {
+            at: injection.at,
+            op: SendOp::Inject(op),
+            from: (injection.claimed < needs.nodes).then_some(injection.claimed),
+            to: injection.to,
+            claimed: injection.claimed,
+            message: injection.message.clone(),
+        }));
+    }
+    for (op, txs) in needs.txs.iter().enumerate() {
+        planned.extend(txs.sends(op).map(|(at, to, tx)| Planned {
+            at,
+            op: SendOp::Txs(op),
+            from: None,
+            to,
+            claimed: to,
+            message: WireMessage::Tx(tx.to_rlp()),
+        }));
+    }
+    planned.sort_by_key(|planned| planned.at);
+    (0..)
+        .zip(planned)
+        .map(|(msg_id, planned)| {
+            let (at, op) = (planned.at, planned.op);
+            Scheduled {
+                at: clock.instant_of(at).unwrap_or_else(|| {
+                    panic!("{} at {at:?} falls before the run starts", op.what())
+                }),
+                op,
+                from: planned.from,
+                to: planned.to,
+                datagrams: frames_of(NodeId::dummy(planned.claimed), msg_id, &planned.message)
+                    .unwrap_or_else(|| panic!("{} is unframeable, unsupported on UDP", op.what())),
+            }
+        })
+        .collect()
+}
+
+fn run_injector(forger: &Forger, scheduled: Vec<Scheduled>, needs: &Needs, end: Instant) -> Sent {
+    let mut sent = Sent {
+        injected: vec![0; needs.injects.len()],
+        txs: vec![0; needs.txs.len()],
+        ..Sent::default()
+    };
+    for send in scheduled.into_iter().take_while(|send| send.at < end) {
+        thread::sleep(send.at.saturating_duration_since(Instant::now()));
+        sent.late = sent.late.max(send.at.elapsed());
+        let count = match send.op {
+            SendOp::Inject(op) => &mut sent.injected[op],
+            SendOp::Txs(op) => &mut sent.txs[op],
+        };
+        match forger.forge(send.from, send.to, &send.datagrams) {
+            Ok(delivered) => *count += u64::from(delivered),
+            Err(error) => sent.failures.push(format!(
+                "the harness failed to send {} to node {}: {error}",
+                send.op.what(),
+                send.to
+            )),
+        }
+    }
+    sent
+}
+
+fn accepted(scenario: &Scenario, nodes: &[Node]) -> Vec<Option<u64>> {
+    (0..)
+        .zip(scenario.injections())
+        .map(|(op, injections)| {
+            let lossy = injections
+                .iter()
+                .any(|injection| nodes[injection.to as usize].lossy);
+            let accepted = nodes.iter().filter_map(|state| state.accepted.get(&op));
+            (!lossy).then(|| accepted.sum())
+        })
+        .collect()
+}
+
 pub(crate) fn run(scenario: &mut Scenario, selection: &Selection, test: &str) -> Verdict {
     run_with(scenario, selection, test, &Faults::default())
 }
@@ -344,6 +472,11 @@ fn run_with(
         .expect("the run ends after its genesis lead");
     let mux = Mux::start(needs.nodes, end, move || clock.now())
         .unwrap_or_else(|error| panic!("the mux: {error}"));
+    let forger = mux
+        .forger()
+        .unwrap_or_else(|error| panic!("the harness socket: {error}"));
+    let scheduled = schedule(scenario, needs, clock);
+    let injecting = !scheduled.is_empty();
     let supervisor = Supervisor {
         test,
         needs,
@@ -405,19 +538,28 @@ fn run_with(
             }
         }
     }
-    while Instant::now() < end {
-        for (node, state) in (0..).zip(&mut nodes) {
-            supervisor.poll(node, state);
-            supervisor.due(node, state, end);
+    let sent = thread::scope(|scope| {
+        let injector = thread::Builder::new()
+            .name("pq-injector".to_owned())
+            .spawn_scoped(scope, || run_injector(&forger, scheduled, needs, end))
+            .unwrap_or_else(|error| panic!("the injector thread: {error}"));
+        while Instant::now() < end {
+            for (node, state) in (0..).zip(&mut nodes) {
+                supervisor.poll(node, state);
+                supervisor.due(node, state, end);
+            }
+            let next = nodes
+                .iter()
+                .filter_map(|state| state.changes.front())
+                .filter_map(|(at, _)| clock.instant_of(*at))
+                .min();
+            let wake = (Instant::now() + POLL).min(end).min(next.unwrap_or(end));
+            thread::sleep(wake.saturating_duration_since(Instant::now()));
         }
-        let next = nodes
-            .iter()
-            .filter_map(|state| state.changes.front())
-            .filter_map(|(at, _)| clock.instant_of(*at))
-            .min();
-        let wake = (Instant::now() + POLL).min(end).min(next.unwrap_or(end));
-        thread::sleep(wake.saturating_duration_since(Instant::now()));
-    }
+        injector
+            .join()
+            .unwrap_or_else(|_| panic!("the injector thread panicked"))
+    });
     for (node, state) in (0..).zip(&mut nodes) {
         state.measure();
         if let Some(child) = &mut state.child {
@@ -434,6 +576,14 @@ fn run_with(
     let report = mux.stop();
     let mut unmeasured = mux_failures(&mut nodes, &report);
     unmeasured.extend(foreign(&mut nodes, &report));
+    let tolerance = SLOT_INTERVAL.as_duration() * 2;
+    if sent.late > tolerance {
+        unmeasured.push(format!(
+            "an injection or tx ran {:?} late, past the {tolerance:?} tolerance",
+            sent.late
+        ));
+    }
+    unmeasured.extend(sent.failures);
     reused_addresses(&mut nodes, &report.reused);
     let records = RunRecords {
         nodes: (0..)
@@ -446,9 +596,17 @@ fn run_with(
             })
             .collect(),
         wire_counts: Vec::new(),
-        injected: Vec::new(),
+        injected: sent
+            .injected
+            .iter()
+            .zip(accepted(scenario, &nodes))
+            .map(|(&delivered, accepted)| InjectCount {
+                delivered,
+                accepted,
+            })
+            .collect(),
         fragments: Vec::new(),
-        txs_delivered: Vec::new(),
+        txs_delivered: sent.txs,
         double_votes: (0..needs.double_votes.len())
             .map(|op| {
                 let voted = nodes.iter().filter_map(|state| state.double_voted.get(&op));
@@ -461,6 +619,9 @@ fn run_with(
     println!("{}", verdict.judged());
     run_checks(scenario.take_checks(), &records, needs);
     print_host(&nodes, &report, proposing, started.elapsed());
+    if injecting {
+        println!("  injections and txs ran late by at most {:?}", sent.late);
+    }
     verdict
 }
 
