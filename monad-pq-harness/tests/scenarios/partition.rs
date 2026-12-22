@@ -24,22 +24,11 @@ const SEED: u64 = 0x5717;
 const SLOTS: u64 = 80;
 const SPLIT: (u64, u64) = (15, 35);
 
-fn split(validators: u64, groups: Vec<Vec<u64>>, cut: Vec<u64>) -> Scenario {
+fn split(validators: u64) -> Scenario {
     Scenario::new(Question::Protocol, validators)
         .seed(SEED)
         .slots(SLOTS)
         .scheme(Scheme::D33LeanSig)
-        .sim_drop_during(Slot(SPLIT.0), Slot(SPLIT.1), cut, move |_| {
-            let groups: Vec<Vec<NodeId>> = groups
-                .iter()
-                .map(|group| group.iter().copied().map(NodeId::dummy).collect())
-                .collect();
-            Box::new(move |link, _| {
-                groups
-                    .iter()
-                    .any(|group| group.contains(&link.from) != group.contains(&link.to))
-            })
-        })
 }
 
 // the blocks a node finalized itself (by its clock) inside a time range
@@ -74,12 +63,12 @@ scenario! {
     fn halves_without_a_quorum_stall_and_resume() {
         stall_and_resume(
             "partition halves",
-            split(4, vec![vec![0, 1], vec![2, 3]], vec![0, 1, 2, 3]),
+            split(4).partition(Slot(SPLIT.0)..Slot(SPLIT.1), [[0, 1], [2, 3]]),
         )
     }
 
     fn an_isolated_minority_catches_up() {
-        split(4, vec![vec![3], vec![0, 1, 2]], vec![3]).sim_check(|swarm, _| {
+        split(4).isolate(Slot(SPLIT.0)..Slot(SPLIT.1), 3).sim_check(|swarm, _| {
             let summary = summarize("partition minority", swarm);
             assert_blocks_agree(swarm, Slot(SLOTS));
             let (start, end) = (at_deadline(SPLIT.0), at_deadline(SPLIT.1));
@@ -104,11 +93,7 @@ scenario! {
     fn eight_validators_split_in_halves() {
         stall_and_resume(
             "partition halves 8",
-            split(
-                8,
-                vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
-                (0..8).collect(),
-            ),
+            split(8).partition(Slot(SPLIT.0)..Slot(SPLIT.1), [[0, 1, 2, 3], [4, 5, 6, 7]]),
         )
     }
 }

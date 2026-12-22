@@ -30,7 +30,7 @@ use crate::{
     offset::Offset,
     scenario::{
         FragmentAttack, Inject, InjectFragment, Loses, Needs, Op, Outcome, Persist, Question,
-        Storage, TimingPreset, WireAction,
+        Storage, TimingPreset,
     },
     sim::{LATENCY, parallel_check_threads},
     text::{declared_byzantine, list, nodes},
@@ -282,6 +282,15 @@ impl Backend {
         }
     }
 
+    fn wire_label(self) -> Label {
+        match self {
+            Self::Sim => Label::Native,
+            Self::InProcess | Self::Udp => {
+                Label::Unsupported("wire rules land on this backend in a later step")
+            }
+        }
+    }
+
     fn typed(self, needs: &Needs) -> Vec<NamedLabel> {
         let named = |op: &dyn fmt::Display, label| NamedLabel {
             op: op.to_string(),
@@ -301,6 +310,17 @@ impl Backend {
                 .clock_offsets
                 .iter()
                 .map(|offset| named(offset, self.clock_label())),
+        );
+        labels.extend(
+            needs
+                .wire_rules
+                .iter()
+                .filter(|scope| !scope.hatch)
+                .map(|scope| NamedLabel {
+                    op: scope.rule.clone(),
+                    label: self.wire_label(),
+                    detail: Some(scope.role.clone()),
+                }),
         );
         labels.extend(needs.injects.iter().map(|inject| {
             let checked = match inject.sender_check(needs.nodes) {
@@ -872,8 +892,7 @@ fn counted_correct(needs: &Needs) -> Vec<String> {
     let withholding = needs
         .wire_rules
         .iter()
-        .filter(|scope| scope.action == WireAction::Drop)
-        .flat_map(|scope| scope.nodes.iter().copied());
+        .flat_map(|scope| scope.withholds.iter().copied());
     let spoofed = needs
         .injects
         .iter()
@@ -905,7 +924,7 @@ fn counted_correct(needs: &Needs) -> Vec<String> {
             false => format!(" {carry} a .node_config,"),
         };
         labels.push(format!(
-            "{} {carry} a .sim_node, {have} sends a .sim_drop may withhold, {are} a claimed sender \
+            "{} {carry} a .sim_node, {have} sends a drop rule may withhold, {are} a claimed sender \
              of an .inject, {restart} over lost persist,{configured} or {}: {} exceeds f = {f}, \
              beyond the fault threshold the protocol tolerates if they misbehave",
             nodes(&suspect),
@@ -1059,12 +1078,13 @@ mod tests {
         configgen::SyncProfile,
         needs::ClockTail,
         oracle::{Safety, Until},
+        rules::{Action, Match, Rule},
         runner::sequential_run,
         scenario::{
             FragmentAttack, Injection, OpKind, Outcome, PersistLog, Scenario, Source, Stores,
             TimingPreset,
         },
-        sim::{Mute, cadence_message},
+        sim::{Mute, WIRE_KINDS, cadence_message},
     };
 
     fn plan(scenario: &Scenario, env: Env) -> Result<Selection, Refusal> {
@@ -2008,7 +2028,7 @@ mod tests {
         );
         assert!(
             header.contains(
-                "nodes 1, 2, 3 carry a .sim_node, have sends a .sim_drop may withhold, are a \
+                "nodes 1, 2, 3 carry a .sim_node, have sends a drop rule may withhold, are a \
                  claimed sender of an .inject, restart over lost persist, or are declared .byzantine: 3 \
                  exceeds f = 1"
             ),
@@ -2185,6 +2205,97 @@ mod tests {
     }
 
     #[test]
+    fn typed_wire_rules_count_outbound_drops_toward_f_and_run_only_on_the_sim() {
+        let window = Slot(10)..Slot(20);
+        let by = std::time::Duration::from_millis(5);
+        let withheld = plan(
+            &plain(4)
+                .byzantine(1)
+                .drop_kind(window.clone(), [2], [0], ["vote"]),
+            Env::default(),
+        )
+        .expect("selected");
+        assert!(
+            withheld.to_string().contains(
+                "nodes 1, 2 carry a .sim_node, have sends a drop rule may withhold, are a claimed \
+                 sender of an .inject, restart over lost persist, or are declared .byzantine: 2 \
+                 exceeds f = 1"
+            ),
+            "{withheld}"
+        );
+        let typed = plain(4)
+            .byzantine(1)
+            .partition(window.clone(), [[0, 1], [2, 3]])
+            .isolate(window.clone(), 2)
+            .delay(window.clone(), [2], [0], ["vote"], by)
+            .late_votes(window.clone(), 3, by);
+        let needs = typed.needs().expect("needs");
+        let scoped: Vec<Vec<u64>> = needs
+            .wire_rules
+            .iter()
+            .map(|scope| scope.nodes.iter().copied().collect())
+            .collect();
+        assert_eq!(scoped, [vec![0, 1, 2, 3], vec![2], vec![2], vec![3]]);
+        let selection = plan(&typed, Env::default()).expect("selected");
+        assert_eq!(selection.backend, Backend::Sim);
+        assert!(!selection.to_string().contains("exceeds f"), "{selection}");
+        let op = ".partition(Slot(10)..Slot(20), [[0, 1], [2, 3]])";
+        let refusal = plan(&typed.pin(Backend::InProcess), Env::default()).expect_err("refused");
+        for backend in [Backend::InProcess, Backend::Udp] {
+            assert!(
+                unmet(&refusal, backend).contains(&format!(
+                    "{op} is unsupported: wire rules land on this backend in a later step"
+                )),
+                "{refusal}"
+            );
+        }
+        let zero = Rule {
+            name: "zero".to_owned(),
+            window: window.clone(),
+            matcher: Match::any().kinds([]),
+            action: Action::Delay(std::time::Duration::ZERO),
+        };
+        let reasons = refused(
+            plain(4)
+                .partition(window.clone(), [vec![0, 1], vec![1, 2, 3]])
+                .partition(window.clone(), [vec![0, 1, 2, 3]])
+                .partition(window.clone(), [[0], [1]])
+                .partition(window.clone(), [vec![0, 1], vec![], vec![2, 3]])
+                .drop_kind(window.clone(), [], [0], ["vote"])
+                .drop_kind(window.clone(), [1], [0], ["votes"])
+                .delay(window.clone(), [], [7], ["vote"], by)
+                .late_votes(window, 1, std::time::Duration::ZERO)
+                .rule(zero),
+        );
+        assert_eq!(
+            reasons,
+            [
+                ".partition(Slot(10)..Slot(20), [[0, 1], [1, 2, 3]]): a node belongs to one group"
+                    .to_owned(),
+                ".partition(Slot(10)..Slot(20), [[0, 1, 2, 3]]): a partition needs two sides"
+                    .to_owned(),
+                ".partition(Slot(10)..Slot(20), [[0], [1]]): nodes 2, 3 in no group; name every \
+                 node, or one group to cut from the rest"
+                    .to_owned(),
+                ".partition(Slot(10)..Slot(20), [[0, 1], [], [2, 3]]): a group is empty".to_owned(),
+                ".drop_kind(Slot(10)..Slot(20), [], [0], {\"vote\"}): name its senders".to_owned(),
+                format!(
+                    ".drop_kind(Slot(10)..Slot(20), [1], [0], {{\"votes\"}}): \"votes\" is not a \
+                     wire kind, which are {}",
+                    WIRE_KINDS.join(", ")
+                ),
+                ".delay(Slot(10)..Slot(20), [], [7], {\"vote\"}, 5ms): name its senders".to_owned(),
+                ".delay(Slot(10)..Slot(20), [], [7], {\"vote\"}, 5ms): node 7 is out of range, \
+                 node ids are 0..4"
+                    .to_owned(),
+                ".late_votes(Slot(10)..Slot(20), 1, 0ns): a zero delay changes nothing".to_owned(),
+                ".rule(\"zero\"): name its kinds".to_owned(),
+                ".rule(\"zero\"): a zero delay changes nothing".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
     fn drop_rule_nodes_count_toward_f_and_delay_nodes_do_not() {
         let selection = plan(
             &plain(4)
@@ -2197,7 +2308,7 @@ mod tests {
         let header = selection.to_string();
         assert!(
             header.contains(
-                "nodes 1, 2 carry a .sim_node, have sends a .sim_drop may withhold, are a claimed \
+                "nodes 1, 2 carry a .sim_node, have sends a drop rule may withhold, are a claimed \
                  sender of an .inject, restart over lost persist, or are declared .byzantine: 2 \
                  exceeds f = 1"
             ),
@@ -2231,7 +2342,7 @@ mod tests {
         .expect("selected");
         assert!(
             lost.to_string().contains(
-                "nodes 2, 3 carry a .sim_node, have sends a .sim_drop may withhold, are a claimed \
+                "nodes 2, 3 carry a .sim_node, have sends a drop rule may withhold, are a claimed \
                  sender of an .inject, restart over lost persist, or are declared .byzantine: 2 \
                  exceeds f = 1"
             ),
@@ -2438,7 +2549,7 @@ mod tests {
         );
         assert!(
             header.contains(
-                "nodes 0, 1, 2, 3 carry a .sim_node, have sends a .sim_drop may withhold, are a \
+                "nodes 0, 1, 2, 3 carry a .sim_node, have sends a drop rule may withhold, are a \
                  claimed sender of an .inject, restart over lost persist, or are declared .byzantine: 4 \
                  exceeds f = 1"
             ),
@@ -3038,7 +3149,7 @@ mod tests {
         let header = selection.to_string();
         assert!(
             header.contains(
-                "nodes 1, 2 carry a .sim_node, have sends a .sim_drop may withhold, are a claimed \
+                "nodes 1, 2 carry a .sim_node, have sends a drop rule may withhold, are a claimed \
                  sender of an .inject, restart over lost persist, carry a .node_config, or are \
                  declared .byzantine: 2 exceeds f = 1"
             ),
@@ -3137,7 +3248,7 @@ mod tests {
             .to_string();
         assert!(
             header.contains(
-                "nodes 1, 2 carry a .sim_node, have sends a .sim_drop may withhold, are a claimed \
+                "nodes 1, 2 carry a .sim_node, have sends a drop rule may withhold, are a claimed \
                  sender of an .inject, restart over lost persist, carry a .node_config, or are \
                  declared .byzantine or carry a .double_vote: 2 exceeds f = 1"
             ),

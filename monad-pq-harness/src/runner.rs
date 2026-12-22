@@ -19,17 +19,16 @@ use std::{
     ffi::OsStr,
     fs::OpenOptions,
     io::Write,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    ops::Range,
+    sync::{Arc, Mutex, atomic::Ordering},
     thread,
     time::Duration,
 };
 
 use monad_pq_api::NodeId;
 use monad_pq_net::{transport::REASSEMBLY_TIMEOUT, wire::WireMessage};
-use monad_sim_swarm::{Network, Parallel, Swarm, Wiring};
+use monad_pq_node::config::Config;
+use monad_sim_swarm::{Link, Network, Parallel, Swarm, Wiring};
 use serde::Serialize;
 
 use crate::{
@@ -37,7 +36,9 @@ use crate::{
     configgen::ConfigGen,
     files::RunDir,
     inprocess,
+    offset::Offset,
     oracle::{Verdict, judge},
+    rules::{Action, Armed, View},
     run_record::{FragmentCount, InjectCount, InjectCounters, RunRecords, RunView},
     scenario::{
         Change, Check, Needs, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild,
@@ -45,10 +46,10 @@ use crate::{
     },
     select::{Backend, Env, Refusal, Selection, select},
     sim::{
-        LATENCY, NodeSpec, Observer, Scoped, ScopedDelay, ScopedDrop, SimMessage, SimNode,
-        at_deadline, clock_diff, crash_at, inject_at, inject_fragment_at, jittered_over,
-        parallel_check_threads, restart_at, restart_lost_at, restart_torn_at,
-        restart_without_ledger_at, run_digest, start_swarm, time_at,
+        LATENCY, NodeSpec, Observer, SimMessage, SimNode, at_deadline, clock_diff, crash_at,
+        inject_at, inject_fragment_at, jittered_over, parallel_check_threads, restart_at,
+        restart_lost_at, restart_torn_at, restart_without_ledger_at, run_digest, start_swarm,
+        time_at,
     },
     udp,
 };
@@ -225,15 +226,48 @@ fn observers(hatches: &mut SimHatches) -> BTreeMap<u64, Observer> {
         .collect()
 }
 
-fn scoped<R>(scope: &WireScope, rule: R) -> Scoped<R> {
-    Scoped {
-        nodes: scope.nodes.iter().copied().map(NodeId::dummy).collect(),
-        window: scope
-            .window
-            .map(|(from, to)| at_deadline(from)..at_deadline(to)),
-        rule,
-        count: Arc::new(AtomicU64::new(0)),
+fn window_of(scope: &WireScope) -> Option<Range<Offset>> {
+    scope
+        .window
+        .map(|(from, to)| Offset::deadline(from)..Offset::deadline(to))
+}
+
+fn wire_rules(
+    hatches: &SimHatches,
+    scenario: &Scenario,
+    config: &Config,
+) -> (Arc<[Armed<SimMessage>]>, Vec<Range<usize>>) {
+    let mut rules: Vec<Armed<SimMessage>> = Vec::new();
+    for (scope, build) in &hatches.drops {
+        let (nodes, rule) = (scope.nodes.clone(), build(config));
+        let decide = move |view: &View<'_, SimMessage>| {
+            let scoped = nodes.contains(&view.origin) || nodes.contains(&view.dst);
+            let link = Link {
+                now: time_at(view.now),
+                from: NodeId::dummy(view.origin),
+                to: NodeId::dummy(view.dst),
+            };
+            (scoped && rule(&link, view.message)).then_some(Action::Drop)
+        };
+        rules.push(Armed::opaque(window_of(scope), Box::new(decide)));
     }
+    for (scope, build) in &hatches.delays {
+        let (nodes, rule) = (scope.nodes.clone(), build(config));
+        let decide = move |view: &View<'_, SimMessage>| {
+            let scoped = nodes.contains(&view.origin);
+            let to = NodeId::dummy(view.dst);
+            let by = scoped.then(|| rule(time_at(view.now), &view.message.message, to));
+            by.flatten().map(Action::Delay)
+        };
+        rules.push(Armed::opaque(window_of(scope), Box::new(decide)));
+    }
+    let mut spans: Vec<Range<usize>> = (0..rules.len()).map(|rule| rule..rule + 1).collect();
+    for op in scenario.wire_ops() {
+        let start = rules.len();
+        rules.extend(op.rules.iter().map(Armed::typed));
+        spans.push(start..rules.len());
+    }
+    (rules.into(), spans)
 }
 
 fn base_network(needs: &Needs, latency: Duration) -> Network<NodeId, SimMessage> {
@@ -290,16 +324,7 @@ fn run_swarm(
         BTreeMap::new()
     };
     let config = needs.config_gen().node(0);
-    let drops: Arc<[ScopedDrop]> = hatches
-        .drops
-        .iter()
-        .map(|(scope, rule)| scoped(scope, rule(&config)))
-        .collect();
-    let delays: Arc<[ScopedDelay]> = hatches
-        .delays
-        .iter()
-        .map(|(scope, rule)| scoped(scope, rule(&config)))
-        .collect();
+    let (rules, spans) = wire_rules(hatches, scenario, &config);
     let builds: BTreeMap<u64, &SimNodeBuild> = hatches
         .nodes
         .iter()
@@ -335,9 +360,7 @@ fn run_swarm(
                 }),
                 (None, None) => spec.validator(),
             };
-            let node = node
-                .with_wire_rules(Arc::clone(&drops), Arc::clone(&delays))
-                .log_sends();
+            let node = node.with_wire_rules(Arc::clone(&rules)).log_sends();
             let node = match &needs.sim_transport {
                 Some(_) => {
                     assert!(
@@ -464,11 +487,15 @@ fn run_swarm(
             count
         })
         .collect();
-    let wire_counts = drops
-        .iter()
-        .map(|drop| &drop.count)
-        .chain(delays.iter().map(|delay| &delay.count))
-        .map(|count| count.load(Ordering::Relaxed))
+    let per_node: Vec<Vec<u64>> = (0..needs.nodes)
+        .map(|node| swarm.with_node(&NodeId::dummy(node), |sim| sim.wire_counts().to_vec()))
+        .collect();
+    let wire_counts = spans
+        .into_iter()
+        .map(|span| {
+            let counts = per_node.iter().flat_map(|counts| &counts[span.clone()]);
+            counts.sum()
+        })
         .collect();
     let injected = injected
         .iter()

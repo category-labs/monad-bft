@@ -179,15 +179,18 @@ impl Scenario {
                 reasons.push(format!(".sim_observe({node}, ..): {ids}"));
             }
         }
+        reasons.extend(self.wire.iter().flat_map(|op| op.refusals.iter().cloned()));
         for scope in self.wire_scopes() {
-            if scope.nodes.is_empty() {
+            if scope.hatch && scope.nodes.is_empty() {
                 let whose = match scope.action {
                     WireAction::Drop => "whose messages it may drop",
                     WireAction::Delay => "whose sends it may delay",
                 };
                 reasons.push(format!("{scope}: name the nodes {whose}"));
             }
-            if let Some(node) = scope.nodes.iter().find(|node| **node >= self.nodes) {
+            if let Some(node) = scope.nodes.iter().find(|node| **node >= self.nodes)
+                && scope.hatch
+            {
                 reasons.push(format!("{scope}: node {node} is out of range, {ids}"));
             }
             if let Some((from, to)) = scope.window {
@@ -371,7 +374,8 @@ impl Scenario {
 
     fn wire_scopes(&self) -> impl Iterator<Item = &WireScope> {
         let drops = self.sim.drops.iter().map(|(scope, _)| scope);
-        drops.chain(self.sim.delays.iter().map(|(scope, _)| scope))
+        let hatches = drops.chain(self.sim.delays.iter().map(|(scope, _)| scope));
+        hatches.chain(self.wire.iter().map(|op| &op.scope))
     }
 
     fn recovery_past_end(&self, what: &dyn fmt::Display, to: u64, k: u64) -> Option<String> {
@@ -421,11 +425,9 @@ impl Scenario {
             .filter(|outage| outage.restart.is_none())
             .map(|outage| outage.node);
         let withheld = self
-            .sim
-            .drops
-            .iter()
-            .filter(|(scope, _)| scope.window.is_none())
-            .flat_map(|(scope, _)| scope.nodes.iter().copied());
+            .wire_scopes()
+            .filter(|scope| scope.window.is_none())
+            .flat_map(|scope| scope.withholds.iter().copied());
         let silent: BTreeSet<u64> = down
             .chain(byzantine.iter().copied())
             .chain(self.sim.nodes.iter().map(|(node, _)| *node))

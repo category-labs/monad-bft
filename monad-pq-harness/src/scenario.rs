@@ -41,9 +41,10 @@ use crate::{
     mover::frameable,
     offset::Offset,
     oracle::Safety,
+    rules::{Action, Match, Rule},
     run_record::RunView,
     select::Backend,
-    sim::{DelayRule, DropRule, NodeSpec, SimMessage, SimNode, cadence_of, wire_kind},
+    sim::{DelayRule, DropRule, NodeSpec, SimMessage, SimNode, WIRE_KINDS, cadence_of, wire_kind},
     text::{list, nodes},
 };
 
@@ -433,27 +434,15 @@ impl SimHatches {
                  observer scopes nothing"
             ),
         }));
-        names.extend(self.drops.iter().map(|(scope, _)| Hatch {
-            name: scope.to_string(),
-            role: format!(
-                "a drop rule the harness applies only to messages from or to {}, and counts",
-                nodes(&scope.nodes)
-            ),
-        }));
-        names.extend(self.delays.iter().map(|(scope, _)| {
-            let sends = match scope.nodes.len() {
-                1 => "sends",
-                _ => "send",
-            };
-            Hatch {
-                name: scope.to_string(),
-                role: format!(
-                    "a send delay the harness applies only to what {} {sends}, and counts; not a \
-                     behavior, and not counted toward f",
-                    nodes(&scope.nodes)
-                ),
-            }
-        }));
+        let drops = self.drops.iter().map(|(scope, _)| scope);
+        names.extend(
+            drops
+                .chain(self.delays.iter().map(|(scope, _)| scope))
+                .map(|scope| Hatch {
+                    name: scope.rule.clone(),
+                    role: scope.role.clone(),
+                }),
+        );
         names.extend(self.probes.iter().map(|(at, _)| Hatch {
             name: format!(".sim_probe({at:?}, ..)"),
             role: "a read-only probe, on the sequential run only; it scopes nothing".to_owned(),
@@ -497,28 +486,96 @@ impl WireAction {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct WireScope {
+    pub rule: String,
+    pub role: String,
     pub action: WireAction,
     pub nodes: BTreeSet<u64>,
+    pub withholds: BTreeSet<u64>,
     pub window: Option<(u64, u64)>,
+    pub hatch: bool,
+}
+
+impl WireScope {
+    fn typed(
+        rule: String,
+        role: String,
+        action: WireAction,
+        window: &Range<Slot>,
+        nodes: BTreeSet<u64>,
+    ) -> Self {
+        Self {
+            rule,
+            role,
+            action,
+            nodes,
+            withholds: BTreeSet::new(),
+            window: Some((window.start.0, window.end.0)),
+            hatch: false,
+        }
+    }
+
+    fn hatch(action: WireAction, scoped: BTreeSet<u64>, window: Option<(u64, u64)>) -> Self {
+        let (name, role, withholds) = match action {
+            WireAction::Drop => (
+                "drop",
+                format!(
+                    "a drop rule the harness applies only to messages from or to {}, and counts",
+                    nodes(&scoped)
+                ),
+                scoped.clone(),
+            ),
+            WireAction::Delay => {
+                let sends = match scoped.len() {
+                    1 => "sends",
+                    _ => "send",
+                };
+                let role = format!(
+                    "a send delay the harness applies only to what {} {sends}, and counts; not a \
+                     behavior, and not counted toward f",
+                    nodes(&scoped)
+                );
+                ("delay", role, BTreeSet::new())
+            }
+        };
+        let listed = list(&scoped);
+        let rule = match window {
+            None => format!(".sim_{name}([{listed}], ..)"),
+            Some((from, to)) => format!(
+                ".sim_{name}_during({:?}, {:?}, [{listed}], ..)",
+                Slot(from),
+                Slot(to)
+            ),
+        };
+        Self {
+            rule,
+            role,
+            action,
+            nodes: scoped,
+            withholds,
+            window,
+            hatch: true,
+        }
+    }
+}
+
+fn named(matcher: &Match) -> (BTreeSet<u64>, BTreeSet<u64>, BTreeSet<&'static str>) {
+    (
+        matcher.from.clone().unwrap_or_default(),
+        matcher.to.clone().unwrap_or_default(),
+        matcher.kinds.clone().unwrap_or_default(),
+    )
 }
 
 impl fmt::Display for WireScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let nodes = list(&self.nodes);
-        let action = match self.action {
-            WireAction::Drop => "drop",
-            WireAction::Delay => "delay",
-        };
-        match self.window {
-            None => write!(f, ".sim_{action}([{nodes}], ..)"),
-            Some((from, to)) => write!(
-                f,
-                ".sim_{action}_during({:?}, {:?}, [{nodes}], ..)",
-                Slot(from),
-                Slot(to)
-            ),
-        }
+        f.write_str(&self.rule)
     }
+}
+
+pub(crate) struct WireOp {
+    pub scope: WireScope,
+    pub rules: Vec<Rule>,
+    pub refusals: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -857,6 +914,7 @@ pub struct Scenario {
     pub(crate) storage: Storage,
     pub(crate) sim_sequential: bool,
     pub(crate) sim: SimHatches,
+    pub(crate) wire: Vec<WireOp>,
     pub(crate) checks: Vec<Check>,
 }
 
@@ -890,6 +948,7 @@ impl Scenario {
             storage: Storage::default(),
             sim_sequential: false,
             sim: SimHatches::default(),
+            wire: Vec::new(),
             checks: Vec::new(),
         }
     }
@@ -1106,11 +1165,7 @@ impl Scenario {
         window: Option<(u64, u64)>,
         rule: impl Fn(&Config) -> DropRule + 'static,
     ) -> Self {
-        let scope = WireScope {
-            action: WireAction::Drop,
-            nodes: nodes.into_iter().collect(),
-            window,
-        };
+        let scope = WireScope::hatch(WireAction::Drop, nodes.into_iter().collect(), window);
         self.sim.drops.push((scope, Box::new(rule)));
         self
     }
@@ -1139,13 +1194,246 @@ impl Scenario {
         window: Option<(u64, u64)>,
         delay: impl Fn(&Config) -> DelayRule + 'static,
     ) -> Self {
-        let scope = WireScope {
-            action: WireAction::Delay,
-            nodes: nodes.into_iter().collect(),
-            window,
-        };
+        let scope = WireScope::hatch(WireAction::Delay, nodes.into_iter().collect(), window);
         self.sim.delays.push((scope, Box::new(delay)));
         self
+    }
+
+    pub fn partition<G: IntoIterator<Item = u64>>(
+        self,
+        window: Range<Slot>,
+        groups: impl IntoIterator<Item = G>,
+    ) -> Self {
+        let groups: Vec<BTreeSet<u64>> = groups
+            .into_iter()
+            .map(|group| group.into_iter().collect())
+            .collect();
+        let listed = list(groups.iter().map(|group| format!("[{}]", list(group))));
+        let name = format!(".partition({window:?}, [{listed}])");
+        let named: BTreeSet<u64> = groups.iter().flatten().copied().collect();
+        let mut refusals = Vec::new();
+        if named.len() < groups.iter().map(BTreeSet::len).sum() {
+            refusals.push(format!("{name}: a node belongs to one group"));
+        }
+        if groups.iter().any(BTreeSet::is_empty) {
+            refusals.push(format!("{name}: a group is empty"));
+        }
+        let rest: BTreeSet<u64> = (0..self.nodes)
+            .filter(|node| !named.contains(node))
+            .collect();
+        if groups.len() > 1 && !rest.is_empty() {
+            refusals.push(format!(
+                "{name}: {} in no group; name every node, or one group to cut from the rest",
+                nodes(&rest)
+            ));
+        }
+        let sides: Vec<BTreeSet<u64>> = groups
+            .into_iter()
+            .chain([rest])
+            .filter(|side| !side.is_empty())
+            .collect();
+        let sides = match sides.len() {
+            0 | 1 => {
+                refusals.push(format!("{name}: a partition needs two sides"));
+                Vec::new()
+            }
+            _ => sides,
+        };
+        let role = format!(
+            "drops every message between its {} sides; scopes every node and counts none toward f",
+            sides.len()
+        );
+        let everyone = named.into_iter().chain(0..self.nodes).collect();
+        let scope = WireScope::typed(name, role, WireAction::Drop, &window, everyone);
+        self.cut(scope, window, sides, refusals)
+    }
+
+    pub fn isolate(self, window: Range<Slot>, node: u64) -> Self {
+        let name = format!(".isolate({window:?}, {node})");
+        let rest = (0..self.nodes).filter(|other| *other != node).collect();
+        let role = format!(
+            "drops every message to and from node {node}; scopes node {node} and counts none \
+             toward f"
+        );
+        let sides = vec![BTreeSet::from([node]), rest];
+        let scoped = BTreeSet::from([node]);
+        let scope = WireScope::typed(name, role, WireAction::Drop, &window, scoped);
+        self.cut(scope, window, sides, Vec::new())
+    }
+
+    fn cut(
+        self,
+        scope: WireScope,
+        window: Range<Slot>,
+        sides: Vec<BTreeSet<u64>>,
+        refusals: Vec<String>,
+    ) -> Self {
+        let everyone: BTreeSet<u64> = sides.iter().flatten().copied().collect();
+        let rules = sides
+            .iter()
+            .map(|side| Rule {
+                name: scope.rule.clone(),
+                window: window.clone(),
+                matcher: Match::any()
+                    .from(side.iter().copied())
+                    .to(everyone.difference(side).copied()),
+                action: Action::Drop,
+            })
+            .collect();
+        self.wire_op(scope, rules, refusals)
+    }
+
+    pub fn drop_kind(
+        self,
+        window: Range<Slot>,
+        from: impl IntoIterator<Item = u64>,
+        to: impl IntoIterator<Item = u64>,
+        kinds: impl IntoIterator<Item = &'static str>,
+    ) -> Self {
+        let matcher = Match::any().from(from).to(to).kinds(kinds);
+        let (from, to, kinds) = named(&matcher);
+        let name = format!(
+            ".drop_kind({window:?}, [{}], [{}], {kinds:?})",
+            list(&from),
+            list(&to)
+        );
+        let role = format!(
+            "drops {} messages from {} to {}; scopes them and counts the senders toward f",
+            list(&kinds),
+            nodes(&from),
+            nodes(&to)
+        );
+        let scoped = from.union(&to).copied().collect();
+        let mut scope = WireScope::typed(name, role, WireAction::Drop, &window, scoped);
+        scope.withholds = from;
+        let rule = Rule {
+            name: scope.rule.clone(),
+            window,
+            matcher,
+            action: Action::Drop,
+        };
+        self.wire_op(scope, vec![rule], Vec::new())
+    }
+
+    pub fn delay(
+        self,
+        window: Range<Slot>,
+        from: impl IntoIterator<Item = u64>,
+        to: impl IntoIterator<Item = u64>,
+        kinds: impl IntoIterator<Item = &'static str>,
+        by: Duration,
+    ) -> Self {
+        let matcher = Match::any().from(from).to(to).kinds(kinds);
+        let (from, to, kinds) = named(&matcher);
+        let name = format!(
+            ".delay({window:?}, [{}], [{}], {kinds:?}, {by:?})",
+            list(&from),
+            list(&to)
+        );
+        let role = format!(
+            "delays {} messages from {} to {} by {by:?}; scopes the senders, not counted toward f",
+            list(&kinds),
+            nodes(&from),
+            nodes(&to)
+        );
+        let scope = WireScope::typed(name, role, WireAction::Delay, &window, from);
+        self.delayed(scope, window, matcher, by)
+    }
+
+    pub fn late_votes(self, window: Range<Slot>, node: u64, by: Duration) -> Self {
+        let name = format!(".late_votes({window:?}, {node}, {by:?})");
+        let role = format!(
+            "delays node {node}'s own votes and path votes by {by:?}; scopes node {node}, not \
+             counted toward f"
+        );
+        let matcher = Match::any().from([node]).kinds(["vote", "path-vote"]);
+        let scoped = BTreeSet::from([node]);
+        let scope = WireScope::typed(name, role, WireAction::Delay, &window, scoped);
+        self.delayed(scope, window, matcher, by)
+    }
+
+    fn delayed(self, scope: WireScope, window: Range<Slot>, matcher: Match, by: Duration) -> Self {
+        let rule = Rule {
+            name: scope.rule.clone(),
+            window,
+            matcher,
+            action: Action::Delay(by),
+        };
+        self.wire_op(scope, vec![rule], Vec::new())
+    }
+
+    pub fn rule(self, rule: Rule) -> Self {
+        let everyone = || (0..self.nodes).collect::<BTreeSet<u64>>();
+        let named = |nodes: &Option<BTreeSet<u64>>| nodes.clone().unwrap_or_else(everyone);
+        let (from, to) = (named(&rule.matcher.from), named(&rule.matcher.to));
+        let name = format!(".rule({:?})", rule.name);
+        let (action, role) = match rule.action {
+            Action::Drop => (
+                WireAction::Drop,
+                "drops what it matches; scopes its senders and recipients and counts the senders \
+                 toward f",
+            ),
+            Action::Delay(_) => (
+                WireAction::Delay,
+                "delays what it matches; scopes its senders and recipients, not counted toward f",
+            ),
+        };
+        let scoped = from.union(&to).copied().collect();
+        let mut scope = WireScope::typed(name, role.to_owned(), action, &rule.window, scoped);
+        if action == WireAction::Drop {
+            scope.withholds = from;
+        }
+        self.wire_op(scope, vec![rule], Vec::new())
+    }
+
+    fn wire_op(mut self, scope: WireScope, rules: Vec<Rule>, mut refusals: Vec<String>) -> Self {
+        for rule in &rules {
+            for refusal in self.rule_refusals(&scope, rule) {
+                if !refusals.contains(&refusal) {
+                    refusals.push(refusal);
+                }
+            }
+        }
+        self.wire.push(WireOp {
+            scope,
+            rules,
+            refusals,
+        });
+        self
+    }
+
+    fn rule_refusals(&self, scope: &WireScope, rule: &Rule) -> Vec<String> {
+        let Match { from, to, kinds } = &rule.matcher;
+        let mut refusals = Vec::new();
+        for (nodes, what) in [(from, "senders"), (to, "recipients")] {
+            let Some(nodes) = nodes else {
+                continue;
+            };
+            if nodes.is_empty() {
+                refusals.push(format!("{scope}: name its {what}"));
+            }
+            if let Some(node) = nodes.iter().find(|node| **node >= self.nodes) {
+                refusals.push(format!(
+                    "{scope}: node {node} is out of range, node ids are 0..{}",
+                    self.nodes
+                ));
+            }
+        }
+        if let Some(kinds) = kinds {
+            if kinds.is_empty() {
+                refusals.push(format!("{scope}: name its kinds"));
+            }
+            for kind in kinds.iter().filter(|kind| !WIRE_KINDS.contains(kind)) {
+                refusals.push(format!(
+                    "{scope}: {kind:?} is not a wire kind, which are {}",
+                    list(WIRE_KINDS)
+                ));
+            }
+        }
+        if rule.action == Action::Delay(Duration::ZERO) {
+            refusals.push(format!("{scope}: a zero delay changes nothing"));
+        }
+        refusals
     }
 
     pub fn sim_check(mut self, check: impl FnOnce(&Swarm<SimNode>, &Needs) + 'static) -> Self {
@@ -1183,6 +1471,10 @@ impl Scenario {
 
     pub(crate) fn take_checks(&mut self) -> Vec<Check> {
         std::mem::take(&mut self.checks)
+    }
+
+    pub(crate) fn wire_ops(&self) -> &[WireOp] {
+        &self.wire
     }
 
     pub(crate) fn take_sim_hatches(&mut self) -> SimHatches {

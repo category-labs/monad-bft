@@ -52,10 +52,9 @@ use monad_pq_node::{
     router::{Effect, NodeRouter, Observation, Routed, Router, Sink},
 };
 use monad_sim::{CancelToken, ClockDiff, Ctx, Handle, StepLabel, Time};
-use monad_sim_swarm::{Link, Net, Network, Parallel, SimClient, Swarm};
+use monad_sim_swarm::{Net, Network, Parallel, SimClient, Swarm};
 use rapidhash::v3::{DEFAULT_RAPID_SECRETS, RapidStreamHasherV3, rapidhash_v3};
 
-pub(crate) use self::network::{Scoped, ScopedDelay, ScopedDrop, jittered_over};
 pub use self::{
     check::{
         assert_blocks_agree, assert_blocks_agree_from, assert_commits_agree, assert_committed_on,
@@ -72,6 +71,7 @@ pub use self::{
         sim_wire_size, wire_kind,
     },
 };
+pub(crate) use self::{network::jittered_over, wire::WIRE_KINDS};
 pub use crate::recorder::{VoteKey, cadence_of};
 use crate::{
     configgen::{ConfigGen, ConfigTweak, deadline_of_slot},
@@ -80,6 +80,7 @@ use crate::{
     mover::{Counters, Datagram, Mover, SentFragment},
     offset::Offset,
     recorder::{Recorder, vote_key},
+    rules::{Armed, Engine, Fate, View},
     run_record::InjectCounters,
     scenario::{InjectFragment, PersistLog},
 };
@@ -381,8 +382,7 @@ pub struct SimNode {
     crash_now: Option<Duration>,
     tap: Option<OutputTap>,
     observer: Option<Observer>,
-    drops: Arc<[ScopedDrop]>,
-    delays: Arc<[ScopedDelay]>,
+    wire: Engine<SimMessage>,
     // the node's clock reads sim time + clock_offset
     clock_offset: ClockDiff,
     spec: Option<NodeSpec>,
@@ -434,8 +434,7 @@ impl SimNode {
             crash_now: None,
             tap: None,
             observer: None,
-            drops: Arc::new([]),
-            delays: Arc::new([]),
+            wire: Engine::new(Arc::new([])),
             clock_offset: ClockDiff(0),
             spec: None,
             mover: None,
@@ -485,14 +484,13 @@ impl SimNode {
         self
     }
 
-    pub(crate) fn with_wire_rules(
-        mut self,
-        drops: Arc<[ScopedDrop]>,
-        delays: Arc<[ScopedDelay]>,
-    ) -> Self {
-        self.drops = drops;
-        self.delays = delays;
+    pub(crate) fn with_wire_rules(mut self, rules: Arc<[Armed<SimMessage>]>) -> Self {
+        self.wire = Engine::new(rules);
         self
+    }
+
+    pub(crate) fn wire_counts(&self) -> &[u64] {
+        self.wire.counts()
     }
 
     fn specified_by(mut self, spec: NodeSpec) -> Self {
@@ -840,15 +838,14 @@ impl SimNode {
         let now = ctx.now();
         let mut batches: BTreeMap<Duration, Vec<(NodeId, SimMessage)>> = BTreeMap::new();
         for (to, copy) in deliveries {
-            let (held, delays) = self.held(now, &message.message, to);
-            let link = Link {
-                now: now + held,
-                from: self.id,
-                to,
+            let view = View {
+                origin: u64::from(self.id),
+                dst: u64::from(to),
+                kind: copy.kind,
+                message: &copy,
+                now: offset_of(now),
             };
-            let dropped = self.drops.iter().filter(|rule| rule.drops(&link, &copy));
-            if dropped.count() == 0 {
-                delays.iter().for_each(|delay| delay.tally());
+            if let Fate::After(held) = self.wire.decide(&view) {
                 batches.entry(held).or_default().push((to, copy));
             }
         }
@@ -878,15 +875,6 @@ impl SimNode {
                 },
             );
         }
-    }
-
-    fn held(&self, now: Time, message: &WireMessage, to: NodeId) -> (Duration, Vec<&ScopedDelay>) {
-        let (delays, held): (Vec<&ScopedDelay>, Vec<Duration>) = self
-            .delays
-            .iter()
-            .filter_map(|delay| Some((delay, delay.holds(self.id, now, message, to)?)))
-            .unzip();
-        (held.into_iter().sum(), delays)
     }
 
     // one step at next_due; a due already passed fires now

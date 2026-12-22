@@ -29,6 +29,7 @@ pub mod observe;
 pub mod offset;
 pub mod oracle;
 mod recorder;
+mod rules;
 pub mod run_record;
 pub mod runner;
 pub mod scenario;
@@ -61,6 +62,7 @@ pub mod prelude {
         configgen::SyncProfile,
         offset::Offset,
         oracle::Safety,
+        rules::{Action, Match, Rule},
         run_record::{PathMix, RunView},
         scenario,
         scenario::{

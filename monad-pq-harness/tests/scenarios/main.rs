@@ -27,6 +27,7 @@ mod loss;
 mod partition;
 mod persist;
 mod restart;
+mod rules;
 mod skew;
 mod spoofing;
 mod statesync;

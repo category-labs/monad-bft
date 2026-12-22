@@ -13,15 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{
-    collections::BTreeSet,
-    ops::Range,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::BTreeSet, time::Duration};
 
 use monad_pq_api::{NodeId, ProposalScope, Slot};
 use monad_pq_net::wire::WireMessage;
@@ -80,52 +72,6 @@ pub fn drop_any(
 }
 
 pub type DelayRule = Box<dyn Fn(Time, &WireMessage, NodeId) -> Option<Duration> + Send + Sync>;
-
-pub(crate) struct Scoped<R> {
-    pub nodes: BTreeSet<NodeId>,
-    pub window: Option<Range<Time>>,
-    pub rule: R,
-    pub count: Arc<AtomicU64>,
-}
-
-pub(crate) type ScopedDrop = Scoped<DropRule>;
-pub(crate) type ScopedDelay = Scoped<DelayRule>;
-
-impl<R> Scoped<R> {
-    fn within(&self, now: Time) -> bool {
-        self.window
-            .as_ref()
-            .is_none_or(|window| window.contains(&now))
-    }
-
-    pub(super) fn tally(&self) {
-        self.count.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-impl ScopedDrop {
-    pub(super) fn drops(&self, link: &Link<NodeId>, message: &SimMessage) -> bool {
-        let scoped = self.nodes.contains(&link.from) || self.nodes.contains(&link.to);
-        let fired = scoped && self.within(link.now) && (self.rule)(link, message);
-        if fired {
-            self.tally();
-        }
-        fired
-    }
-}
-
-impl ScopedDelay {
-    pub(super) fn holds(
-        &self,
-        from: NodeId,
-        now: Time,
-        message: &WireMessage,
-        to: NodeId,
-    ) -> Option<Duration> {
-        let scoped = self.nodes.contains(&from) && self.within(now);
-        scoped.then(|| (self.rule)(now, message, to)).flatten()
-    }
-}
 
 fn proposers(config: &Config) -> impl Fn(ProposalScope) -> Option<NodeId> + Send + Sync + 'static {
     let epoch = config.node.epoch_manager().expect("epoch").genesis();

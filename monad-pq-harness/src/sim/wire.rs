@@ -84,6 +84,31 @@ pub fn coda_of(message: &WireMessage) -> Option<(Slot, CodaMessage)> {
     }
 }
 
+pub(crate) const WIRE_KINDS: [&str; 22] = [
+    "vote",
+    "path-vote",
+    "finalized",
+    "coda-prepare",
+    "coda-vote1",
+    "coda-vote2",
+    "coda-echo",
+    "cadence-malformed",
+    "da-signed-header",
+    "da-chunk",
+    "da-pull",
+    "tx",
+    "chain-vote",
+    "proposal-req",
+    "proposal-resp",
+    "metablock-req",
+    "metablock-resp",
+    "chain-sync-malformed",
+    "state-vote",
+    "state-req",
+    "state-resp",
+    "state-sync-malformed",
+];
+
 // a name per message kind, for meters and drop rules
 pub fn wire_kind(message: &WireMessage) -> &'static str {
     match message {
@@ -133,6 +158,7 @@ pub struct SimMessage {
 impl SimMessage {
     pub fn new(message: WireMessage, priority: WirePriority) -> Self {
         let kind = wire_kind(&message);
+        debug_assert!(WIRE_KINDS.contains(&kind));
         Self {
             message,
             priority,

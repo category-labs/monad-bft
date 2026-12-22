@@ -300,6 +300,11 @@ impl<'a> RunView<'a> {
         self.records.injected[op].accepted
     }
 
+    pub fn commits(&self, node: u64) -> impl Iterator<Item = (Slot, Offset)> + 'a {
+        let decided = self.records.node(node).decided.iter();
+        decided.map(|(slot, at, _)| (*slot, *at))
+    }
+
     pub fn booted(&self, node: u64, incarnation: u32) -> Option<Offset> {
         self.records.node(node).boots.get(&incarnation).copied()
     }
