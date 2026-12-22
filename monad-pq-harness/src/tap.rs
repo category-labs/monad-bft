@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -26,7 +26,8 @@ use monad_pq_net::{network::node_ids, wire::WireMessage};
 use monad_pq_node::router::{Effect, Observation, Routed, Router, Sink};
 
 use crate::{
-    observe::RunLog,
+    lock,
+    observe::{RunLog, harness_code},
     offset::{Offset, WallClock},
     recorder::{Recorder, VoteKey, vote_key},
 };
@@ -40,17 +41,17 @@ pub(crate) trait Record: Send + Sync {
 
 impl Record for Mutex<Recorder> {
     fn commit(&self, slot: Slot, metablock: &Metablock, path: CommitPath, at: Offset) {
-        let mut recorder = self.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut recorder = lock(self);
         recorder.commit(slot, metablock.clone(), path, at);
     }
 
     fn anchor(&self, incarnation: u32, slot: Slot) {
-        let mut recorder = self.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut recorder = lock(self);
         recorder.anchor(incarnation, slot);
     }
 
     fn vote_sent(&self, key: VoteKey, incarnation: u32, bytes: &[u8], at: Offset) {
-        let mut recorder = self.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut recorder = lock(self);
         recorder.vote_sent(key, incarnation, bytes, at);
     }
 }
@@ -109,7 +110,7 @@ struct Tapped<'a, S> {
 
 impl<S: Sink<Routed<WireMessage>>> Sink<Routed<WireMessage>> for Tapped<'_, S> {
     fn send(&mut self, routed: Routed<WireMessage>) {
-        self.observer.routed(&routed);
+        harness_code(|| self.observer.routed(&routed));
         self.sink.send(routed);
     }
 }
@@ -136,11 +137,11 @@ impl<R: Router<WireMessage>> Router<WireMessage> for Tap<R> {
         }) = &effect
         {
             let incarnation = observer.incarnation;
-            observer.recorder.anchor(incarnation, *slot);
+            harness_code(|| observer.recorder.anchor(incarnation, *slot));
         }
         let mut tapped = Tapped { sink, observer };
         self.inner.route(now, effect, &mut tapped);
-        self.observer.recorder.routed();
+        harness_code(|| self.observer.recorder.routed());
     }
 }
 

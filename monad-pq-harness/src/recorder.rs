@@ -133,6 +133,14 @@ impl Recorder {
         self.boots.entry(incarnation).or_insert(at);
     }
 
+    pub(crate) fn up(&self) -> bool {
+        self.boots.contains_key(&self.restarts)
+    }
+
+    pub(crate) fn lost_persist_at(&self) -> &[u32] {
+        &self.lost_persist_at
+    }
+
     pub(crate) fn failed(&mut self, failure: NodeFailure) {
         self.failures.push(failure);
     }

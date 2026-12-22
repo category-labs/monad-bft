@@ -26,16 +26,16 @@ use monad_pq_node::harness::Clock;
 
 use crate::{
     child::{self, ChildFaults, Event, Exit, Hosted, Ready, Spec},
-    configgen::SLOT_INTERVAL,
+    configgen::{LATE_TOLERANCE, SLOT_INTERVAL},
     files::{self, RunDir},
     mux::{Forger, Mux, MuxReport, Reused, udp_drops},
     observe,
     offset::{Offset, WallClock},
     oracle::{Verdict, judge},
     recorder::Recorder,
-    run_record::{InjectCount, NodeFailure, RunRecords},
+    run_record::{InjectCount, NodeFailure, RunRecords, ran_late},
     runner::run_checks,
-    scenario::{Change, Lifecycle, Needs, Persist, PersistLog, Scenario},
+    scenario::{Change, Injection, Lifecycle, Needs, Persist, PersistLog, Scenario},
     select::Selection,
     tap::finality,
 };
@@ -44,6 +44,7 @@ const SPAWN_LEAD: Duration = Duration::from_millis(300);
 const POLL: Duration = Duration::from_millis(20);
 const READY_GRACE: Duration = Duration::from_secs(5);
 const STOP_GRACE: Duration = Duration::from_secs(5);
+const FLUSH_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct Faults {
@@ -59,13 +60,14 @@ struct Node {
     changes: VecDeque<(Offset, Change)>,
     gone: bool,
     boots: Vec<(u32, Offset)>,
-    lost_persist_at: Vec<u32>,
     ready: Option<Ready>,
-    ready_at: Option<Offset>,
     exit: Option<Exit>,
     panicked: bool,
     ended: bool,
-    tap_votes: BTreeSet<String>,
+    tap_votes: BTreeMap<String, Offset>,
+    ends: Vec<Offset>,
+    double_votes: bool,
+    unflushed: bool,
     double_voted: BTreeMap<usize, u64>,
     accepted: BTreeMap<usize, u64>,
     lossy: bool,
@@ -105,8 +107,8 @@ impl Node {
                     self.recorder.anchor(self.incarnation, Slot(slot));
                     Ok(())
                 }
-                Event::Vote { payload, .. } => {
-                    self.tap_votes.insert(payload);
+                Event::Vote { payload, at_ns } => {
+                    self.tap_votes.entry(payload).or_insert(offset(at_ns));
                     Ok(())
                 }
                 Event::DoubleVoted { op, count } => {
@@ -125,9 +127,14 @@ impl Node {
                     self.failed(NodeFailure::Host(failure));
                     Ok(())
                 }
-                Event::Panicked { thread, message } => {
+                Event::Panicked {
+                    thread,
+                    message,
+                    harness,
+                } => {
                     self.panicked = true;
-                    self.failed(NodeFailure::Panicked { thread, message });
+                    let up = self.ready.is_some();
+                    self.failed(NodeFailure::panicked(thread, message, harness, up));
                     Ok(())
                 }
                 Event::Ended => {
@@ -219,6 +226,7 @@ impl Supervisor<'_> {
             self.mux.addresses().to_vec(),
         );
         spec.faults = self.faults.children.get(&node).cloned().unwrap_or_default();
+        state.ready = None;
         match Hosted::spawn(&spec) {
             Ok(child) => state.child = Some(child),
             Err(error) => {
@@ -233,12 +241,9 @@ impl Supervisor<'_> {
     fn ready(&self, node: u64, state: &mut Node, ready: Ready) -> Offset {
         let at = self.clock.now() - ready.received.elapsed();
         self.mux.up(node, state.incarnation, ready.bound);
-        if state.incarnation > 0 {
-            state.recorder.booted(state.incarnation, at);
-        }
+        state.recorder.booted(state.incarnation, at);
         state.boots.push((state.incarnation, at));
         state.ready = Some(ready);
-        state.ready_at = Some(at);
         at
     }
 
@@ -256,9 +261,15 @@ impl Supervisor<'_> {
     }
 
     fn crash(&self, node: u64, state: &mut Node) {
+        if state.double_votes
+            && let Some(child) = &mut state.child
+        {
+            state.unflushed |= !child.flush(Instant::now() + FLUSH_GRACE);
+        }
         self.mux.down(node);
         state.measure();
         if let Some(child) = state.child.take() {
+            state.ends.push(self.clock.now());
             state.settle(child.kill());
         }
         state.recorder.crashed();
@@ -273,7 +284,6 @@ impl Supervisor<'_> {
             Persist::Lost => {
                 files::remove(&dir, &files::LOGS);
                 state.recorder.persist_lost(next);
-                state.lost_persist_at.push(next);
             }
             Persist::LedgerLost => files::remove(&dir, &[PersistLog::Ledger]),
             Persist::Torn { logs } => {
@@ -316,12 +326,8 @@ impl Supervisor<'_> {
             }
             let late = at.elapsed();
             state.late.push((offset, late));
-            let tolerance = SLOT_INTERVAL.as_duration() * 2;
-            if late > tolerance {
-                state.failed(NodeFailure::Host(format!(
-                    "its {change:?} scheduled at {offset:?} ran {late:?} late, past the \
-                     {tolerance:?} tolerance"
-                )));
+            if let Some(failure) = ran_late(&change, offset, late) {
+                state.failed(failure);
             }
             match change {
                 Change::Crash => self.crash(node, state),
@@ -333,14 +339,14 @@ impl Supervisor<'_> {
 
 #[derive(Clone, Copy)]
 enum SendOp {
-    Inject(usize),
+    Inject(usize, usize),
     Txs(usize),
 }
 
 impl SendOp {
     fn what(self) -> &'static str {
         match self {
-            Self::Inject(_) => "an injection",
+            Self::Inject(..) => "an injection",
             Self::Txs(_) => "a tx",
         }
     }
@@ -366,6 +372,7 @@ struct Scheduled {
 #[derive(Default)]
 struct Sent {
     injected: Vec<u64>,
+    undelivered: Vec<(usize, usize)>,
     txs: Vec<u64>,
     late: Duration,
     failures: Vec<String>,
@@ -374,9 +381,9 @@ struct Sent {
 fn schedule(scenario: &Scenario, needs: &Needs, clock: WallClock) -> Vec<Scheduled> {
     let mut planned = Vec::new();
     for (op, injections) in scenario.injections().iter().enumerate() {
-        planned.extend(injections.iter().map(|injection| Planned {
+        planned.extend((0..).zip(injections).map(|(index, injection)| Planned {
             at: injection.at,
-            op: SendOp::Inject(op),
+            op: SendOp::Inject(op, index),
             from: (injection.claimed < needs.nodes).then_some(injection.claimed),
             to: injection.to,
             claimed: injection.claimed,
@@ -421,31 +428,55 @@ fn run_injector(forger: &Forger, scheduled: Vec<Scheduled>, needs: &Needs, end: 
     for send in scheduled.into_iter().take_while(|send| send.at < end) {
         thread::sleep(send.at.saturating_duration_since(Instant::now()));
         sent.late = sent.late.max(send.at.elapsed());
-        let count = match send.op {
-            SendOp::Inject(op) => &mut sent.injected[op],
-            SendOp::Txs(op) => &mut sent.txs[op],
-        };
-        match forger.forge(send.from, send.to, &send.datagrams) {
-            Ok(delivered) => *count += u64::from(delivered),
-            Err(error) => sent.failures.push(format!(
+        let forged = forger.forge(send.from, send.to, &send.datagrams);
+        let delivered = matches!(forged, Ok(true));
+        match send.op {
+            SendOp::Inject(op, index) => {
+                sent.injected[op] += u64::from(delivered);
+                if !delivered {
+                    sent.undelivered.push((op, index));
+                }
+            }
+            SendOp::Txs(op) => sent.txs[op] += u64::from(delivered),
+        }
+        if let Err(error) = forged {
+            sent.failures.push(format!(
                 "the harness failed to send {} to node {}: {error}",
                 send.op.what(),
                 send.to
-            )),
+            ));
         }
     }
     sent
 }
 
-fn accepted(scenario: &Scenario, nodes: &[Node]) -> Vec<Option<u64>> {
+fn accepted(
+    scenario: &Scenario,
+    nodes: &[Node],
+    undelivered: &[(usize, usize)],
+) -> Vec<Option<u64>> {
+    let all = scenario.injections();
+    let alike = |a: &Injection, b: &Injection| {
+        (a.to, a.claimed, a.message.kind()) == (b.to, b.claimed, b.message.kind())
+            && a.message.payload() == b.message.payload()
+    };
+    let mut ambiguous = BTreeSet::new();
+    for &(op, index) in undelivered {
+        let missed = &all[op][index];
+        for (other, injections) in all.iter().enumerate().filter(|(other, _)| *other != op) {
+            if injections.iter().any(|injection| alike(missed, injection)) {
+                ambiguous.extend([op, other]);
+            }
+        }
+    }
     (0..)
-        .zip(scenario.injections())
+        .zip(all)
         .map(|(op, injections)| {
             let lossy = injections
                 .iter()
                 .any(|injection| nodes[injection.to as usize].lossy);
             let accepted = nodes.iter().filter_map(|state| state.accepted.get(&op));
-            (!lossy).then(|| accepted.sum())
+            (!lossy && !ambiguous.contains(&op)).then(|| accepted.sum())
         })
         .collect()
 }
@@ -490,6 +521,7 @@ fn run_with(
             let life = Lifecycle::of(needs, node);
             let mut state = Node {
                 changes: life.changes.into(),
+                double_votes: needs.double_votes.iter().any(|op| op.node == node),
                 ..Node::default()
             };
             if !life.unborn {
@@ -564,6 +596,7 @@ fn run_with(
         state.measure();
         if let Some(child) = &mut state.child {
             mux.close(node);
+            state.ends.push(clock.now());
             child.request_stop();
         }
     }
@@ -576,15 +609,15 @@ fn run_with(
     let report = mux.stop();
     let mut unmeasured = mux_failures(&mut nodes, &report);
     unmeasured.extend(foreign(&mut nodes, &report));
-    let tolerance = SLOT_INTERVAL.as_duration() * 2;
-    if sent.late > tolerance {
+    if sent.late > LATE_TOLERANCE {
         unmeasured.push(format!(
-            "an injection or tx ran {:?} late, past the {tolerance:?} tolerance",
+            "an injection or tx ran {:?} late, past the {LATE_TOLERANCE:?} tolerance",
             sent.late
         ));
     }
     unmeasured.extend(sent.failures);
-    reused_addresses(&mut nodes, &report.reused);
+    reused_addresses(&mut nodes, &report.reused, &needs.restart_hazards);
+    tap_only(&mut nodes, &report);
     let records = RunRecords {
         nodes: (0..)
             .zip(&mut nodes)
@@ -599,7 +632,7 @@ fn run_with(
         injected: sent
             .injected
             .iter()
-            .zip(accepted(scenario, &nodes))
+            .zip(accepted(scenario, &nodes, &sent.undelivered))
             .map(|(&delivered, accepted)| InjectCount {
                 delivered,
                 accepted,
@@ -607,10 +640,12 @@ fn run_with(
             .collect(),
         fragments: Vec::new(),
         txs_delivered: sent.txs,
-        double_votes: (0..needs.double_votes.len())
-            .map(|op| {
+        double_votes: (0..)
+            .zip(&needs.double_votes)
+            .map(|(op, double_vote)| {
                 let voted = nodes.iter().filter_map(|state| state.double_voted.get(&op));
-                voted.sum()
+                let voted = voted.sum();
+                (voted > 0 || !nodes[double_vote.node as usize].unflushed).then_some(voted)
             })
             .collect(),
         unmeasured,
@@ -627,7 +662,7 @@ fn run_with(
 
 fn mux_failures(nodes: &mut [Node], report: &MuxReport) -> Vec<String> {
     let mut unmeasured = Vec::new();
-    for (&(node, incarnation, _), counts) in &report.counts {
+    for (&(node, incarnation), counts) in &report.counts {
         let state = &mut nodes[node as usize];
         if counts.send_failed > 0 {
             state.failed(NodeFailure::Host(format!(
@@ -703,7 +738,7 @@ fn foreign(nodes: &mut [Node], report: &MuxReport) -> Option<String> {
     })
 }
 
-fn reused_addresses(nodes: &mut [Node], reused: &[Reused]) {
+fn reused_addresses(nodes: &mut [Node], reused: &[Reused], hazards: &BTreeSet<u64>) {
     for &Reused {
         node,
         incarnation,
@@ -711,10 +746,11 @@ fn reused_addresses(nodes: &mut [Node], reused: &[Reused]) {
     } in reused
     {
         let lost_between = nodes[node as usize]
-            .lost_persist_at
+            .recorder
+            .lost_persist_at()
             .iter()
             .any(|at| (owned + 1..=incarnation).contains(at));
-        if owner == node && !lost_between {
+        if owner == node && !lost_between && !hazards.contains(&node) {
             continue;
         }
         nodes[node as usize].unseen(format!(
@@ -730,11 +766,38 @@ fn reused_addresses(nodes: &mut [Node], reused: &[Reused]) {
     }
 }
 
+fn mux_votes(report: &MuxReport, node: u64) -> BTreeSet<String> {
+    let votes = report.votes.get(&node).into_iter().flatten();
+    votes.map(|vote| hex::encode(&vote.bytes)).collect()
+}
+
+fn tap_only(nodes: &mut [Node], report: &MuxReport) {
+    for (node, state) in (0..).zip(nodes) {
+        let mux_votes = mux_votes(report, node);
+        let settled = |at: Offset| {
+            let by = at + SLOT_INTERVAL.as_duration();
+            let before_last = state.ends.last().is_none_or(|last| at < *last);
+            before_last && !state.ends.iter().any(|end| (at..by).contains(end))
+        };
+        let unseen = state
+            .tap_votes
+            .iter()
+            .filter(|(vote, at)| settled(**at) && !mux_votes.contains(*vote))
+            .count();
+        if unseen > 0 {
+            state.unseen(format!(
+                "{unseen} votes its tap recorded a slot or more before it was stopped or killed \
+                 never reached the mux, so the mux may have missed votes"
+            ));
+        }
+    }
+}
+
 fn print_host(nodes: &[Node], report: &MuxReport, proposing: Duration, wall: Duration) {
     let hold = |quantile: f64| Duration::from_nanos(report.hold.value_at_quantile(quantile));
     println!(
         "  udp host: wall {wall:?}, {}; mux release lag p50 {:?} p99 {:?} max {:?}, held until \
-         up {} (max {:?}), foreign {}, after quiesce {}",
+         up {} (max {:?}), foreign {}, after quiesce {}, receive errors {}, max per wake {}",
         finality(nodes.iter().map(|state| &state.recorder), proposing),
         hold(0.5),
         hold(0.99),
@@ -742,7 +805,9 @@ fn print_host(nodes: &[Node], report: &MuxReport, proposing: Duration, wall: Dur
         report.held.len(),
         Duration::from_nanos(report.held.max()),
         report.foreign,
-        report.after_quiesce
+        report.after_quiesce,
+        report.recv_errors,
+        report.max_per_wake
     );
     if !report.reused.is_empty() {
         println!("  reused child addresses: {:?}", report.reused);
@@ -752,14 +817,12 @@ fn print_host(nodes: &[Node], report: &MuxReport, proposing: Duration, wall: Dur
             println!("  node {node}: never ready");
             continue;
         };
-        let mux_votes: BTreeSet<String> = report
-            .votes
-            .get(&node)
-            .into_iter()
-            .flatten()
-            .map(|vote| hex::encode(&vote.bytes))
-            .collect();
-        let tap_only = state.tap_votes.difference(&mux_votes).count();
+        let mux_votes = mux_votes(report, node);
+        let tap_only = state
+            .tap_votes
+            .keys()
+            .filter(|vote| !mux_votes.contains(*vote))
+            .count();
         let counts = report
             .counts
             .iter()
@@ -789,8 +852,7 @@ fn print_host(nodes: &[Node], report: &MuxReport, proposing: Duration, wall: Dur
         println!(
             "  node {node}: {}; changes ran late by {:?}; last ready {:?} after spawn ({:?} in \
              the child), cpu {:?} (incarnations measured at a crash or at the end), \
-             forwarded {} delivered {}, votes: mux {} tap {} ({tap_only} only on the tap, \
-             reported, not judged)",
+             forwarded {} delivered {}, votes: mux {} tap {} ({tap_only} only on the tap)",
             boots.join("; "),
             state.late.iter().map(|(_, late)| *late).collect::<Vec<_>>(),
             ready.spawned_to_ready,
@@ -815,13 +877,14 @@ mod tests {
 
     use super::*;
     use crate::{
-        mux::{Counts, ToDown, VERSION},
+        mux::{Counts, SentVote, ToDown},
         oracle::Final,
         scenario::Question,
         select::{Backend, Env, select},
     };
 
     const HOSTED: &str = "udp::tests::hosted";
+    const HOSTED_BYZANTINE: &str = "udp::tests::hosted_byzantine";
 
     fn hosted_scenario() -> Scenario {
         Scenario::new(Question::Runtime, 4)
@@ -837,10 +900,23 @@ mod tests {
         crate::runner::run(hosted_scenario());
     }
 
+    fn byzantine_scenario() -> Scenario {
+        hosted_scenario().behavior(2, |inner, _, _| inner)
+    }
+
+    #[test]
+    #[ignore = "the body of the hosted children of the byzantine test below"]
+    fn hosted_byzantine() {
+        crate::runner::run(byzantine_scenario());
+    }
+
     fn faulted(faults: &Faults) -> Verdict {
-        let mut scenario = hosted_scenario();
+        faulted_run(hosted_scenario(), HOSTED, faults)
+    }
+
+    fn faulted_run(mut scenario: Scenario, test: &str, faults: &Faults) -> Verdict {
         let selection = select(scenario.needs().expect("needs"), Env::default()).expect("udp");
-        run_with(&mut scenario, &selection, HOSTED, faults)
+        run_with(&mut scenario, &selection, test, faults)
     }
 
     fn of_node(verdict: &Verdict, node: u64) -> Vec<String> {
@@ -861,6 +937,10 @@ mod tests {
         }
     }
 
+    fn ms(millis: i64) -> Offset {
+        Offset::from_millis(millis)
+    }
+
     fn at_slot(slot: u64) -> Option<i64> {
         i64::try_from(Offset::deadline(slot).as_nanos()).ok()
     }
@@ -878,6 +958,29 @@ mod tests {
             of_node(&verdict, 2),
             [format!(
                 "panicked on thread {HOSTED}: a test fault in node 2's router"
+            )],
+            "{verdict}"
+        );
+    }
+
+    #[test]
+    fn a_byzantine_child_that_panics_before_ready_fails_the_run() {
+        let verdict = faulted_run(
+            byzantine_scenario(),
+            HOSTED_BYZANTINE,
+            &child(
+                2,
+                ChildFaults {
+                    boot_panic: true,
+                    ..ChildFaults::default()
+                },
+            ),
+        );
+        assert_eq!(
+            of_node(&verdict, 2),
+            [format!(
+                "host: panicked before it was up (node boot or harness), on thread \
+                 {HOSTED_BYZANTINE}: a test fault in node 2's boot"
             )],
             "{verdict}"
         );
@@ -992,23 +1095,21 @@ mod tests {
     }
 
     #[test]
-    fn a_reused_address_is_inconclusive_across_a_lost_persist_or_another_node() {
+    fn a_reused_address_is_inconclusive_across_a_lost_persist_a_hazard_or_another_node() {
         let mut nodes: Vec<Node> = (0..4).map(|_| up(Exit::Stopped)).collect();
-        nodes[0].lost_persist_at = vec![2];
-        nodes[1].lost_persist_at = vec![1];
+        nodes[0].recorder.persist_lost(2);
+        nodes[1].recorder.persist_lost(1);
         let reused = |node, incarnation, owner| Reused {
             node,
             incarnation,
             owner,
         };
-        reused_addresses(
-            &mut nodes,
-            &[
-                reused(0, 2, (0, 0)),
-                reused(1, 3, (1, 1)),
-                reused(2, 1, (3, 0)),
-            ],
-        );
+        let all = [
+            reused(0, 2, (0, 0)),
+            reused(1, 3, (1, 1)),
+            reused(2, 1, (3, 0)),
+        ];
+        reused_addresses(&mut nodes, &all, &BTreeSet::new());
         assert_eq!(
             nodes[0].unseen_votes.as_deref(),
             Some(
@@ -1018,6 +1119,8 @@ mod tests {
         );
         assert!(nodes[1].unseen_votes.is_none());
         assert!(nodes[2].unseen_votes.is_some());
+        reused_addresses(&mut nodes, &all, &BTreeSet::from([1]));
+        assert!(nodes[1].unseen_votes.is_some());
         assert_eq!(
             nodes[3].unseen_votes.as_deref(),
             Some(
@@ -1049,6 +1152,65 @@ mod tests {
         );
         report.foreign = 3;
         assert_eq!(foreign(&mut nodes, &report), None);
+    }
+
+    #[test]
+    fn a_vote_only_the_tap_saw_a_slot_before_its_end_leaves_equivocation_unjudged() {
+        let mut nodes: Vec<Node> = (0..2).map(|_| up(Exit::Stopped)).collect();
+        let seen = Bytes::from_static(&[0xcc]);
+        nodes[0].tap_votes.insert(hex::encode(&seen), ms(1));
+        nodes[0].tap_votes.insert("aa".to_owned(), ms(5));
+        nodes[1].tap_votes.insert(hex::encode(&seen), ms(1));
+        nodes[1].tap_votes.insert("bb".to_owned(), ms(150));
+        nodes[1].tap_votes.insert("cc".to_owned(), ms(250));
+        nodes[0].ends = vec![ms(400)];
+        nodes[1].ends = vec![ms(200)];
+        let mut report = report();
+        for node in 0..2 {
+            report.votes.insert(
+                node,
+                vec![SentVote {
+                    key: (Slot(1), "vote", 0),
+                    incarnation: 0,
+                    bytes: seen.clone(),
+                    at: ms(1),
+                }],
+            );
+        }
+        tap_only(&mut nodes, &report);
+        assert_eq!(
+            nodes[0].unseen_votes.as_deref(),
+            Some(
+                "1 votes its tap recorded a slot or more before it was stopped or killed never \
+                 reached the mux, so the mux may have missed votes"
+            )
+        );
+        assert!(nodes[1].unseen_votes.is_none());
+    }
+
+    #[test]
+    fn an_undelivered_injection_leaves_every_op_sharing_its_message_unaccepted() {
+        let injection = |to, payload: &'static [u8]| Injection {
+            at: ms(1),
+            to,
+            claimed: 7,
+            message: WireMessage::Tx(Bytes::from_static(payload)),
+        };
+        let scenario = hosted_scenario()
+            .inject([injection(1, b"a")])
+            .inject([injection(1, b"a")])
+            .inject([injection(2, b"a")])
+            .inject([injection(1, b"b")]);
+        let mut nodes: Vec<Node> = (0..4).map(|_| up(Exit::Stopped)).collect();
+        nodes[1].accepted.insert(1, 1);
+        assert_eq!(
+            accepted(&scenario, &nodes, &[]),
+            [Some(0), Some(1), Some(0), Some(0)]
+        );
+        assert_eq!(
+            accepted(&scenario, &nodes, &[(0, 0)]),
+            [None, None, Some(0), Some(0)]
+        );
     }
 
     fn report() -> MuxReport {
@@ -1083,14 +1245,14 @@ mod tests {
         let report = MuxReport {
             counts: BTreeMap::from([
                 (
-                    (0, 0, VERSION),
+                    (0, 0),
                     Counts {
                         send_failed: 2,
                         ..Counts::default()
                     },
                 ),
                 (
-                    (3, 0, VERSION),
+                    (3, 0),
                     Counts {
                         cadence_undecoded: 1,
                         cadence_fragments: 2,

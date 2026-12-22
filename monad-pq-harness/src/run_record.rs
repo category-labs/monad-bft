@@ -18,6 +18,7 @@ use std::{
     fmt,
     ops::Range,
     sync::{Arc, atomic::AtomicU64},
+    time::Duration,
 };
 
 use monad_mcp_ledger::Hash;
@@ -26,11 +27,12 @@ use monad_pq_coda::View;
 use serde::Serialize;
 
 use crate::{
+    configgen::LATE_TOLERANCE,
     files::Tear,
     fragment_attack::{AttackTicks, Poisoned},
     offset::Offset,
     recorder::VoteKey,
-    scenario::PersistLog,
+    scenario::{Change, PersistLog},
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -135,6 +137,29 @@ pub(crate) enum NodeFailure {
     Host(String),
 }
 
+pub(crate) fn ran_late(change: &Change, at: Offset, late: Duration) -> Option<NodeFailure> {
+    (late > LATE_TOLERANCE).then(|| {
+        NodeFailure::Host(format!(
+            "its {change:?} scheduled at {at:?} ran {late:?} late, past the {LATE_TOLERANCE:?} \
+             tolerance"
+        ))
+    })
+}
+
+impl NodeFailure {
+    pub(crate) fn panicked(thread: String, message: String, harness: bool, up: bool) -> Self {
+        match (harness, up) {
+            (true, _) => Self::Host(format!(
+                "panicked in the transport port or harness code, on thread {thread}: {message}"
+            )),
+            (false, false) => Self::Host(format!(
+                "panicked before it was up (node boot or harness), on thread {thread}: {message}"
+            )),
+            (false, true) => Self::Panicked { thread, message },
+        }
+    }
+}
+
 impl fmt::Display for NodeFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -234,7 +259,7 @@ pub(crate) struct RunRecords {
     pub injected: Vec<InjectCount>,
     pub fragments: Vec<FragmentCount>,
     pub txs_delivered: Vec<u64>,
-    pub double_votes: Vec<u64>,
+    pub double_votes: Vec<Option<u64>>,
     pub unmeasured: Vec<String>,
 }
 

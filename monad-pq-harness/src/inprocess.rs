@@ -20,7 +20,7 @@ use std::{
     convert::identity,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering},
+    sync::{Arc, Mutex, MutexGuard, atomic::Ordering},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -37,18 +37,20 @@ use tracing::Instrument;
 use self::hub::{Carried, Due, Hub, Incarnation, Injections, PortFault, Tick};
 use crate::{
     behavior::{self, Behavior, Lowered},
-    configgen::{ConfigGen, SLOT_INTERVAL, synthetic_address},
+    configgen::{ConfigGen, LATE_TOLERANCE, SLOT_INTERVAL, synthetic_address},
     files::{self, RunDir},
     fragment_attack::Poisoned,
+    lock,
     mover::Counters,
-    needs::Needs,
-    observe::{self, Observed, Panicked, RunLog},
+    observe::{self, Observed, Panicked, RunLog, harness_code, harness_future},
     offset::{Offset, WallClock},
     oracle::{Verdict, judge},
     recorder::Recorder,
-    run_record::{FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, RunRecords},
+    run_record::{
+        FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, RunRecords, ran_late,
+    },
     runner::run_checks,
-    scenario::{Change, Lifecycle, Persist, PersistLog, Scenario},
+    scenario::{Change, Lifecycle, Needs, Persist, PersistLog, Scenario},
     select::Selection,
     tap::{Observer, Record, Tap, finality},
 };
@@ -94,6 +96,14 @@ struct NodeEnd {
     frames: Counters,
     cpu: Duration,
     carried: Option<(Carried, u32)>,
+    late: Vec<(Offset, Duration)>,
+}
+
+impl NodeEnd {
+    fn ran(&mut self, at: Offset, change: &Change, late: Duration) {
+        self.late.push((at, late));
+        self.failures.extend(ran_late(change, at, late));
+    }
 }
 
 enum Joined {
@@ -108,7 +118,7 @@ struct NodeRun {
     dir: PathBuf,
     life: Lifecycle,
     hub: Arc<Hub>,
-    run: Arc<RunLog>,
+    log: Arc<RunLog>,
     recorder: Arc<Mutex<Recorder>>,
     clock: WallClock,
     end: Instant,
@@ -166,9 +176,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
             "run offsets assume the preset's slot interval"
         );
     }
-    let run = Arc::new(
-        RunLog::register(needs.nodes, None).unwrap_or_else(|error| panic!("the run log: {error}")),
-    );
+    let run = Arc::new(RunLog::register(needs.nodes));
     let end = clock
         .instant_of(needs.run_end())
         .expect("the run ends after its genesis lead");
@@ -232,6 +240,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
             });
         }
     }
+    let injecting = due.iter().any(|due| !due.is_empty());
     let injections: Vec<Arc<Mutex<Injections>>> = due
         .into_iter()
         .zip(ticks)
@@ -253,7 +262,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     let threads: Vec<_> = (0..)
         .zip(&recorders)
         .zip(lives)
-        .zip(injections)
+        .zip(&injections)
         .map(|(((node, recorder), life), injections)| {
             let run = NodeRun {
                 node,
@@ -261,7 +270,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
                 dir: dir.node(node),
                 life,
                 hub: Arc::clone(&hub),
-                run: Arc::clone(&run),
+                log: Arc::clone(&run),
                 recorder: Arc::clone(recorder),
                 clock,
                 end,
@@ -269,7 +278,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
                 boot_panics: faults.boot_panic == Some(node),
                 port_fault: faults.port(node, &clock),
                 behavior: lowerings[node as usize].0.clone(),
-                injections,
+                injections: Arc::clone(injections),
             };
             thread::Builder::new()
                 .name(format!("node-{node}"))
@@ -292,8 +301,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     let mut settled = Vec::new();
     let mut nodes = Vec::new();
     for ((node, recorder), joined) in (0..).zip(&recorders).zip(joined) {
-        let mut recorder =
-            std::mem::take(&mut *recorder.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut recorder = std::mem::take(&mut *lock(recorder));
         drain_blocks(&run, node, &mut recorder);
         let (node_panics, rest) = panics
             .into_iter()
@@ -307,6 +315,17 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
         nodes.push(record);
         settled.push((recorder, end));
     }
+    let late = injections
+        .iter()
+        .map(|injections| lock(injections).late())
+        .max()
+        .unwrap_or_default();
+    let unmeasured = (late > LATE_TOLERANCE)
+        .then(|| {
+            format!("an injection or tx ran {late:?} late, past the {LATE_TOLERANCE:?} tolerance")
+        })
+        .into_iter()
+        .collect();
     let records = RunRecords {
         nodes,
         wire_counts: Vec::new(),
@@ -322,19 +341,16 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
             .iter()
             .map(|counters| counters.delivered.load(Ordering::Relaxed))
             .collect(),
-        double_votes: (0..needs.double_votes.len())
-            .map(|op| {
-                let fired = lowerings.iter().filter_map(|(_, fired)| fired.as_ref());
-                let of_op = fired.filter(|(fired_op, _)| *fired_op == op);
-                of_op.map(|(_, fired)| fired.load(Ordering::Relaxed)).sum()
-            })
-            .collect(),
-        unmeasured: Vec::new(),
+        double_votes: behavior::double_votes(&lowerings, needs.double_votes.len()),
+        unmeasured,
     };
     let verdict = judge(&records, selection);
     println!("{}", verdict.judged());
     run_checks(scenario.take_checks(), &records, needs);
     print_host(&settled, proposing, started.elapsed());
+    if injecting {
+        println!("  injections and txs ran late by at most {late:?}");
+    }
     for (node, drops) in drops {
         print_drops(node, drops);
     }
@@ -429,8 +445,9 @@ fn settle(
     proposals_open: Offset,
 ) -> (Option<NodeEnd>, bool) {
     let panicked = !panics.is_empty();
+    let up = recorder.up();
     for panicked in panics {
-        recorder.failed(panicked.into());
+        recorder.failed(panicked.failure(up));
     }
     match joined {
         Joined::Ended(end) => {
@@ -489,7 +506,7 @@ fn hub_failures(recorder: &mut Recorder, counts: HubCounts, down: bool) {
 }
 
 fn node_thread(run: NodeRun) -> NodeEnd {
-    let _run = run.run.span().entered();
+    let _run = run.log.span().entered();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -506,11 +523,11 @@ impl NodeRun {
     }
 
     fn recorder(&self) -> MutexGuard<'_, Recorder> {
-        self.recorder.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.recorder)
     }
 
     fn torn_tails(&self, incarnation: u32) {
-        for observed in self.run.take_observed(self.node) {
+        for observed in self.log.take_observed(self.node) {
             let Observed::TornTail { file, dropped } = observed else {
                 continue;
             };
@@ -536,7 +553,7 @@ impl NodeRun {
         let observer = Observer {
             node,
             incarnation,
-            run: Arc::clone(&self.run),
+            run: Arc::clone(&self.log),
             recorder: Arc::clone(&self.recorder) as Arc<dyn Record>,
             clock: self.clock,
             epoch,
@@ -545,13 +562,15 @@ impl NodeRun {
         let (links, mut linked) = oneshot::channel();
         let boot_panics = self.boot_panics;
         let transport = HarnessTransport::Link(Box::new(move |epoch| {
-            assert!(!boot_panics, "a test fault in node {node}'s boot");
-            let (handle, link) = Link::pair();
-            assert!(
-                links.send((link, epoch)).is_ok(),
-                "the node thread holds the other end"
-            );
-            handle
+            harness_code(|| {
+                assert!(!boot_panics, "a test fault in node {node}'s boot");
+                let (handle, link) = Link::pair();
+                assert!(
+                    links.send((link, epoch)).is_ok(),
+                    "the node thread holds the other end"
+                );
+                handle
+            })
         }));
         let options = HarnessOptions {
             wrap_router: move |inner| Tap::new(lower(inner), observer),
@@ -581,7 +600,7 @@ impl NodeRun {
         Ok(Up {
             node: Box::pin(harnessed.node),
             writer_crash: harnessed.writer_crash,
-            port: tokio::spawn(port.run().instrument(span)),
+            port: tokio::spawn(harness_future(port.run()).instrument(span)),
             booted,
         })
     }
@@ -602,11 +621,9 @@ async fn live(mut run: NodeRun) -> NodeEnd {
             };
             let restart = run.instant(at);
             tokio::time::sleep_until(restart.into()).await;
+            end.ran(at, &Change::Restart(persist.clone()), restart.elapsed());
             let missed = {
-                let mut injections = run
-                    .injections
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut injections = lock(&run.injections);
                 injections.skip_before(restart);
                 injections.ticks_before(restart)
             };
@@ -638,9 +655,7 @@ async fn live(mut run: NodeRun) -> NodeEnd {
             }
         };
         end.boots.push((incarnation, up.booted));
-        if incarnation > 0 {
-            run.recorder().booted(incarnation, up.booted);
-        }
+        run.recorder().booted(incarnation, up.booted);
         run.torn_tails(incarnation);
         let Up {
             node: mut future,
@@ -650,15 +665,16 @@ async fn live(mut run: NodeRun) -> NodeEnd {
         } = up;
         let crash = changes.next().map(|(at, change)| {
             assert_eq!(change, Change::Crash, "node {node} restarted while up");
-            run.instant(at)
+            (at, run.instant(at))
         });
-        let crashing = crash.is_some_and(|at| at < run.end);
-        let stop = crash.filter(|_| crashing).unwrap_or(run.end);
+        let crashing = crash.is_some_and(|(_, at)| at < run.end);
+        let stop = crash.filter(|_| crashing).map_or(run.end, |(_, stop)| stop);
         let ended_early = tokio::select! {
             () = &mut future => true,
             () = tokio::time::sleep_until(stop.into()) => false,
         };
-        if crashing && !ended_early {
+        if let Some((at, _)) = crash.filter(|_| crashing && !ended_early) {
+            end.ran(at, &Change::Crash, stop.elapsed());
             run.hub.down(node);
             writer_crash.crash();
             down_since = Some(stop);
@@ -692,11 +708,7 @@ async fn live(mut run: NodeRun) -> NodeEnd {
         run.recorder().crashed();
         down = true;
     }
-    let missed = run
-        .injections
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .ticks_before(run.end);
+    let missed = lock(&run.injections).ticks_before(run.end);
     down_ticks(&mut carried, node, missed, down_since);
     end.carried = Some((carried, incarnation));
     end
@@ -743,8 +755,9 @@ fn print_host(settled: &[(Recorder, Option<NodeEnd>)], proposing: Duration, wall
             })
             .collect();
         println!(
-            "  node {node}: {}, cpu {:?}, frames sent {} received {}",
+            "  node {node}: {}; changes ran late by {:?}; cpu {:?}, frames sent {} received {}",
             boots.join("; "),
+            end.late.iter().map(|(_, late)| *late).collect::<Vec<_>>(),
             end.cpu,
             end.frames.frames_sent,
             end.frames.frames_received
@@ -779,13 +792,20 @@ mod tests {
     }
 
     fn faulted_verdict(faults: &Faults) -> Verdict {
-        let mut scenario = Scenario::new(Question::Runtime, 4)
+        faulted_run(&mut faulted_scenario(), faults)
+    }
+
+    fn faulted_scenario() -> Scenario {
+        Scenario::new(Question::Runtime, 4)
             .seed(0x7E57)
             .slots(8)
-            .scheme(Scheme::D33Secp);
+            .scheme(Scheme::D33Secp)
+    }
+
+    fn faulted_run(scenario: &mut Scenario, faults: &Faults) -> Verdict {
         let needs = scenario.needs().expect("needs");
         let selection = select(needs, Env::default()).expect("in-process");
-        run_with(&mut scenario, &selection, faults)
+        run_with(scenario, &selection, faults)
     }
 
     fn of_node(causes: &[String], node: u64) -> Vec<String> {
@@ -839,7 +859,29 @@ mod tests {
         assert_eq!(counts.queue_full, 0, "{counts}");
         assert_eq!(
             of_node(&causes, 1),
-            ["panicked on thread node-1: a test fault in node 1's boot"],
+            [
+                "host: panicked in the transport port or harness code, on thread node-1: a test fault in node 1's boot"
+            ],
+            "{causes:?}"
+        );
+    }
+
+    #[test]
+    fn a_byzantine_node_that_panics_before_it_boots_fails_the_run() {
+        let mut scenario = faulted_scenario().behavior(1, |inner, _, _| inner);
+        let verdict = faulted_run(
+            &mut scenario,
+            &Faults {
+                boot_panic: Some(1),
+                ..Faults::default()
+            },
+        );
+        let causes = causes(&verdict);
+        assert_eq!(
+            of_node(&causes, 1),
+            [
+                "host: panicked in the transport port or harness code, on thread node-1: a test fault in node 1's boot"
+            ],
             "{causes:?}"
         );
     }
@@ -865,7 +907,9 @@ mod tests {
         });
         assert_eq!(
             of_node(&causes, 3),
-            ["panicked on thread node-3: a test fault in node 3's hub port"],
+            [
+                "host: panicked in the transport port or harness code, on thread node-3: a test fault in node 3's hub port"
+            ],
             "{causes:?}"
         );
     }
@@ -881,7 +925,7 @@ mod tests {
 
     #[test]
     fn unpaired_and_mispaired_block_halves_are_host_failures() {
-        let run = RunLog::register(1, None).expect("in memory");
+        let run = RunLog::register(1);
         run.block_entry(0, entry(1), Offset::ZERO);
         run.block_entry(0, entry(2), Offset::ZERO);
         let mut recorder = Recorder::default();

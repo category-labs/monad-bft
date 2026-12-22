@@ -30,7 +30,7 @@ use monad_pq_node::{
     router::{Effect, NodeRouter, Routed, Router, Sink},
 };
 
-use crate::needs::Needs;
+use crate::scenario::Needs;
 
 type Wrap = dyn Fn(NodeRouter, &Config, &EpochHandle) -> BehaviorRouter + Send + Sync;
 
@@ -75,6 +75,19 @@ pub(crate) fn of_node(
         DoubleVote::new(inner, config, from, Arc::clone(&counted))
     });
     (Some(double_vote), Some((op, fired)))
+}
+
+pub(crate) fn double_votes(
+    lowerings: &[(Option<Behavior>, Option<Fired>)],
+    ops: usize,
+) -> Vec<Option<u64>> {
+    (0..ops)
+        .map(|op| {
+            let fired = lowerings.iter().filter_map(|(_, fired)| fired.as_ref());
+            let of_op = fired.filter(|(fired_op, _)| *fired_op == op);
+            Some(of_op.map(|(_, fired)| fired.load(Ordering::Relaxed)).sum())
+        })
+        .collect()
 }
 
 pub(crate) enum Lowered {

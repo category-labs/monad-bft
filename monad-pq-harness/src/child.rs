@@ -24,7 +24,7 @@ use std::{
     path::PathBuf,
     process::{self, Child, ChildStdin, ExitStatus, Stdio},
     sync::{
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -56,16 +56,16 @@ use tracing::Instrument as _;
 
 use crate::{
     behavior::{self, Fired, Lowered},
-    needs::Needs,
+    lock,
     observe::{self, Observed, ObservedBlock, RunLog, commit_path, path_name},
     offset::{Offset, WallClock},
     recorder::VoteKey,
     runner::{CHILD_ENV, DESCRIBE_ENV},
-    scenario::Scenario,
+    scenario::{Needs, Scenario},
     tap::{Observer, Record, Tap},
 };
 
-const PROTO: u32 = 3;
+const PROTO: u32 = 4;
 const SPEC_VERSION: u32 = 1;
 const MARKER: &str = "@pq-child@ ";
 const TAIL: usize = 64;
@@ -77,6 +77,7 @@ pub(crate) const WORKERS: usize = 2;
 pub(crate) struct ChildFaults {
     pub panic_at_ns: Option<i64>,
     pub exit_at_ns: Option<i64>,
+    pub boot_panic: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +234,7 @@ pub(crate) enum Event {
     Panicked {
         thread: String,
         message: String,
+        harness: bool,
     },
     Refused {
         reason: String,
@@ -412,18 +414,17 @@ impl Hosted {
         stdin.flush()
     }
 
-    #[cfg(test)]
-    fn flush(&mut self, by: Instant) -> Result<Vec<Event>, String> {
-        self.command(Command::Flush)
-            .map_err(|error| format!("the flush command: {error}"))?;
-        let mut events = Vec::new();
-        loop {
-            match self.next(by) {
-                Some((Event::Flushed, _)) => return Ok(events),
-                Some((event, _)) => events.push(event),
-                None => return Err("no flushed event by the deadline".to_owned()),
-            }
+    pub(crate) fn flush(&mut self, by: Instant) -> bool {
+        if self.command(Command::Flush).is_err() {
+            return false;
         }
+        while let Some((event, _)) = self.next(by) {
+            if event == Event::Flushed {
+                return true;
+            }
+            self.early.push(event);
+        }
+        false
     }
 
     pub(crate) fn exited(&mut self) -> Option<ExitStatus> {
@@ -587,7 +588,7 @@ impl Stream {
         let (out, events) = mpsc::channel();
         let writer = thread::Builder::new()
             .name("pq-child-writer".to_owned())
-            .spawn(move || write_out(events))
+            .spawn(move || observe::harness_code(|| write_out(events)))
             .unwrap_or_else(|error| refuse(format!("the event writer: {error}")));
         Self {
             node,
@@ -601,7 +602,9 @@ impl Stream {
     }
 
     fn send(&self, out: Out) {
-        let _ = self.out.send(out);
+        observe::harness_code(|| {
+            let _ = self.out.send(out);
+        });
     }
 
     fn event(&self, event: Event) {
@@ -609,7 +612,11 @@ impl Stream {
     }
 
     fn drain(&self) {
-        let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        observe::harness_code(|| self.drain_now());
+    }
+
+    fn drain_now(&self) {
+        let _order = lock(&self.order);
         if let Some((op, fired)) = &self.double_vote {
             let fired = fired.load(Ordering::Relaxed);
             let reported = self.double_voted.swap(fired, Ordering::Relaxed);
@@ -652,7 +659,7 @@ impl Stream {
             });
         }
         self.send(Out::Last);
-        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut writer = lock(&self.writer);
         if let Some(writer) = writer.take() {
             let _ = writer.join();
         }
@@ -766,7 +773,7 @@ fn observed_udp(
                 }
             }
         };
-        tokio::spawn(relay.in_current_span());
+        tokio::spawn(observe::harness_future(relay).in_current_span());
         handle
     }))
 }
@@ -816,6 +823,7 @@ pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
         write_line(&Event::Panicked {
             thread: thread::current().name().unwrap_or("<unnamed>").to_owned(),
             message: info.payload_as_str().unwrap_or("Box<dyn Any>").to_owned(),
+            harness: observe::in_harness_code(),
         });
         recorded(info);
     }));
@@ -848,9 +856,7 @@ pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
         observe::install(),
         "a hosted child needs the harness's tracing layer as the global subscriber"
     );
-    let run = Arc::new(
-        RunLog::register(needs.nodes, None).unwrap_or_else(|error| panic!("the run log: {error}")),
-    );
+    let run = Arc::new(RunLog::register(needs.nodes));
     let (behaved, double_vote) = behavior::of_node(&scenario.behaviors, &needs, spec.node);
     let stream = Arc::new(Stream::new(spec.node, Arc::clone(&run), double_vote));
     let _ = streamed.set(Arc::clone(&stream));
@@ -908,7 +914,9 @@ pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
         true => HarnessTransport::Udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         false => observed_udp(&config, clock, Arc::clone(&stream), injected, bound),
     };
+    let (boot_panic, id) = (spec.faults.boot_panic, spec.node);
     let node = async move {
+        assert!(!boot_panic, "a test fault in node {id}'s boot");
         let options = HarnessOptions {
             wrap_router: move |inner| Tap::new(lower(inner), observer),
             transport,
@@ -930,7 +938,7 @@ pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
             bound,
             bind_ms: started.elapsed().as_secs_f64() * 1e3,
         });
-        thread::spawn(move || serve_commands(&served, stop));
+        thread::spawn(move || observe::harness_code(|| serve_commands(&served, stop)));
         let _writer_crash = harnessed.writer_crash;
         tokio::select! {
             () = harnessed.node => true,
@@ -1029,7 +1037,7 @@ mod tests {
         assert_ne!(ready.bound.port(), 0);
         assert!(ready.bind <= ready.spawned_to_ready, "{ready:?}");
         thread::sleep(Duration::from_millis(1_000));
-        child.flush(deadline()).expect("flushed");
+        assert!(child.flush(deadline()));
         assert!(child.exited().is_none());
         let (exit, events) = child.stop(deadline());
         assert_eq!(exit, Exit::Stopped);
@@ -1117,8 +1125,10 @@ mod tests {
         let error = child.ready(deadline()).expect_err("refused");
         assert_eq!(
             error,
-            "speaks child protocol 9 with spec version 1; this harness speaks 3 with spec \
-             version 1"
+            format!(
+                "speaks child protocol 9 with spec version 1; this harness speaks {PROTO} with \
+                 spec version 1"
+            )
         );
     }
 
@@ -1198,7 +1208,8 @@ mod tests {
             serde_json::to_string(&spec).expect("serialized"),
             "{\"spec_version\":1,\"test\":\"a::test\",\"node\":2,\"incarnation\":1,\
              \"dir\":\"/run/dir\",\"genesis_deadline_ns\":7,\"addresses\":[\"127.0.0.1:9\"],\
-             \"needs\":3,\"parent\":42,\"faults\":{\"panic_at_ns\":null,\"exit_at_ns\":null}}"
+             \"needs\":3,\"parent\":42,\"faults\":{\"panic_at_ns\":null,\"exit_at_ns\":null,\
+             \"boot_panic\":false}}"
         );
         let lines = [
             (
@@ -1230,8 +1241,9 @@ mod tests {
                 Event::Panicked {
                     thread: "t".to_owned(),
                     message: "m".to_owned(),
+                    harness: true,
                 },
-                "{\"event\":\"panicked\",\"thread\":\"t\",\"message\":\"m\"}",
+                "{\"event\":\"panicked\",\"thread\":\"t\",\"message\":\"m\",\"harness\":true}",
             ),
         ];
         for (event, line) in lines {

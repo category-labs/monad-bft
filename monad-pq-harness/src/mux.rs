@@ -35,7 +35,6 @@ use crate::{
     recorder::{Recorder, VoteKey, cadence_vote_key},
 };
 
-pub const VERSION: u32 = 0;
 const MAX_PER_WAKE: u64 = 64;
 const MAX_RECV_ERRORS: u32 = 64;
 const PENDING_TTL: Duration = Duration::from_secs(1);
@@ -43,7 +42,7 @@ const MAX_PENDING: usize = 4096;
 #[cfg(target_os = "linux")]
 const UDP_TABLE_READS: usize = 3;
 
-pub type CountKey = (u64, u32, u32);
+pub type CountKey = (u64, u32);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -187,7 +186,7 @@ struct State {
 
 impl State {
     fn counts(&mut self, node: u64, incarnation: u32) -> &mut Counts {
-        self.counts.entry((node, incarnation, VERSION)).or_default()
+        self.counts.entry((node, incarnation)).or_default()
     }
 
     fn retire(&mut self, node: u64) {
@@ -470,7 +469,7 @@ impl Mux {
         state.scheduled_down.remove(&node);
     }
 
-    pub fn quiesce(&self) {
+    fn quiesce(&self) {
         self.state().frozen = true;
     }
 
@@ -777,9 +776,9 @@ mod tests {
             forwarded,
             ..Counts::default()
         };
-        assert_eq!(report.counts[&(0, 0, VERSION)], sent);
-        assert_eq!(report.counts[&(1, 0, VERSION)].delivered, 1 + fragments + 1);
-        assert_eq!(report.counts[&(2, 0, VERSION)].delivered, 1 + fragments);
+        assert_eq!(report.counts[&(0, 0)], sent);
+        assert_eq!(report.counts[&(1, 0)].delivered, 1 + fragments + 1);
+        assert_eq!(report.counts[&(2, 0)].delivered, 1 + fragments);
         let to_down = ToDown {
             scheduled: 1,
             ..ToDown::default()
@@ -834,9 +833,9 @@ mod tests {
         mux.up(0, 2, address(&never));
         assert_eq!(received(&peer), Some(frame(2, &tx(b"x"))));
         let report = mux.stop();
-        assert_eq!(report.counts[&(0, 1, VERSION)].held_until_up, 1);
-        assert_eq!(report.counts[&(0, 1, VERSION)].forwarded, 1);
-        assert_eq!(report.counts[&(1, 0, VERSION)].delivered, 2);
+        assert_eq!(report.counts[&(0, 1)].held_until_up, 1);
+        assert_eq!(report.counts[&(0, 1)].forwarded, 1);
+        assert_eq!(report.counts[&(1, 0)].delivered, 2);
         assert_eq!(report.held.len(), 2);
         assert_eq!(report.hold.len(), 0);
         assert_eq!(report.foreign, 0);
@@ -862,7 +861,7 @@ mod tests {
         let report = mux.stop();
         assert_eq!(report.foreign, 2);
         assert_eq!(report.foreign_by_node, BTreeMap::from([(0, 1)]));
-        assert_eq!(report.counts.get(&(0, 1, VERSION)), None);
+        assert_eq!(report.counts.get(&(0, 1)), None);
     }
 
     #[test]
@@ -895,10 +894,10 @@ mod tests {
             late_from_down: 1,
             ..Counts::default()
         };
-        assert_eq!(report.counts[&(0, 0, VERSION)], first_counts);
-        assert_eq!(report.counts[&(0, 1, VERSION)].forwarded, 1);
-        assert_eq!(report.counts[&(0, 2, VERSION)].forwarded, 1);
-        assert_eq!(report.counts[&(1, 0, VERSION)].delivered, 3);
+        assert_eq!(report.counts[&(0, 0)], first_counts);
+        assert_eq!(report.counts[&(0, 1)].forwarded, 1);
+        assert_eq!(report.counts[&(0, 2)].forwarded, 1);
+        assert_eq!(report.counts[&(1, 0)].delivered, 3);
         assert_eq!(report.foreign, 0);
         assert_eq!(
             report.reused,
@@ -934,10 +933,10 @@ mod tests {
                 .expect("sends");
         }
         settle(&mux, |state| state.to_down.len() == 3);
-        counted(&mux, (0, 0, VERSION), |counts| counts.send_failed, 1);
+        counted(&mux, (0, 0), |counts| counts.send_failed, 1);
         let report = mux.stop();
-        assert_eq!(report.counts[&(0, 0, VERSION)].send_failed, 1);
-        assert_eq!(report.counts[&(0, 0, VERSION)].forwarded, 0);
+        assert_eq!(report.counts[&(0, 0)].send_failed, 1);
+        assert_eq!(report.counts[&(0, 0)].forwarded, 0);
         let before_end = ToDown {
             before_end: 1,
             ..ToDown::default()
@@ -999,7 +998,7 @@ mod tests {
             cadence_fragments: fragments.len() as u64,
             ..Counts::default()
         };
-        assert_eq!(report.counts[&(0, 0, VERSION)], counts);
+        assert_eq!(report.counts[&(0, 0)], counts);
         assert!(!report.votes.contains_key(&0));
     }
 

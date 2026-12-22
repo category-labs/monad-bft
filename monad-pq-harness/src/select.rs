@@ -30,13 +30,14 @@ use crate::{
     offset::Offset,
     scenario::{
         FragmentAttack, Inject, InjectFragment, Loses, Needs, Op, Outcome, Persist, Question,
-        Storage, WireAction,
+        Storage, TimingPreset, WireAction,
     },
     sim::{LATENCY, parallel_check_threads},
     text::{declared_byzantine, list, nodes},
 };
 
-const MEASURED: &str = "measured on one host, 2026-12-21";
+const MEASURED: &str = "measured on one host, 2026-12-21: clean 30-slot runs, release build, \
+                        tmpfs, sim timing preset";
 
 struct Limits {
     max_nodes: u64,
@@ -169,6 +170,17 @@ impl Backend {
             ) => Some(
                 "the old incarnation's ledger writer is crashed and joined, then its persist logs \
                  are removed; [ledger].dir is kept"
+                    .to_owned(),
+            ),
+            (
+                Self::InProcess,
+                Op::Crash {
+                    loses: Loses::Memory,
+                    ..
+                },
+            ) => Some(
+                "the ledger writer's crash token fires on every crash, so it loses queued ledger \
+                 writes too"
                     .to_owned(),
             ),
             (
@@ -366,8 +378,11 @@ impl Backend {
             detail: Some(format!(
                 "a declared milestone: after each restart of node {node} that keeps its persist, \
                  the new incarnation must have been eligible to vote again at or below its last \
-                 vote before the restart, or the run is vacuous; judged from the harness's \
-                 own-vote, boot and finalization records"
+                 vote before the restart, or the run is vacuous; eligible = it sent a vote, not a \
+                 finalized message, at or below that slot, or a slot it voted on was above the \
+                 highest slot final at any correct node when it booted; the hazard is a vote that \
+                 differs from one its persist holds under the same key; judged from the \
+                 harness's own-vote, boot and finalization records"
             )),
         }));
         labels.extend(needs.node_configs.iter().map(|node| {
@@ -759,13 +774,21 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
         "timing is faithful only while the run has the host to itself, not beside parallel tests"
             .to_owned(),
     );
-    if let Some(limits) = backend.limits()
-        && needs.nodes > limits.timing_faithful_nodes
-    {
-        preconditions.push(format!(
-            "timing results inconclusive above n = {} ({MEASURED})",
-            limits.timing_faithful_nodes
-        ));
+    if let Some(limits) = backend.limits() {
+        match needs.timing {
+            TimingPreset::Sim if needs.nodes > limits.timing_faithful_nodes => {
+                preconditions.push(format!(
+                    "advisory, not judged: timing results may not be faithful above n = {} \
+                     ({MEASURED})",
+                    limits.timing_faithful_nodes
+                ));
+            }
+            TimingPreset::Sim => {}
+            timing => preconditions.push(format!(
+                "advisory, not judged: the timing-faithful n is unmeasured for the {timing} \
+                 timing preset"
+            )),
+        }
     }
     let debug = match cfg!(debug_assertions) {
         true => "debug assertions on, so timing is not faithful",
@@ -1297,8 +1320,7 @@ mod tests {
             assert_eq!(
                 unmet(&refusal, backend),
                 [format!(
-                    "n = {} is above the {backend} ceiling of {ceiling} (measured on one host, \
-                     2026-12-21)",
+                    "n = {} is above the {backend} ceiling of {ceiling} ({MEASURED})",
                     ceiling + 1
                 )]
             );
@@ -1306,7 +1328,7 @@ mod tests {
     }
 
     #[test]
-    fn timing_is_inconclusive_above_the_timing_faithful_n() {
+    fn timing_is_advisory_above_the_timing_faithful_n_and_unmeasured_off_the_sim_preset() {
         for (backend, faithful) in [(Backend::InProcess, 80), (Backend::Udp, 32)] {
             let inconclusive = |nodes| {
                 let scenario = Scenario::new(Question::Runtime, nodes)
@@ -1317,13 +1339,27 @@ mod tests {
                     .expect("selected")
                     .preconditions
                     .contains(&format!(
-                        "timing results inconclusive above n = {faithful} (measured on one host, \
-                         2026-12-21)"
+                        "advisory, not judged: timing results may not be faithful above n = \
+                         {faithful} ({MEASURED})"
                     ))
             };
             assert!(!inconclusive(faithful), "{backend}");
             assert!(inconclusive(faithful + 1), "{backend}");
         }
+        let wan = Scenario::new(Question::Runtime, 4)
+            .slots(10)
+            .scheme(Scheme::D33LeanSig)
+            .timing(TimingPreset::Wan { delta_ms: 400 })
+            .pin(Backend::InProcess);
+        let preconditions = plan(&wan, Env::default()).expect("selected").preconditions;
+        assert!(
+            preconditions.contains(
+                &"advisory, not judged: the timing-faithful n is unmeasured for the wan \
+                  (delta_ms 400) timing preset"
+                    .to_owned()
+            ),
+            "{preconditions:?}"
+        );
     }
 
     #[test]

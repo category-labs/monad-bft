@@ -18,10 +18,10 @@ use std::{
     future::pending,
     net::SocketAddr,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use monad_pq_api::{NodeId, Timestamp, transport::TransportOutput};
@@ -33,6 +33,7 @@ use tokio::sync::{
 
 use crate::{
     fragment_attack::{Attacker, Poison, Victim},
+    lock,
     mover::{Datagram, Mover},
     offset::WallClock,
     run_record::{HubCounts, InjectCounters},
@@ -59,6 +60,7 @@ pub(crate) struct Injections {
     due: VecDeque<Due>,
     ticks: VecDeque<Tick>,
     forged_msg_id: u64,
+    late: Duration,
 }
 
 impl Injections {
@@ -67,7 +69,12 @@ impl Injections {
             due,
             ticks,
             forged_msg_id: 0,
+            late: Duration::ZERO,
         }
+    }
+
+    pub(crate) fn late(&self) -> Duration {
+        self.late
     }
 
     pub(crate) fn skip_before(&mut self, since: Instant) {
@@ -128,10 +135,6 @@ pub(crate) struct Hub {
 pub(crate) struct PortFault {
     pub at: Option<Instant>,
     pub panics: bool,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Hub {
@@ -368,6 +371,7 @@ impl Port {
             let Some(due) = injections.due.pop_front() else {
                 return;
             };
+            injections.late = injections.late.max(due.at.elapsed());
             let msg_id = injections.forged_msg_id;
             injections.forged_msg_id += 1;
             (due, msg_id)

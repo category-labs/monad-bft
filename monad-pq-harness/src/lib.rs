@@ -22,7 +22,7 @@ mod files;
 mod fragment_attack;
 mod inprocess;
 mod mover;
-pub mod mux;
+mod mux;
 mod needs;
 pub mod observe;
 pub mod offset;
@@ -36,6 +36,12 @@ pub mod sim;
 mod tap;
 mod text;
 mod udp;
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub mod prelude {
     pub use std::time::Duration;

@@ -19,6 +19,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use monad_mcp_common::spec::KeyPair as _;
@@ -36,6 +37,7 @@ use crate::files::node_dir;
 pub const SIM_SCHEME_ENV: &str = "PQ_SIM_SCHEME";
 
 pub(crate) const SLOT_INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
+pub(crate) const LATE_TOLERANCE: Duration = Duration::from_nanos(SLOT_INTERVAL.as_nanos() * 2);
 pub const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(200);
 
 pub fn deadline_of_slot(slot: u64) -> Timestamp {

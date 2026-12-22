@@ -579,15 +579,8 @@ impl fmt::Display for RestartReport {
             list(sent),
             self.booted
         )?;
-        let open = format!(
-            "milestone re-voted while open (node {node}; a re-vote is a vote of incarnation \
-             {incarnation} that differs from one its lost persist held under the same key, here \
-             sent while some correct peer had not yet decided the slot)"
-        );
-        let final_ = format!(
-            "milestone re-voted a slot already final (node {node}; a re-vote sent after a correct \
-             peer had decided the slot)"
-        );
+        let open = format!("milestone re-voted while open (node {node})");
+        let final_ = format!("milestone re-voted a slot already final (node {node})");
         let Some(last) = self.last_voted else {
             writeln!(f, "; it sent no vote before the restart")?;
             let none = format!("vacuous: node {node} sent no vote before the restart");
@@ -647,14 +640,7 @@ impl fmt::Display for RestartReport {
                         )
                     }
                 };
-                writeln!(
-                    f,
-                    "    restart-safety hazard (incarnation {incarnation} sends no vote that \
-                     differs from one its persist holds under the same key; eligible = it sent a \
-                     vote, not a finalized message, at or below slot {last}, or a slot node \
-                     {node} voted on was above the highest slot final at any correct node when it \
-                     booted): {state}"
-                )
+                writeln!(f, "    restart-safety hazard (node {node}): {state}")
             }
             RestartCheck::Lost {
                 revotes,
@@ -986,6 +972,8 @@ pub(crate) struct Verdict {
     pub byzantine_failures: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub hub: BTreeMap<u64, HubCounts>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unmeasured: Vec<String>,
     pub result: Final,
 }
 
@@ -1309,6 +1297,9 @@ impl fmt::Display for Judged<'_> {
             for (node, mix) in &scoped.nodes {
                 writeln!(f, "    node {node}: {mix}")?;
             }
+        }
+        for why in &verdict.unmeasured {
+            writeln!(f, "  unmeasured: {why}")?;
         }
         write!(f, "  oracle verdict: {}", verdict.result)?;
         let unexercised = verdict
@@ -1917,6 +1908,7 @@ fn result(
     if let Outcome::ExpectViolation(expectation) = needs.outcome
         && observed.is_empty()
         && vacuous.is_empty()
+        && inconclusive.is_empty()
     {
         let what = match expectation {
             Some(expectation) => expectation.to_string(),
@@ -1939,7 +1931,7 @@ fn result(
     if !vacuous.is_empty() {
         return Final::Vacuous { reasons: vacuous };
     }
-    if !inconclusive.is_empty() {
+    if !inconclusive.is_empty() && observed.is_empty() {
         return Final::Inconclusive {
             reasons: inconclusive,
         };
@@ -2068,7 +2060,15 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         "double_votes",
     );
     let mut unseen = Vec::new();
+    let mut unflushed = Vec::new();
     for (op, emitted) in needs.double_votes.iter().zip(double_votes) {
+        let Some(emitted) = emitted else {
+            unflushed.push(format!(
+                "{op}: node {} was killed before it flushed its double-vote count",
+                op.node
+            ));
+            continue;
+        };
         if *emitted == 0 {
             vacuous.push(format!(
                 "{op} never fired: node {} sent no vote at or after slot {}",
@@ -2089,7 +2089,8 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
             .iter()
             .filter_map(|report| report.tail_past_end(needs.slots))
             .collect(),
-        Outcome::ExpectViolation(_) | Outcome::Characterize => Vec::new(),
+        Outcome::ExpectViolation(_) => unflushed.clone(),
+        Outcome::Characterize => Vec::new(),
     };
     let result = result(
         needs,
@@ -2101,14 +2102,17 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         unseen,
     );
     let mut unmeasured = records.unmeasured.clone();
+    unmeasured.extend(unflushed);
     if let Some(report) = report(&safety, Safety::NoEquivocation) {
         let unjudged = report.unjudged.iter();
         unmeasured.extend(unjudged.map(|why| format!("no-equivocation unjudged for {why}")));
     }
     let result = match result {
-        Final::Pass | Final::SafetyPassLivenessNotJudged { .. } if !unmeasured.is_empty() => {
+        Final::Pass | Final::SafetyPassLivenessNotJudged { .. } | Final::Characterized
+            if !unmeasured.is_empty() =>
+        {
             Final::Inconclusive {
-                reasons: unmeasured,
+                reasons: unmeasured.clone(),
             }
         }
         result => result,
@@ -2132,6 +2136,7 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         hub: (0..needs.nodes)
             .filter_map(|node| Some((node, records.node(node).hub?)))
             .collect(),
+        unmeasured,
         result,
     }
 }
@@ -2418,7 +2423,7 @@ mod tests {
         let named = Outcome::ExpectViolation(Some(Safety::NoEquivocation));
         let mut scenario = plain().double_vote(1, AT).outcome(named);
         let (run, _) = sequential_run(&mut scenario);
-        assert_eq!(run.records.double_votes, [1]);
+        assert_eq!(run.records.double_votes, [Some(1)]);
         let verdict = verdict_of(&mut plain().double_vote(1, AT).outcome(named));
         let report = safety(&verdict, Safety::NoEquivocation);
         assert_eq!(report.violations.len(), 1, "{verdict}");
@@ -2443,6 +2448,29 @@ mod tests {
         assert_eq!(
             vacuous(&verdict),
             [".double_vote(1, Slot(10)) never fired: node 1 sent no vote at or after slot 10"]
+        );
+    }
+
+    #[test]
+    fn an_unflushed_double_vote_count_is_unmeasured_not_vacuous() {
+        let named = Outcome::ExpectViolation(Some(Safety::NoEquivocation));
+        let mut scenario = plain()
+            .crash(Slot(5), 1, Loses::Memory)
+            .double_vote(1, AT)
+            .outcome(named);
+        let (mut run, selection) = sequential_run(&mut scenario);
+        run.records.double_votes = vec![None];
+        let verdict = judge(&run.records, &selection);
+        assert_eq!(
+            verdict.result,
+            Final::Inconclusive {
+                reasons: vec![
+                    ".double_vote(1, Slot(10)): node 1 was killed before it flushed its \
+                     double-vote count"
+                        .to_owned()
+                ]
+            },
+            "{verdict}"
         );
     }
 
@@ -2502,8 +2530,9 @@ mod tests {
             node: 1,
             thread: "node-1".to_owned(),
             message: "boom".to_owned(),
+            harness: false,
         };
-        run.records.nodes[1].failures.push(panicked.into());
+        run.records.nodes[1].failures.push(panicked.failure(true));
         let verdict = judge(&run.records, &selection);
         assert_eq!(
             causes(&verdict),
@@ -2602,11 +2631,11 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("    milestone re-voted while open (node 2; a re-vote is a vote of"),
+            text.contains("    milestone re-voted while open (node 2): "),
             "{text}"
         );
         assert!(
-            text.contains("a re-vote sent after a correct peer had decided the slot): reached,"),
+            text.contains("    milestone re-voted a slot already final (node 2): reached,"),
             "{text}"
         );
         let revote = Outcome::ExpectViolation(Some(Safety::LostPersistRevote));
@@ -2884,6 +2913,35 @@ mod tests {
             },
             "{verdict}"
         );
+        let text = verdict.to_string();
+        assert!(
+            text.contains(
+                "  unmeasured: a drop count unread\n  unmeasured: no-equivocation unjudged for \
+                 node 1: votes unseen\n  oracle verdict: expected-violation-observed"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn host_gaps_make_a_characterization_inconclusive_and_are_printed() {
+        let mut scenario = plain().slots(20).outcome(Outcome::Characterize);
+        let (mut run, selection) = sequential_run(&mut scenario);
+        assert_eq!(judge(&run.records, &selection).result, Final::Characterized);
+        run.records.nodes[2].unseen_votes = Some("votes unseen".to_owned());
+        let verdict = judge(&run.records, &selection);
+        let reasons = vec!["no-equivocation unjudged for node 2: votes unseen".to_owned()];
+        assert_eq!(verdict.unmeasured, reasons);
+        assert_eq!(verdict.result, Final::Inconclusive { reasons });
+        let text = verdict.to_string();
+        assert!(
+            text.contains("    unjudged: node 2: votes unseen"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  unmeasured: no-equivocation unjudged for node 2: votes unseen\n"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2960,11 +3018,14 @@ mod tests {
         let lost = restarted(&fresh, true, &[]);
         let text = lost.to_string();
         assert!(
-            text.contains("the slot): vacuous: node 2 sent no vote before the restart\n    milestone re-voted a slot already final"),
+            text.contains(
+                "milestone re-voted while open (node 2): vacuous: node 2 sent no vote before the \
+                 restart\n    milestone re-voted a slot already final"
+            ),
             "{text}"
         );
         assert!(
-            text.ends_with("decided the slot): vacuous: node 2 sent no vote before the restart\n"),
+            text.ends_with("final (node 2): vacuous: node 2 sent no vote before the restart\n"),
             "{text}"
         );
     }
@@ -2989,16 +3050,15 @@ mod tests {
         let text = both.to_string();
         assert!(
             text.contains(
-                "had not yet decided the slot): reached, 1 vote keys at slots 5 (of 1 re-voted \
-                 keys)\n"
+                "milestone re-voted while open (node 2): reached, 1 vote keys at slots 5 (of 1 \
+                 re-voted keys)\n"
             ),
             "{text}"
         );
         assert!(
             text.contains(
-                "milestone re-voted a slot already final (node 2; a re-vote sent after a correct \
-                 peer had decided the slot): reached, 1 vote keys at slots 5 (of 1 re-voted \
-                 keys)\n"
+                "milestone re-voted a slot already final (node 2): reached, 1 vote keys at slots 5 \
+                 (of 1 re-voted keys)\n"
             ),
             "{text}"
         );
@@ -3008,14 +3068,14 @@ mod tests {
         let text = closed.to_string();
         assert!(
             text.contains(
-                "the slot): NOT reached, of 1 re-voted keys; forcing it needs the event-triggered \
-                 hold\n"
+                "while open (node 2): NOT reached, of 1 re-voted keys; forcing it needs the \
+                 event-triggered hold\n"
             ),
             "{text}"
         );
         let held = lost(true, &final_everywhere).to_string();
         assert!(
-            held.contains("the slot): NOT reached, of 1 re-voted keys\n"),
+            held.contains("while open (node 2): NOT reached, of 1 re-voted keys\n"),
             "{held}"
         );
         assert!(!held.contains("event-triggered"), "{held}");
@@ -3032,7 +3092,7 @@ mod tests {
         );
         let text = only_itself.to_string();
         assert!(
-            text.contains("decided the slot): NOT reached, of 1 re-voted keys\n"),
+            text.contains("already final (node 2): NOT reached, of 1 re-voted keys\n"),
             "{text}"
         );
         assert!(!text.contains("restart-safety hazard"), "{text}");
@@ -3621,7 +3681,7 @@ mod tests {
 
     #[test]
     fn the_layer_sees_the_sim_s_anchors_and_finalized_paths() {
-        let log = RunLog::register(4, None).expect("in memory");
+        let log = RunLog::register(4);
         let (run, _) = observed_on(&log, || sequential_run(&mut small_join(7, 311)));
         let observed = log.take_observed(3);
         let anchored: Vec<Slot> = observed

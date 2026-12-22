@@ -828,7 +828,7 @@ mod tests {
         let next = net.next_id(0);
         let forged = net.forge(0, next, &chain_sync(5000)).remove(0);
         let honest = net.send(0, 1, header);
-        let run = RunLog::register(4, None).expect("in memory");
+        let run = RunLog::register(4);
         observe::observed_on(&run, || {
             let _node = tracing::info_span!("node", id = 1_u64).entered();
             net.deliver(&[forged]);
@@ -857,7 +857,7 @@ mod tests {
             .mover_at(to)
             .forge_partial(from, to, NodeId::dummy(0), next, shape);
         let honest = net.send(0, 1, header);
-        let run = RunLog::register(4, None).expect("in memory");
+        let run = RunLog::register(4);
         observe::observed_on(&run, || {
             let _node = tracing::info_span!("node", id = 1_u64).entered();
             net.deliver(&forged);

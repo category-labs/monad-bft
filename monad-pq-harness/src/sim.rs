@@ -547,6 +547,7 @@ impl SimNode {
         if self.down {
             return;
         }
+        self.recorder.booted(self.incarnation, offset_of(ctx.now()));
         if let (Some(mover), Some(spec)) = (&mut self.mover, &self.spec) {
             let config = spec.config_for(self.incarnation);
             mover.boot(&config, self.incarnation, self.epoch_handle.clone());

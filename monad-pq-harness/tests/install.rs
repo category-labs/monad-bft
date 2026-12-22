@@ -13,7 +13,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use monad_pq_harness::observe::{RunLog, install};
+use monad_pq_api::Slot;
+use monad_pq_harness::observe::{Observed, RunLog, install};
 
 #[test]
 fn install_sets_the_global_layer_once_across_threads() {
@@ -25,15 +26,20 @@ fn install_sets_the_global_layer_once_across_threads() {
             .collect()
     });
     assert_eq!(installed, [true; 4]);
-    let run = RunLog::register(1, None).expect("in memory");
+    let run = RunLog::register(1);
     std::thread::spawn({
         let span = run.span();
         move || {
             let _run = span.entered();
-            tracing::info_span!("node", id = 0_u64).in_scope(|| tracing::info!("global"));
+            tracing::info_span!("node", id = 0_u64).in_scope(|| {
+                tracing::warn!(
+                    slot = 7,
+                    "state sync: applying a quorum-voted state and anchoring Chain Sync"
+                );
+            });
         }
     })
     .join()
     .expect("joined");
-    assert_eq!(run.lines(0), ["INFO install: global"]);
+    assert_eq!(run.take_observed(0), [Observed::Anchored { slot: Slot(7) }]);
 }

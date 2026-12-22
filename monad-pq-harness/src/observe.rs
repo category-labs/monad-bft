@@ -14,39 +14,41 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    cell::RefCell,
-    collections::{BTreeMap, VecDeque},
-    fmt::{self, Write as _},
-    fs::File,
-    io::{self, LineWriter, Write as _},
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    fmt,
     panic::{self, PanicHookInfo},
     path::Path,
+    pin::Pin,
     sync::{
-        Arc, LazyLock, Mutex, MutexGuard, Once, OnceLock, PoisonError,
+        Arc, LazyLock, Mutex, Once, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::{self, Poll},
     thread,
     time::Duration,
 };
 
 use monad_pq_api::{CommitPath, Slot, chain_sync::BlockEntry};
 use tracing::{
-    Event, Metadata, Subscriber,
+    Event, Level, Metadata, Subscriber,
     field::{Field, Visit},
     span,
 };
 use tracing_subscriber::{
     EnvFilter, Layer,
-    filter::{FilterExt as _, dynamic_filter_fn},
+    filter::{FilterExt as _, Targets, dynamic_filter_fn},
     layer::Context,
     prelude::*,
     registry::{LookupSpan, SpanRef},
 };
 
-use crate::{offset::Offset, run_record::NodeFailure};
+use crate::{lock, offset::Offset, run_record::NodeFailure};
 
 const RUN_SPAN: &str = "pq_run";
+const REASSEMBLY: &str = "monad_pq_net::transport::reassembly";
 const NODE_SPAN: &str = "node";
+#[cfg(test)]
 const MAX_LINES: usize = 1 << 16;
 
 static INSTALLED: OnceLock<bool> = OnceLock::new();
@@ -58,10 +60,45 @@ static ABORT_ON_PANIC: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static ENTERED: RefCell<Vec<Scope>> = const { RefCell::new(Vec::new()) };
+    static IN_HARNESS: Cell<bool> = const { Cell::new(false) };
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+struct HarnessScope(bool);
+
+impl HarnessScope {
+    fn enter() -> Self {
+        Self(IN_HARNESS.replace(true))
+    }
+}
+
+impl Drop for HarnessScope {
+    fn drop(&mut self) {
+        IN_HARNESS.set(self.0);
+    }
+}
+
+pub(crate) fn harness_code<T>(f: impl FnOnce() -> T) -> T {
+    let _scope = HarnessScope::enter();
+    f()
+}
+
+pub(crate) struct HarnessCode<F>(Pin<Box<F>>);
+
+impl<F: Future> Future for HarnessCode<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<F::Output> {
+        let _scope = HarnessScope::enter();
+        self.0.as_mut().poll(cx)
+    }
+}
+
+pub(crate) fn harness_future<F: Future>(future: F) -> HarnessCode<F> {
+    HarnessCode(Box::pin(future))
+}
+
+pub(crate) fn in_harness_code() -> bool {
+    IN_HARNESS.try_with(Cell::get).unwrap_or(false)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,14 +123,12 @@ pub struct Panicked {
     pub node: u64,
     pub thread: String,
     pub message: String,
+    pub harness: bool,
 }
 
-impl From<Panicked> for NodeFailure {
-    fn from(panicked: Panicked) -> Self {
-        Self::Panicked {
-            thread: panicked.thread,
-            message: panicked.message,
-        }
+impl Panicked {
+    pub(crate) fn failure(self, up: bool) -> NodeFailure {
+        NodeFailure::panicked(self.thread, self.message, self.harness, up)
     }
 }
 
@@ -137,9 +172,8 @@ impl Pending {
 
 #[derive(Default)]
 struct NodeLog {
-    file: Option<LineWriter<File>>,
-    log_error: Option<String>,
-    lines: VecDeque<String>,
+    #[cfg(test)]
+    lines: std::collections::VecDeque<String>,
     observed: Vec<Observed>,
     pending: Option<Pending>,
     pairing_errors: Vec<PairingError>,
@@ -148,20 +182,12 @@ struct NodeLog {
 }
 
 impl NodeLog {
+    #[cfg(test)]
     fn write(&mut self, line: String) {
-        if let Some(file) = &mut self.file {
-            if let Err(error) = writeln!(file, "{line}") {
-                self.log_error = Some(error.to_string());
-                self.file = None;
-            }
-            return;
+        if self.lines.len() == MAX_LINES {
+            self.lines.pop_front();
         }
-        if self.log_error.is_none() {
-            if self.lines.len() == MAX_LINES {
-                self.lines.pop_front();
-            }
-            self.lines.push_back(line);
-        }
+        self.lines.push_back(line);
     }
 
     fn pair(&mut self, arrived: Pending) {
@@ -205,25 +231,12 @@ pub struct RunLog {
 }
 
 impl RunLog {
-    pub fn register(nodes: u64, dir: Option<&Path>) -> io::Result<Self> {
-        let mut logs = BTreeMap::new();
-        for node in 0..nodes {
-            let file = match dir {
-                Some(dir) => Some(LineWriter::new(File::create(
-                    dir.join(format!("node-{node}.log")),
-                )?)),
-                None => None,
-            };
-            let log = NodeLog {
-                file,
-                ..NodeLog::default()
-            };
-            logs.insert(node, Arc::new(Mutex::new(log)));
-        }
+    pub fn register(nodes: u64) -> Self {
+        let logs = (0..nodes).map(|node| (node, Arc::default())).collect();
         let id = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(RunShared { nodes: logs });
         lock(&RUNS).insert(id, shared.clone());
-        Ok(Self { id, shared })
+        Self { id, shared }
     }
 
     pub fn span(&self) -> tracing::Span {
@@ -263,12 +276,9 @@ impl RunLog {
         self.with_node(node, |log| log.fragment_drops)
     }
 
-    pub fn lines(&self, node: u64) -> Vec<String> {
+    #[cfg(test)]
+    pub(crate) fn lines(&self, node: u64) -> Vec<String> {
         self.with_node(node, |log| log.lines.iter().cloned().collect())
-    }
-
-    pub fn log_error(&self, node: u64) -> Option<String> {
-        self.with_node(node, |log| log.log_error.clone())
     }
 
     pub fn take_panics(&self) -> Vec<Panicked> {
@@ -292,7 +302,9 @@ pub fn install() -> bool {
                 .with_test_writer()
                 .with_filter(EnvFilter::from_default_env().and(outside))
         });
-        let subscriber = tracing_subscriber::registry().with(NodeLayer).with(console);
+        let subscriber = tracing_subscriber::registry()
+            .with(NodeLayer.with_filter(node_events()))
+            .with(console);
         tracing::subscriber::set_global_default(subscriber).is_ok()
     })
 }
@@ -308,9 +320,15 @@ where
     })
 }
 
+fn node_events() -> Targets {
+    Targets::new()
+        .with_default(Level::INFO)
+        .with_target(REASSEMBLY, Level::DEBUG)
+}
+
 #[cfg(test)]
 pub(crate) fn observed_on<T>(run: &RunLog, f: impl FnOnce() -> T) -> T {
-    let subscriber = tracing_subscriber::registry().with(NodeLayer);
+    let subscriber = tracing_subscriber::registry().with(NodeLayer.with_filter(node_events()));
     tracing::subscriber::with_default(subscriber, || run.span().in_scope(f))
 }
 
@@ -441,10 +459,10 @@ where
         };
         let mut fields = Fields::default();
         event.record(&mut fields);
-        let line = fields.line(event);
         let observed = fields.observed();
         let mut log = lock(&log);
-        log.write(line);
+        #[cfg(test)]
+        log.write(fields.line(event));
         if let Some(observed) = observed {
             log.observe(observed);
         }
@@ -454,16 +472,15 @@ where
 enum Value {
     U64(u64),
     I64(i64),
-    Bool(bool),
     Text(String),
 }
 
+#[cfg(test)]
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::U64(value) => write!(f, "{value}"),
             Self::I64(value) => write!(f, "{value}"),
-            Self::Bool(value) => write!(f, "{value}"),
             Self::Text(value) => f.write_str(value),
         }
     }
@@ -485,7 +502,8 @@ impl Visit for Fields {
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        self.values.push((field.name(), Value::Bool(value)));
+        self.values
+            .push((field.name(), Value::Text(value.to_string())));
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
@@ -504,7 +522,10 @@ impl Visit for Fields {
 }
 
 impl Fields {
+    #[cfg(test)]
     fn line(&self, event: &Event<'_>) -> String {
+        use std::fmt::Write as _;
+
         let metadata = event.metadata();
         let mut line = format!(
             "{} {}: {}",
@@ -601,7 +622,8 @@ pub fn abort_on_panic() {
     ABORT_ON_PANIC.store(true, Ordering::SeqCst);
 }
 
-pub fn take_unscoped_panics() -> Vec<Panicked> {
+#[cfg(test)]
+fn take_unscoped_panics() -> Vec<Panicked> {
     take_panics_of(None)
 }
 
@@ -641,6 +663,7 @@ fn record_panic(info: &PanicHookInfo<'_>) {
         node,
         thread: name,
         message,
+        harness: in_harness_code(),
     });
 }
 
@@ -732,7 +755,7 @@ mod tests {
     }
 
     fn registered(nodes: u64) -> RunLog {
-        RunLog::register(nodes, None).expect("in memory")
+        RunLog::register(nodes)
     }
 
     #[test]
@@ -754,12 +777,18 @@ mod tests {
                     what = "checksum",
                     "persist log torn tail dropped"
                 );
-                tracing::debug!(msg_id = 11_u64, "contradicting fragment, message dropped");
                 tracing::debug!(
+                    target: REASSEMBLY,
+                    msg_id = 11_u64,
+                    "contradicting fragment, message dropped"
+                );
+                tracing::debug!(
+                    target: REASSEMBLY,
                     msg_id = 12_u64,
                     index = 0_u64,
                     "differing fragment, message dropped"
                 );
+                tracing::debug!(slot = 1, "finalized");
                 log_record(&record(5, CommitPath::ChainSync));
             });
             tracing::info_span!("node", id = 4).in_scope(|| tracing::info!(n = 1, "on four"));
@@ -785,7 +814,7 @@ mod tests {
         assert_eq!(run.lines(3).len(), 5);
         assert_eq!(
             run.lines(3)[2],
-            "DEBUG monad_pq_harness::observe::tests: contradicting fragment, message dropped \
+            "DEBUG monad_pq_net::transport::reassembly: contradicting fragment, message dropped \
              msg_id=11"
         );
         assert_eq!(
@@ -931,27 +960,6 @@ mod tests {
     }
 
     #[test]
-    fn a_run_dir_gets_one_log_file_per_node() {
-        let dir = tempfile::tempdir().expect("dir");
-        let run = RunLog::register(2, Some(dir.path())).expect("created");
-        observed_on(&run, || {
-            tracing::info_span!("node", id = 0).in_scope(|| tracing::info!(slot = 1, "zero"));
-        });
-        let read = |node: u64| {
-            std::fs::read_to_string(dir.path().join(format!("node-{node}.log"))).expect("a log")
-        };
-        assert_eq!(
-            read(0),
-            "INFO monad_pq_harness::observe::tests: zero slot=1\n"
-        );
-        assert_eq!(read(1), "");
-        assert!(run.lines(0).is_empty());
-        assert_eq!(run.log_error(0), None);
-        let missing = dir.path().join("missing");
-        assert!(RunLog::register(1, Some(&missing)).is_err());
-    }
-
-    #[test]
     fn a_reopened_torn_persist_log_is_observed_on_its_node() {
         let store_dir = RunDir::new();
         let dir = store_dir.node(2);
@@ -1002,9 +1010,27 @@ mod tests {
                 node: 3,
                 thread: "worker".to_owned(),
                 message: "in node three".to_owned(),
+                harness: false,
             }]
         );
         assert!(run.take_panics().is_empty());
+    }
+
+    #[test]
+    fn a_panic_in_harness_code_is_marked_and_the_mark_ends_with_it() {
+        install_panic_hook();
+        let run = registered(2);
+        let caught = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            observed_on(&run, || {
+                let _node = tracing::info_span!("node", id = 1_u64).entered();
+                harness_code(|| panic!("in the harness"))
+            })
+        }));
+        assert!(caught.is_err());
+        assert!(!in_harness_code());
+        let panics = run.take_panics();
+        assert_eq!(panics.len(), 1, "{panics:?}");
+        assert!(panics[0].harness, "{panics:?}");
     }
 
     #[test]
@@ -1031,6 +1057,7 @@ mod tests {
                 node: 2,
                 thread: "node-2".to_owned(),
                 message: "on node two".to_owned(),
+                harness: false,
             }]
         );
     }
