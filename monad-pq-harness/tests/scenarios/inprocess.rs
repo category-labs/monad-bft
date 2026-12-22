@@ -13,6 +13,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+use std::env;
+
 use monad_pq_harness::{prelude::*, sim::Mute};
 
 use super::{
@@ -25,13 +27,32 @@ use super::{
 };
 
 pub(crate) fn clean_runtime() -> Scenario {
-    Scenario::new(Question::Runtime, 4)
+    clean_runtime_of(4)
+}
+
+fn clean_runtime_of(nodes: u64) -> Scenario {
+    Scenario::new(Question::Runtime, nodes)
         .seed(0xB007)
         .slots(30)
         .scheme(Scheme::D33LeanSig)
 }
 
+fn measured() -> Scenario {
+    let nodes =
+        env::var("PQ_MEASURE_NODES").map_or(4, |nodes| nodes.parse().expect("a node count"));
+    let backend = match env::var("PQ_MEASURE_BACKEND").as_deref() {
+        Ok("udp") => Backend::Udp,
+        _ => Backend::InProcess,
+    };
+    clean_runtime_of(nodes).pin(backend)
+}
+
 scenario! {
+    #[ignore = "a capacity measurement, run alone: PQ_MEASURE_NODES and PQ_MEASURE_BACKEND (in-process or udp) pick the run"]
+    fn a_clean_run_at_the_measured_size() {
+        measured()
+    }
+
     fn a_clean_runtime_run_boots_in_process_and_passes_the_floor() {
         clean_runtime().pin(Backend::InProcess)
     }

@@ -36,8 +36,12 @@ use crate::{
     text::{declared_byzantine, list, nodes},
 };
 
-const MAX_IN_PROCESS_NODES: u64 = 32;
-const MAX_UDP_NODES: u64 = 16;
+const MEASURED: &str = "measured on one host, 2026-12-21";
+
+struct Limits {
+    max_nodes: u64,
+    timing_faithful_nodes: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -63,6 +67,20 @@ impl Backend {
             Question::Protocol => true,
             Question::Runtime => self != Self::Sim,
             Question::Operations => self == Self::Udp,
+        }
+    }
+
+    fn limits(self) -> Option<Limits> {
+        match self {
+            Self::Sim => None,
+            Self::InProcess => Some(Limits {
+                max_nodes: 96,
+                timing_faithful_nodes: 80,
+            }),
+            Self::Udp => Some(Limits {
+                max_nodes: 40,
+                timing_faithful_nodes: 32,
+            }),
         }
     }
 
@@ -394,18 +412,12 @@ impl Backend {
                     .to_owned(),
             );
         }
-        if self == Self::InProcess && needs.nodes > MAX_IN_PROCESS_NODES {
+        if let Some(limits) = self.limits()
+            && needs.nodes > limits.max_nodes
+        {
             unmet.push(format!(
-                "n = {} is above the provisional in-process ceiling of {MAX_IN_PROCESS_NODES}, \
-                 unmeasured: set from the stock node's tmpfs numbers (timing-faithful to about \
-                 n = 40) until this backend is measured",
-                needs.nodes
-            ));
-        }
-        if self == Self::Udp && needs.nodes > MAX_UDP_NODES {
-            unmet.push(format!(
-                "n = {} is above the provisional UDP ceiling of {MAX_UDP_NODES}, unmeasured",
-                needs.nodes
+                "n = {} is above the {self} ceiling of {} ({MEASURED})",
+                needs.nodes, limits.max_nodes
             ));
         }
         if self == Self::Udp && is_hollow(needs.scheme) {
@@ -747,6 +759,14 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
         "timing is faithful only while the run has the host to itself, not beside parallel tests"
             .to_owned(),
     );
+    if let Some(limits) = backend.limits()
+        && needs.nodes > limits.timing_faithful_nodes
+    {
+        preconditions.push(format!(
+            "timing results inconclusive above n = {} ({MEASURED})",
+            limits.timing_faithful_nodes
+        ));
+    }
     let debug = match cfg!(debug_assertions) {
         true => "debug assertions on, so timing is not faithful",
         false => "debug assertions off",
@@ -1256,26 +1276,54 @@ mod tests {
             unmet(&refusal, Backend::Sim),
             ["the scenario is pinned to in-process"]
         );
-        let refusal = plan(&plain(17).pin(Backend::Udp), Env::default()).expect_err("refused");
+        let refusal = plan(&plain(41).pin(Backend::Udp), Env::default()).expect_err("refused");
         assert!(unmet(&refusal, Backend::Sim)[0].contains("pinned to udp"));
         let selection = plan(&plain(4).pin(Backend::Sim), Env::default()).expect("pinned");
         assert_eq!(selection.reason, "pinned by the scenario");
     }
 
     #[test]
-    fn n_past_the_provisional_in_process_ceiling_is_refused_there() {
-        let runtime = |nodes| {
-            Scenario::new(Question::Runtime, nodes)
-                .slots(10)
-                .scheme(Scheme::D33LeanSig)
-        };
-        let selection = plan(&runtime(MAX_IN_PROCESS_NODES), Env::default()).expect("in-process");
-        assert_eq!(selection.backend, Backend::InProcess);
-        let refusal =
-            plan(&runtime(MAX_IN_PROCESS_NODES + 1), Env::default()).expect_err("refused");
-        let unmet = unmet(&refusal, Backend::InProcess);
-        assert_eq!(unmet.len(), 1, "{refusal}");
-        assert!(unmet[0].contains("provisional in-process ceiling of 32, unmeasured"));
+    fn n_past_the_measured_ceiling_is_refused_there() {
+        for (backend, ceiling) in [(Backend::InProcess, 96), (Backend::Udp, 40)] {
+            let runtime = |nodes| {
+                Scenario::new(Question::Runtime, nodes)
+                    .slots(10)
+                    .scheme(Scheme::D33LeanSig)
+                    .pin(backend)
+            };
+            let selection = plan(&runtime(ceiling), Env::default()).expect("selected");
+            assert_eq!(selection.backend, backend);
+            let refusal = plan(&runtime(ceiling + 1), Env::default()).expect_err("refused");
+            assert_eq!(
+                unmet(&refusal, backend),
+                [format!(
+                    "n = {} is above the {backend} ceiling of {ceiling} (measured on one host, \
+                     2026-12-21)",
+                    ceiling + 1
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn timing_is_inconclusive_above_the_timing_faithful_n() {
+        for (backend, faithful) in [(Backend::InProcess, 80), (Backend::Udp, 32)] {
+            let inconclusive = |nodes| {
+                let scenario = Scenario::new(Question::Runtime, nodes)
+                    .slots(10)
+                    .scheme(Scheme::D33LeanSig)
+                    .pin(backend);
+                plan(&scenario, Env::default())
+                    .expect("selected")
+                    .preconditions
+                    .contains(&format!(
+                        "timing results inconclusive above n = {faithful} (measured on one host, \
+                         2026-12-21)"
+                    ))
+            };
+            assert!(!inconclusive(faithful), "{backend}");
+            assert!(inconclusive(faithful + 1), "{backend}");
+        }
     }
 
     #[test]
@@ -1851,7 +1899,7 @@ mod tests {
         );
         assert_eq!(needs["sim_hatches"][0]["name"], ".sim_check(..)");
         assert_eq!(needs["node_sources"]["1"], "mempool");
-        let refusal = plan(&plain(17).pin(Backend::Udp), Env::default()).expect_err("refused");
+        let refusal = plan(&plain(41).pin(Backend::Udp), Env::default()).expect_err("refused");
         let refusal = serde_json::to_value(&refusal).expect("serializes");
         assert_eq!(refusal["no_backend"]["backends"][0][0], "sim");
     }
@@ -1873,7 +1921,7 @@ mod tests {
         )
         .expect_err("refused");
         assert!(!refusal.to_string().contains("question alone"), "{refusal}");
-        let refusal = plan(&plain(17).pin(Backend::Udp), Env::default()).expect_err("refused");
+        let refusal = plan(&plain(41).pin(Backend::Udp), Env::default()).expect_err("refused");
         assert!(!refusal.to_string().contains("question alone"), "{refusal}");
     }
 
