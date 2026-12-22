@@ -775,6 +775,18 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
         format!("timing {}", needs.timing),
         sync,
     ];
+    if let Some(repeater) = needs.repeater {
+        let delta = needs.delta();
+        let warns = match repeater.backoff_limit >= delta * 5 {
+            true => " (the node warns: back-off limit not below the 5 delta view timeout)",
+            false => "",
+        };
+        preconditions.push(format!(
+            "repeater {repeater}, not the node's defaults ({:?}, {:?} at delta {delta:?}){warns}",
+            delta * 2,
+            delta * 4
+        ));
+    }
     preconditions.extend(needs.sync.restarts.iter().cloned());
     preconditions.extend(quorum_lost(needs));
     preconditions.extend(counted_correct(needs));
@@ -1161,7 +1173,7 @@ pub(crate) fn select(needs: Needs, env: Env) -> Result<Selection, Refusal> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::ffi::OsStringExt as _;
+    use std::{os::unix::ffi::OsStringExt as _, time::Duration};
 
     use monad_mcp_node::config::SourceKind;
     use monad_pq_api::{Entry, Lanes, NodeId, Slot};
@@ -1230,6 +1242,98 @@ mod tests {
         let header = selection.to_string();
         assert!(header.contains("seed 1, n = 4"), "{header}");
         assert!(header.contains("protocol question"), "{header}");
+    }
+
+    fn has(lines: &[String], line: &str) -> bool {
+        lines.iter().any(|each| each == line)
+    }
+
+    #[test]
+    fn a_repeater_setting_reaches_the_node_config_and_is_labelled() {
+        let ms = Duration::from_millis;
+        let selection =
+            plan(&plain(4).repeater(ms(100), ms(400)), Env::default()).expect("selected");
+        let repeater = selection.needs.config_gen().node(0).repeater();
+        assert_eq!(repeater.interval.as_duration(), ms(100));
+        assert_eq!(repeater.backoff_limit.as_duration(), ms(400));
+        let lines = &selection.preconditions;
+        assert!(
+            has(
+                lines,
+                "repeater .repeater(100ms, 400ms), not the node's defaults (300ms, 600ms at delta \
+                 150ms)"
+            ),
+            "{lines:?}"
+        );
+        let past = plan(&plain(4).repeater(ms(800), ms(800)), Env::default()).expect("selected");
+        let lines = &past.preconditions;
+        assert!(
+            has(
+                lines,
+                "repeater .repeater(800ms, 800ms), not the node's defaults (300ms, 600ms at delta \
+                 150ms) (the node warns: back-off limit not below the 5 delta view timeout)"
+            ),
+            "{lines:?}"
+        );
+        let defaults = plan(&plain(4), Env::default()).expect("selected");
+        let lines = &defaults.preconditions;
+        assert!(
+            !lines.iter().any(|line| line.starts_with("repeater")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_repeater_setting_is_refused() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            refused(plain(4).repeater(ms(0), ms(100))),
+            [".repeater(0ns, 100ms): the node rejects a zero [pq].repeater_interval_ms"]
+        );
+        assert_eq!(
+            refused(plain(4).repeater(ms(200), ms(100))),
+            [".repeater(200ms, 100ms): the node rejects a back-off limit below the interval"]
+        );
+        assert_eq!(
+            refused(plain(4).repeater(Duration::from_micros(100_500), ms(200))),
+            [".repeater(100.5ms, 200ms): the node takes whole milliseconds"]
+        );
+    }
+
+    #[test]
+    fn a_repeater_past_the_view_timeout_is_refused_where_recovery_is_judged() {
+        let ms = Duration::from_millis;
+        let tail = ": the back-off limit must stay below Coda's 5 delta view timeout (750ms) \
+                    where the floor judges recovery within the recovery allowance";
+        let restarted = || {
+            plain(4)
+                .crash(Slot(10), 2, Loses::Memory)
+                .restart(Slot(20), 2, Persist::Lost)
+        };
+        let reasons = refused(restarted().repeater(ms(800), ms(800)));
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert!(
+            reasons[0].starts_with(".repeater(800ms, 800ms) with .crash(Slot(10), 2, ..)")
+                && reasons[0].ends_with(tail),
+            "{reasons:?}"
+        );
+        assert_eq!(refused(restarted().repeater(ms(300), ms(750))).len(), 1);
+        restarted()
+            .repeater(ms(300), ms(749))
+            .needs()
+            .expect("below the view timeout");
+        let partitioned = plain(4).partition(Slot(10)..Slot(20), [[0, 1], [2, 3]]);
+        let reasons = refused(partitioned.repeater(ms(800), ms(800)));
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert!(
+            reasons[0].starts_with(".repeater(800ms, 800ms) with .partition(")
+                && reasons[0].ends_with(tail),
+            "{reasons:?}"
+        );
+        plain(4)
+            .repeater(ms(800), ms(800))
+            .needs()
+            .expect("no recovery judged");
     }
 
     #[test]

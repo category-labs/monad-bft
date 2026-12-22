@@ -35,8 +35,8 @@ use crate::{
     rules::{Action, Hold, Rule, Trigger},
     scenario::{
         ClockOffset, DoubleVoteOp, Hatch, Inject, InjectFragment, LinkLatency, Op, OpKind, Outcome,
-        Persist, Question, Scenario, Source, Step, Storage, Stores, TimingPreset, Txs, WireAction,
-        WireScope, boots, f, millis, serialize_scheme, some_micros,
+        Persist, Question, Repeater, Scenario, Source, Step, Storage, Stores, TimingPreset, Txs,
+        WireAction, WireScope, boots, f, millis, serialize_scheme, some_micros,
     },
     select::{Backend, Refusal},
     sim::LATENCY,
@@ -232,6 +232,7 @@ impl Scenario {
         reasons.extend(self.fragment_errors());
         reasons.extend(self.tx_errors());
         reasons.extend(self.schedule_errors(&schedule));
+        reasons.extend(self.repeater_errors());
         let sync = match self.derive_sync(&schedule) {
             Ok(sync) => Some(sync),
             Err(why) => {
@@ -243,6 +244,7 @@ impl Scenario {
             .as_ref()
             .map_or(SyncProfile::Default, |sync| sync.profile);
         let scopes = self.scopes(&schedule, profile, &injects, &behaved, &byzantine);
+        reasons.extend(self.repeater_recovery_errors(&scopes));
         let sim_transport =
             transport_need(injects.iter().flatten(), &self.fragment_injects, self.nodes);
         let clock_tail = self.clock_tail(&schedule, &byzantine);
@@ -257,6 +259,7 @@ impl Scenario {
                 slots: self.slots,
                 scheme,
                 timing: self.timing,
+                repeater: self.repeater,
                 source: self.source,
                 node_sources: self.node_sources.clone(),
                 sync,
@@ -449,6 +452,57 @@ impl Scenario {
             }
         }
         errors
+    }
+
+    fn repeater_errors(&self) -> Vec<String> {
+        let Some(repeater) = self.repeater else {
+            return Vec::new();
+        };
+        let Repeater {
+            interval,
+            backoff_limit,
+        } = repeater;
+        let mut errors = Vec::new();
+        if interval.is_zero() {
+            errors.push(format!(
+                "{repeater}: the node rejects a zero [pq].repeater_interval_ms"
+            ));
+        }
+        if backoff_limit < interval {
+            errors.push(format!(
+                "{repeater}: the node rejects a back-off limit below the interval"
+            ));
+        }
+        if [interval, backoff_limit]
+            .iter()
+            .any(|value| value.subsec_nanos() % 1_000_000 != 0)
+        {
+            errors.push(format!("{repeater}: the node takes whole milliseconds"));
+        }
+        errors
+    }
+
+    fn repeater_recovery_errors(&self, scopes: &[Scope]) -> Vec<String> {
+        let view_timeout = self.timing.delta() * 5;
+        let Some(repeater) = self
+            .repeater
+            .filter(|repeater| repeater.backoff_limit >= view_timeout)
+        else {
+            return Vec::new();
+        };
+        scopes
+            .iter()
+            .find(|scope| scope.until != Until::End)
+            .map(|scope| {
+                format!(
+                    "{repeater} with {}: the back-off limit must stay below Coda's 5 delta view \
+                     timeout ({view_timeout:?}) where the floor judges recovery within the \
+                     recovery allowance",
+                    scope.by
+                )
+            })
+            .into_iter()
+            .collect()
     }
 
     fn sorted_double_votes(&self) -> Vec<DoubleVoteOp> {
@@ -1327,6 +1381,7 @@ pub struct Needs {
     #[serde(serialize_with = "serialize_scheme")]
     pub(crate) scheme: Scheme,
     pub(crate) timing: TimingPreset,
+    pub(crate) repeater: Option<Repeater>,
     pub(crate) source: Source,
     pub(crate) node_sources: BTreeMap<u64, Source>,
     pub(crate) sync: SyncNeed,
@@ -1365,8 +1420,13 @@ impl Needs {
     }
 
     pub(crate) fn config_gen(&self) -> ConfigGen {
+        let mut timing = self.timing.timing();
+        if let Some(repeater) = self.repeater {
+            timing.repeater_interval_ms = Some(repeater.interval.as_millis() as u64);
+            timing.repeater_backoff_limit_ms = Some(repeater.backoff_limit.as_millis() as u64);
+        }
         let generator = ConfigGen::sim_with(self.nodes, self.seed, self.scheme)
-            .timing(self.timing.timing())
+            .timing(timing)
             .source(self.source.kind())
             .sync_profile(self.sync.profile);
         let generator = match self.sim_transport {

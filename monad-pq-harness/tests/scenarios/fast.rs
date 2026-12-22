@@ -82,4 +82,8 @@ scenario! {
     fn eight_validators_commit_every_slot_on_the_fast_path() {
         fast_path(8)
     }
+
+    fn four_validators_commit_every_slot_on_the_fast_path_with_a_tuned_repeater() {
+        fast_path(4).repeater(Duration::from_millis(100), Duration::from_millis(400))
+    }
 }

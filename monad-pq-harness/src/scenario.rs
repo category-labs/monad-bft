@@ -643,6 +643,24 @@ impl fmt::Display for LinkLatency {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Repeater {
+    #[serde(serialize_with = "millis", rename = "interval_ms")]
+    pub interval: Duration,
+    #[serde(serialize_with = "millis", rename = "backoff_limit_ms")]
+    pub backoff_limit: Duration,
+}
+
+impl fmt::Display for Repeater {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            ".repeater({:?}, {:?})",
+            self.interval, self.backoff_limit
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ClockOffset {
     pub node: u64,
     #[serde(rename = "offset_ns")]
@@ -938,6 +956,7 @@ pub struct Scenario {
     pub(crate) slots: u64,
     pub(crate) scheme: Option<Scheme>,
     pub(crate) timing: TimingPreset,
+    pub(crate) repeater: Option<Repeater>,
     pub(crate) source: Source,
     pub(crate) node_sources: BTreeMap<u64, Source>,
     pub(crate) sync: Option<SyncProfile>,
@@ -973,6 +992,7 @@ impl Scenario {
             slots: 0,
             scheme: None,
             timing: TimingPreset::default(),
+            repeater: None,
             source: Source::default(),
             node_sources: BTreeMap::new(),
             sync: None,
@@ -1021,6 +1041,14 @@ impl Scenario {
 
     pub fn timing(mut self, timing: TimingPreset) -> Self {
         self.timing = timing;
+        self
+    }
+
+    pub fn repeater(mut self, interval: Duration, backoff_limit: Duration) -> Self {
+        self.repeater = Some(Repeater {
+            interval,
+            backoff_limit,
+        });
         self
     }
 
