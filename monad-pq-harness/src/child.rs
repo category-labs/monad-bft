@@ -77,6 +77,8 @@ pub(crate) struct ChildFaults {
     pub panic_at_ns: Option<i64>,
     pub exit_at_ns: Option<i64>,
     pub boot_panic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_ready_delay_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,16 +366,24 @@ impl Hosted {
         events
     }
 
-    pub(crate) fn ready(&mut self, by: Instant) -> Result<Option<Ready>, String> {
+    pub(crate) fn ready(&mut self, mut by: Instant) -> Result<Option<Ready>, String> {
+        let mut drained = false;
         loop {
             let Some((event, received)) = self.next(by) else {
-                return match self.exited() {
-                    Some(status) => Err(format!(
-                        "exited with {status} before ready; its output ended with:\n{}",
-                        self.tail()
-                    )),
-                    None => Ok(None),
-                };
+                match self.exited() {
+                    Some(status) if drained => {
+                        return Err(format!(
+                            "exited with {status} before ready; its output ended with:\n{}",
+                            self.tail()
+                        ));
+                    }
+                    Some(_) => {
+                        drained = true;
+                        by = Instant::now() + DRAIN_GRACE;
+                        continue;
+                    }
+                    None => return Ok(None),
+                }
             };
             match event {
                 Event::Ready {
@@ -901,6 +911,11 @@ pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
         transport,
     );
     let (boot_panic, id) = (spec.faults.boot_panic, spec.node);
+    let ready_delay = spec
+        .faults
+        .restart_ready_delay_ms
+        .filter(|_| spec.incarnation > 0)
+        .map(Duration::from_millis);
     let node = async move {
         assert!(!boot_panic, "a test fault in node {id}'s boot");
         let harnessed = run_node_with(config, options)
@@ -912,6 +927,9 @@ pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
                 .await
                 .unwrap_or_else(|_| refuse("the observed transport never bound".to_owned())),
         };
+        if let Some(delay) = ready_delay {
+            tokio::time::sleep(delay).await;
+        }
         served.event(Event::Ready {
             proto: PROTO,
             spec_version: SPEC_VERSION,
@@ -1119,6 +1137,20 @@ mod tests {
         assert_eq!(child.ready(by), Ok(None));
         let (exit, _) = child.kill();
         assert_eq!(exit, Exit::Killed);
+    }
+
+    #[test]
+    fn a_ready_line_still_in_flight_when_the_child_exits_is_ready() {
+        let mut child = fake(&format!(
+            "(sleep 0.3; echo '@pq-child@ {{\"event\":\"ready\",\"proto\":{PROTO},\
+             \"spec_version\":{SPEC_VERSION},\"bound\":\"127.0.0.1:1\",\"bind_ms\":0.5}}') & exit 0"
+        ));
+        wait_exit(&mut child);
+        let ready = child
+            .ready(Instant::now())
+            .expect("ready")
+            .expect("drained");
+        assert_eq!(ready.bound, SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
     }
 
     #[test]

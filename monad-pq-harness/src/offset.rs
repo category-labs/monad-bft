@@ -64,6 +64,10 @@ impl Offset {
         Duration::from_nanos_u128(self.0.unsigned_abs())
     }
 
+    pub(crate) fn since(self, earlier: Self) -> Duration {
+        Duration::from_nanos_u128(u128::try_from(self.0 - earlier.0).unwrap_or_default())
+    }
+
     pub fn slot(self) -> u64 {
         let since = self.0 - Self::at(GENESIS_DEADLINE).0;
         let interval = i128::from(SLOT_INTERVAL.as_nanos());
@@ -160,6 +164,14 @@ mod tests {
         assert_eq!(Offset::deadline(0).slot(), 0);
         assert_eq!(Offset::deadline(7).slot(), 7);
         assert_eq!((Offset::deadline(8) - Duration::from_nanos(1)).slot(), 7);
+    }
+
+    #[test]
+    fn since_is_the_gap_to_an_earlier_offset_and_zero_before_it() {
+        let (earlier, later) = (Offset::from_millis(-150), Offset::from_millis(1_400));
+        assert_eq!(later.since(earlier), Duration::from_millis(1_550));
+        assert_eq!(earlier.since(later), Duration::ZERO);
+        assert_eq!(later.since(later), Duration::ZERO);
     }
 
     #[test]

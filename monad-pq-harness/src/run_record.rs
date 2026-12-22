@@ -293,6 +293,10 @@ impl<'a> RunView<'a> {
     pub fn accepted(&self, op: usize) -> Option<u64> {
         self.records.injected[op].accepted
     }
+
+    pub fn booted(&self, node: u64, incarnation: u32) -> Option<Offset> {
+        self.records.node(node).boots.get(&incarnation).copied()
+    }
 }
 
 #[derive(Clone, Default)]

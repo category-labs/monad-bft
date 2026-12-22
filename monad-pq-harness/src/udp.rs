@@ -61,6 +61,7 @@ struct Node {
     gone: bool,
     boots: Vec<(u32, Offset)>,
     ready: Option<Ready>,
+    ready_by: Option<Instant>,
     exit: Option<Exit>,
     panicked: bool,
     ended: bool,
@@ -189,6 +190,16 @@ impl Node {
         }
     }
 
+    fn unrun(&mut self, before: Offset) {
+        while let Some((at, change)) = self.changes.pop_front_if(|(at, _)| *at < before) {
+            if !self.gone {
+                self.failed(NodeFailure::Host(format!(
+                    "its {change:?} scheduled at {at:?} never ran before the run ended"
+                )));
+            }
+        }
+    }
+
     fn unseen(&mut self, why: String) {
         self.unseen_votes.get_or_insert(why);
     }
@@ -212,10 +223,11 @@ struct Supervisor<'a> {
     clock: WallClock,
     mux: &'a Mux,
     faults: &'a Faults,
+    proposals_open: Offset,
 }
 
 impl Supervisor<'_> {
-    fn spawn(&self, node: u64, state: &mut Node) {
+    fn spawn(&self, node: u64, state: &mut Node, ready_by: Instant) {
         let mut spec = Spec::new(
             self.test,
             self.needs,
@@ -228,7 +240,10 @@ impl Supervisor<'_> {
         spec.faults = self.faults.children.get(&node).cloned().unwrap_or_default();
         state.ready = None;
         match Hosted::spawn(&spec) {
-            Ok(child) => state.child = Some(child),
+            Ok(child) => {
+                state.child = Some(child);
+                state.ready_by = Some(ready_by);
+            }
             Err(error) => {
                 state.gone = true;
                 state.failed(NodeFailure::Host(format!(
@@ -238,17 +253,45 @@ impl Supervisor<'_> {
         }
     }
 
-    fn ready(&self, node: u64, state: &mut Node, ready: Ready) -> Offset {
+    fn ready(&self, node: u64, state: &mut Node, ready: Ready) {
         let at = self.clock.now() - ready.received.elapsed();
         self.mux.up(node, state.incarnation, ready.bound);
         state.recorder.booted(state.incarnation, at);
         state.boots.push((state.incarnation, at));
         state.ready = Some(ready);
-        at
+        if state.incarnation == 0
+            && let Some(failure) = host::late_for_genesis("ready", at, self.proposals_open)
+        {
+            state.failed(failure);
+        }
+    }
+
+    fn await_ready(&self, node: u64, state: &mut Node, by: Instant) {
+        let (Some(child), Some(ready_by)) = (&mut state.child, state.ready_by.take()) else {
+            return;
+        };
+        let (child_of, since) = match state.incarnation {
+            0 => ("its hosted child".to_owned(), "slot 0's proposals opened"),
+            next => (
+                format!("its hosted child for incarnation {next}"),
+                "it spawned",
+            ),
+        };
+        match child.ready(by.min(ready_by)) {
+            Ok(Some(ready)) => self.ready(node, state, ready),
+            Ok(None) if by < ready_by && Instant::now() < ready_by => {
+                state.ready_by = Some(ready_by);
+            }
+            Ok(None) => state.unready(format!(
+                "{child_of} was not ready {READY_GRACE:?} after {since}"
+            )),
+            Err(error) => state.unready(format!("{child_of} failed before ready: {error}")),
+        }
     }
 
     fn poll(&self, node: u64, state: &mut Node) {
-        let Some(child) = &mut state.child else {
+        self.await_ready(node, state, Instant::now());
+        let Some(child) = state.child.as_mut().filter(|_| state.ready_by.is_none()) else {
             return;
         };
         let (events, exited) = (child.take(), child.exited().is_some());
@@ -281,35 +324,22 @@ impl Supervisor<'_> {
         let next = state.incarnation + 1;
         host::restart(&dir, persist, next, &mut state.recorder);
         state.incarnation = next;
-        self.spawn(node, state);
-        let Some(child) = &mut state.child else {
-            return;
-        };
-        match child.ready(Instant::now() + READY_GRACE) {
-            Ok(Some(ready)) => {
-                self.ready(node, state, ready);
-            }
-            Ok(None) => state.unready(format!(
-                "its hosted child for incarnation {next} was not ready {READY_GRACE:?} after it \
-                 spawned"
-            )),
-            Err(error) => state.unready(format!(
-                "its hosted child for incarnation {next} failed before ready: {error}"
-            )),
-        }
+        self.spawn(node, state, Instant::now() + READY_GRACE);
     }
 
-    fn due(&self, node: u64, state: &mut Node, end: Instant) {
-        while let Some((offset, _)) = state.changes.front() {
-            let at = self.clock.instant_of(*offset).unwrap_or_else(Instant::now);
-            if at >= end || at > Instant::now() {
+    fn due(&self, node: u64, state: &mut Node) {
+        while state.ready_by.is_none()
+            && let Some(&(offset, _)) = state.changes.front()
+        {
+            let at = self.clock.instant_of(offset).unwrap_or_else(Instant::now);
+            if offset >= self.needs.run_end() || at > Instant::now() {
                 return;
             }
             let (offset, change) = state.changes.pop_front().expect("a change");
             if state.gone {
                 continue;
             }
-            let late = at.elapsed();
+            let late = self.clock.now().since(offset);
             state.late.push((offset, late));
             if let Some(failure) = ran_late(&change, offset, late) {
                 state.failed(failure);
@@ -459,7 +489,12 @@ fn run_with(
         clock,
         mux: &mux,
         faults,
+        proposals_open,
     };
+    let ready_by = clock
+        .instant_of(proposals_open)
+        .unwrap_or_else(Instant::now)
+        + READY_GRACE;
     let mut nodes: Vec<Node> = (0..needs.nodes)
         .map(|node| {
             let life = Lifecycle::of(needs, node);
@@ -469,7 +504,7 @@ fn run_with(
                 ..Node::default()
             };
             if !life.unborn {
-                supervisor.spawn(node, &mut state);
+                supervisor.spawn(node, &mut state, ready_by);
             }
             state
         })
@@ -477,37 +512,10 @@ fn run_with(
     for node in 0..needs.nodes {
         mux.down(node);
     }
-    let ready_by = clock
-        .instant_of(proposals_open)
-        .unwrap_or_else(Instant::now)
-        + READY_GRACE;
-    let unready = |nodes: &[Node]| {
-        let pending = |state: &&Node| state.child.is_some() && state.ready.is_none();
-        nodes.iter().filter(pending).count()
-    };
-    while unready(&nodes) > 0 {
+    while nodes.iter().any(|state| state.ready_by.is_some()) {
         let by = Instant::now() + POLL / 20;
         for (node, state) in (0..).zip(&mut nodes) {
-            let Some(child) = state.child.as_mut().filter(|_| state.ready.is_none()) else {
-                continue;
-            };
-            let late = Instant::now() >= ready_by;
-            match child.ready(by) {
-                Ok(None) if !late => {}
-                Ok(Some(ready)) => {
-                    let at = supervisor.ready(node, state, ready);
-                    if let Some(failure) = host::late_for_genesis("ready", at, proposals_open) {
-                        state.failed(failure);
-                    }
-                }
-                Ok(None) => state.unready(format!(
-                    "its hosted child was not ready {READY_GRACE:?} after slot 0's proposals \
-                     opened"
-                )),
-                Err(error) => {
-                    state.unready(format!("its hosted child failed before ready: {error}"))
-                }
-            }
+            supervisor.await_ready(node, state, by);
         }
     }
     let sent = thread::scope(|scope| {
@@ -518,10 +526,11 @@ fn run_with(
         while Instant::now() < end {
             for (node, state) in (0..).zip(&mut nodes) {
                 supervisor.poll(node, state);
-                supervisor.due(node, state, end);
+                supervisor.due(node, state);
             }
             let next = nodes
                 .iter()
+                .filter(|state| state.ready_by.is_none())
                 .filter_map(|state| state.changes.front())
                 .filter_map(|(at, _)| clock.instant_of(*at))
                 .min();
@@ -532,6 +541,19 @@ fn run_with(
             .join()
             .unwrap_or_else(|_| panic!("the injector thread panicked"))
     });
+    let ready_pass = |nodes: &mut Vec<Node>| {
+        for (node, state) in (0..).zip(nodes) {
+            supervisor.await_ready(node, state, Instant::now() + READY_GRACE);
+        }
+    };
+    ready_pass(&mut nodes);
+    for (node, state) in (0..).zip(&mut nodes) {
+        supervisor.due(node, state);
+    }
+    ready_pass(&mut nodes);
+    for state in &mut nodes {
+        state.unrun(needs.run_end());
+    }
     for (node, state) in (0..).zip(&mut nodes) {
         state.measure();
         if let Some(child) = &mut state.child {
@@ -805,12 +827,14 @@ mod tests {
     use crate::{
         mux::{Counts, SentVote, ToDown},
         oracle::Final,
-        scenario::Question,
+        scenario::{Loses, Question},
         select::{Backend, Env, select},
     };
 
     const HOSTED: &str = "udp::tests::hosted";
     const HOSTED_BYZANTINE: &str = "udp::tests::hosted_byzantine";
+    const HOSTED_RESTARTS: &str = "udp::tests::hosted_restarts";
+    const SLOW_READY_MS: u64 = 1500;
 
     fn hosted_scenario() -> Scenario {
         Scenario::new(Question::Runtime, 4)
@@ -834,6 +858,29 @@ mod tests {
     #[ignore = "the body of the hosted children of the byzantine test below"]
     fn hosted_byzantine() {
         crate::runner::run(byzantine_scenario());
+    }
+
+    fn restarts_scenario() -> Scenario {
+        hosted_scenario()
+            .slots(31)
+            .crash(Slot(3), 2, Loses::Memory)
+            .restart(Slot(5), 2, Persist::Kept)
+            .crash(Slot(8), 3, Loses::Memory)
+            .restart(Slot(10), 3, Persist::Kept)
+            .check(|run, _| {
+                let booted = run.booted(2, 1).expect("node 2's incarnation 1 booted");
+                let spawned = Offset::deadline(5);
+                assert!(
+                    booted >= spawned + Duration::from_millis(SLOW_READY_MS),
+                    "{booted:?}"
+                );
+            })
+    }
+
+    #[test]
+    #[ignore = "the body of the hosted children of the restarts test below"]
+    fn hosted_restarts() {
+        crate::runner::run(restarts_scenario());
     }
 
     fn faulted(faults: &Faults) -> Verdict {
@@ -926,6 +973,44 @@ mod tests {
             ["its process exited (exit status: 0) before the run stopped it"],
             "{verdict}"
         );
+    }
+
+    #[test]
+    fn a_slow_restart_does_not_delay_another_nodes_changes() {
+        let verdict = faulted_run(
+            restarts_scenario(),
+            HOSTED_RESTARTS,
+            &child(
+                2,
+                ChildFaults {
+                    restart_ready_delay_ms: Some(SLOW_READY_MS),
+                    ..ChildFaults::default()
+                },
+            ),
+        );
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+    }
+
+    #[test]
+    fn a_change_held_past_the_run_end_is_a_host_failure_unless_gone() {
+        let held = || VecDeque::from([(ms(900), Change::Crash), (ms(1_200), Change::Crash)]);
+        let mut node = Node {
+            changes: held(),
+            ..Node::default()
+        };
+        node.unrun(ms(1_000));
+        assert_eq!(
+            failures(&node),
+            ["host: its Crash scheduled at 900ms never ran before the run ended"]
+        );
+        assert_eq!(node.changes.len(), 1);
+        let mut gone = Node {
+            changes: held(),
+            gone: true,
+            ..Node::default()
+        };
+        gone.unrun(ms(1_000));
+        assert!(failures(&gone).is_empty());
     }
 
     #[test]
