@@ -14,12 +14,12 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io, mem,
     net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket},
     sync::{Arc, Mutex, MutexGuard},
     thread::JoinHandle,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use alloy_rlp::Decodable as _;
@@ -38,6 +38,8 @@ use crate::{
 pub const VERSION: u32 = 0;
 const MAX_PER_WAKE: u64 = 64;
 const MAX_RECV_ERRORS: u32 = 64;
+const PENDING_TTL: Duration = Duration::from_secs(1);
+const MAX_PENDING: usize = 4096;
 
 pub type CountKey = (u64, u32, u32);
 
@@ -51,6 +53,7 @@ pub struct Counts {
     pub claimed_other: u64,
     pub cadence_undecoded: u64,
     pub cadence_fragments: u64,
+    pub held_until_up: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,10 +71,19 @@ pub struct SentVote {
     pub at: Offset,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reused {
+    pub node: u64,
+    pub incarnation: u32,
+    pub owner: (u64, u32),
+}
+
 pub struct MuxReport {
     pub counts: BTreeMap<CountKey, Counts>,
     pub to_down: BTreeMap<u64, ToDown>,
     pub foreign: u64,
+    pub foreign_by_node: BTreeMap<u64, u64>,
+    pub held: Histogram<u64>,
     pub after_quiesce: u64,
     pub recv_errors: u64,
     pub relay_errors: BTreeMap<u64, String>,
@@ -79,6 +91,7 @@ pub struct MuxReport {
     pub max_per_wake: u64,
     pub hold: Histogram<u64>,
     pub votes: BTreeMap<u64, Vec<SentVote>>,
+    pub reused: Vec<Reused>,
 }
 
 impl MuxReport {
@@ -134,14 +147,27 @@ fn hold_histogram() -> Histogram<u64> {
     Histogram::new_with_bounds(1, 60_000_000_000, 3).expect("valid bounds")
 }
 
+struct Pending {
+    from: SocketAddr,
+    to: u64,
+    datagram: Vec<u8>,
+    received: Instant,
+}
+
 struct State {
     frozen: bool,
+    senders: Vec<StdUdpSocket>,
+    pending: VecDeque<Pending>,
+    known: BTreeMap<SocketAddr, u64>,
+    unclaimed: BTreeMap<SocketAddr, u64>,
+    held: Histogram<u64>,
     end: Instant,
     now: Clock,
     bound: BTreeMap<u64, (u32, SocketAddr)>,
     live: BTreeMap<SocketAddr, (u64, u32)>,
     retired: BTreeMap<SocketAddr, (u64, u32)>,
     scheduled_down: BTreeSet<u64>,
+    reused: Vec<Reused>,
     counts: BTreeMap<CountKey, Counts>,
     to_down: BTreeMap<u64, ToDown>,
     foreign: u64,
@@ -164,39 +190,76 @@ impl State {
         }
     }
 
-    fn relay(
-        &mut self,
-        sockets: &[Arc<UdpSocket>],
-        to: u64,
-        from: SocketAddr,
-        datagram: &[u8],
-        received: Instant,
-    ) {
+    fn unclaimed(&mut self, from: SocketAddr) {
+        self.foreign += 1;
+        *self.unclaimed.entry(from).or_default() += 1;
+    }
+
+    fn expire(&mut self, older_than: Duration) {
+        while let Some(pending) = self
+            .pending
+            .pop_front_if(|pending| pending.received.elapsed() >= older_than)
+        {
+            self.unclaimed(pending.from);
+        }
+    }
+
+    fn relay(&mut self, to: u64, from: SocketAddr, datagram: &[u8], received: Instant) {
         if self.frozen {
             self.after_quiesce += 1;
             return;
         }
         let (origin, incarnation) = if let Some(&live) = self.live.get(&from) {
-            self.forward(sockets, live, to, datagram, received);
+            if self.forward(live, to, datagram) {
+                self.hold
+                    .saturating_record(received.elapsed().as_nanos() as u64);
+            }
             live
         } else if let Some(&(node, incarnation)) = self.retired.get(&from) {
             self.counts(node, incarnation).late_from_down += 1;
             (node, incarnation)
         } else {
-            self.foreign += 1;
+            self.expire(PENDING_TTL);
+            match self.pending.len() < MAX_PENDING {
+                true => self.pending.push_back(Pending {
+                    from,
+                    to,
+                    datagram: datagram.to_vec(),
+                    received,
+                }),
+                false => self.unclaimed(from),
+            }
             return;
         };
         self.observe(origin, incarnation, datagram);
     }
 
-    fn forward(
-        &mut self,
-        sockets: &[Arc<UdpSocket>],
-        (origin, incarnation): (u64, u32),
-        to: u64,
-        datagram: &[u8],
-        received: Instant,
-    ) {
+    fn release_held(&mut self, (node, incarnation): (u64, u32), bound: SocketAddr) {
+        self.expire(PENDING_TTL);
+        let (held, rest) = mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|pending| pending.from == bound);
+        self.pending = rest;
+        for Pending {
+            to,
+            datagram,
+            received,
+            ..
+        } in held
+        {
+            if self.frozen {
+                self.after_quiesce += 1;
+                continue;
+            }
+            self.counts(node, incarnation).held_until_up += 1;
+            self.held
+                .saturating_record(received.elapsed().as_nanos() as u64);
+            self.forward((node, incarnation), to, &datagram);
+            self.observe(node, incarnation, &datagram);
+        }
+    }
+
+    fn forward(&mut self, (origin, incarnation): (u64, u32), to: u64, datagram: &[u8]) -> bool {
         let Some((to_incarnation, address)) = self.bound.get(&to).copied() else {
             let scheduled = self.scheduled_down.contains(&to);
             let before_end = Instant::now() < self.end;
@@ -206,19 +269,18 @@ impl State {
                 (false, true) => to_down.before_end += 1,
                 (false, false) => to_down.after_end += 1,
             }
-            return;
+            return false;
         };
-        if sockets[origin as usize]
-            .try_send_to(datagram, address)
+        if self.senders[origin as usize]
+            .send_to(datagram, address)
             .is_err()
         {
             self.counts(origin, incarnation).send_failed += 1;
-            return;
+            return false;
         }
-        self.hold
-            .saturating_record(received.elapsed().as_nanos() as u64);
         self.counts(origin, incarnation).forwarded += 1;
         self.counts(to, to_incarnation).delivered += 1;
+        true
     }
 
     fn observe(&mut self, origin: u64, incarnation: u32, datagram: &[u8]) {
@@ -271,9 +333,11 @@ impl Mux {
             .enable_io()
             .build()?;
         let mut sockets = Vec::new();
+        let mut senders = Vec::new();
         for _ in 0..validators {
             let socket = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
             socket.set_nonblocking(true)?;
+            senders.push(socket.try_clone()?);
             let _entered = runtime.enter();
             sockets.push(Arc::new(UdpSocket::from_std(socket)?));
         }
@@ -283,12 +347,18 @@ impl Mux {
             .collect::<io::Result<_>>()?;
         let state = Arc::new(Mutex::new(State {
             frozen: false,
+            senders,
+            pending: VecDeque::new(),
+            known: BTreeMap::new(),
+            unclaimed: BTreeMap::new(),
+            held: hold_histogram(),
             end,
             now: Box::new(now),
             bound: BTreeMap::new(),
             live: BTreeMap::new(),
             retired: BTreeMap::new(),
             scheduled_down: BTreeSet::new(),
+            reused: Vec::new(),
             counts: BTreeMap::new(),
             to_down: BTreeMap::new(),
             foreign: 0,
@@ -333,10 +403,18 @@ impl Mux {
         self.assert_validator(node);
         let mut state = self.state();
         state.retire(node);
-        state.retired.remove(&bound);
+        if let Some(owner) = state.retired.remove(&bound) {
+            state.reused.push(Reused {
+                node,
+                incarnation,
+                owner,
+            });
+        }
         state.scheduled_down.remove(&node);
         state.bound.insert(node, (incarnation, bound));
         state.live.insert(bound, (node, incarnation));
+        state.known.insert(bound, node);
+        state.release_held((node, incarnation), bound);
     }
 
     pub fn down(&self, node: u64) {
@@ -361,6 +439,13 @@ impl Mux {
         self.quiesce();
         let (relay_errors, kernel_drops) = self.join().expect("stopped once");
         let mut state = self.state();
+        state.expire(Duration::ZERO);
+        let mut foreign_by_node = BTreeMap::new();
+        for (from, count) in mem::take(&mut state.unclaimed) {
+            if let Some(&node) = state.known.get(&from) {
+                *foreign_by_node.entry(node).or_default() += count;
+            }
+        }
         let votes = mem::take(&mut state.votes)
             .into_iter()
             .map(|(node, sent)| {
@@ -379,6 +464,8 @@ impl Mux {
             counts: mem::take(&mut state.counts),
             to_down: mem::take(&mut state.to_down),
             foreign: state.foreign,
+            foreign_by_node,
+            held: mem::replace(&mut state.held, hold_histogram()),
             after_quiesce: state.after_quiesce,
             recv_errors: state.recv_errors,
             relay_errors,
@@ -386,6 +473,7 @@ impl Mux {
             max_per_wake: state.max_per_wake,
             hold: mem::replace(&mut state.hold, hold_histogram()),
             votes,
+            reused: mem::take(&mut state.reused),
         }
     }
 
@@ -457,7 +545,7 @@ async fn relay(
                     let received = Instant::now();
                     errors = 0;
                     drained += 1;
-                    lock(&state)?.relay(&sockets, to, from, &buffer[..len], received);
+                    lock(&state)?.relay(to, from, &buffer[..len], received);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) => {
@@ -630,7 +718,7 @@ mod tests {
         stranger
             .send_to(&frame(0, &tx(b"x")), mux.addresses()[1])
             .expect("sends");
-        settled(&mux, |state| state.foreign == 1).await;
+        settled(&mux, |state| state.pending.len() == 1).await;
         assert_eq!(next(&mut node_1).await, None);
 
         mux.down(1);
@@ -659,6 +747,7 @@ mod tests {
         };
         assert_eq!(report.to_down, BTreeMap::from([(1, to_down)]));
         assert_eq!(report.foreign, 1);
+        assert_eq!(report.foreign_by_node, BTreeMap::new());
         assert_eq!(report.hold.len(), forwarded);
         assert!(report.max_per_wake >= 1);
         assert_eq!(report.relay_errors, BTreeMap::new());
@@ -685,6 +774,56 @@ mod tests {
         let mut recorder = Recorder::default();
         report.record_votes(0, &mut recorder);
         assert_eq!(recorder.own_votes()[&key].len(), 2);
+    }
+
+    #[test]
+    fn a_datagram_sent_before_its_up_is_held_then_observed_and_delivered() {
+        let mux = start(3);
+        let (early, peer, never) = (socket(), socket(), socket());
+        mux.up(1, 0, address(&peer));
+        let ballot = vote(1);
+        early
+            .send_to(&frame(0, &ballot), mux.addresses()[1])
+            .expect("sends");
+        never
+            .send_to(&frame(2, &tx(b"x")), mux.addresses()[1])
+            .expect("sends");
+        settle(&mux, |state| state.pending.len() == 2);
+        mux.up(0, 1, address(&early));
+        assert_eq!(received(&peer), Some(frame(0, &ballot)));
+        mux.down(0);
+        mux.up(0, 2, address(&never));
+        assert_eq!(received(&peer), Some(frame(2, &tx(b"x"))));
+        let report = mux.stop();
+        assert_eq!(report.counts[&(0, 1, VERSION)].held_until_up, 1);
+        assert_eq!(report.counts[&(0, 1, VERSION)].forwarded, 1);
+        assert_eq!(report.counts[&(1, 0, VERSION)].delivered, 2);
+        assert_eq!(report.held.len(), 2);
+        assert_eq!(report.hold.len(), 0);
+        assert_eq!(report.foreign, 0);
+        let votes: Vec<(&Bytes, u32)> = report.votes[&0]
+            .iter()
+            .map(|vote| (&vote.bytes, vote.incarnation))
+            .collect();
+        assert_eq!(votes, [(ballot.payload(), 1)]);
+    }
+
+    #[test]
+    fn an_unclaimed_datagram_is_foreign_and_attributed_to_a_later_owner() {
+        let mux = start(2);
+        let (late, stranger, peer) = (socket(), socket(), socket());
+        mux.up(1, 0, address(&peer));
+        for from in [&late, &stranger] {
+            from.send_to(&frame(0, &tx(b"x")), mux.addresses()[1])
+                .expect("sends");
+        }
+        settle(&mux, |state| state.pending.len() == 2);
+        mux.state().expire(Duration::ZERO);
+        mux.up(0, 1, address(&late));
+        let report = mux.stop();
+        assert_eq!(report.foreign, 2);
+        assert_eq!(report.foreign_by_node, BTreeMap::from([(0, 1)]));
+        assert_eq!(report.counts.get(&(0, 1, VERSION)), None);
     }
 
     #[test]
@@ -722,6 +861,14 @@ mod tests {
         assert_eq!(report.counts[&(0, 2, VERSION)].forwarded, 1);
         assert_eq!(report.counts[&(1, 0, VERSION)].delivered, 3);
         assert_eq!(report.foreign, 0);
+        assert_eq!(
+            report.reused,
+            [Reused {
+                node: 0,
+                incarnation: 2,
+                owner: (0, 0),
+            }]
+        );
         let votes: Vec<(&Bytes, u32)> = report.votes[&0]
             .iter()
             .map(|vote| (&vote.bytes, vote.incarnation))

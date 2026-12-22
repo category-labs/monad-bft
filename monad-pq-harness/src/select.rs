@@ -80,7 +80,7 @@ impl Backend {
 
     fn op_label(self, op: &Op, storage: Storage) -> Label {
         match (self, op) {
-            (Self::Udp, _) => Label::Unsupported(NOT_LOWERED_ON_UDP),
+            (Self::Udp, Op::Crash { .. }) => Label::Native,
             (
                 _,
                 Op::Crash {
@@ -155,7 +155,45 @@ impl Backend {
                     .to_owned(),
             ),
             (
-                Self::Sim | Self::InProcess,
+                Self::Udp,
+                Op::Crash {
+                    loses: Loses::Memory,
+                    ..
+                },
+            ) => Some(
+                "SIGKILL after the mux unbinds it; the process kill also loses its queued ledger \
+                 writes and fds"
+                    .to_owned(),
+            ),
+            (Self::Udp, Op::Crash { .. }) => Some(
+                "SIGKILL after the mux unbinds it: memory, queued ledger writes and fds go with \
+                 the process"
+                    .to_owned(),
+            ),
+            (
+                Self::Udp,
+                Op::Restart {
+                    persist: Persist::Kept,
+                    ..
+                },
+            ) => Some(
+                "the old child is SIGKILLed and reaped, then a new child process boots over the \
+                 same dirs, spawned from the test thread"
+                    .to_owned(),
+            ),
+            (
+                Self::Udp,
+                Op::Restart {
+                    persist: Persist::Lost,
+                    ..
+                },
+            ) => Some(
+                "the old child is SIGKILLed and reaped, then its persist logs are removed and a \
+                 new child process boots, spawned from the test thread; [ledger].dir is kept"
+                    .to_owned(),
+            ),
+            (
+                _,
                 Op::Restart {
                     persist: Persist::Torn { .. },
                     ..
@@ -1102,15 +1140,17 @@ mod tests {
     }
 
     #[test]
-    fn an_op_the_sim_cannot_run_is_refused_not_run_on_the_sim() {
+    fn a_queued_writes_crash_skips_the_sim_and_emulation_and_runs_natively_on_udp() {
         let scenario =
             plain(4)
                 .crash(Slot(10), 1, Loses::QueuedWrites)
                 .restart(Slot(20), 1, Persist::Kept);
-        let refusal = plan(&scenario, Env::default()).expect_err("refused");
-        assert!(unmet(&refusal, Backend::Sim)[0].contains("no ledger writer queue"));
+        let selection = plan(&scenario, Env::default()).expect("udp");
+        assert_eq!(selection.backend, Backend::Udp);
+        assert_eq!(selection.labels[0].label, Label::Native);
+        assert!(Backend::Sim.unmet(&selection.needs)[0].contains("no ledger writer queue"));
         assert_eq!(
-            unmet(&refusal, Backend::InProcess),
+            Backend::InProcess.unmet(&selection.needs),
             [
                 ".crash(Slot(10), 1, Loses::QueuedWrites) runs emulated (the ledger writer \
                  finishes the block in hand); allow it with .allow_emulated(OpKind::Crash)"
@@ -1180,12 +1220,7 @@ mod tests {
                 .is_some_and(|detail| detail.starts_with("synthesized")),
             "{selection}"
         );
-        let udp = Backend::Udp.unmet(&selection.needs);
-        assert_eq!(udp.len(), 2, "{udp:?}");
-        assert!(
-            udp.iter()
-                .all(|why| why.ends_with("is unsupported: not lowered on UDP yet"))
-        );
+        assert!(Backend::Udp.unmet(&selection.needs).is_empty());
     }
 
     #[test]
@@ -2844,10 +2879,7 @@ mod tests {
         let in_process = plan(&runtime, Env::default()).expect("in-process");
         assert_eq!(in_process.backend, Backend::InProcess);
         assert_eq!(in_process.labels[1].label, Label::Native);
-        assert_eq!(
-            Backend::Udp.unmet(&in_process.needs)[1],
-            ".restart(Slot(40), 3, Persist::LedgerLost) is unsupported: not lowered on UDP yet"
-        );
+        assert!(Backend::Udp.unmet(&in_process.needs).is_empty());
         let value = serde_json::to_value(&selection.needs.schedule[1]).expect("serializes");
         assert_eq!(value["op"]["persist"], "ledger_lost");
     }

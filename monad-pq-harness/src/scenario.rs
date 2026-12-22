@@ -350,6 +350,26 @@ impl Step {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Lifecycle {
+    pub unborn: bool,
+    pub changes: Vec<(Offset, Change)>,
+}
+
+impl Lifecycle {
+    pub(crate) fn of(needs: &Needs, node: u64) -> Self {
+        let mut life = Self::default();
+        for step in needs.schedule.iter().filter(|step| step.op.node() == node) {
+            life.unborn |= step.starts_down();
+            for (slot, change) in step.changes() {
+                life.changes.push((Offset::deadline(slot.0), change));
+            }
+        }
+        life.changes.sort_by_key(|(at, _)| *at);
+        life
+    }
+}
+
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let at = self.at;

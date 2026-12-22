@@ -15,7 +15,12 @@
 
 use monad_pq_harness::{prelude::*, sim::Mute};
 
-use super::{double_vote::double_voter, inprocess::clean_runtime};
+use super::{
+    double_vote::double_voter,
+    inprocess::clean_runtime,
+    persist::iii9_unheld,
+    restart::{crash_and_restart, late_validator},
+};
 
 scenario! {
     fn a_clean_run_on_hosted_children_passes_the_floor() {
@@ -33,5 +38,36 @@ scenario! {
 
     fn a_double_voter_fires_no_equivocation_on_udp() {
         double_voter().pin(Backend::Udp)
+    }
+
+    fn a_crashed_validator_recovers_from_its_kept_stores_on_udp() {
+        crash_and_restart().pin(Backend::Udp)
+    }
+
+    fn iii9_unheld_persist_kept_restart_recovers_on_udp() {
+        iii9_unheld(Persist::Kept, Outcome::Assert).pin(Backend::Udp)
+    }
+
+    fn iii9_unheld_persist_lost_restart_is_characterized_on_udp() {
+        iii9_unheld(Persist::Lost, Outcome::Characterize).pin(Backend::Udp)
+    }
+
+    fn iii9_unheld_torn_cadence_log_drops_the_torn_tail_on_udp() {
+        iii9_unheld(
+            Persist::Torn {
+                logs: vec![PersistLog::Cadence],
+            },
+            Outcome::Assert,
+        )
+        .storage(Storage::File)
+        .pin(Backend::Udp)
+    }
+
+    fn iii9_unheld_ledger_lost_restart_recovers_on_udp() {
+        iii9_unheld(Persist::LedgerLost, Outcome::Assert).pin(Backend::Udp)
+    }
+
+    fn a_late_validator_catches_up_by_chain_sync_on_udp() {
+        late_validator().pin(Backend::Udp)
     }
 }

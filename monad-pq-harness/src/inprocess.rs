@@ -48,7 +48,7 @@ use crate::{
     recorder::Recorder,
     run_record::{FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, RunRecords},
     runner::run_checks,
-    scenario::{Change, Persist, PersistLog, Scenario},
+    scenario::{Change, Lifecycle, Persist, PersistLog, Scenario},
     select::Selection,
     tap::{Observer, Record, Tap, finality},
 };
@@ -84,26 +84,6 @@ impl Faults {
             }),
             panics: panic.is_some(),
         }
-    }
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Lifecycle {
-    unborn: bool,
-    changes: Vec<(Offset, Change)>,
-}
-
-impl Lifecycle {
-    fn of(needs: &Needs, node: u64) -> Self {
-        let mut life = Self::default();
-        for step in needs.schedule.iter().filter(|step| step.op.node() == node) {
-            life.unborn |= step.starts_down();
-            for (slot, change) in step.changes() {
-                life.changes.push((Offset::deadline(slot.0), change));
-            }
-        }
-        life.changes.sort_by_key(|(at, _)| *at);
-        life
     }
 }
 

@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     thread,
     time::{Duration, Instant},
 };
@@ -24,15 +24,16 @@ use monad_pq_node::harness::Clock;
 
 use crate::{
     child::{self, ChildFaults, Event, Exit, Hosted, Ready, Spec},
-    files::RunDir,
-    mux::{Mux, MuxReport, udp_drops},
+    configgen::SLOT_INTERVAL,
+    files::{self, RunDir},
+    mux::{Mux, MuxReport, Reused, udp_drops},
     observe,
     offset::{Offset, WallClock},
     oracle::{Verdict, judge},
     recorder::Recorder,
     run_record::{NodeFailure, RunRecords},
     runner::run_checks,
-    scenario::Scenario,
+    scenario::{Change, Lifecycle, Needs, Persist, PersistLog, Scenario},
     select::Selection,
     tap::finality,
 };
@@ -52,6 +53,11 @@ struct Faults {
 struct Node {
     recorder: Recorder,
     child: Option<Hosted>,
+    incarnation: u32,
+    changes: VecDeque<(Offset, Change)>,
+    gone: bool,
+    boots: Vec<(u32, Offset)>,
+    lost_persist_at: Vec<u32>,
     ready: Option<Ready>,
     ready_at: Option<Offset>,
     exit: Option<Exit>,
@@ -60,7 +66,8 @@ struct Node {
     tap_votes: BTreeSet<String>,
     double_voted: BTreeMap<usize, u64>,
     unseen_votes: Option<String>,
-    kernel_drops: Option<u64>,
+    kernel_drops: Vec<(u32, Option<u64>)>,
+    late: Vec<(Offset, Duration)>,
     cpu: Option<Duration>,
 }
 
@@ -91,7 +98,7 @@ impl Node {
                     Ok(())
                 }),
                 Event::Anchor { slot } => {
-                    self.recorder.anchor(0, Slot(slot));
+                    self.recorder.anchor(self.incarnation, Slot(slot));
                     Ok(())
                 }
                 Event::Vote { payload, .. } => {
@@ -103,7 +110,7 @@ impl Node {
                     Ok(())
                 }
                 Event::TornTail { file, dropped } => {
-                    self.recorder.torn_file(0, &file, dropped);
+                    self.recorder.torn_file(self.incarnation, &file, dropped);
                     Ok(())
                 }
                 Event::Host { failure } => {
@@ -149,11 +156,169 @@ impl Node {
                 ))),
             }
         }
+        self.gone |= !matches!(exit, Exit::Stopped | Exit::Killed);
         self.exit = Some(exit);
     }
 
     fn down(&self) -> bool {
-        self.ready.is_none() || !matches!(self.exit, Some(Exit::Stopped | Exit::Killed))
+        self.gone || self.ready.is_none()
+    }
+
+    fn unready(&mut self, failure: String) {
+        let child = self.child.take().expect("hosted");
+        self.settle(child.kill());
+        self.gone = true;
+        if !self.panicked {
+            self.failed(NodeFailure::Host(failure));
+        }
+    }
+
+    fn unseen(&mut self, why: String) {
+        self.unseen_votes.get_or_insert(why);
+    }
+
+    fn measure(&mut self) {
+        let (Some(child), Some(ready)) = (&self.child, self.ready) else {
+            return;
+        };
+        self.kernel_drops
+            .push((self.incarnation, udp_drops(ready.bound)));
+        if let Some(cpu) = observe::process_cpu(child.pid()) {
+            self.cpu = Some(self.cpu.unwrap_or_default() + cpu);
+        }
+    }
+}
+
+struct Supervisor<'a> {
+    test: &'a str,
+    needs: &'a Needs,
+    dir: &'a RunDir,
+    clock: WallClock,
+    mux: &'a Mux,
+    faults: &'a Faults,
+}
+
+impl Supervisor<'_> {
+    fn spawn(&self, node: u64, state: &mut Node) {
+        let mut spec = Spec::new(
+            self.test,
+            self.needs,
+            node,
+            state.incarnation,
+            self.dir.path().to_path_buf(),
+            self.clock.genesis_deadline(),
+            self.mux.addresses().to_vec(),
+        );
+        spec.faults = self.faults.children.get(&node).cloned().unwrap_or_default();
+        match Hosted::spawn(&spec) {
+            Ok(child) => state.child = Some(child),
+            Err(error) => {
+                state.gone = true;
+                state.failed(NodeFailure::Host(format!(
+                    "its hosted child did not spawn: {error}"
+                )));
+            }
+        }
+    }
+
+    fn ready(&self, node: u64, state: &mut Node, ready: Ready) -> Offset {
+        let at = self.clock.now() - ready.received.elapsed();
+        self.mux.up(node, state.incarnation, ready.bound);
+        if state.incarnation > 0 {
+            state.recorder.booted(state.incarnation, at);
+        }
+        state.boots.push((state.incarnation, at));
+        state.ready = Some(ready);
+        state.ready_at = Some(at);
+        at
+    }
+
+    fn poll(&self, node: u64, state: &mut Node) {
+        let Some(child) = &mut state.child else {
+            return;
+        };
+        let (events, exited) = (child.take(), child.exited().is_some());
+        state.fold(events);
+        if exited {
+            self.mux.close(node);
+            let child = state.child.take().expect("hosted");
+            state.settle(child.stop(Instant::now() + STOP_GRACE));
+        }
+    }
+
+    fn crash(&self, node: u64, state: &mut Node) {
+        self.mux.down(node);
+        state.measure();
+        if let Some(child) = state.child.take() {
+            state.settle(child.kill());
+        }
+        state.recorder.crashed();
+    }
+
+    fn restart(&self, node: u64, state: &mut Node, persist: Persist) {
+        assert!(state.child.is_none(), "node {node} restarted while up");
+        let dir = self.dir.node(node);
+        let next = state.incarnation + 1;
+        match persist {
+            Persist::Kept => {}
+            Persist::Lost => {
+                files::remove(&dir, &files::LOGS);
+                state.recorder.persist_lost(next);
+                state.lost_persist_at.push(next);
+            }
+            Persist::LedgerLost => files::remove(&dir, &[PersistLog::Ledger]),
+            Persist::Torn { logs } => {
+                for log in logs {
+                    if let Some(tear) = files::tear(&dir, log) {
+                        state.recorder.tore(next, log, tear);
+                    }
+                }
+            }
+        }
+        state.recorder.restarted();
+        state.incarnation = next;
+        self.spawn(node, state);
+        let Some(child) = &mut state.child else {
+            return;
+        };
+        match child.ready(Instant::now() + READY_GRACE) {
+            Ok(Some(ready)) => {
+                self.ready(node, state, ready);
+            }
+            Ok(None) => state.unready(format!(
+                "its hosted child for incarnation {next} was not ready {READY_GRACE:?} after it \
+                 spawned"
+            )),
+            Err(error) => state.unready(format!(
+                "its hosted child for incarnation {next} failed before ready: {error}"
+            )),
+        }
+    }
+
+    fn due(&self, node: u64, state: &mut Node, end: Instant) {
+        while let Some((offset, _)) = state.changes.front() {
+            let at = self.clock.instant_of(*offset).unwrap_or_else(Instant::now);
+            if at >= end || at > Instant::now() {
+                return;
+            }
+            let (offset, change) = state.changes.pop_front().expect("a change");
+            if state.gone {
+                continue;
+            }
+            let late = at.elapsed();
+            state.late.push((offset, late));
+            let tolerance = SLOT_INTERVAL.as_duration() * 2;
+            if late > tolerance {
+                state.failed(NodeFailure::Host(format!(
+                    "its {change:?} scheduled at {offset:?} ran {late:?} late, past the \
+                     {tolerance:?} tolerance"
+                )));
+            }
+            match change {
+                Change::Crash => self.crash(node, state),
+                Change::Restart(persist) => self.restart(node, state, persist),
+            }
+        }
     }
 }
 
@@ -179,24 +344,23 @@ fn run_with(
         .expect("the run ends after its genesis lead");
     let mux = Mux::start(needs.nodes, end, move || clock.now())
         .unwrap_or_else(|error| panic!("the mux: {error}"));
+    let supervisor = Supervisor {
+        test,
+        needs,
+        dir: &dir,
+        clock,
+        mux: &mux,
+        faults,
+    };
     let mut nodes: Vec<Node> = (0..needs.nodes)
         .map(|node| {
-            let mut spec = Spec::new(
-                test,
-                needs,
-                node,
-                0,
-                dir.path().to_path_buf(),
-                clock.genesis_deadline(),
-                mux.addresses().to_vec(),
-            );
-            spec.faults = faults.children.get(&node).cloned().unwrap_or_default();
-            let mut state = Node::default();
-            match Hosted::spawn(&spec) {
-                Ok(child) => state.child = Some(child),
-                Err(error) => state.failed(NodeFailure::Host(format!(
-                    "its hosted child did not spawn: {error}"
-                ))),
+            let life = Lifecycle::of(needs, node);
+            let mut state = Node {
+                changes: life.changes.into(),
+                ..Node::default()
+            };
+            if !life.unborn {
+                supervisor.spawn(node, &mut state);
             }
             state
         })
@@ -223,56 +387,40 @@ fn run_with(
             match child.ready(by) {
                 Ok(None) if !late => {}
                 Ok(Some(ready)) => {
-                    let at = clock.now() - ready.received.elapsed();
+                    let at = supervisor.ready(node, state, ready);
                     if at > proposals_open {
                         let opened = format!("slot 0's proposals opened at {proposals_open:?}");
                         state.failed(NodeFailure::Host(format!(
                             "ready at {at:?}, after {opened}: the genesis lead is too short"
                         )));
                     }
-                    mux.up(node, 0, ready.bound);
-                    state.ready = Some(ready);
-                    state.ready_at = Some(at);
                 }
-                Ok(None) => {
-                    state.failed(NodeFailure::Host(format!(
-                        "its hosted child was not ready {READY_GRACE:?} after slot 0's \
-                         proposals opened"
-                    )));
-                    let child = state.child.take().expect("hosted");
-                    state.settle(child.kill());
-                }
+                Ok(None) => state.unready(format!(
+                    "its hosted child was not ready {READY_GRACE:?} after slot 0's proposals \
+                     opened"
+                )),
                 Err(error) => {
-                    let child = state.child.take().expect("hosted");
-                    state.settle(child.kill());
-                    if !state.panicked {
-                        state.failed(NodeFailure::Host(format!(
-                            "its hosted child failed before ready: {error}"
-                        )));
-                    }
+                    state.unready(format!("its hosted child failed before ready: {error}"))
                 }
             }
         }
     }
     while Instant::now() < end {
         for (node, state) in (0..).zip(&mut nodes) {
-            let Some(child) = &mut state.child else {
-                continue;
-            };
-            let (events, exited) = (child.take(), child.exited().is_some());
-            state.fold(events);
-            if exited {
-                mux.close(node);
-                let child = state.child.take().expect("hosted");
-                state.settle(child.stop(Instant::now() + STOP_GRACE));
-            }
+            supervisor.poll(node, state);
+            supervisor.due(node, state, end);
         }
-        thread::sleep(POLL.min(end.saturating_duration_since(Instant::now())));
+        let next = nodes
+            .iter()
+            .filter_map(|state| state.changes.front())
+            .filter_map(|(at, _)| clock.instant_of(*at))
+            .min();
+        let wake = (Instant::now() + POLL).min(end).min(next.unwrap_or(end));
+        thread::sleep(wake.saturating_duration_since(Instant::now()));
     }
     for (node, state) in (0..).zip(&mut nodes) {
-        if let (Some(child), Some(ready)) = (&mut state.child, state.ready) {
-            state.kernel_drops = udp_drops(ready.bound);
-            state.cpu = observe::process_cpu(child.pid());
+        state.measure();
+        if let Some(child) = &mut state.child {
             mux.close(node);
             child.request_stop();
         }
@@ -284,7 +432,9 @@ fn run_with(
         }
     }
     let report = mux.stop();
-    let unmeasured = mux_failures(&mut nodes, &report);
+    let mut unmeasured = mux_failures(&mut nodes, &report);
+    unmeasured.extend(foreign(&mut nodes, &report));
+    reused_addresses(&mut nodes, &report.reused);
     let records = RunRecords {
         nodes: (0..)
             .zip(&mut nodes)
@@ -360,31 +510,82 @@ fn mux_failures(nodes: &mut [Node], report: &MuxReport) -> Vec<String> {
         if state.down() {
             continue;
         }
-        match state.kernel_drops {
-            Some(0) => {}
-            Some(drops) => state.failed(NodeFailure::Host(format!(
-                "the kernel dropped {drops} datagrams on its own socket"
-            ))),
-            None => unmeasured.push(format!(
-                "node {node}: the kernel drop count of its own socket could not be read"
-            )),
+        for (incarnation, drops) in state.kernel_drops.clone() {
+            match drops {
+                Some(0) => {}
+                Some(drops) => state.failed(NodeFailure::Host(format!(
+                    "the kernel dropped {drops} datagrams on incarnation {incarnation}'s own socket"
+                ))),
+                None => unmeasured.push(format!(
+                    "node {node}: the kernel drop count of incarnation {incarnation}'s own socket \
+                     could not be read"
+                )),
+            }
         }
     }
     unmeasured
 }
 
+fn foreign(nodes: &mut [Node], report: &MuxReport) -> Option<String> {
+    for (&node, &count) in &report.foreign_by_node {
+        nodes[node as usize].unseen(format!(
+            "{count} datagrams from its addresses reached the mux while it was not bound and \
+             expired unobserved, so it may have missed votes"
+        ));
+    }
+    let unattributed = report.foreign - report.foreign_by_node.values().sum::<u64>();
+    (unattributed > 0).then(|| {
+        format!(
+            "{unattributed} datagrams from addresses no node ever bound reached the mux and were \
+             dropped unobserved"
+        )
+    })
+}
+
+fn reused_addresses(nodes: &mut [Node], reused: &[Reused]) {
+    for &Reused {
+        node,
+        incarnation,
+        owner: (owner, owned),
+    } in reused
+    {
+        let lost_between = nodes[node as usize]
+            .lost_persist_at
+            .iter()
+            .any(|at| (owned + 1..=incarnation).contains(at));
+        if owner == node && !lost_between {
+            continue;
+        }
+        nodes[node as usize].unseen(format!(
+            "its incarnation {incarnation} bound the address node {owner}'s incarnation {owned} \
+             had, so the mux may have counted that incarnation's late votes as its own"
+        ));
+        if owner != node {
+            nodes[owner as usize].unseen(format!(
+                "node {node}'s incarnation {incarnation} bound the address its incarnation {owned} \
+                 had, so the mux may have counted its late votes as node {node}'s"
+            ));
+        }
+    }
+}
+
 fn print_host(nodes: &[Node], report: &MuxReport, proposing: Duration, wall: Duration) {
     let hold = |quantile: f64| Duration::from_nanos(report.hold.value_at_quantile(quantile));
     println!(
-        "  udp host: wall {wall:?}, {}; mux release lag p50 {:?} p99 {:?} max {:?}, foreign {}, \
-         after quiesce {}",
+        "  udp host: wall {wall:?}, {}; mux release lag p50 {:?} p99 {:?} max {:?}, held until \
+         up {} (max {:?}), foreign {}, after quiesce {}",
         finality(nodes.iter().map(|state| &state.recorder), proposing),
         hold(0.5),
         hold(0.99),
         Duration::from_nanos(report.hold.max()),
+        report.held.len(),
+        Duration::from_nanos(report.held.max()),
         report.foreign,
         report.after_quiesce
     );
+    if !report.reused.is_empty() {
+        println!("  reused child addresses: {:?}", report.reused);
+    }
     for (node, state) in (0..).zip(nodes) {
         let Some(ready) = state.ready else {
             println!("  node {node}: never ready");
@@ -405,13 +606,34 @@ fn print_host(nodes: &[Node], report: &MuxReport, proposing: Duration, wall: Dur
             .fold((0, 0), |(forwarded, delivered), (_, counts)| {
                 (forwarded + counts.forwarded, delivered + counts.delivered)
             });
+        let boots: Vec<String> = state
+            .boots
+            .iter()
+            .map(|(incarnation, booted)| {
+                let first_block_at = state
+                    .recorder
+                    .blocks()
+                    .keys()
+                    .filter_map(|slot| state.recorder.block_time(*slot))
+                    .filter(|at| at >= booted)
+                    .min();
+                let delay =
+                    first_block_at.map(|at| Offset::from_nanos(at.as_nanos() - booted.as_nanos()));
+                format!(
+                    "incarnation {incarnation} ready at {booted:?}, first new block {delay:?} \
+                     after"
+                )
+            })
+            .collect();
         println!(
-            "  node {node}: ready {:?} after spawn ({:?} in the child) at {:?}, cpu {:?}, \
+            "  node {node}: {}; changes ran late by {:?}; last ready {:?} after spawn ({:?} in \
+             the child), cpu {:?} (incarnations measured at a crash or at the end), \
              forwarded {} delivered {}, votes: mux {} tap {} ({tap_only} only on the tap, \
              reported, not judged)",
+            boots.join("; "),
+            state.late.iter().map(|(_, late)| *late).collect::<Vec<_>>(),
             ready.spawned_to_ready,
             ready.bind,
-            state.ready_at.unwrap_or_default(),
             state.cpu,
             counts.0,
             counts.1,
@@ -534,6 +756,7 @@ mod tests {
 
     fn up(exit: Exit) -> Node {
         Node {
+            gone: !matches!(exit, Exit::Stopped | Exit::Killed),
             ready: Some(Ready {
                 bound: "127.0.0.1:1".parse().expect("an address"),
                 bind: Duration::ZERO,
@@ -541,7 +764,7 @@ mod tests {
                 received: Instant::now(),
             }),
             exit: Some(exit),
-            kernel_drops: Some(0),
+            kernel_drops: vec![(0, Some(0))],
             ..Node::default()
         }
     }
@@ -608,6 +831,84 @@ mod tests {
     }
 
     #[test]
+    fn a_reused_address_is_inconclusive_across_a_lost_persist_or_another_node() {
+        let mut nodes: Vec<Node> = (0..4).map(|_| up(Exit::Stopped)).collect();
+        nodes[0].lost_persist_at = vec![2];
+        nodes[1].lost_persist_at = vec![1];
+        let reused = |node, incarnation, owner| Reused {
+            node,
+            incarnation,
+            owner,
+        };
+        reused_addresses(
+            &mut nodes,
+            &[
+                reused(0, 2, (0, 0)),
+                reused(1, 3, (1, 1)),
+                reused(2, 1, (3, 0)),
+            ],
+        );
+        assert_eq!(
+            nodes[0].unseen_votes.as_deref(),
+            Some(
+                "its incarnation 2 bound the address node 0's incarnation 0 had, so the mux may \
+                 have counted that incarnation's late votes as its own"
+            )
+        );
+        assert!(nodes[1].unseen_votes.is_none());
+        assert!(nodes[2].unseen_votes.is_some());
+        assert_eq!(
+            nodes[3].unseen_votes.as_deref(),
+            Some(
+                "node 2's incarnation 1 bound the address its incarnation 0 had, so the mux may \
+                 have counted its late votes as node 2's"
+            )
+        );
+    }
+
+    #[test]
+    fn foreign_datagrams_mark_their_later_owner_or_leave_the_run_unmeasured() {
+        let mut nodes: Vec<Node> = (0..2).map(|_| up(Exit::Stopped)).collect();
+        let mut report = report();
+        report.foreign = 5;
+        report.foreign_by_node = BTreeMap::from([(1, 3)]);
+        assert_eq!(
+            foreign(&mut nodes, &report).as_deref(),
+            Some(
+                "2 datagrams from addresses no node ever bound reached the mux and were dropped unobserved"
+            )
+        );
+        assert!(nodes[0].unseen_votes.is_none());
+        assert_eq!(
+            nodes[1].unseen_votes.as_deref(),
+            Some(
+                "3 datagrams from its addresses reached the mux while it was not bound and \
+                 expired unobserved, so it may have missed votes"
+            )
+        );
+        report.foreign = 3;
+        assert_eq!(foreign(&mut nodes, &report), None);
+    }
+
+    fn report() -> MuxReport {
+        MuxReport {
+            counts: BTreeMap::new(),
+            to_down: BTreeMap::new(),
+            foreign: 0,
+            foreign_by_node: BTreeMap::new(),
+            held: Histogram::new(3).expect("a histogram"),
+            after_quiesce: 0,
+            recv_errors: 0,
+            relay_errors: BTreeMap::new(),
+            kernel_drops: Vec::new(),
+            max_per_wake: 0,
+            hold: Histogram::new(3).expect("a histogram"),
+            votes: BTreeMap::new(),
+            reused: Vec::new(),
+        }
+    }
+
+    #[test]
     fn mux_failures_judge_the_report_per_node() {
         let mut nodes = vec![
             up(Exit::Stopped),
@@ -615,9 +916,9 @@ mod tests {
             up(Exit::Early("exit status: 0".to_owned())),
             up(Exit::Stopped),
         ];
-        nodes[1].kernel_drops = Some(5);
-        nodes[2].kernel_drops = None;
-        nodes[3].kernel_drops = None;
+        nodes[1].kernel_drops = vec![(0, Some(5))];
+        nodes[2].kernel_drops = vec![(0, None)];
+        nodes[3].kernel_drops = vec![(1, None)];
         let report = MuxReport {
             counts: BTreeMap::from([
                 (
@@ -652,14 +953,9 @@ mod tests {
                     },
                 ),
             ]),
-            foreign: 0,
-            after_quiesce: 0,
-            recv_errors: 0,
             relay_errors: BTreeMap::from([(2, "boom".to_owned())]),
             kernel_drops: vec![Some(0), Some(7), None, Some(0)],
-            max_per_wake: 0,
-            hold: Histogram::new(3).expect("a histogram"),
-            votes: BTreeMap::new(),
+            ..report()
         };
         let unmeasured = mux_failures(&mut nodes, &report);
         assert_eq!(
@@ -672,7 +968,7 @@ mod tests {
                 "host: 3 datagrams reached the mux for it while it was not bound, before the \
                  run's end",
                 "host: the kernel dropped 7 datagrams on the mux socket for it",
-                "host: the kernel dropped 5 datagrams on its own socket",
+                "host: the kernel dropped 5 datagrams on incarnation 0's own socket",
             ]
         );
         assert_eq!(
@@ -692,7 +988,7 @@ mod tests {
             unmeasured,
             [
                 "node 2: the kernel drop count of its mux socket could not be read",
-                "node 3: the kernel drop count of its own socket could not be read",
+                "node 3: the kernel drop count of incarnation 1's own socket could not be read",
             ]
         );
     }
