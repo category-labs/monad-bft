@@ -13,8 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! Typed wire rules: late votes on the sim, in-process and UDP, a vacuity control and the UDP
-//! hold refusal.
+//! Typed wire rules: late votes on the sim, in-process and UDP, and a vacuity control.
 
 use monad_pq_harness::prelude::*;
 
@@ -109,25 +108,6 @@ scenario! {
     }
 
     fn late_votes_from_two_nodes_delay_commits_by_about_the_delay_on_udp() {
-        about_the_delay()
-            .allow_emulated(OpKind::Delay)
-            .pin(Backend::Udp)
-    }
-
-    #[should_panic(expected = "is unsupported: a hold on UDP lands with the mux's boot trigger in a later step")]
-    fn a_hold_is_refused_on_udp() {
-        let hold = Hold {
-            until: Trigger::Booted {
-                node: 2,
-                incarnation: 1,
-            },
-            after: Duration::from_millis(50),
-            cap: Offset::deadline(39),
-        };
-        base()
-            .crash(Slot(20), 2, Loses::Memory)
-            .restart(Slot(22), 2, Persist::Kept)
-            .hold_until(WINDOW, [0], [1], ["vote"], hold)
-            .pin(Backend::Udp)
+        about_the_delay().pin(Backend::Udp)
     }
 }

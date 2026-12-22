@@ -40,6 +40,9 @@ use crate::{
 
 const MEASURED: &str = "measured on one host, 2026-12-21: clean 30-slot runs, release build, \
                         tmpfs, sim timing preset";
+const UDP_HOLD: &str = "the mux sends a fired hold's datagrams one at a time: a 2k-datagram \
+                        release at n=16 went out up to ~10 ms past its time at p99, measured on \
+                        one host, 2026-12-22; each run gates its own release lateness";
 
 struct Limits {
     max_nodes: u64,
@@ -306,12 +309,8 @@ impl Backend {
             (Self::Udp, _) if sub_timer => Label::Unsupported(
                 "a delay under the mux's timer resolution cannot be released on time",
             ),
-            (Self::Udp, WireAction::Delay) => {
-                Label::Emulated("the mux's delay path is not measured yet")
-            }
-            (Self::Udp, WireAction::Hold) => Label::Unsupported(
-                "a hold on UDP lands with the mux's boot trigger in a later step",
-            ),
+            (Self::Udp, WireAction::Delay) => Label::Native,
+            (Self::Udp, WireAction::Hold) => Label::Emulated(UDP_HOLD),
         }
     }
 
@@ -329,7 +328,7 @@ impl Backend {
                  to the recipient's queue, and a recipient down by then loses it",
                 scope.role
             ),
-            (Self::Udp, WireAction::Drop | WireAction::Delay) => format!(
+            (Self::Udp, _) => format!(
                 "{}; the mux judges each datagram as it arrives, after recording any vote in it \
                  as sent, and gives every fragment of one message to one recipient the fate of \
                  its first; a fragment of a Cadence, chain-sync or state-sync message shows only \
@@ -340,10 +339,19 @@ impl Backend {
                 scope.role,
                 match scope.action {
                     WireAction::Delay => format!(
-                        "; one mux task, on a {TIMER_RESOLUTION:?} timer, forwards each delayed \
-                         datagram when due"
+                        "; one mux release thread, on a {TIMER_RESOLUTION:?} timer, forwards each \
+                         delayed datagram when due, one at a time, so a burst due together \
+                         (fragments, a pre-up flush) is judged by the run's lateness gate; it \
+                         sends outside the mux's lock, so a recipient restarting in that \
+                         microsecond loses the datagram"
                     ),
-                    WireAction::Drop | WireAction::Hold => String::new(),
+                    WireAction::Hold => format!(
+                        "; a held datagram waits until the mux binds the restarted child's ready \
+                         address, which fires the trigger, or the cap; the mux's release thread \
+                         then sends it on a {TIMER_RESOLUTION:?} timer, outside the mux's lock, \
+                         and a recipient down (or restarting in that microsecond) loses it"
+                    ),
+                    WireAction::Drop => String::new(),
                 }
             ),
             (Self::Sim, WireAction::Hold) => format!(
@@ -552,14 +560,17 @@ impl Backend {
                 unmet.push(format!("{} is unsupported: {why}", typed.op));
             }
         }
-        if !needs.allow_emulated.contains(&OpKind::Delay) {
-            for scope in needs.wire_rules.iter().filter(|scope| !scope.hatch) {
-                if let Label::Emulated(why) = self.wire_label(scope) {
-                    unmet.push(format!(
-                        "{scope} runs emulated ({why}); allow it with \
-                         .allow_emulated(OpKind::Delay)"
-                    ));
-                }
+        for scope in needs.wire_rules.iter().filter(|scope| !scope.hatch) {
+            let kind = match scope.action {
+                WireAction::Hold => OpKind::Hold,
+                WireAction::Drop | WireAction::Delay => OpKind::Delay,
+            };
+            if let Label::Emulated(why) = self.wire_label(scope)
+                && !needs.allow_emulated.contains(&kind)
+            {
+                unmet.push(format!(
+                    "{scope} runs emulated ({why}); allow it with .allow_emulated(OpKind::{kind:?})"
+                ));
             }
         }
         if self != Self::Sim {
@@ -2326,29 +2337,9 @@ mod tests {
         let selection = plan(&typed(), Env::default()).expect("selected");
         assert_eq!(selection.backend, Backend::Sim);
         assert!(!selection.to_string().contains("exceeds f"), "{selection}");
-        let refusal = plan(&typed().pin(Backend::Udp), Env::default()).expect_err("refused");
-        assert_eq!(
-            unmet(&refusal, Backend::Udp),
-            [
-                ".delay(Slot(10)..Slot(20), [2], [0], {\"vote\"}, 5ms) runs emulated (the mux's \
-                 delay path is not measured yet); allow it with .allow_emulated(OpKind::Delay)",
-                ".late_votes(Slot(10)..Slot(20), 3, 5ms) runs emulated (the mux's delay path is \
-                 not measured yet); allow it with .allow_emulated(OpKind::Delay)",
-            ],
-            "{refusal}"
-        );
-        let udp = plan(
-            &typed().allow_emulated(OpKind::Delay).pin(Backend::Udp),
-            Env::default(),
-        )
-        .expect("selected");
+        let udp = plan(&typed().pin(Backend::Udp), Env::default()).expect("selected");
         let labels: Vec<Label> = udp.labels.iter().map(|named| named.label).collect();
-        let emulated = Label::Emulated("the mux's delay path is not measured yet");
-        assert_eq!(
-            labels,
-            [Label::Native, Label::Native, emulated, emulated],
-            "{udp}"
-        );
+        assert_eq!(labels, [Label::Native; 4], "{udp}");
         let held = Hold {
             until: Trigger::Booted {
                 node: 2,
@@ -2357,22 +2348,25 @@ mod tests {
             after: by,
             cap: Offset::deadline(19),
         };
-        let refusal = plan(
-            &plain(4)
+        let holding = || {
+            plain(4)
                 .crash(Slot(11), 2, Loses::Memory)
                 .restart(Slot(12), 2, Persist::Kept)
                 .hold_until(window.clone(), [0], [1], ["vote"], held)
-                .pin(Backend::Udp),
-            Env::default(),
-        )
-        .expect_err("refused");
-        let unheld =
-            "is unsupported: a hold on UDP lands with the mux's boot trigger in a later step";
+                .pin(Backend::Udp)
+        };
+        let refusal = plan(&holding(), Env::default()).expect_err("refused");
         assert!(
             unmet(&refusal, Backend::Udp)
                 .iter()
-                .any(|why| why.ends_with(unheld)),
+                .any(|why| why.contains(&format!("runs emulated ({UDP_HOLD})"))),
             "{refusal}"
+        );
+        let udp = plan(&holding().allow_emulated(OpKind::Hold), Env::default()).expect("selected");
+        assert!(
+            udp.to_string()
+                .contains("a held datagram waits until the mux binds the restarted child"),
+            "{udp}"
         );
         let large = plain(4)
             .drop_kind(window.clone(), [1], [0], ["proposal-resp"])
@@ -2395,7 +2389,6 @@ mod tests {
                 ["vote"],
                 std::time::Duration::from_micros(900),
             )
-            .allow_emulated(OpKind::Delay)
             .pin(Backend::Udp);
         let refusal = plan(&sub_timer, Env::default()).expect_err("refused");
         assert!(

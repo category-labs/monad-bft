@@ -477,6 +477,7 @@ fn run_with(
         delaying,
     )
     .unwrap_or_else(|error| panic!("the mux: {error}"));
+    let board = mux.board();
     let forger = mux
         .forger()
         .unwrap_or_else(|error| panic!("the harness socket: {error}"));
@@ -576,13 +577,9 @@ fn run_with(
     let lag = match &report.releases {
         None => None,
         Some(Ok(releases)) => Some(ReleaseLag::of(releases, report.unreleased)),
-        Some(Err(error)) => {
-            let ended = match error.is_panic() {
-                true => format!("panicked: {error}"),
-                false => "did not finish by the run's end".to_owned(),
-            };
+        Some(Err(ended)) => {
             unmeasured.push(format!(
-                "the mux's release task {ended}, so release lateness is unmeasured"
+                "the mux's release thread {ended}, so release lateness is unmeasured"
             ));
             None
         }
@@ -634,6 +631,12 @@ fn run_with(
             report.released_after_origin_down
         );
     }
+    host::print_fires(
+        scenario,
+        &board,
+        "booted: the mux bound the child's ready address",
+        false,
+    );
     if injecting {
         println!("  injections and txs ran late by at most {:?}", sent.late);
     }

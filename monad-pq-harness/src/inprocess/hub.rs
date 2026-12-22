@@ -17,7 +17,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     net::SocketAddr,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -39,7 +39,7 @@ use crate::{
     lock,
     mover::{Datagram, Mover},
     offset::{Offset, WallClock},
-    rules::{Armed, Board, Count, Engine, Fate, LiveBoard, Pending, Trigger, View, Wait},
+    rules::{Armed, Count, Engine, Fate, Held, LiveBoard, Trigger, View},
     run_record::{HubCounts, InjectCounters},
     scenario::FragmentAttack,
     sim::wire_kind,
@@ -130,27 +130,6 @@ struct Inbound {
     poisoned: Notify,
 }
 
-struct Waiting {
-    wait: Wait,
-    cap: Instant,
-    from: u64,
-    datagram: Datagram,
-}
-
-#[derive(Default)]
-struct Held {
-    due: Pending<Instant, (u64, Datagram)>,
-    waiting: Vec<Waiting>,
-    released: BTreeMap<usize, Count>,
-}
-
-impl Held {
-    fn next_wake(&self) -> Option<Instant> {
-        let caps = self.waiting.iter().map(|waiting| waiting.cap);
-        caps.chain(self.due.next_wake()).min()
-    }
-}
-
 pub(crate) struct Hub {
     book: BTreeMap<SocketAddr, u64>,
     inbound: Vec<Inbound>,
@@ -159,7 +138,7 @@ pub(crate) struct Hub {
     end: Instant,
     clock: WallClock,
     board: Arc<LiveBoard>,
-    held: Mutex<Held>,
+    held: Mutex<Held<(u64, Datagram)>>,
     held_changed: Notify,
 }
 
@@ -213,6 +192,7 @@ impl Hub {
 
     pub(crate) fn fire(&self, trigger: Trigger, event_at: Offset) {
         self.board.fire(trigger, event_at, self.clock.now());
+        lock(&self.held).fired();
         self.held_changed.notify_one();
     }
 
@@ -364,6 +344,7 @@ impl Hub {
             };
             let view = View {
                 origin: from,
+                incarnation: None,
                 dst,
                 kind,
                 message,
@@ -379,16 +360,7 @@ impl Hub {
                     self.held_changed.notify_one();
                 }
                 Fate::Wait(wait) => {
-                    let cap = self
-                        .clock
-                        .instant_of(wait.hold.cap)
-                        .unwrap_or_else(Instant::now);
-                    lock(&self.held).waiting.push(Waiting {
-                        wait,
-                        cap,
-                        from,
-                        datagram,
-                    });
+                    lock(&self.held).wait(&*self.board, wait, (from, datagram), now);
                     self.held_changed.notify_one();
                 }
             }
@@ -403,34 +375,18 @@ impl Hub {
         runtime.block_on(release_until(self, &self.held_changed, self.end))
     }
 
-    fn settle(&self, held: &mut Held) {
-        let now = self.clock.now();
-        for waiting in std::mem::take(&mut held.waiting) {
-            let known = self.board.known(waiting.wait.hold.until);
-            let Some((at, release)) = waiting.wait.settle(known, now) else {
-                held.waiting.push(waiting);
-                continue;
-            };
-            held.released
-                .entry(waiting.wait.rule)
-                .or_default()
-                .released(release);
-            let at = self.clock.instant_of(at).unwrap_or_else(Instant::now) + waiting.wait.then;
-            held.due.push(at, (waiting.from, waiting.datagram));
-        }
+    fn settled(&self) -> MutexGuard<'_, Held<(u64, Datagram)>> {
+        let mut held = lock(&self.held);
+        held.settle(&*self.board, self.clock.now());
+        held
     }
 
     pub(crate) fn released(&self, rules: usize) -> Vec<Count> {
-        let held = lock(&self.held);
-        (0..rules)
-            .map(|rule| held.released.get(&rule).copied().unwrap_or_default())
-            .collect()
+        lock(&self.held).released(rules)
     }
 
     pub(crate) fn unreleased(&self) -> Unreleased {
-        let Held { due, waiting, .. } = std::mem::take(&mut *lock(&self.held));
-        let caps = waiting.into_iter().map(|waiting| waiting.cap);
-        Unreleased::of(caps.chain(due.unreleased().map(|(at, _)| at)), self.end)
+        std::mem::take(&mut *lock(&self.held)).unreleased(self.end, |at, _| at)
     }
 }
 
@@ -438,15 +394,11 @@ impl Releaser for Hub {
     type Item = (u64, Datagram);
 
     fn next_wake(&self) -> Option<Instant> {
-        let mut held = lock(&self.held);
-        self.settle(&mut held);
-        held.next_wake()
+        self.settled().next_wake()
     }
 
     fn due(&self, by: Instant) -> Vec<(Instant, Self::Item)> {
-        let mut held = lock(&self.held);
-        self.settle(&mut held);
-        held.due.due(by)
+        self.settled().due.due(by)
     }
 
     fn release(&self, (from, datagram): Self::Item) -> bool {

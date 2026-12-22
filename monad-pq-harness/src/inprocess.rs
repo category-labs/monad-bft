@@ -49,7 +49,7 @@ use crate::{
     offset::{Offset, WallClock},
     oracle::Verdict,
     recorder::Recorder,
-    rules::{Action, Armed, Count, Trigger, arm_ops, summed},
+    rules::{Armed, Count, Trigger, arm_ops, summed},
     run_record::{
         FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, ReleaseLag, RunRecords,
         late_unmeasured,
@@ -411,23 +411,12 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     if let Some(lag) = lag {
         lag.print("hub");
     }
-    let awaited: Vec<Trigger> = scenario
-        .wire_ops()
-        .iter()
-        .flat_map(|op| &op.rules)
-        .filter_map(|rule| match rule.action {
-            Action::Hold(hold) => Some(hold.until),
-            Action::Drop | Action::Delay(_) => None,
-        })
-        .collect();
-    let fires = hub.board().fires().into_iter();
-    for (trigger, fired) in fires.filter(|(trigger, _)| awaited.contains(trigger)) {
-        println!(
-            "  trigger {trigger:?} fired at {:?}, seen {:?} later",
-            fired.event_at,
-            fired.lag()
-        );
-    }
+    host::print_fires(
+        scenario,
+        &hub.board(),
+        "booted: the node thread's run_node_with returned",
+        true,
+    );
     if injecting {
         println!("  injections and txs ran late by at most {late:?}");
     }

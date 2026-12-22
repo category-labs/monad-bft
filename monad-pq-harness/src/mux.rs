@@ -34,14 +34,13 @@ use monad_pq_net::wire::{
 use tokio::{
     net::UdpSocket,
     sync::{Notify, oneshot},
-    task::JoinError,
 };
 
 use crate::{
     host::{Releaser, Releases, Unreleased, hold_histogram, release_until},
     offset::Offset,
     recorder::{Recorder, VoteKey, cadence_vote_key},
-    rules::{Armed, Count, Engine, Fate, Pending, View},
+    rules::{Armed, Board, Count, Engine, Fate, Held, LiveBoard, Trigger, View},
     sim::{cadence_kind, wire_kind},
 };
 
@@ -133,7 +132,7 @@ pub struct MuxReport {
     pub reused: Vec<Reused>,
     pub(crate) wire: Vec<Count>,
     pub(crate) possibly_missed: Vec<u64>,
-    pub(crate) releases: Option<Result<Releases, JoinError>>,
+    pub(crate) releases: Option<Result<Releases, String>>,
     pub(crate) unreleased: Unreleased,
     pub released_after_origin_down: u64,
 }
@@ -188,13 +187,11 @@ fn proc_address(field: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, port))
 }
 
-type Clock = Box<dyn Fn() -> Offset + Send>;
+type Clock = Arc<dyn Fn() -> Offset + Send + Sync>;
 
-type Ended = (
-    BTreeMap<u64, String>,
-    Vec<Option<u64>>,
-    Option<Result<Releases, JoinError>>,
-);
+type Ended = (BTreeMap<u64, String>, Vec<Option<u64>>);
+
+type ReleaseThread = (oneshot::Sender<()>, JoinHandle<Option<Releases>>);
 
 struct Unbound {
     from: SocketAddr,
@@ -208,6 +205,12 @@ struct Delayed {
     to: u64,
     datagram: Vec<u8>,
     pushed: Instant,
+}
+
+enum Target {
+    Frozen,
+    Unbound,
+    To(u32, SocketAddr),
 }
 
 struct Seen {
@@ -298,7 +301,8 @@ struct State {
     wire: Engine<Option<WireMessage>>,
     fragments: FirstFragments,
     possibly_missed: Vec<u64>,
-    delayed: Pending<Instant, Delayed>,
+    queued: Arc<Mutex<Held<Delayed>>>,
+    board: Arc<LiveBoard>,
     changed: Arc<Notify>,
     released_after_origin_down: u64,
 }
@@ -395,7 +399,18 @@ impl State {
                 self.delay(received + by, origin, to, datagram);
                 false
             }
-            Fate::Wait(_) => unreachable!("holds are refused on UDP until the boot trigger lands"),
+            Fate::Wait(wait) => {
+                let delayed = Delayed {
+                    origin,
+                    to,
+                    datagram: datagram.to_vec(),
+                    pushed: Instant::now(),
+                };
+                let now = (self.now)();
+                crate::lock(&self.queued).wait(&*self.board, wait, delayed, now);
+                self.changed.notify_one();
+                false
+            }
         }
     }
 
@@ -435,6 +450,7 @@ impl State {
         };
         let view = View {
             origin,
+            incarnation: Some(incarnation),
             dst,
             kind,
             message: &message,
@@ -455,14 +471,14 @@ impl State {
             datagram: datagram.to_vec(),
             pushed: Instant::now(),
         };
-        self.delayed.push(at, delayed);
+        crate::lock(&self.queued).due.push(at, delayed);
         self.changed.notify_one();
     }
 
-    fn release(&mut self, delayed: Delayed) -> bool {
+    fn releasing(&mut self, delayed: &Delayed) -> Target {
         if self.frozen {
             self.after_quiesce += 1;
-            return false;
+            return Target::Frozen;
         }
         let (origin, incarnation) = delayed.origin;
         if self
@@ -472,12 +488,29 @@ impl State {
         {
             self.released_after_origin_down += 1;
         }
-        self.forward(delayed.origin, delayed.to, &delayed.datagram);
-        true
+        match self.bound_to(delayed.to) {
+            Some((incarnation, address)) => Target::To(incarnation, address),
+            None => Target::Unbound,
+        }
     }
 
-    fn forward(&mut self, (origin, incarnation): (u64, u32), to: u64, datagram: &[u8]) -> bool {
-        let Some((to_incarnation, address)) = self.bound.get(&to).copied() else {
+    fn sent(
+        &mut self,
+        (origin, incarnation): (u64, u32),
+        (to, to_incarnation): (u64, u32),
+        ok: bool,
+    ) {
+        if !ok {
+            self.counts(origin, incarnation).send_failed += 1;
+            return;
+        }
+        self.counts(origin, incarnation).forwarded += 1;
+        self.counts(to, to_incarnation).delivered += 1;
+    }
+
+    fn bound_to(&mut self, to: u64) -> Option<(u32, SocketAddr)> {
+        let bound = self.bound.get(&to).copied();
+        if bound.is_none() {
             let scheduled = self.scheduled_down.contains(&to);
             let before_end = Instant::now() < self.end;
             let to_down = self.to_down.entry(to).or_default();
@@ -486,18 +519,19 @@ impl State {
                 (false, true) => to_down.before_end += 1,
                 (false, false) => to_down.after_end += 1,
             }
+        }
+        bound
+    }
+
+    fn forward(&mut self, origin: (u64, u32), to: u64, datagram: &[u8]) -> bool {
+        let Some((to_incarnation, address)) = self.bound_to(to) else {
             return false;
         };
-        if self.senders[origin as usize]
+        let ok = self.senders[origin.0 as usize]
             .send_to(datagram, address)
-            .is_err()
-        {
-            self.counts(origin, incarnation).send_failed += 1;
-            return false;
-        }
-        self.counts(origin, incarnation).forwarded += 1;
-        self.counts(to, to_incarnation).delivered += 1;
-        true
+            .is_ok();
+        self.sent(origin, (to, to_incarnation), ok);
+        ok
     }
 
     fn observe(
@@ -548,11 +582,23 @@ impl State {
     }
 }
 
-struct Releasing(Arc<Mutex<State>>);
+struct Releasing {
+    state: Arc<Mutex<State>>,
+    queued: Arc<Mutex<Held<Delayed>>>,
+    board: Arc<LiveBoard>,
+    now: Clock,
+    senders: Vec<StdUdpSocket>,
+}
 
 impl Releasing {
     fn state(&self) -> MutexGuard<'_, State> {
-        lock(&self.0).unwrap_or_else(|error| panic!("{error}"))
+        lock(&self.state).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    fn settled(&self) -> MutexGuard<'_, Held<Delayed>> {
+        let mut queued = crate::lock(&self.queued);
+        queued.settle(&*self.board, (self.now)());
+        queued
     }
 }
 
@@ -560,15 +606,25 @@ impl Releaser for Releasing {
     type Item = Delayed;
 
     fn next_wake(&self) -> Option<Instant> {
-        self.state().delayed.next_wake()
+        self.settled().next_wake()
     }
 
     fn due(&self, by: Instant) -> Vec<(Instant, Delayed)> {
-        self.state().delayed.due(by)
+        self.settled().due.due(by)
     }
 
     fn release(&self, delayed: Delayed) -> bool {
-        self.state().release(delayed)
+        let (to_incarnation, address) = match self.state().releasing(&delayed) {
+            Target::Frozen => return false,
+            Target::Unbound => return true,
+            Target::To(incarnation, address) => (incarnation, address),
+        };
+        let ok = self.senders[delayed.origin.0 as usize]
+            .send_to(&delayed.datagram, address)
+            .is_ok();
+        self.state()
+            .sent(delayed.origin, (delayed.to, to_incarnation), ok);
+        true
     }
 }
 
@@ -600,15 +656,17 @@ impl Forger {
 pub struct Mux {
     addresses: Vec<SocketAddr>,
     state: Arc<Mutex<State>>,
+    board: Arc<LiveBoard>,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<Ended>>,
+    release: Option<ReleaseThread>,
 }
 
 impl Mux {
     pub(crate) fn start(
         validators: u64,
         end: Instant,
-        now: impl Fn() -> Offset + Send + 'static,
+        now: impl Fn() -> Offset + Send + Sync + 'static,
         rules: MuxRules,
         delaying: bool,
     ) -> io::Result<Self> {
@@ -629,7 +687,14 @@ impl Mux {
             .iter()
             .map(|socket| socket.local_addr())
             .collect::<io::Result<_>>()?;
+        let release_senders = senders
+            .iter()
+            .map(StdUdpSocket::try_clone)
+            .collect::<io::Result<Vec<_>>>()?;
         let changed = Arc::new(Notify::new());
+        let board = Arc::new(LiveBoard::default());
+        let queued = Arc::new(Mutex::new(Held::default()));
+        let now: Clock = Arc::new(now);
         let state = Arc::new(Mutex::new(State {
             frozen: false,
             senders,
@@ -638,7 +703,7 @@ impl Mux {
             unclaimed: BTreeMap::new(),
             held: hold_histogram(),
             end,
-            now: Box::new(now),
+            now: Arc::clone(&now),
             bound: BTreeMap::new(),
             live: BTreeMap::new(),
             retired: BTreeMap::new(),
@@ -653,23 +718,38 @@ impl Mux {
             hold: hold_histogram(),
             votes: BTreeMap::new(),
             possibly_missed: vec![0; rules.len()],
-            wire: Engine::new(rules),
+            wire: Engine::watching(rules, Arc::clone(&board) as Arc<dyn Board>),
             fragments: FirstFragments::default(),
-            delayed: Pending::default(),
+            queued: Arc::clone(&queued),
+            board: Arc::clone(&board),
             changed: Arc::clone(&changed),
             released_after_origin_down: 0,
         }));
         let (shutdown, stopped) = oneshot::channel();
         let shared = state.clone();
-        let releasing = delaying.then(|| (Releasing(state.clone()), changed, end));
         let thread = std::thread::Builder::new()
             .name("pq-mux".into())
-            .spawn(move || runtime.block_on(run(sockets, shared, stopped, releasing)))?;
+            .spawn(move || runtime.block_on(run(sockets, shared, stopped)))?;
+        let release = match delaying {
+            true => {
+                let releasing = Releasing {
+                    state: state.clone(),
+                    queued,
+                    board: Arc::clone(&board),
+                    now,
+                    senders: release_senders,
+                };
+                Some(release_thread(releasing, changed, end)?)
+            }
+            false => None,
+        };
         Ok(Self {
             addresses,
             state,
+            board,
             shutdown: Some(shutdown),
             thread: Some(thread),
+            release,
         })
     }
 
@@ -713,7 +793,17 @@ impl Mux {
         state.bound.insert(node, (incarnation, bound));
         state.live.insert(bound, (node, incarnation));
         state.known.insert(bound, node);
+        let now = (state.now)();
+        state
+            .board
+            .fire(Trigger::Booted { node, incarnation }, now, now);
+        crate::lock(&state.queued).fired();
+        state.changed.notify_one();
         state.release_held((node, incarnation), bound);
+    }
+
+    pub(crate) fn board(&self) -> Arc<LiveBoard> {
+        Arc::clone(&self.board)
     }
 
     pub fn down(&self, node: u64) {
@@ -736,10 +826,19 @@ impl Mux {
 
     pub fn stop(mut self) -> MuxReport {
         self.quiesce();
-        let (relay_errors, kernel_drops, releases) = self.join().expect("stopped once");
+        let (relay_errors, kernel_drops) = self.join().expect("stopped once");
+        let releases = self.release.take().map(|(stop, thread)| {
+            let _ = stop.send(());
+            match thread.join() {
+                Ok(Some(releases)) => Ok(releases),
+                Ok(None) => Err("did not finish by the run's end".to_owned()),
+                Err(_) => Err("panicked".to_owned()),
+            }
+        });
         let mut state = self.state();
         let end = state.end;
         state.expire(Duration::ZERO);
+        let queued = mem::take(&mut *crate::lock(&state.queued));
         let mut foreign_by_node = BTreeMap::new();
         for (from, count) in mem::take(&mut state.unclaimed) {
             if let Some(&node) = state.known.get(&from) {
@@ -774,18 +873,19 @@ impl Mux {
             hold: mem::replace(&mut state.hold, hold_histogram()),
             votes,
             reused: mem::take(&mut state.reused),
-            wire: state.wire.counts().to_vec(),
+            wire: state
+                .wire
+                .counts()
+                .iter()
+                .zip(queued.released(state.wire.counts().len()))
+                .map(|(count, released)| *count + released)
+                .collect(),
             possibly_missed: mem::take(&mut state.possibly_missed),
             releases,
-            unreleased: Unreleased::of(
-                mem::take(&mut state.delayed)
-                    .unreleased()
-                    .map(|(at, delayed)| match delayed.pushed < end {
-                        true => at,
-                        false => end,
-                    }),
-                end,
-            ),
+            unreleased: queued.unreleased(end, |at, delayed| match delayed.pushed < end {
+                true => at,
+                false => end,
+            }),
             released_after_origin_down: state.released_after_origin_down,
         }
     }
@@ -805,27 +905,38 @@ impl Drop for Mux {
     }
 }
 
+fn release_thread(
+    releasing: Releasing,
+    changed: Arc<Notify>,
+    end: Instant,
+) -> io::Result<ReleaseThread> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let (stop, stopped) = oneshot::channel::<()>();
+    let thread = std::thread::Builder::new()
+        .name("pq-mux-release".into())
+        .spawn(move || {
+            runtime.block_on(async {
+                tokio::select! {
+                    releases = release_until(&releasing, &changed, end) => Some(releases),
+                    _ = stopped => None,
+                }
+            })
+        })?;
+    Ok((stop, thread))
+}
+
 async fn run(
     sockets: Vec<Arc<UdpSocket>>,
     state: Arc<Mutex<State>>,
     stopped: oneshot::Receiver<()>,
-    releasing: Option<(Releasing, Arc<Notify>, Instant)>,
 ) -> Ended {
     let sockets: Arc<[Arc<UdpSocket>]> = sockets.into();
     let relays: Vec<_> = (0..sockets.len() as u64)
         .map(|to| tokio::spawn(relay(to, sockets.clone(), state.clone())))
         .collect();
-    let release = releasing.map(|(releasing, changed, end)| {
-        tokio::spawn(async move { release_until(&releasing, &changed, end).await })
-    });
     let _ = stopped.await;
-    let releases = match release {
-        Some(release) => {
-            release.abort();
-            Some(release.await)
-        }
-        None => None,
-    };
     let mut errors = BTreeMap::new();
     for (to, relay) in (0..).zip(relays) {
         if !relay.is_finished() {
@@ -843,7 +954,7 @@ async fn run(
         .iter()
         .map(|socket| socket.local_addr().ok().and_then(udp_drops))
         .collect();
-    (errors, drops, releases)
+    (errors, drops)
 }
 
 fn lock(state: &Mutex<State>) -> Result<MutexGuard<'_, State>, String> {
@@ -909,7 +1020,7 @@ mod tests {
     use super::*;
     use crate::{
         configgen::ConfigGen,
-        rules::{Action, Match, Rule, acted},
+        rules::{Action, Hold, Match, Rule, acted},
         sim::cadence_message,
     };
 
@@ -1546,14 +1657,112 @@ mod tests {
     }
 
     #[test]
+    fn a_held_datagram_waits_for_the_boot_the_mux_binds_or_its_cap() {
+        let booted = Trigger::Booted {
+            node: 2,
+            incarnation: 1,
+        };
+        let never = Trigger::Booted {
+            node: 2,
+            incarnation: 9,
+        };
+        let after = Duration::from_millis(30);
+        let hold = |until, cap| {
+            Action::Hold(Hold {
+                until,
+                after,
+                cap: Offset::deadline(1) + cap,
+            })
+        };
+        let rules = vec![
+            rule(
+                0..10,
+                Match::any().from([0]).to([1]),
+                hold(booted, Duration::from_secs(5)),
+            ),
+            rule(
+                0..10,
+                Match::any().from([0]).to([2]),
+                hold(never, Duration::from_millis(200)),
+            ),
+        ];
+        let end = Instant::now() + Duration::from_millis(600);
+        let (mux, clock) = ruled(3, end, rules);
+        set(&clock, Offset::deadline(1));
+        let (sender, held, capped, rebooted) = (socket(), socket(), socket(), socket());
+        mux.up(0, 0, address(&sender));
+        mux.up(1, 0, address(&held));
+        mux.up(2, 0, address(&capped));
+        for to in [1, 2] {
+            sender
+                .send_to(&frame(0, &tx(b"h")), mux.addresses()[to])
+                .expect("sends");
+        }
+        settle(&mux, |state| crate::lock(&state.queued).waiting() == 2);
+        assert_eq!(received(&capped), Some(frame(0, &tx(b"h"))));
+        assert_eq!(crate::lock(&mux.state().queued).waiting(), 1);
+        mux.down(2);
+        let up = Instant::now();
+        mux.up(2, 1, address(&rebooted));
+        assert_eq!(received(&held), Some(frame(0, &tx(b"h"))));
+        assert!(up.elapsed() >= after, "{:?}", up.elapsed());
+        let fired = mux.board().fires();
+        assert!(
+            fired.iter().any(|(trigger, _)| *trigger == booted),
+            "{fired:?}"
+        );
+        std::thread::sleep(end.saturating_duration_since(Instant::now()) + after);
+        let report = mux.stop();
+        let count = |by_trigger, by_cap| Count {
+            acted: 1,
+            by_trigger,
+            by_after: 0,
+            by_cap,
+        };
+        assert_eq!(report.wire, [count(1, 0), count(0, 1)]);
+        let releases = report.releases.expect("spawned").expect("finished");
+        assert_eq!(releases.lag.len(), 2);
+        assert_eq!(report.unreleased, Unreleased::default());
+    }
+
+    #[test]
     #[should_panic(expected = "node 2 is not one of the 2 validators")]
     fn only_validators_come_up() {
         start(2).up(2, 0, address(&socket()));
     }
 
-    fn hold_under_load(validators: u64, per_second: u64, run: Duration, rules: Vec<Rule>) {
+    struct Load {
+        validators: u64,
+        rules: Vec<Rule>,
+        delayed: fn(u64) -> bool,
+        burst: Option<(u64, Duration)>,
+    }
+
+    const PAYLOAD_AT: usize = 9;
+    const PER_SECOND: u64 = 300;
+    const DURING: Duration = Duration::from_millis(50);
+
+    fn quantiles(histogram: &Histogram<u64>) -> String {
+        let at = |quantile| Duration::from_nanos(histogram.value_at_quantile(quantile));
+        format!(
+            "n={} p50={:?} p99={:?} max={:?}",
+            histogram.len(),
+            at(0.5),
+            at(0.99),
+            Duration::from_nanos(histogram.max())
+        )
+    }
+
+    fn under_load(what: &str, load: Load, run: Duration) {
+        let Load {
+            validators,
+            rules,
+            delayed,
+            burst,
+        } = load;
         let armed = rules.len();
-        let (mux, clock) = ruled(validators, Instant::now() + LATER, rules);
+        let end = Instant::now() + run + Duration::from_millis(200);
+        let (mux, clock) = ruled(validators, end, rules);
         set(&clock, Offset::deadline(1));
         let sockets: Vec<StdUdpSocket> = (0..validators)
             .map(|id| {
@@ -1563,55 +1772,129 @@ mod tests {
             })
             .collect();
         let addresses = mux.addresses().to_vec();
-        std::thread::scope(|scope| {
-            for (id, socket) in sockets.iter().enumerate() {
-                let drain = socket.try_clone().expect("clones");
-                drain
-                    .set_read_timeout(Some(Duration::from_millis(100)))
-                    .expect("sets");
-                scope.spawn(move || {
-                    let mut buffer = [0u8; MAX_FRAME_LEN];
-                    let until = Instant::now() + run + Duration::from_millis(500);
-                    while Instant::now() < until {
-                        let _ = drain.recv_from(&mut buffer);
-                    }
-                });
-                let addresses = &addresses;
-                scope.spawn(move || {
-                    let payload = Bytes::from(vec![id as u8; 200]);
-                    let frame = frame(id as u64, &WireMessage::Cadence(payload));
-                    let interval = Duration::from_secs(1) / per_second as u32;
-                    let started = Instant::now();
-                    let mut sent = 0u32;
-                    while started.elapsed() < run {
-                        let to = (id + 1 + sent as usize % (addresses.len() - 1)) % addresses.len();
-                        socket.send_to(&frame, addresses[to]).expect("sends");
-                        sent += 1;
-                        if let Some(wait) = (interval * sent).checked_sub(started.elapsed()) {
-                            std::thread::sleep(wait);
+        let origin = Instant::now();
+        let fired = std::sync::OnceLock::<Instant>::new();
+        let drained: Vec<(Histogram<u64>, Histogram<u64>, Option<Instant>)> =
+            std::thread::scope(|scope| {
+                let mut drains = Vec::new();
+                for socket in &sockets {
+                    let drain = socket.try_clone().expect("clones");
+                    drain
+                        .set_read_timeout(Some(Duration::from_millis(100)))
+                        .expect("sets");
+                    let fired = &fired;
+                    drains.push(scope.spawn(move || {
+                        let (mut outside, mut during) = (hold_histogram(), hold_histogram());
+                        let mut first_held = None::<Instant>;
+                        let mut buffer = [0u8; MAX_FRAME_LEN];
+                        let until = Instant::now() + run + Duration::from_millis(500);
+                        while Instant::now() < until {
+                            let Ok((len, _)) = drain.recv_from(&mut buffer) else {
+                                continue;
+                            };
+                            let now = Instant::now();
+                            let Some(payload) = buffer[..len].get(PAYLOAD_AT..PAYLOAD_AT + 9)
+                            else {
+                                continue;
+                            };
+                            let sent_ns = u64::from_le_bytes(
+                                payload[..8].try_into().expect("an 8-byte timestamp"),
+                            );
+                            let sent = origin + Duration::from_nanos(sent_ns);
+                            let latency = now.saturating_duration_since(sent).as_nanos() as u64;
+                            match (delayed(u64::from(payload[8])), fired.get()) {
+                                (true, Some(fire)) if sent < *fire => {
+                                    first_held = Some(first_held.map_or(now, |at| at.min(now)));
+                                }
+                                (true, _) => {}
+                                (false, Some(fire)) if now >= *fire && now < *fire + DURING => {
+                                    during.saturating_record(latency);
+                                }
+                                (false, _) => outside.saturating_record(latency),
+                            }
                         }
-                    }
-                });
-            }
-        });
-        let report = mux.stop();
-        let hold = &report.hold;
-        let forwarded: u64 = report.counts.values().map(|counts| counts.forwarded).sum();
-        let send_failed: u64 = report
-            .counts
-            .values()
-            .map(|counts| counts.send_failed)
-            .sum();
-        println!(
-            "n={validators} rules={armed} {per_second}/s/node {run:?}: forwarded={forwarded} \
-             send_failed={send_failed} kernel_drops={:?} max_per_wake={} \
-             p50={}ns p99={}ns max={}ns",
-            report.kernel_drops,
-            report.max_per_wake,
-            hold.value_at_quantile(0.5),
-            hold.value_at_quantile(0.99),
-            hold.max(),
+                        (outside, during, first_held)
+                    }));
+                }
+                for (id, socket) in sockets.iter().enumerate() {
+                    let addresses = &addresses;
+                    scope.spawn(move || {
+                        let interval = Duration::from_secs(1) / PER_SECOND as u32;
+                        let started = Instant::now();
+                        let mut payload = vec![id as u8; 200];
+                        let mut sent = 0u32;
+                        while started.elapsed() < run {
+                            let to =
+                                (id + 1 + sent as usize % (addresses.len() - 1)) % addresses.len();
+                            let at = origin.elapsed().as_nanos() as u64;
+                            payload[..8].copy_from_slice(&at.to_le_bytes());
+                            let message = WireMessage::Cadence(Bytes::copy_from_slice(&payload));
+                            socket
+                                .send_to(&frame(id as u64, &message), addresses[to])
+                                .expect("sends");
+                            sent += 1;
+                            if let Some(wait) = (interval * sent).checked_sub(started.elapsed()) {
+                                std::thread::sleep(wait);
+                            }
+                        }
+                    });
+                }
+                if let Some((node, at)) = burst {
+                    std::thread::sleep(at);
+                    let bound = sockets[node as usize].local_addr().expect("bound");
+                    fired.set(Instant::now()).expect("fired once");
+                    mux.up(node, 1, bound);
+                }
+                drains
+                    .into_iter()
+                    .map(|drain| drain.join().expect("drained"))
+                    .collect()
+            });
+        std::thread::sleep(
+            end.saturating_duration_since(Instant::now()) + Duration::from_millis(50),
         );
+        let report = mux.stop();
+        let (mut outside, mut during) = (hold_histogram(), hold_histogram());
+        let mut first_held = None::<Instant>;
+        for (one, other, first) in drained {
+            outside.add(one).expect("same bounds");
+            during.add(other).expect("same bounds");
+            first_held = [first_held, first].into_iter().flatten().min();
+        }
+        let forwarded: u64 = report.counts.values().map(|counts| counts.forwarded).sum();
+        println!(
+            "{what}: n={validators} rules={armed} {PER_SECOND}/s/node {run:?}: \
+             forwarded={forwarded} kernel_drops={:?} max_per_wake={}",
+            report.kernel_drops, report.max_per_wake,
+        );
+        println!(
+            "  mux relay lag (undelayed, C11): {}",
+            quantiles(&report.hold)
+        );
+        println!("  end-to-end undelayed: {}", quantiles(&outside));
+        if let Some(Ok(releases)) = &report.releases {
+            let lag = crate::run_record::ReleaseLag::of(releases, report.unreleased);
+            println!(
+                "  release lag raw: {}; idle {}; excess over baseline {:?}: p50={:?} p99={:?} \
+                 max={:?}; unreleased {:?}",
+                quantiles(&releases.lag),
+                quantiles(&releases.idle),
+                lag.baseline,
+                lag.p50,
+                lag.p99,
+                lag.max,
+                report.unreleased,
+            );
+        }
+        if let Some(fire) = fired.get() {
+            println!(
+                "  burst: end-to-end undelayed within {DURING:?} of the fire: {}; fire -> first \
+                 held frame received {:?}; held by trigger {:?}",
+                quantiles(&during),
+                first_held.map(|at| at.saturating_duration_since(*fire)),
+                report.wire,
+            );
+        }
     }
 
     #[test]
@@ -1626,8 +1909,74 @@ mod tests {
         };
         for validators in [4, 16] {
             for rules in [Vec::new(), rules()] {
-                hold_under_load(validators, 300, Duration::from_secs(10), rules);
+                let load = Load {
+                    validators,
+                    rules,
+                    delayed: |_| false,
+                    burst: None,
+                };
+                under_load("relay", load, Duration::from_secs(10));
             }
         }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn delay_excess_at_4_and_16() {
+        for validators in [4, 16] {
+            for millis in [1, 10, 100] {
+                let by = Action::Delay(Duration::from_millis(millis));
+                let load = Load {
+                    validators,
+                    rules: vec![rule(0..1_000, Match::any().from([0]), by)],
+                    delayed: |from| from == 0,
+                    burst: None,
+                };
+                under_load(
+                    &format!("delay node 0 by {millis}ms"),
+                    load,
+                    Duration::from_secs(10),
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn every_link_delayed_at_16() {
+        for millis in [1, 10, 100] {
+            let by = Action::Delay(Duration::from_millis(millis));
+            let load = Load {
+                validators: 16,
+                rules: vec![rule(0..1_000, Match::any(), by)],
+                delayed: |_| true,
+                burst: None,
+            };
+            under_load(
+                &format!("delay every link by {millis}ms"),
+                load,
+                Duration::from_secs(10),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn a_held_burst_at_16() {
+        let hold = Action::Hold(Hold {
+            until: Trigger::Booted {
+                node: 15,
+                incarnation: 1,
+            },
+            after: Duration::ZERO,
+            cap: Offset::deadline(1) + Duration::from_secs(60),
+        });
+        let load = Load {
+            validators: 16,
+            rules: vec![rule(0..1_000, Match::any().from(0..7), hold)],
+            delayed: |from| from < 7,
+            burst: Some((15, Duration::from_secs(1))),
+        };
+        under_load("held burst", load, Duration::from_secs(3));
     }
 }

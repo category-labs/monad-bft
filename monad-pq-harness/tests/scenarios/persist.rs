@@ -22,6 +22,7 @@ const CRASH: Slot = Slot(31);
 const RESTART: Slot = Slot(34);
 const HELD: Range<Slot> = Slot(24)..Slot(37);
 const BOOT_MARGIN: Duration = Duration::from_millis(300);
+const UDP_BOOT_MARGIN: Duration = Duration::from_millis(50);
 const REBOOTED: Trigger = Trigger::Booted {
     node: 2,
     incarnation: 1,
@@ -51,12 +52,23 @@ pub(crate) fn iii9_unheld(persist: Persist, outcome: Outcome) -> Scenario {
         .restart(RESTART, 2, persist)
 }
 
+fn iii9_capped(persist: Persist, outcome: Outcome, cap: Offset) -> Scenario {
+    hold_votes(iii9_unheld(persist, outcome), HELD, cap)
+}
+
 fn iii9(persist: Persist, outcome: Outcome) -> Scenario {
-    hold_votes(iii9_unheld(persist, outcome), HELD, restart_cap())
+    iii9_capped(persist, outcome, restart_cap())
 }
 
 fn iii9_held(persist: Persist, outcome: Outcome) -> Scenario {
     iii9(persist, outcome).expect_open_revote(2)
+}
+
+fn iii9_held_on_udp(persist: Persist, outcome: Outcome) -> Scenario {
+    iii9_capped(persist, outcome, restart_cap() + UDP_BOOT_MARGIN)
+        .expect_open_revote(2)
+        .allow_emulated(OpKind::Hold)
+        .pin(Backend::Udp)
 }
 
 fn open_at_restart(scenario: Scenario) -> Scenario {
@@ -127,6 +139,17 @@ scenario! {
             Outcome::ExpectViolation(Some(Safety::LostPersistRevote)),
         )
         .pin(Backend::InProcess)
+    }
+
+    fn iii9_held_persist_kept_never_revotes_on_udp() {
+        iii9_held_on_udp(Persist::Kept, Outcome::Assert).expect_restart_hazard(2)
+    }
+
+    fn iii9_held_persist_lost_revotes_the_open_slot_on_udp() {
+        iii9_held_on_udp(
+            Persist::Lost,
+            Outcome::ExpectViolation(Some(Safety::LostPersistRevote)),
+        )
     }
 
     #[should_panic(expected = "is not before its cap")]

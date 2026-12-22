@@ -847,6 +847,7 @@ impl SimNode {
         for (to, copy) in deliveries {
             let view = View {
                 origin: u64::from(self.id),
+                incarnation: None,
                 dst: u64::from(to),
                 kind: copy.kind,
                 message: &copy,

@@ -17,17 +17,18 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ops::{Add, Range},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use monad_pq_api::Slot;
 
-use crate::{lock, offset::Offset, scenario::WireOp};
+use crate::{host::Unreleased, lock, offset::Offset, scenario::WireOp};
 
 pub(crate) const TIMER_RESOLUTION: Duration = Duration::from_millis(1);
 
 pub(crate) struct View<'a, M> {
     pub origin: u64,
+    pub incarnation: Option<u32>,
     pub dst: u64,
     pub kind: &'static str,
     pub message: &'a M,
@@ -248,6 +249,7 @@ pub(crate) struct Wait {
     pub hold: Hold,
     pub then: Duration,
     pub matched: Offset,
+    pub reborn: bool,
 }
 
 impl Wait {
@@ -255,7 +257,7 @@ impl Wait {
         let Hold { after, cap, .. } = self.hold;
         match known {
             Known::Fired(fired) if fired.release(after) <= cap => {
-                let release = match self.matched < fired.event_at {
+                let release = match self.matched < fired.event_at && !self.reborn {
                     true => Release::ByTrigger,
                     false => Release::ByAfter,
                 };
@@ -359,11 +361,13 @@ impl<M> Engine<M> {
             return Fate::After(delay);
         };
         let now = view.now;
+        let Trigger::Booted { node, incarnation } = hold.until;
         let wait = Wait {
             rule,
             hold,
             then: delay,
             matched: now,
+            reborn: view.origin == node && view.incarnation.is_some_and(|own| own >= incarnation),
         };
         match wait.settle(self.board.known(hold.until), now) {
             Some((at, _)) if at <= now => Fate::After(delay),
@@ -444,6 +448,98 @@ impl<A: Copy + Ord, T> Pending<A, T> {
     pub(crate) fn unreleased(self) -> impl Iterator<Item = (A, T)> {
         self.queue.into_iter().map(|((at, _), item)| (at, item))
     }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.queue.len()
+    }
+}
+
+pub(crate) fn instant_at(at: Offset, now: Offset, instant: Instant) -> Instant {
+    match at >= now {
+        true => instant + at.since(now),
+        false => instant.checked_sub(now.since(at)).unwrap_or(instant),
+    }
+}
+
+pub(crate) struct Held<T> {
+    pub due: Pending<Instant, T>,
+    waiting: Pending<Instant, (Wait, T)>,
+    fired: bool,
+    released: BTreeMap<usize, Count>,
+}
+
+impl<T> Default for Held<T> {
+    fn default() -> Self {
+        Self {
+            due: Pending::default(),
+            waiting: Pending::default(),
+            fired: false,
+            released: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T> Held<T> {
+    pub(crate) fn wait(&mut self, board: &dyn Board, wait: Wait, item: T, now: Offset) {
+        let instant = Instant::now();
+        self.waiting
+            .push(instant_at(wait.hold.cap, now, instant), (wait, item));
+        self.fired |= matches!(board.known(wait.hold.until), Known::Fired(_));
+    }
+
+    pub(crate) fn fired(&mut self) {
+        self.fired = true;
+    }
+
+    pub(crate) fn settle(&mut self, board: &dyn Board, now: Offset) {
+        let instant = Instant::now();
+        let settling = match std::mem::take(&mut self.fired) {
+            true => std::mem::take(&mut self.waiting).unreleased().collect(),
+            false => self.waiting.due(instant),
+        };
+        for (cap, (wait, item)) in settling {
+            let Some((at, release)) = wait.settle(board.known(wait.hold.until), now) else {
+                self.waiting.push(cap, (wait, item));
+                continue;
+            };
+            self.released
+                .entry(wait.rule)
+                .or_default()
+                .released(release);
+            self.due
+                .push(instant_at(at, now, instant) + wait.then, item);
+        }
+    }
+
+    pub(crate) fn next_wake(&self) -> Option<Instant> {
+        let caps = self.waiting.next_wake();
+        caps.into_iter().chain(self.due.next_wake()).min()
+    }
+
+    pub(crate) fn released(&self, rules: usize) -> Vec<Count> {
+        (0..rules)
+            .map(|rule| self.released.get(&rule).copied().unwrap_or_default())
+            .collect()
+    }
+
+    pub(crate) fn unreleased(
+        self,
+        end: Instant,
+        at: impl Fn(Instant, &T) -> Instant,
+    ) -> Unreleased {
+        let waiting = self
+            .waiting
+            .unreleased()
+            .map(|(cap, (_, item))| (cap, item));
+        let due = waiting.chain(self.due.unreleased());
+        Unreleased::of(due.map(|(when, item)| at(when, &item)), end)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
 }
 
 #[cfg(test)]
@@ -464,6 +560,7 @@ mod tests {
     fn view(origin: u64, dst: u64, kind: &'static str, now: Offset) -> View<'static, ()> {
         View {
             origin,
+            incarnation: None,
             dst,
             kind,
             message: &(),
@@ -738,6 +835,25 @@ mod tests {
             wait.settle(board.known(BOOTED), ms(390)),
             Some((ms(400), Release::ByCap))
         );
+    }
+
+    #[test]
+    fn a_match_from_the_rebooted_incarnation_itself_releases_after_not_by_the_trigger() {
+        let mut engine = held(booted_at(100), vec![(Match::any(), hold(50, 400))]);
+        for incarnation in [Some(1), Some(2), Some(0), None] {
+            let view = View {
+                incarnation,
+                ..view(2, 1, VOTE, ms(20))
+            };
+            engine.decide(&view);
+        }
+        let count = Count {
+            acted: 4,
+            by_trigger: 2,
+            by_after: 2,
+            by_cap: 0,
+        };
+        assert_eq!(engine.counts(), [count]);
     }
 
     #[test]

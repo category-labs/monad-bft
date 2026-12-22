@@ -37,6 +37,7 @@ use crate::{
     observe::{Observed, RunLog},
     offset::{Offset, WallClock},
     recorder::Recorder,
+    rules::{Action, LiveBoard},
     run_record::{NodeFailure, never_ran, ran_late},
     scenario::{Change, Needs, Persist, PersistLog, Scenario},
     tap::{Observer, Tap},
@@ -124,6 +125,29 @@ pub(crate) async fn release_until(
         if ended {
             return releases;
         }
+    }
+}
+
+pub(crate) fn print_fires(scenario: &Scenario, board: &LiveBoard, source: &str, seen_apart: bool) {
+    let awaited: Vec<_> = scenario
+        .wire_ops()
+        .iter()
+        .flat_map(|op| &op.rules)
+        .filter_map(|rule| match rule.action {
+            Action::Hold(hold) => Some(hold.until),
+            Action::Drop | Action::Delay(_) => None,
+        })
+        .collect();
+    let fires = board.fires().into_iter();
+    for (trigger, fired) in fires.filter(|(trigger, _)| awaited.contains(trigger)) {
+        let seen = match seen_apart {
+            true => format!(", seen {:?} later", fired.lag()),
+            false => String::new(),
+        };
+        println!(
+            "  trigger {trigger:?} fired at {:?} ({source}){seen}",
+            fired.event_at
+        );
     }
 }
 

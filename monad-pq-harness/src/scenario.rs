@@ -295,6 +295,7 @@ pub enum OpKind {
     Restart,
     Join,
     Delay,
+    Hold,
 }
 
 impl Op {
