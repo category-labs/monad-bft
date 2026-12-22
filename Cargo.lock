@@ -6185,6 +6185,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-rlp",
  "bytes",
+ "hdrhistogram",
  "monad-mcp-common",
  "monad-mcp-ledger",
  "monad-mcp-node",

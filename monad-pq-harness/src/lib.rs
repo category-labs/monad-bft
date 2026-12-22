@@ -21,6 +21,7 @@ mod files;
 mod fragment_attack;
 mod inprocess;
 mod mover;
+pub mod mux;
 mod needs;
 pub mod observe;
 pub mod offset;

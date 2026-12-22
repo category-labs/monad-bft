@@ -1,0 +1,906 @@
+// Copyright (C) 2025 Category Labs, Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io, mem,
+    net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket},
+    sync::{Arc, Mutex, MutexGuard},
+    thread::JoinHandle,
+    time::Instant,
+};
+
+use alloy_rlp::Decodable as _;
+use bytes::Bytes;
+use hdrhistogram::Histogram;
+use monad_pq_api::NodeId;
+use monad_pq_cadence::CadenceWireMsg;
+use monad_pq_net::wire::{CADENCE, Frame, MAX_FRAME_LEN, WireMessage, decode_any_frame};
+use tokio::{net::UdpSocket, sync::oneshot};
+
+use crate::{
+    offset::Offset,
+    recorder::{Recorder, VoteKey, cadence_vote_key},
+};
+
+pub const VERSION: u32 = 0;
+const MAX_PER_WAKE: u64 = 64;
+const MAX_RECV_ERRORS: u32 = 64;
+
+pub type CountKey = (u64, u32, u32);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub forwarded: u64,
+    pub delivered: u64,
+    pub send_failed: u64,
+    pub unparsed: u64,
+    pub late_from_down: u64,
+    pub claimed_other: u64,
+    pub cadence_undecoded: u64,
+    pub cadence_fragments: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToDown {
+    pub scheduled: u64,
+    pub before_end: u64,
+    pub after_end: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentVote {
+    pub key: VoteKey,
+    pub incarnation: u32,
+    pub bytes: Bytes,
+    pub at: Offset,
+}
+
+pub struct MuxReport {
+    pub counts: BTreeMap<CountKey, Counts>,
+    pub to_down: BTreeMap<u64, ToDown>,
+    pub foreign: u64,
+    pub after_quiesce: u64,
+    pub recv_errors: u64,
+    pub relay_errors: BTreeMap<u64, String>,
+    pub kernel_drops: Vec<Option<u64>>,
+    pub max_per_wake: u64,
+    pub hold: Histogram<u64>,
+    pub votes: BTreeMap<u64, Vec<SentVote>>,
+}
+
+impl MuxReport {
+    pub fn record_votes(&self, node: u64, recorder: &mut Recorder) {
+        for vote in self.votes.get(&node).into_iter().flatten() {
+            recorder.vote_sent(vote.key, vote.incarnation, &vote.bytes, vote.at);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn udp_drops(address: SocketAddr) -> Option<u64> {
+    let table = match address {
+        SocketAddr::V4(_) => "/proc/net/udp",
+        SocketAddr::V6(_) => "/proc/net/udp6",
+    };
+    let table = std::fs::read_to_string(table).ok()?;
+    table.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let local = proc_address(fields.get(1)?)?;
+        let same = local.ip() == address.ip() && local.port() == address.port();
+        same.then(|| fields.last()?.parse().ok()).flatten()
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn udp_drops(_address: SocketAddr) -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn proc_address(field: &str) -> Option<SocketAddr> {
+    let (ip, port) = field.split_once(':')?;
+    let port = u16::from_str_radix(port, 16).ok()?;
+    let mut octets = Vec::new();
+    for word in 0..ip.len() / 8 {
+        let word = u32::from_str_radix(ip.get(word * 8..word * 8 + 8)?, 16).ok()?;
+        octets.extend(word.to_ne_bytes());
+    }
+    let ip: std::net::IpAddr = match octets.len() {
+        4 => <[u8; 4]>::try_from(octets).ok()?.into(),
+        16 => <[u8; 16]>::try_from(octets).ok()?.into(),
+        _ => return None,
+    };
+    Some(SocketAddr::new(ip, port))
+}
+
+type Clock = Box<dyn Fn() -> Offset + Send>;
+
+type Ended = (BTreeMap<u64, String>, Vec<Option<u64>>);
+
+fn hold_histogram() -> Histogram<u64> {
+    Histogram::new_with_bounds(1, 60_000_000_000, 3).expect("valid bounds")
+}
+
+struct State {
+    frozen: bool,
+    end: Instant,
+    now: Clock,
+    bound: BTreeMap<u64, (u32, SocketAddr)>,
+    live: BTreeMap<SocketAddr, (u64, u32)>,
+    retired: BTreeMap<SocketAddr, (u64, u32)>,
+    scheduled_down: BTreeSet<u64>,
+    counts: BTreeMap<CountKey, Counts>,
+    to_down: BTreeMap<u64, ToDown>,
+    foreign: u64,
+    after_quiesce: u64,
+    recv_errors: u64,
+    max_per_wake: u64,
+    hold: Histogram<u64>,
+    votes: BTreeMap<u64, BTreeMap<(VoteKey, u32, Bytes), Offset>>,
+}
+
+impl State {
+    fn counts(&mut self, node: u64, incarnation: u32) -> &mut Counts {
+        self.counts.entry((node, incarnation, VERSION)).or_default()
+    }
+
+    fn retire(&mut self, node: u64) {
+        if let Some((incarnation, address)) = self.bound.remove(&node) {
+            self.live.remove(&address);
+            self.retired.insert(address, (node, incarnation));
+        }
+    }
+
+    fn relay(
+        &mut self,
+        sockets: &[Arc<UdpSocket>],
+        to: u64,
+        from: SocketAddr,
+        datagram: &[u8],
+        received: Instant,
+    ) {
+        if self.frozen {
+            self.after_quiesce += 1;
+            return;
+        }
+        let (origin, incarnation) = if let Some(&live) = self.live.get(&from) {
+            self.forward(sockets, live, to, datagram, received);
+            live
+        } else if let Some(&(node, incarnation)) = self.retired.get(&from) {
+            self.counts(node, incarnation).late_from_down += 1;
+            (node, incarnation)
+        } else {
+            self.foreign += 1;
+            return;
+        };
+        self.observe(origin, incarnation, datagram);
+    }
+
+    fn forward(
+        &mut self,
+        sockets: &[Arc<UdpSocket>],
+        (origin, incarnation): (u64, u32),
+        to: u64,
+        datagram: &[u8],
+        received: Instant,
+    ) {
+        let Some((to_incarnation, address)) = self.bound.get(&to).copied() else {
+            let scheduled = self.scheduled_down.contains(&to);
+            let before_end = Instant::now() < self.end;
+            let to_down = self.to_down.entry(to).or_default();
+            match (scheduled, before_end) {
+                (true, _) => to_down.scheduled += 1,
+                (false, true) => to_down.before_end += 1,
+                (false, false) => to_down.after_end += 1,
+            }
+            return;
+        };
+        if sockets[origin as usize]
+            .try_send_to(datagram, address)
+            .is_err()
+        {
+            self.counts(origin, incarnation).send_failed += 1;
+            return;
+        }
+        self.hold
+            .saturating_record(received.elapsed().as_nanos() as u64);
+        self.counts(origin, incarnation).forwarded += 1;
+        self.counts(to, to_incarnation).delivered += 1;
+    }
+
+    fn observe(&mut self, origin: u64, incarnation: u32, datagram: &[u8]) {
+        let frame = (datagram.len() <= MAX_FRAME_LEN)
+            .then(|| decode_any_frame(datagram))
+            .flatten();
+        let counts = self.counts(origin, incarnation);
+        let Some((sender, frame)) = frame else {
+            counts.unparsed += 1;
+            return;
+        };
+        if sender != NodeId::dummy(origin) {
+            counts.claimed_other += 1;
+        }
+        let bytes = match frame {
+            Frame::Message(WireMessage::Cadence(bytes)) => bytes,
+            Frame::Fragment(fragment) if fragment.inner_kind == CADENCE => {
+                counts.cadence_fragments += 1;
+                return;
+            }
+            _ => return,
+        };
+        let Ok(message) = CadenceWireMsg::decode(&mut &bytes[..]) else {
+            counts.cadence_undecoded += 1;
+            return;
+        };
+        let Some(key) = cadence_vote_key(message) else {
+            return;
+        };
+        let at = (self.now)();
+        let sent = self.votes.entry(origin).or_default();
+        sent.entry((key, incarnation, bytes)).or_insert(at);
+    }
+}
+
+pub struct Mux {
+    addresses: Vec<SocketAddr>,
+    state: Arc<Mutex<State>>,
+    shutdown: Option<oneshot::Sender<()>>,
+    thread: Option<JoinHandle<Ended>>,
+}
+
+impl Mux {
+    pub fn start(
+        validators: u64,
+        end: Instant,
+        now: impl Fn() -> Offset + Send + 'static,
+    ) -> io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?;
+        let mut sockets = Vec::new();
+        for _ in 0..validators {
+            let socket = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+            socket.set_nonblocking(true)?;
+            let _entered = runtime.enter();
+            sockets.push(Arc::new(UdpSocket::from_std(socket)?));
+        }
+        let addresses = sockets
+            .iter()
+            .map(|socket| socket.local_addr())
+            .collect::<io::Result<_>>()?;
+        let state = Arc::new(Mutex::new(State {
+            frozen: false,
+            end,
+            now: Box::new(now),
+            bound: BTreeMap::new(),
+            live: BTreeMap::new(),
+            retired: BTreeMap::new(),
+            scheduled_down: BTreeSet::new(),
+            counts: BTreeMap::new(),
+            to_down: BTreeMap::new(),
+            foreign: 0,
+            after_quiesce: 0,
+            recv_errors: 0,
+            max_per_wake: 0,
+            hold: hold_histogram(),
+            votes: BTreeMap::new(),
+        }));
+        let (shutdown, stopped) = oneshot::channel();
+        let shared = state.clone();
+        let thread = std::thread::Builder::new()
+            .name("pq-mux".into())
+            .spawn(move || runtime.block_on(run(sockets, shared, stopped)))?;
+        Ok(Self {
+            addresses,
+            state,
+            shutdown: Some(shutdown),
+            thread: Some(thread),
+        })
+    }
+
+    pub fn addresses(&self) -> &[SocketAddr] {
+        &self.addresses
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .expect("the mux state is poisoned: a relay panicked")
+    }
+
+    fn assert_validator(&self, node: u64) {
+        let validators = self.addresses.len();
+        assert!(
+            (node as usize) < validators,
+            "node {node} is not one of the {validators} validators"
+        );
+    }
+
+    pub fn up(&self, node: u64, incarnation: u32, bound: SocketAddr) {
+        self.assert_validator(node);
+        let mut state = self.state();
+        state.retire(node);
+        state.retired.remove(&bound);
+        state.scheduled_down.remove(&node);
+        state.bound.insert(node, (incarnation, bound));
+        state.live.insert(bound, (node, incarnation));
+    }
+
+    pub fn down(&self, node: u64) {
+        self.assert_validator(node);
+        let mut state = self.state();
+        state.retire(node);
+        state.scheduled_down.insert(node);
+    }
+
+    pub fn close(&self, node: u64) {
+        self.assert_validator(node);
+        let mut state = self.state();
+        state.retire(node);
+        state.scheduled_down.remove(&node);
+    }
+
+    pub fn quiesce(&self) {
+        self.state().frozen = true;
+    }
+
+    pub fn stop(mut self) -> MuxReport {
+        self.quiesce();
+        let (relay_errors, kernel_drops) = self.join().expect("stopped once");
+        let mut state = self.state();
+        let votes = mem::take(&mut state.votes)
+            .into_iter()
+            .map(|(node, sent)| {
+                let sent = sent
+                    .into_iter()
+                    .map(|((key, incarnation, bytes), at)| SentVote {
+                        key,
+                        incarnation,
+                        bytes,
+                        at,
+                    });
+                (node, sent.collect())
+            })
+            .collect();
+        MuxReport {
+            counts: mem::take(&mut state.counts),
+            to_down: mem::take(&mut state.to_down),
+            foreign: state.foreign,
+            after_quiesce: state.after_quiesce,
+            recv_errors: state.recv_errors,
+            relay_errors,
+            kernel_drops,
+            max_per_wake: state.max_per_wake,
+            hold: mem::replace(&mut state.hold, hold_histogram()),
+            votes,
+        }
+    }
+
+    fn join(&mut self) -> Option<Ended> {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        let thread = self.thread.take()?;
+        Some(thread.join().expect("the mux thread does not panic"))
+    }
+}
+
+impl Drop for Mux {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+async fn run(
+    sockets: Vec<Arc<UdpSocket>>,
+    state: Arc<Mutex<State>>,
+    stopped: oneshot::Receiver<()>,
+) -> Ended {
+    let sockets: Arc<[Arc<UdpSocket>]> = sockets.into();
+    let relays: Vec<_> = (0..sockets.len() as u64)
+        .map(|to| tokio::spawn(relay(to, sockets.clone(), state.clone())))
+        .collect();
+    let _ = stopped.await;
+    let mut errors = BTreeMap::new();
+    for (to, relay) in (0..).zip(relays) {
+        if !relay.is_finished() {
+            relay.abort();
+            continue;
+        }
+        let error = match relay.await {
+            Ok(Ok(())) => "ended".to_owned(),
+            Ok(Err(error)) => error,
+            Err(error) => error.to_string(),
+        };
+        errors.insert(to, error);
+    }
+    let drops = sockets
+        .iter()
+        .map(|socket| socket.local_addr().ok().and_then(udp_drops))
+        .collect();
+    (errors, drops)
+}
+
+fn lock(state: &Mutex<State>) -> Result<MutexGuard<'_, State>, String> {
+    state
+        .lock()
+        .map_err(|_| "the mux state is poisoned".to_owned())
+}
+
+async fn relay(
+    to: u64,
+    sockets: Arc<[Arc<UdpSocket>]>,
+    state: Arc<Mutex<State>>,
+) -> Result<(), String> {
+    let socket = &sockets[to as usize];
+    let mut buffer = vec![0u8; MAX_FRAME_LEN + 1];
+    let mut errors = 0;
+    loop {
+        socket.readable().await.map_err(|error| error.to_string())?;
+        let mut drained = 0;
+        while drained < MAX_PER_WAKE {
+            match socket.try_recv_from(&mut buffer) {
+                Ok((len, from)) => {
+                    let received = Instant::now();
+                    errors = 0;
+                    drained += 1;
+                    lock(&state)?.relay(&sockets, to, from, &buffer[..len], received);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => {
+                    errors += 1;
+                    lock(&state)?.recv_errors += 1;
+                    if errors >= MAX_RECV_ERRORS {
+                        return Err(error.to_string());
+                    }
+                    break;
+                }
+            }
+        }
+        {
+            let mut state = lock(&state)?;
+            state.max_per_wake = state.max_per_wake.max(drained);
+        }
+        if drained == MAX_PER_WAKE {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use monad_pq_api::{
+        Entry, EpochHandle, Lanes, Outbound, Recipients, Slot, WirePriority,
+        transport::{PeerTable, TransportInput, TransportOutput},
+    };
+    use monad_pq_net::{
+        transport::{Link, TransportHandle, udp::UdpTransport},
+        wire::{encode_frame, frames_of},
+    };
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::{configgen::ConfigGen, sim::cadence_message};
+
+    const LATER: Duration = Duration::from_secs(600);
+
+    fn epoch(validators: u64) -> EpochHandle {
+        let config = ConfigGen::sim(validators, 1).node(0);
+        config.node.epoch_manager().expect("valid").genesis()
+    }
+
+    fn start(validators: u64) -> Mux {
+        Mux::start(validators, Instant::now() + LATER, || Offset::ZERO).expect("binds")
+    }
+
+    async fn node(mux: &Mux, id: u64) -> TransportHandle {
+        let peers: PeerTable = (0..mux.addresses().len() as u64)
+            .map(|peer| (NodeId::dummy(peer), mux.addresses()[peer as usize]))
+            .collect();
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let validators = mux.addresses().len() as u64;
+        let udp = UdpTransport::bind(NodeId::dummy(id), local, peers, epoch(validators))
+            .await
+            .expect("binds");
+        mux.up(id, 0, udp.local_addr().expect("bound"));
+        let (handle, link) = Link::pair();
+        udp.spawn(link);
+        handle
+    }
+
+    fn send(handle: &TransportHandle, to: &[u64], message: WireMessage) {
+        let to = Recipients::Nodes(to.iter().copied().map(NodeId::dummy).collect());
+        let qos = WirePriority::Regular;
+        handle.send(TransportInput::ToWire(Outbound { to, message, qos }));
+    }
+
+    async fn next(handle: &mut TransportHandle) -> Option<(NodeId, WireMessage)> {
+        let output = timeout(Duration::from_millis(300), handle.recv())
+            .await
+            .ok()??;
+        match output {
+            TransportOutput::FromWire(inbound) => Some((inbound.sender, inbound.message)),
+            TransportOutput::LinkLatency(_) => None,
+        }
+    }
+
+    fn vote(lanes: usize) -> WireMessage {
+        let entries = Lanes::new(lanes, |_| Entry::Excluded);
+        let key = NodeId::dummy(0).keypair();
+        cadence_message(CadenceWireMsg::signed_vote(Slot(20), entries, &key))
+    }
+
+    fn socket() -> StdUdpSocket {
+        let socket = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("binds");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("sets");
+        socket
+    }
+
+    fn address(socket: &StdUdpSocket) -> SocketAddr {
+        socket.local_addr().expect("bound")
+    }
+
+    fn frame(sender: u64, message: &WireMessage) -> Bytes {
+        encode_frame(NodeId::dummy(sender), message)
+    }
+
+    fn tx(body: &'static [u8]) -> WireMessage {
+        WireMessage::Tx(Bytes::from_static(body))
+    }
+
+    fn received(socket: &StdUdpSocket) -> Option<Bytes> {
+        let mut buffer = [0u8; MAX_FRAME_LEN + 1];
+        let (len, _) = socket.recv_from(&mut buffer).ok()?;
+        Some(Bytes::copy_from_slice(&buffer[..len]))
+    }
+
+    fn settle(mux: &Mux, done: impl Fn(&State) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(&mux.state()) {
+            assert!(Instant::now() < deadline, "the mux did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    async fn settled(mux: &Mux, done: impl Fn(&State) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(&mux.state()) {
+            assert!(Instant::now() < deadline, "the mux did not settle");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn counted(mux: &Mux, key: CountKey, count: impl Fn(&Counts) -> u64, expected: u64) {
+        settle(mux, |state| {
+            state.counts.get(&key).map_or(0, &count) >= expected
+        });
+    }
+
+    #[tokio::test]
+    async fn the_mux_relays_live_sources_and_decodes_their_votes() {
+        let mux = start(3);
+        let node_0 = node(&mux, 0).await;
+        let mut node_1 = node(&mux, 1).await;
+        let mut node_2 = node(&mux, 2).await;
+
+        send(&node_0, &[1], tx(b"tx"));
+        assert_eq!(next(&mut node_1).await, Some((NodeId::dummy(0), tx(b"tx"))));
+
+        let large = WireMessage::ChainSync(Bytes::from(vec![9; 5_000]));
+        let fragments = frames_of(NodeId::dummy(0), 0, &large).expect("fits").len() as u64;
+        assert!(fragments > 1);
+        send(&node_0, &[1, 2], large.clone());
+        for receiver in [&mut node_1, &mut node_2] {
+            assert_eq!(
+                next(receiver).await,
+                Some((NodeId::dummy(0), large.clone()))
+            );
+        }
+
+        let (vote_1, vote_2) = (vote(1), vote(2));
+        send(&node_0, &[1], vote_1.clone());
+        send(&node_0, &[2], vote_2.clone());
+        assert_eq!(
+            next(&mut node_1).await,
+            Some((NodeId::dummy(0), vote_1.clone()))
+        );
+        assert_eq!(
+            next(&mut node_2).await,
+            Some((NodeId::dummy(0), vote_2.clone()))
+        );
+
+        let stranger = socket();
+        stranger
+            .send_to(&frame(0, &tx(b"x")), mux.addresses()[1])
+            .expect("sends");
+        settled(&mux, |state| state.foreign == 1).await;
+        assert_eq!(next(&mut node_1).await, None);
+
+        mux.down(1);
+        send(&node_0, &[1], tx(b"late"));
+        settled(&mux, |state| {
+            state
+                .to_down
+                .get(&1)
+                .is_some_and(|to_down| to_down.scheduled == 1)
+        })
+        .await;
+        assert_eq!(next(&mut node_1).await, None);
+
+        let report = mux.stop();
+        let forwarded = 1 + 2 * fragments + 2;
+        let sent = Counts {
+            forwarded,
+            ..Counts::default()
+        };
+        assert_eq!(report.counts[&(0, 0, VERSION)], sent);
+        assert_eq!(report.counts[&(1, 0, VERSION)].delivered, 1 + fragments + 1);
+        assert_eq!(report.counts[&(2, 0, VERSION)].delivered, 1 + fragments);
+        let to_down = ToDown {
+            scheduled: 1,
+            ..ToDown::default()
+        };
+        assert_eq!(report.to_down, BTreeMap::from([(1, to_down)]));
+        assert_eq!(report.foreign, 1);
+        assert_eq!(report.hold.len(), forwarded);
+        assert!(report.max_per_wake >= 1);
+        assert_eq!(report.relay_errors, BTreeMap::new());
+        assert_eq!(report.recv_errors, 0);
+        if cfg!(target_os = "linux") {
+            assert_eq!(report.kernel_drops, vec![Some(0); 3]);
+        }
+
+        let key = (Slot(20), "vote", 0);
+        let votes = &report.votes[&0];
+        let payloads: Vec<&Bytes> = votes.iter().map(|vote| &vote.bytes).collect();
+        assert_eq!(payloads, {
+            let mut expected = vec![vote_1.payload(), vote_2.payload()];
+            expected.sort();
+            expected
+        });
+        assert!(
+            votes
+                .iter()
+                .all(|vote| vote.key == key && vote.incarnation == 0)
+        );
+        assert!(!report.votes.contains_key(&1));
+
+        let mut recorder = Recorder::default();
+        report.record_votes(0, &mut recorder);
+        assert_eq!(recorder.own_votes()[&key].len(), 2);
+    }
+
+    #[test]
+    fn a_down_incarnation_is_still_observed_and_a_new_one_is_counted_apart() {
+        let mux = start(2);
+        let (first, second, peer) = (socket(), socket(), socket());
+        mux.up(0, 0, address(&first));
+        mux.up(1, 0, address(&peer));
+        let to_peer = mux.addresses()[1];
+
+        let (before, after) = (vote(1), vote(2));
+        first.send_to(&frame(0, &before), to_peer).expect("sends");
+        assert_eq!(received(&peer), Some(frame(0, &before)));
+
+        mux.down(0);
+        first.send_to(&frame(0, &after), to_peer).expect("sends");
+        mux.up(0, 1, address(&second));
+        second
+            .send_to(&frame(0, &tx(b"1")), to_peer)
+            .expect("sends");
+        assert_eq!(received(&peer), Some(frame(0, &tx(b"1"))));
+
+        mux.up(0, 2, address(&first));
+        first.send_to(&frame(0, &tx(b"2")), to_peer).expect("sends");
+        assert_eq!(received(&peer), Some(frame(0, &tx(b"2"))));
+
+        let report = mux.stop();
+        let first_counts = Counts {
+            forwarded: 1,
+            late_from_down: 1,
+            ..Counts::default()
+        };
+        assert_eq!(report.counts[&(0, 0, VERSION)], first_counts);
+        assert_eq!(report.counts[&(0, 1, VERSION)].forwarded, 1);
+        assert_eq!(report.counts[&(0, 2, VERSION)].forwarded, 1);
+        assert_eq!(report.counts[&(1, 0, VERSION)].delivered, 3);
+        assert_eq!(report.foreign, 0);
+        let votes: Vec<(&Bytes, u32)> = report.votes[&0]
+            .iter()
+            .map(|vote| (&vote.bytes, vote.incarnation))
+            .collect();
+        let mut expected = vec![(before.payload(), 0), (after.payload(), 0)];
+        expected.sort();
+        assert_eq!(votes, expected);
+    }
+
+    #[test]
+    fn undeliverable_datagrams_are_counted_by_cause() {
+        let mux = start(5);
+        let sender = socket();
+        mux.up(0, 0, address(&sender));
+        mux.up(2, 0, "[::1]:9".parse().expect("an address"));
+        mux.up(3, 0, address(&socket()));
+        mux.down(3);
+        mux.up(4, 0, address(&socket()));
+        mux.close(4);
+        for to in 1..5 {
+            let datagram = frame(0, &tx(b"t"));
+            sender
+                .send_to(&datagram, mux.addresses()[to])
+                .expect("sends");
+        }
+        settle(&mux, |state| state.to_down.len() == 3);
+        counted(&mux, (0, 0, VERSION), |counts| counts.send_failed, 1);
+        let report = mux.stop();
+        assert_eq!(report.counts[&(0, 0, VERSION)].send_failed, 1);
+        assert_eq!(report.counts[&(0, 0, VERSION)].forwarded, 0);
+        let before_end = ToDown {
+            before_end: 1,
+            ..ToDown::default()
+        };
+        let scheduled = ToDown {
+            scheduled: 1,
+            ..ToDown::default()
+        };
+        assert_eq!(
+            report.to_down,
+            BTreeMap::from([(1, before_end), (3, scheduled), (4, before_end)])
+        );
+
+        let ended = Mux::start(2, Instant::now(), || Offset::ZERO).expect("binds");
+        ended.up(0, 0, address(&sender));
+        sender
+            .send_to(&frame(0, &tx(b"t")), ended.addresses()[1])
+            .expect("sends");
+        settle(&ended, |state| state.to_down.contains_key(&1));
+        ended.quiesce();
+        sender
+            .send_to(&frame(0, &tx(b"t")), ended.addresses()[1])
+            .expect("sends");
+        settle(&ended, |state| state.after_quiesce == 1);
+        let report = ended.stop();
+        let after_end = ToDown {
+            after_end: 1,
+            ..ToDown::default()
+        };
+        assert_eq!(report.to_down, BTreeMap::from([(1, after_end)]));
+        assert_eq!(report.after_quiesce, 1);
+    }
+
+    #[test]
+    fn undecodable_cadence_is_counted_per_node() {
+        let mux = start(2);
+        let (sender, peer) = (socket(), socket());
+        mux.up(0, 0, address(&sender));
+        mux.up(1, 0, address(&peer));
+        let to_peer = mux.addresses()[1];
+        let large = WireMessage::Cadence(Bytes::from(vec![0; 5_000]));
+        let fragments = frames_of(NodeId::dummy(0), 0, &large).expect("fits");
+        let mut datagrams = vec![
+            frame(0, &WireMessage::Cadence(Bytes::from_static(b"junk"))),
+            frame(1, &tx(b"claimed")),
+            Bytes::from_static(b"x"),
+        ];
+        datagrams.extend(fragments.iter().cloned());
+        for datagram in &datagrams {
+            sender.send_to(datagram, to_peer).expect("sends");
+            assert_eq!(received(&peer).as_ref(), Some(datagram));
+        }
+        let report = mux.stop();
+        let counts = Counts {
+            forwarded: datagrams.len() as u64,
+            unparsed: 1,
+            claimed_other: 1,
+            cadence_undecoded: 1,
+            cadence_fragments: fragments.len() as u64,
+            ..Counts::default()
+        };
+        assert_eq!(report.counts[&(0, 0, VERSION)], counts);
+        assert!(!report.votes.contains_key(&0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kernel_drops_are_read_for_a_local_socket() {
+        let (unread, flooder) = (socket(), socket());
+        assert_eq!(udp_drops(address(&unread)), Some(0));
+        for _ in 0..200_000 {
+            flooder.send_to(b"x", address(&unread)).expect("sends");
+        }
+        assert!(udp_drops(address(&unread)).is_some_and(|drops| drops > 0));
+        assert_eq!(udp_drops("127.0.0.1:1".parse().expect("an address")), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "node 2 is not one of the 2 validators")]
+    fn only_validators_come_up() {
+        start(2).up(2, 0, address(&socket()));
+    }
+
+    fn hold_under_load(validators: u64, per_second: u64, run: Duration) {
+        let mux = start(validators);
+        let sockets: Vec<StdUdpSocket> = (0..validators)
+            .map(|id| {
+                let socket = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("binds");
+                mux.up(id, 0, socket.local_addr().expect("bound"));
+                socket
+            })
+            .collect();
+        let addresses = mux.addresses().to_vec();
+        std::thread::scope(|scope| {
+            for (id, socket) in sockets.iter().enumerate() {
+                let drain = socket.try_clone().expect("clones");
+                drain
+                    .set_read_timeout(Some(Duration::from_millis(100)))
+                    .expect("sets");
+                scope.spawn(move || {
+                    let mut buffer = [0u8; MAX_FRAME_LEN];
+                    let until = Instant::now() + run + Duration::from_millis(500);
+                    while Instant::now() < until {
+                        let _ = drain.recv_from(&mut buffer);
+                    }
+                });
+                let addresses = &addresses;
+                scope.spawn(move || {
+                    let payload = Bytes::from(vec![id as u8; 200]);
+                    let frame = frame(id as u64, &WireMessage::Cadence(payload));
+                    let interval = Duration::from_secs(1) / per_second as u32;
+                    let started = Instant::now();
+                    let mut sent = 0u32;
+                    while started.elapsed() < run {
+                        let to = (id + 1 + sent as usize % (addresses.len() - 1)) % addresses.len();
+                        socket.send_to(&frame, addresses[to]).expect("sends");
+                        sent += 1;
+                        if let Some(wait) = (interval * sent).checked_sub(started.elapsed()) {
+                            std::thread::sleep(wait);
+                        }
+                    }
+                });
+            }
+        });
+        let report = mux.stop();
+        let hold = &report.hold;
+        let forwarded: u64 = report.counts.values().map(|counts| counts.forwarded).sum();
+        let send_failed: u64 = report
+            .counts
+            .values()
+            .map(|counts| counts.send_failed)
+            .sum();
+        println!(
+            "n={validators} {per_second}/s/node {run:?}: forwarded={forwarded} \
+             send_failed={send_failed} kernel_drops={:?} max_per_wake={} \
+             p50={}ns p99={}ns max={}ns",
+            report.kernel_drops,
+            report.max_per_wake,
+            hold.value_at_quantile(0.5),
+            hold.value_at_quantile(0.99),
+            hold.max(),
+        );
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn hold_at_4_and_16() {
+        for validators in [4, 16] {
+            hold_under_load(validators, 300, Duration::from_secs(10));
+        }
+    }
+}

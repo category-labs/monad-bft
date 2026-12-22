@@ -42,7 +42,11 @@ pub fn cadence_of(message: &WireMessage) -> Option<CadenceWireMsg> {
 }
 
 pub(crate) fn vote_key(message: &WireMessage) -> Option<VoteKey> {
-    let key = match cadence_of(message)? {
+    cadence_vote_key(cadence_of(message)?)
+}
+
+pub(crate) fn cadence_vote_key(message: CadenceWireMsg) -> Option<VoteKey> {
+    let key = match message {
         CadenceWireMsg::Vote { slot, .. } => (slot, "vote", 0),
         CadenceWireMsg::PathVote { slot, .. } => (slot, "path-vote", 0),
         CadenceWireMsg::Finalized { slot, .. } => (slot, "finalized", 0),
