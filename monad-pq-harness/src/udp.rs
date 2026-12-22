@@ -21,21 +21,21 @@ use std::{
 
 use bytes::Bytes;
 use monad_pq_api::{NodeId, Slot};
-use monad_pq_net::wire::{WireMessage, frames_of};
-use monad_pq_node::harness::Clock;
+use monad_pq_net::wire::frames_of;
 
 use crate::{
     child::{self, ChildFaults, Event, Exit, Hosted, Ready, Spec},
-    configgen::{LATE_TOLERANCE, SLOT_INTERVAL},
-    files::{self, RunDir},
+    configgen::SLOT_INTERVAL,
+    files::RunDir,
+    host::{self, SendOp},
     mux::{Forger, Mux, MuxReport, Reused, udp_drops},
     observe,
     offset::{Offset, WallClock},
-    oracle::{Verdict, judge},
+    oracle::Verdict,
     recorder::Recorder,
-    run_record::{InjectCount, NodeFailure, RunRecords, ran_late},
-    runner::run_checks,
-    scenario::{Change, Injection, Lifecycle, Needs, Persist, PersistLog, Scenario},
+    run_record::{InjectCount, NodeFailure, RunRecords, late_unmeasured, ran_late},
+    runner::judge_and_check,
+    scenario::{Change, Injection, Lifecycle, Needs, Persist, Scenario},
     select::Selection,
     tap::finality,
 };
@@ -279,22 +279,7 @@ impl Supervisor<'_> {
         assert!(state.child.is_none(), "node {node} restarted while up");
         let dir = self.dir.node(node);
         let next = state.incarnation + 1;
-        match persist {
-            Persist::Kept => {}
-            Persist::Lost => {
-                files::remove(&dir, &files::LOGS);
-                state.recorder.persist_lost(next);
-            }
-            Persist::LedgerLost => files::remove(&dir, &[PersistLog::Ledger]),
-            Persist::Torn { logs } => {
-                for log in logs {
-                    if let Some(tear) = files::tear(&dir, log) {
-                        state.recorder.tore(next, log, tear);
-                    }
-                }
-            }
-        }
-        state.recorder.restarted();
+        host::restart(&dir, persist, next, &mut state.recorder);
         state.incarnation = next;
         self.spawn(node, state);
         let Some(child) = &mut state.child else {
@@ -337,30 +322,6 @@ impl Supervisor<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum SendOp {
-    Inject(usize, usize),
-    Txs(usize),
-}
-
-impl SendOp {
-    fn what(self) -> &'static str {
-        match self {
-            Self::Inject(..) => "an injection",
-            Self::Txs(_) => "a tx",
-        }
-    }
-}
-
-struct Planned {
-    at: Offset,
-    op: SendOp,
-    from: Option<u64>,
-    to: u64,
-    claimed: u64,
-    message: WireMessage,
-}
-
 struct Scheduled {
     at: Instant,
     op: SendOp,
@@ -379,30 +340,8 @@ struct Sent {
 }
 
 fn schedule(scenario: &Scenario, needs: &Needs, clock: WallClock) -> Vec<Scheduled> {
-    let mut planned = Vec::new();
-    for (op, injections) in scenario.injections().iter().enumerate() {
-        planned.extend((0..).zip(injections).map(|(index, injection)| Planned {
-            at: injection.at,
-            op: SendOp::Inject(op, index),
-            from: (injection.claimed < needs.nodes).then_some(injection.claimed),
-            to: injection.to,
-            claimed: injection.claimed,
-            message: injection.message.clone(),
-        }));
-    }
-    for (op, txs) in needs.txs.iter().enumerate() {
-        planned.extend(txs.sends(op).map(|(at, to, tx)| Planned {
-            at,
-            op: SendOp::Txs(op),
-            from: None,
-            to,
-            claimed: to,
-            message: WireMessage::Tx(tx.to_rlp()),
-        }));
-    }
-    planned.sort_by_key(|planned| planned.at);
     (0..)
-        .zip(planned)
+        .zip(host::planned(scenario, needs))
         .map(|(msg_id, planned)| {
             let (at, op) = (planned.at, planned.op);
             Scheduled {
@@ -410,7 +349,12 @@ fn schedule(scenario: &Scenario, needs: &Needs, clock: WallClock) -> Vec<Schedul
                     panic!("{} at {at:?} falls before the run starts", op.what())
                 }),
                 op,
-                from: planned.from,
+                from: match op {
+                    SendOp::Inject(..) => {
+                        (planned.claimed < needs.nodes).then_some(planned.claimed)
+                    }
+                    SendOp::Txs(_) => None,
+                },
                 to: planned.to,
                 datagrams: frames_of(NodeId::dummy(planned.claimed), msg_id, &planned.message)
                     .unwrap_or_else(|| panic!("{} is unframeable, unsupported on UDP", op.what())),
@@ -495,12 +439,12 @@ fn run_with(
     print!("{selection}");
     let started = Instant::now();
     let dir = RunDir::new();
-    let proposing = needs.timing.timing().propose_before_deadline.as_duration();
-    let lead = faults.lead.unwrap_or(proposing + SPAWN_LEAD);
-    let clock = WallClock::genesis_after(Clock::start(), lead);
-    let end = clock
-        .instant_of(needs.run_end())
-        .expect("the run ends after its genesis lead");
+    let host::Genesis {
+        proposing,
+        proposals_open,
+        clock,
+        end,
+    } = host::genesis(needs, faults.lead, SPAWN_LEAD);
     let mux = Mux::start(needs.nodes, end, move || clock.now())
         .unwrap_or_else(|error| panic!("the mux: {error}"));
     let forger = mux
@@ -533,7 +477,6 @@ fn run_with(
     for node in 0..needs.nodes {
         mux.down(node);
     }
-    let proposals_open = Offset::deadline(0) - proposing;
     let ready_by = clock
         .instant_of(proposals_open)
         .unwrap_or_else(Instant::now)
@@ -553,11 +496,8 @@ fn run_with(
                 Ok(None) if !late => {}
                 Ok(Some(ready)) => {
                     let at = supervisor.ready(node, state, ready);
-                    if at > proposals_open {
-                        let opened = format!("slot 0's proposals opened at {proposals_open:?}");
-                        state.failed(NodeFailure::Host(format!(
-                            "ready at {at:?}, after {opened}: the genesis lead is too short"
-                        )));
+                    if let Some(failure) = host::late_for_genesis("ready", at, proposals_open) {
+                        state.failed(failure);
                     }
                 }
                 Ok(None) => state.unready(format!(
@@ -609,12 +549,7 @@ fn run_with(
     let report = mux.stop();
     let mut unmeasured = mux_failures(&mut nodes, &report);
     unmeasured.extend(foreign(&mut nodes, &report));
-    if sent.late > LATE_TOLERANCE {
-        unmeasured.push(format!(
-            "an injection or tx ran {:?} late, past the {LATE_TOLERANCE:?} tolerance",
-            sent.late
-        ));
-    }
+    unmeasured.extend(late_unmeasured(sent.late));
     unmeasured.extend(sent.failures);
     reused_addresses(&mut nodes, &report.reused, &needs.restart_hazards);
     tap_only(&mut nodes, &report);
@@ -650,9 +585,7 @@ fn run_with(
             .collect(),
         unmeasured,
     };
-    let verdict = judge(&records, selection);
-    println!("{}", verdict.judged());
-    run_checks(scenario.take_checks(), &records, needs);
+    let verdict = judge_and_check(scenario, selection, &records);
     print_host(&nodes, &report, proposing, started.elapsed());
     if injecting {
         println!("  injections and txs ran late by at most {:?}", sent.late);
@@ -834,15 +767,7 @@ fn print_host(nodes: &[Node], report: &MuxReport, proposing: Duration, wall: Dur
             .boots
             .iter()
             .map(|(incarnation, booted)| {
-                let first_block_at = state
-                    .recorder
-                    .blocks()
-                    .keys()
-                    .filter_map(|slot| state.recorder.block_time(*slot))
-                    .filter(|at| at >= booted)
-                    .min();
-                let delay =
-                    first_block_at.map(|at| Offset::from_nanos(at.as_nanos() - booted.as_nanos()));
+                let delay = host::first_block_delay(&state.recorder, *booted);
                 format!(
                     "incarnation {incarnation} ready at {booted:?}, first new block {delay:?} \
                      after"
@@ -874,6 +799,7 @@ mod tests {
         chain_sync::{BlockEntry, ChainHash},
         da::Scheme,
     };
+    use monad_pq_net::wire::WireMessage;
 
     use super::*;
     use crate::{

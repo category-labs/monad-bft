@@ -17,7 +17,6 @@ mod hub;
 
 use std::{
     collections::BTreeMap,
-    convert::identity,
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, atomic::Ordering},
@@ -26,33 +25,32 @@ use std::{
 };
 
 use monad_pq_api::Timestamp;
-use monad_pq_net::{
-    transport::{Link, REASSEMBLY_TIMEOUT},
-    wire::WireMessage,
-};
-use monad_pq_node::harness::{Clock, HarnessOptions, HarnessTransport, WriterCrash, run_node_with};
+use monad_pq_net::transport::{Link, REASSEMBLY_TIMEOUT};
+use monad_pq_node::harness::{HarnessTransport, WriterCrash, run_node_with};
 use tokio::{sync::oneshot, task};
 use tracing::Instrument;
 
 use self::hub::{Carried, Due, Hub, Incarnation, Injections, PortFault, Tick};
 use crate::{
-    behavior::{self, Behavior, Lowered},
-    configgen::{ConfigGen, LATE_TOLERANCE, SLOT_INTERVAL, synthetic_address},
-    files::{self, RunDir},
+    behavior::{self, Behavior},
+    configgen::{ConfigGen, SLOT_INTERVAL, synthetic_address},
+    files::RunDir,
     fragment_attack::Poisoned,
+    host::{self, SendOp},
     lock,
     mover::Counters,
-    observe::{self, Observed, Panicked, RunLog, harness_code, harness_future},
+    observe::{self, Panicked, RunLog, harness_code, harness_future},
     offset::{Offset, WallClock},
-    oracle::{Verdict, judge},
+    oracle::Verdict,
     recorder::Recorder,
     run_record::{
-        FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, RunRecords, ran_late,
+        FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, RunRecords,
+        late_unmeasured, ran_late,
     },
-    runner::run_checks,
-    scenario::{Change, Lifecycle, Needs, Persist, PersistLog, Scenario},
+    runner::judge_and_check,
+    scenario::{Change, Lifecycle, Needs, Scenario},
     select::Selection,
-    tap::{Observer, Record, Tap, finality},
+    tap::{Observer, Record, finality},
 };
 
 const INBOUND_QUEUE: usize = 4096;
@@ -161,9 +159,12 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     print!("{selection}");
     let started = Instant::now();
     let dir = RunDir::new();
-    let proposing = needs.timing.timing().propose_before_deadline.as_duration();
-    let lead = faults.lead.unwrap_or(proposing + BOOT_MARGIN);
-    let clock = WallClock::genesis_after(Clock::start(), lead);
+    let host::Genesis {
+        proposing,
+        proposals_open,
+        clock,
+        end,
+    } = host::genesis(needs, faults.lead, BOOT_MARGIN);
     let generator = scenario
         .config_gen(needs)
         .synthetic_addresses()
@@ -177,9 +178,6 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
         );
     }
     let run = Arc::new(RunLog::register(needs.nodes));
-    let end = clock
-        .instant_of(needs.run_end())
-        .expect("the run ends after its genesis lead");
     let addresses: Vec<_> = (0..needs.nodes).map(synthetic_address).collect();
     let hub = Hub::new(&addresses, INBOUND_QUEUE, end);
     let recorders: Vec<Arc<Mutex<Recorder>>> = (0..needs.nodes).map(|_| Arc::default()).collect();
@@ -201,32 +199,18 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
         .iter()
         .map(|_| InjectCounters::default())
         .collect();
-    let mut due: Vec<Vec<(Offset, Due)>> = (0..needs.nodes).map(|_| Vec::new()).collect();
-    for (injections, counters) in scenario.injections().iter().zip(&injected) {
-        for injection in injections {
-            due[usize::try_from(injection.to).expect("a node index")].push((
-                injection.at,
-                Due {
-                    at: instant(injection.at),
-                    claimed: injection.claimed,
-                    message: injection.message.clone(),
-                    counters: counters.clone(),
-                },
-            ));
-        }
-    }
-    for ((op, sends), counters) in needs.txs.iter().enumerate().zip(&txs) {
-        for (at, to, tx) in sends.sends(op) {
-            due[usize::try_from(to).expect("a node index")].push((
-                at,
-                Due {
-                    at: instant(at),
-                    claimed: to,
-                    message: WireMessage::Tx(tx.to_rlp()),
-                    counters: counters.clone(),
-                },
-            ));
-        }
+    let mut due: Vec<Vec<Due>> = (0..needs.nodes).map(|_| Vec::new()).collect();
+    for planned in host::planned(scenario, needs) {
+        let counters = match planned.op {
+            SendOp::Inject(op, _) => &injected[op],
+            SendOp::Txs(op) => &txs[op],
+        };
+        due[usize::try_from(planned.to).expect("a node index")].push(Due {
+            at: instant(planned.at),
+            claimed: planned.claimed,
+            message: planned.message,
+            counters: counters.clone(),
+        });
     }
     let mut ticks: Vec<Vec<Tick>> = (0..needs.nodes).map(|_| Vec::new()).collect();
     for (op, inject) in needs.fragment_injects.iter().enumerate() {
@@ -244,11 +228,9 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     let injections: Vec<Arc<Mutex<Injections>>> = due
         .into_iter()
         .zip(ticks)
-        .map(|(mut due, mut ticks)| {
-            due.sort_by_key(|(at, _)| *at);
+        .map(|(due, mut ticks)| {
             ticks.sort_by_key(|tick| tick.at);
-            let due = due.into_iter().map(|(_, due)| due).collect();
-            Arc::new(Mutex::new(Injections::new(due, ticks.into())))
+            Arc::new(Mutex::new(Injections::new(due.into(), ticks.into())))
         })
         .collect();
     let lives: Vec<Lifecycle> = (0..needs.nodes)
@@ -297,7 +279,6 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     let expiry = hub.timestamp_at(end) + REASSEMBLY_TIMEOUT;
     let (fragments, drops) = fragment_counts(needs, carried, expiry, &run);
     let mut panics = run.take_panics();
-    let proposals_open = Offset::deadline(0) - proposing;
     let mut settled = Vec::new();
     let mut nodes = Vec::new();
     for ((node, recorder), joined) in (0..).zip(&recorders).zip(joined) {
@@ -320,12 +301,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
         .map(|injections| lock(injections).late())
         .max()
         .unwrap_or_default();
-    let unmeasured = (late > LATE_TOLERANCE)
-        .then(|| {
-            format!("an injection or tx ran {late:?} late, past the {LATE_TOLERANCE:?} tolerance")
-        })
-        .into_iter()
-        .collect();
+    let unmeasured = late_unmeasured(late).into_iter().collect();
     let records = RunRecords {
         nodes,
         wire_counts: Vec::new(),
@@ -344,9 +320,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
         double_votes: behavior::double_votes(&lowerings, needs.double_votes.len()),
         unmeasured,
     };
-    let verdict = judge(&records, selection);
-    println!("{}", verdict.judged());
-    run_checks(scenario.take_checks(), &records, needs);
+    let verdict = judge_and_check(scenario, selection, &records);
     print_host(&settled, proposing, started.elapsed());
     if injecting {
         println!("  injections and txs ran late by at most {late:?}");
@@ -425,16 +399,8 @@ fn drain_blocks(run: &RunLog, node: u64, recorder: &mut Recorder) {
     for block in run.take_blocks(node) {
         recorder.block(block.entry, block.path, block.at);
     }
-    if let Some(unpaired) = run.unpaired(node) {
-        recorder.failed(NodeFailure::Host(format!(
-            "slot {} {:?} never paired with its other half",
-            unpaired.slot.0, unpaired.half
-        )));
-    }
-    for error in run.pairing_errors(node) {
-        recorder.failed(NodeFailure::Host(format!(
-            "block halves mispaired: {error:?}"
-        )));
+    for failure in host::pairing_failures(run, node) {
+        recorder.failed(NodeFailure::Host(failure));
     }
 }
 
@@ -451,15 +417,13 @@ fn settle(
     }
     match joined {
         Joined::Ended(end) => {
-            if let Some((_, booted)) = end
+            if let Some(failure) = end
                 .boots
                 .first()
-                .filter(|(incarnation, booted)| *incarnation == 0 && *booted > proposals_open)
+                .filter(|(incarnation, _)| *incarnation == 0)
+                .and_then(|(_, booted)| host::late_for_genesis("booted", *booted, proposals_open))
             {
-                recorder.failed(NodeFailure::Host(format!(
-                    "booted at {booted:?}, after slot 0's proposals opened at \
-                     {proposals_open:?}: the genesis lead is too short"
-                )));
+                recorder.failed(failure);
             }
             if !panicked {
                 for failure in &end.failures {
@@ -527,10 +491,7 @@ impl NodeRun {
     }
 
     fn torn_tails(&self, incarnation: u32) {
-        for observed in self.log.take_observed(self.node) {
-            let Observed::TornTail { file, dropped } = observed else {
-                continue;
-            };
+        for (file, dropped) in host::torn_tails(&self.log, self.node) {
             self.recorder().torn_file(incarnation, &file, dropped);
         }
     }
@@ -545,10 +506,6 @@ impl NodeRun {
         let epoch = match config().node.epoch_manager() {
             Ok(manager) => manager.genesis(),
             Err(error) => return Err(NodeFailure::Host(format!("boot failed: {error:?}"))),
-        };
-        let lower = {
-            let (config, epoch, behaved) = (config(), epoch.clone(), self.behavior.clone());
-            move |inner| Lowered::new(inner, behaved.as_ref(), &config, &epoch)
         };
         let observer = Observer {
             node,
@@ -572,12 +529,7 @@ impl NodeRun {
                 handle
             })
         }));
-        let options = HarnessOptions {
-            wrap_router: move |inner| Tap::new(lower(inner), observer),
-            transport,
-            wrap_stores: identity,
-            clock: self.clock.node_clock(),
-        };
+        let options = host::options(config(), self.behavior.clone(), observer, transport);
         let harnessed = run_node_with(config(), options)
             .await
             .map_err(|error| NodeFailure::Host(format!("boot failed: {error}")))?;
@@ -629,22 +581,7 @@ async fn live(mut run: NodeRun) -> NodeEnd {
             };
             down_ticks(&mut carried, node, missed, down_since.take());
             run.hub.skip_poisons_before(node, restart);
-            match persist {
-                Persist::Kept => {}
-                Persist::Lost => {
-                    files::remove(&run.dir, &files::LOGS);
-                    run.recorder().persist_lost(incarnation + 1);
-                }
-                Persist::LedgerLost => files::remove(&run.dir, &[PersistLog::Ledger]),
-                Persist::Torn { logs } => {
-                    for log in logs {
-                        if let Some(tear) = files::tear(&run.dir, log) {
-                            run.recorder().tore(incarnation + 1, log, tear);
-                        }
-                    }
-                }
-            }
-            run.recorder().restarted();
+            host::restart(&run.dir, persist, incarnation + 1, &mut run.recorder());
             incarnation += 1;
         }
         let up = match run.incarnate(incarnation, carried).await {
@@ -740,14 +677,7 @@ fn print_host(settled: &[(Recorder, Option<NodeEnd>)], proposing: Duration, wall
             .boots
             .iter()
             .map(|(incarnation, booted)| {
-                let first_block_at = recorder
-                    .blocks()
-                    .keys()
-                    .filter_map(|slot| recorder.block_time(*slot))
-                    .filter(|at| at >= booted)
-                    .min();
-                let delay =
-                    first_block_at.map(|at| Offset::from_nanos(at.as_nanos() - booted.as_nanos()));
+                let delay = host::first_block_delay(recorder, *booted);
                 format!(
                     "incarnation {incarnation} booted at {booted:?}, first new block {delay:?} \
                      after boot"
@@ -776,7 +706,7 @@ mod tests {
     use super::*;
     use crate::{
         oracle::Final,
-        scenario::{Loses, Question, Stores},
+        scenario::{Loses, Persist, Question, Stores},
         select::{Env, select},
     };
 

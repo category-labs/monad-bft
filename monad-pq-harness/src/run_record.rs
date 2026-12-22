@@ -137,6 +137,12 @@ pub(crate) enum NodeFailure {
     Host(String),
 }
 
+pub(crate) fn late_unmeasured(late: Duration) -> Option<String> {
+    (late > LATE_TOLERANCE).then(|| {
+        format!("an injection or tx ran {late:?} late, past the {LATE_TOLERANCE:?} tolerance")
+    })
+}
+
 pub(crate) fn ran_late(change: &Change, at: Offset, late: Duration) -> Option<NodeFailure> {
     (late > LATE_TOLERANCE).then(|| {
         NodeFailure::Host(format!(

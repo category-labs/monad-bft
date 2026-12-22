@@ -20,6 +20,7 @@ mod child;
 pub mod configgen;
 mod files;
 mod fragment_attack;
+mod host;
 mod inprocess;
 mod mover;
 mod mux;

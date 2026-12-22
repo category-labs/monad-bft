@@ -15,7 +15,6 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    convert::identity,
     env,
     ffi::OsStr,
     io::{self, BufRead, BufReader, Read, Write},
@@ -46,7 +45,7 @@ use monad_pq_net::{
 };
 use monad_pq_node::{
     config::Config,
-    harness::{Clock, HarnessOptions, HarnessTransport, run_node_with},
+    harness::{Clock, HarnessTransport, run_node_with},
 };
 use rapidhash::v3::rapidhash_v3;
 use rustix::process::{Pid, Signal, getppid, set_parent_process_death_signal};
@@ -55,14 +54,14 @@ use tokio::sync::oneshot;
 use tracing::Instrument as _;
 
 use crate::{
-    behavior::{self, Fired, Lowered},
-    lock,
-    observe::{self, Observed, ObservedBlock, RunLog, commit_path, path_name},
+    behavior::{self, Fired},
+    host, lock,
+    observe::{self, ObservedBlock, RunLog, commit_path, path_name},
     offset::{Offset, WallClock},
     recorder::VoteKey,
     runner::{CHILD_ENV, DESCRIBE_ENV},
     scenario::{Needs, Scenario},
-    tap::{Observer, Record, Tap},
+    tap::{Observer, Record},
 };
 
 const PROTO: u32 = 4;
@@ -630,10 +629,8 @@ impl Stream {
         for block in self.run.take_blocks(self.node) {
             self.send(Out::Block(block));
         }
-        for observed in self.run.take_observed(self.node) {
-            if let Observed::TornTail { file, dropped } = observed {
-                self.event(Event::TornTail { file, dropped });
-            }
+        for (file, dropped) in host::torn_tails(&self.run, self.node) {
+            self.event(Event::TornTail { file, dropped });
         }
     }
 
@@ -645,18 +642,8 @@ impl Stream {
 
     fn last(&self) -> ! {
         self.drain();
-        if let Some(unpaired) = self.run.unpaired(self.node) {
-            self.event(Event::Host {
-                failure: format!(
-                    "slot {} {:?} never paired with its other half",
-                    unpaired.slot.0, unpaired.half
-                ),
-            });
-        }
-        for error in self.run.pairing_errors(self.node) {
-            self.event(Event::Host {
-                failure: format!("block halves mispaired: {error:?}"),
-            });
+        for failure in host::pairing_failures(&self.run, self.node) {
+            self.event(Event::Host { failure });
         }
         self.send(Out::Last);
         let mut writer = lock(&self.writer);
@@ -882,13 +869,6 @@ pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
         .epoch_manager()
         .unwrap_or_else(|error| refuse(format!("boot failed: {error:?}")))
         .genesis();
-    let lower = {
-        let (config, epoch) = (
-            generator.node_incarnation(spec.node, spec.incarnation),
-            epoch.clone(),
-        );
-        move |inner| Lowered::new(inner, behaved.as_ref(), &config, &epoch)
-    };
     let observer = Observer {
         node: spec.node,
         incarnation: spec.incarnation,
@@ -914,15 +894,15 @@ pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
         true => HarnessTransport::Udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         false => observed_udp(&config, clock, Arc::clone(&stream), injected, bound),
     };
+    let options = host::options(
+        generator.node_incarnation(spec.node, spec.incarnation),
+        behaved,
+        observer,
+        transport,
+    );
     let (boot_panic, id) = (spec.faults.boot_panic, spec.node);
     let node = async move {
         assert!(!boot_panic, "a test fault in node {id}'s boot");
-        let options = HarnessOptions {
-            wrap_router: move |inner| Tap::new(lower(inner), observer),
-            transport,
-            wrap_stores: identity,
-            clock: clock.node_clock(),
-        };
         let harnessed = run_node_with(config, options)
             .await
             .unwrap_or_else(|error| refuse(format!("boot failed: {error}")));

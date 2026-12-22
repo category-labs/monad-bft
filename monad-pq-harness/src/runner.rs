@@ -102,7 +102,18 @@ pub fn run(mut scenario: Scenario) {
     assert!(verdict.result.passed(), "{test}: {}", verdict.result);
 }
 
-pub(crate) fn run_checks(checks: Vec<Check>, records: &RunRecords, needs: &Needs) {
+pub(crate) fn judge_and_check(
+    scenario: &mut Scenario,
+    selection: &Selection,
+    records: &RunRecords,
+) -> Verdict {
+    let verdict = judge(records, selection);
+    println!("{}", verdict.judged());
+    run_checks(scenario.take_checks(), records, &selection.needs);
+    verdict
+}
+
+fn run_checks(checks: Vec<Check>, records: &RunRecords, needs: &Needs) {
     let view = RunView::new(records);
     for check in checks {
         check(&view, needs);
@@ -157,9 +168,7 @@ fn run_sim(scenario: &mut Scenario, selection: &Selection) -> Verdict {
     let (generator, mut hatches) = sim_setup(scenario, needs);
     print!("{selection}");
     let sequential = sequential_swarm(&generator, &mut hatches, scenario, needs);
-    let verdict = judge(&sequential.records, selection);
-    println!("{}", verdict.judged());
-    run_checks(scenario.take_checks(), &sequential.records, needs);
+    let verdict = judge_and_check(scenario, selection, &sequential.records);
     let follow = match (hatches.checks.is_empty(), needs.sim_parallel_check) {
         (true, false) => None,
         (false, false) => Some("the author checks follow"),
