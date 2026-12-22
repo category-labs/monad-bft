@@ -14,6 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
+    collections::VecDeque,
     convert::identity,
     path::Path,
     time::{Duration, Instant},
@@ -33,8 +34,8 @@ use crate::{
     observe::{Observed, RunLog},
     offset::{Offset, WallClock},
     recorder::Recorder,
-    run_record::NodeFailure,
-    scenario::{Needs, Persist, PersistLog, Scenario},
+    run_record::{NodeFailure, never_ran, ran_late},
+    scenario::{Change, Needs, Persist, PersistLog, Scenario},
     tap::{Observer, Tap},
 };
 
@@ -70,6 +71,61 @@ pub(crate) fn late_for_genesis(
              lead is too short"
         ))
     })
+}
+
+#[derive(Default)]
+pub(crate) struct ChangeCursor {
+    pending: VecDeque<(Offset, Change)>,
+    run_end: Offset,
+    late: Vec<Duration>,
+}
+
+impl ChangeCursor {
+    pub(crate) fn new(changes: Vec<(Offset, Change)>, run_end: Offset) -> Self {
+        Self {
+            pending: changes.into(),
+            run_end,
+            late: Vec::new(),
+        }
+    }
+
+    pub(crate) fn next_at(&self) -> Option<Offset> {
+        self.pending
+            .front()
+            .map(|(at, _)| *at)
+            .filter(|at| *at < self.run_end)
+    }
+
+    pub(crate) fn due(&mut self, now: Offset) -> Option<(Offset, Change)> {
+        let run_end = self.run_end;
+        self.pending
+            .pop_front_if(|(at, _)| *at <= now && *at < run_end)
+    }
+
+    pub(crate) fn next_before_end(&mut self, now: Offset) -> Option<(Offset, Change)> {
+        let run_end = self.run_end;
+        self.pending
+            .pop_front_if(|(at, _)| (*at).max(now) < run_end)
+    }
+
+    pub(crate) fn ran(&mut self, at: Offset, change: &Change, now: Offset) -> Option<NodeFailure> {
+        let late = now.since(at);
+        self.late.push(late);
+        ran_late(change, at, late)
+    }
+
+    pub(crate) fn unrun(&mut self) -> Vec<NodeFailure> {
+        let run_end = self.run_end;
+        std::mem::take(&mut self.pending)
+            .into_iter()
+            .take_while(|(at, _)| *at < run_end)
+            .map(|(at, change)| never_ran(&change, at))
+            .collect()
+    }
+
+    pub(crate) fn late(&self) -> &[Duration] {
+        &self.late
+    }
 }
 
 pub(crate) fn options(
@@ -190,4 +246,87 @@ pub(crate) fn first_block_delay(recorder: &Recorder, booted: Offset) -> Option<O
         .filter(|at| *at >= booted)
         .min();
     first_block_at.map(|at| Offset::from_nanos(at.as_nanos() - booted.as_nanos()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::configgen::LATE_TOLERANCE;
+
+    fn ms(millis: i64) -> Offset {
+        Offset::from_millis(millis)
+    }
+
+    fn cursor() -> ChangeCursor {
+        ChangeCursor::new(
+            vec![
+                (ms(100), Change::Crash),
+                (ms(300), Change::Restart(Persist::Kept)),
+                (ms(1_000), Change::Crash),
+            ],
+            ms(1_000),
+        )
+    }
+
+    #[test]
+    fn changes_come_due_in_offset_order_once_now_reaches_them() {
+        let mut changes = cursor();
+        assert_eq!(changes.next_at(), Some(ms(100)));
+        assert_eq!(changes.due(ms(99)), None);
+        assert_eq!(changes.due(ms(400)), Some((ms(100), Change::Crash)));
+        assert_eq!(
+            changes.due(ms(400)),
+            Some((ms(300), Change::Restart(Persist::Kept)))
+        );
+        assert_eq!(changes.due(ms(400)), None);
+    }
+
+    #[test]
+    fn a_change_at_the_run_end_is_never_due() {
+        let mut changes = cursor();
+        changes.due(ms(500));
+        changes.due(ms(500));
+        assert_eq!(changes.next_at(), None);
+        assert_eq!(changes.due(ms(5_000)), None);
+        assert_eq!(changes.next_before_end(ms(500)), None);
+    }
+
+    #[test]
+    fn the_next_change_is_taken_ahead_of_time_only_while_the_run_has_not_ended() {
+        let mut changes = cursor();
+        assert_eq!(
+            changes.next_before_end(ms(0)),
+            Some((ms(100), Change::Crash))
+        );
+        assert_eq!(changes.next_before_end(ms(1_000)), None);
+        assert_eq!(
+            changes.next_before_end(ms(999)),
+            Some((ms(300), Change::Restart(Persist::Kept)))
+        );
+    }
+
+    #[test]
+    fn a_change_that_ran_past_the_tolerance_fails() {
+        let mut changes = cursor();
+        let at = ms(100);
+        assert_eq!(changes.ran(at, &Change::Crash, at + LATE_TOLERANCE), None);
+        let late = LATE_TOLERANCE + Duration::from_millis(1);
+        assert_eq!(
+            changes.ran(at, &Change::Crash, at + late),
+            ran_late(&Change::Crash, at, late)
+        );
+        assert_eq!(changes.late(), [LATE_TOLERANCE, late]);
+    }
+
+    #[test]
+    fn unrun_changes_before_the_run_end_never_ran() {
+        let mut changes = cursor();
+        changes.due(ms(100));
+        assert_eq!(
+            changes.unrun(),
+            [never_ran(&Change::Restart(Persist::Kept), ms(300))]
+        );
+        assert_eq!(changes.next_at(), None);
+        assert!(changes.unrun().is_empty());
+    }
 }

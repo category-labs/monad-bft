@@ -48,7 +48,7 @@ use crate::{
     recorder::Recorder,
     run_record::{
         FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, RunRecords,
-        late_unmeasured, never_ran, ran_late,
+        late_unmeasured,
     },
     runner::judge_and_check,
     scenario::{Change, Lifecycle, Needs, Scenario},
@@ -101,23 +101,18 @@ struct NodeEnd {
     frames: Counters,
     cpu: Duration,
     carried: Option<(Carried, u32)>,
-    late: Vec<(Offset, Duration)>,
+    changes: host::ChangeCursor,
     writer_joined: Option<Arc<AtomicBool>>,
     cancelled: bool,
 }
 
 impl NodeEnd {
-    fn ran(&mut self, at: Offset, change: &Change, late: Duration) {
-        self.late.push((at, late));
-        self.failures.extend(ran_late(change, at, late));
+    fn ran(&mut self, at: Offset, change: &Change, now: Offset) {
+        self.failures.extend(self.changes.ran(at, change, now));
     }
 
-    fn unrun(&mut self, changes: impl Iterator<Item = (Offset, Change)>, before: Offset) {
-        self.failures.extend(
-            changes
-                .take_while(|(at, _)| *at < before)
-                .map(|(at, change)| never_ran(&change, at)),
-        );
+    fn unrun(&mut self) {
+        self.failures.extend(self.changes.unrun());
     }
 }
 
@@ -629,26 +624,21 @@ impl NodeRun {
 
 async fn live(mut run: NodeRun, end: &mut NodeEnd) {
     let node = run.node;
-    let mut changes = std::mem::take(&mut run.life.changes).into_iter().peekable();
+    end.changes = host::ChangeCursor::new(std::mem::take(&mut run.life.changes), run.end_at);
     let mut carried = Carried::new(node);
     let mut incarnation = 0;
     let mut down = run.life.unborn;
     let mut down_since = down.then(Instant::now);
     loop {
         if down {
-            let Some((at, Change::Restart(persist))) =
-                changes.next_if(|(at, _)| *at < run.end_at && run.instant(*at) < run.end)
+            let Some((at, Change::Restart(persist))) = end.changes.next_before_end(run.clock.now())
             else {
-                end.unrun(changes.by_ref(), run.end_at);
+                end.unrun();
                 break;
             };
             let restart = run.instant(at);
             tokio::time::sleep_until(restart.into()).await;
-            end.ran(
-                at,
-                &Change::Restart(persist.clone()),
-                run.clock.now().since(at),
-            );
+            end.ran(at, &Change::Restart(persist.clone()), run.clock.now());
             let missed = {
                 let mut injections = lock(&run.injections);
                 injections.skip_before(restart);
@@ -675,25 +665,20 @@ async fn live(mut run: NodeRun, end: &mut NodeEnd) {
             port,
             ..
         } = up;
-        let due = changes
-            .peek()
-            .filter(|(at, _)| *at < run.end_at)
-            .map(|(at, _)| (*at, run.instant(*at)));
-        let crash = match due {
-            Some((at, stop)) if stop < run.end => {
-                let (_, change) = changes.next().expect("a peeked change");
+        let crash = end
+            .changes
+            .next_before_end(run.clock.now())
+            .map(|(at, change)| {
                 assert_eq!(change, Change::Crash, "node {node} restarted while up");
-                Some((at, stop))
-            }
-            _ => None,
-        };
+                (at, run.instant(at))
+            });
         let stop = crash.map_or(run.end, |(_, stop)| stop);
         let ended_early = tokio::select! {
             () = &mut future => true,
             () = tokio::time::sleep_until(stop.into()) => false,
         };
         if let Some((at, _)) = crash.filter(|_| !ended_early) {
-            end.ran(at, &Change::Crash, run.clock.now().since(at));
+            end.ran(at, &Change::Crash, run.clock.now());
             run.hub.down(node);
             writer_crash.crash();
             down_since = Some(stop);
@@ -730,7 +715,7 @@ async fn live(mut run: NodeRun, end: &mut NodeEnd) {
             break;
         }
         if crash.is_none() {
-            end.unrun(changes.by_ref(), run.end_at);
+            end.unrun();
             break;
         }
         carried.mover.down(node);
@@ -784,7 +769,7 @@ fn print_host(settled: &[(Recorder, Option<NodeEnd>)], proposing: Duration, wall
         println!(
             "  node {node}: {}; changes ran late by {:?}; cpu {:?}, frames sent {} received {}",
             boots.join("; "),
-            end.late.iter().map(|(_, late)| *late).collect::<Vec<_>>(),
+            end.changes.late(),
             end.cpu,
             end.frames.frames_sent,
             end.frames.frames_received
@@ -803,6 +788,7 @@ mod tests {
     use super::*;
     use crate::{
         oracle::Final,
+        run_record::never_ran,
         scenario::{Loses, Persist, Question, Stores},
         select::{Env, select},
     };

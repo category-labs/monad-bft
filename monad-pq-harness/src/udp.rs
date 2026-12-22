@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     thread,
     time::{Duration, Instant},
 };
@@ -33,7 +33,7 @@ use crate::{
     offset::{Offset, WallClock},
     oracle::Verdict,
     recorder::Recorder,
-    run_record::{InjectCount, NodeFailure, RunRecords, late_unmeasured, never_ran, ran_late},
+    run_record::{InjectCount, NodeFailure, RunRecords, late_unmeasured},
     runner::judge_and_check,
     scenario::{Change, Injection, Lifecycle, Needs, Persist, Scenario},
     select::Selection,
@@ -57,7 +57,7 @@ struct Node {
     recorder: Recorder,
     child: Option<Hosted>,
     incarnation: u32,
-    changes: VecDeque<(Offset, Change)>,
+    changes: host::ChangeCursor,
     gone: bool,
     boots: Vec<(u32, Offset)>,
     ready: Option<Ready>,
@@ -74,7 +74,6 @@ struct Node {
     lossy: bool,
     unseen_votes: Option<String>,
     kernel_drops: Vec<(u32, Option<u64>)>,
-    late: Vec<(Offset, Duration)>,
     cpu: Option<Duration>,
 }
 
@@ -190,11 +189,10 @@ impl Node {
         }
     }
 
-    fn unrun(&mut self, before: Offset) {
-        while let Some((at, change)) = self.changes.pop_front_if(|(at, _)| *at < before) {
-            if !self.gone {
-                self.failed(never_ran(&change, at));
-            }
+    fn unrun(&mut self) {
+        let unrun = self.changes.unrun();
+        if !self.gone {
+            unrun.into_iter().for_each(|failure| self.failed(failure));
         }
     }
 
@@ -327,19 +325,12 @@ impl Supervisor<'_> {
 
     fn due(&self, node: u64, state: &mut Node) {
         while state.ready_by.is_none()
-            && let Some(&(offset, _)) = state.changes.front()
+            && let Some((offset, change)) = state.changes.due(self.clock.now())
         {
-            let at = self.clock.instant_of(offset).unwrap_or_else(Instant::now);
-            if offset >= self.needs.run_end() || at > Instant::now() {
-                return;
-            }
-            let (offset, change) = state.changes.pop_front().expect("a change");
             if state.gone {
                 continue;
             }
-            let late = self.clock.now().since(offset);
-            state.late.push((offset, late));
-            if let Some(failure) = ran_late(&change, offset, late) {
+            if let Some(failure) = state.changes.ran(offset, &change, self.clock.now()) {
                 state.failed(failure);
             }
             match change {
@@ -497,7 +488,7 @@ fn run_with(
         .map(|node| {
             let life = Lifecycle::of(needs, node);
             let mut state = Node {
-                changes: life.changes.into(),
+                changes: host::ChangeCursor::new(life.changes, needs.run_end()),
                 double_votes: needs.double_votes.iter().any(|op| op.node == node),
                 ..Node::default()
             };
@@ -529,8 +520,8 @@ fn run_with(
             let next = nodes
                 .iter()
                 .filter(|state| state.ready_by.is_none())
-                .filter_map(|state| state.changes.front())
-                .filter_map(|(at, _)| clock.instant_of(*at))
+                .filter_map(|state| state.changes.next_at())
+                .filter_map(|at| clock.instant_of(at))
                 .min();
             let wake = (Instant::now() + POLL).min(end).min(next.unwrap_or(end));
             thread::sleep(wake.saturating_duration_since(Instant::now()));
@@ -550,7 +541,7 @@ fn run_with(
     }
     ready_pass(&mut nodes);
     for state in &mut nodes {
-        state.unrun(needs.run_end());
+        state.unrun();
     }
     for (node, state) in (0..).zip(&mut nodes) {
         state.measure();
@@ -799,7 +790,7 @@ fn print_host(nodes: &[Node], report: &MuxReport, proposing: Duration, wall: Dur
              the child), cpu {:?} (incarnations measured at a crash or at the end), \
              forwarded {} delivered {}, votes: mux {} tap {} ({tap_only} only on the tap)",
             boots.join("; "),
-            state.late.iter().map(|(_, late)| *late).collect::<Vec<_>>(),
+            state.changes.late(),
             ready.spawned_to_ready,
             ready.bind,
             state.cpu,
@@ -991,23 +982,27 @@ mod tests {
 
     #[test]
     fn a_change_held_past_the_run_end_is_a_host_failure_unless_gone() {
-        let held = || VecDeque::from([(ms(900), Change::Crash), (ms(1_200), Change::Crash)]);
+        let held = || {
+            host::ChangeCursor::new(
+                vec![(ms(900), Change::Crash), (ms(1_200), Change::Crash)],
+                ms(1_000),
+            )
+        };
         let mut node = Node {
             changes: held(),
             ..Node::default()
         };
-        node.unrun(ms(1_000));
+        node.unrun();
         assert_eq!(
             failures(&node),
             ["host: its Crash scheduled at 900ms never ran before the run ended"]
         );
-        assert_eq!(node.changes.len(), 1);
         let mut gone = Node {
             changes: held(),
             gone: true,
             ..Node::default()
         };
-        gone.unrun(ms(1_000));
+        gone.unrun();
         assert!(failures(&gone).is_empty());
     }
 
