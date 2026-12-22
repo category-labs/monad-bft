@@ -58,6 +58,7 @@ struct Node {
     panicked: bool,
     ended: bool,
     tap_votes: BTreeSet<String>,
+    double_voted: BTreeMap<usize, u64>,
     unseen_votes: Option<String>,
     kernel_drops: Option<u64>,
     cpu: Option<Duration>,
@@ -95,6 +96,10 @@ impl Node {
                 }
                 Event::Vote { payload, .. } => {
                     self.tap_votes.insert(payload);
+                    Ok(())
+                }
+                Event::DoubleVoted { op, count } => {
+                    *self.double_voted.entry(op).or_default() += count;
                     Ok(())
                 }
                 Event::TornTail { file, dropped } => {
@@ -294,7 +299,12 @@ fn run_with(
         injected: Vec::new(),
         fragments: Vec::new(),
         txs_delivered: Vec::new(),
-        double_votes: Vec::new(),
+        double_votes: (0..needs.double_votes.len())
+            .map(|op| {
+                let voted = nodes.iter().filter_map(|state| state.double_voted.get(&op));
+                voted.sum()
+            })
+            .collect(),
         unmeasured,
     };
     let verdict = judge(&records, selection);

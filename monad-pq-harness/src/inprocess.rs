@@ -20,10 +20,7 @@ use std::{
     convert::identity,
     path::PathBuf,
     pin::Pin,
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -33,16 +30,13 @@ use monad_pq_net::{
     transport::{Link, REASSEMBLY_TIMEOUT},
     wire::WireMessage,
 };
-use monad_pq_node::{
-    harness::{Clock, HarnessOptions, HarnessTransport, WriterCrash, run_node_with},
-    router::{Effect, NodeRouter, Routed, Router, Sink},
-};
+use monad_pq_node::harness::{Clock, HarnessOptions, HarnessTransport, WriterCrash, run_node_with};
 use tokio::{sync::oneshot, task};
 use tracing::Instrument;
 
 use self::hub::{Carried, Due, Hub, Incarnation, Injections, PortFault, Tick};
 use crate::{
-    behavior::{Behavior, BehaviorRouter, DoubleVote},
+    behavior::{self, Behavior, Lowered},
     configgen::{ConfigGen, SLOT_INTERVAL, synthetic_address},
     files::{self, RunDir},
     fragment_attack::Poisoned,
@@ -152,25 +146,6 @@ struct Up {
     booted: Offset,
 }
 
-enum Lowered {
-    Correct(NodeRouter),
-    Behaved(BehaviorRouter),
-}
-
-impl Router<WireMessage> for Lowered {
-    fn route(
-        &mut self,
-        now: Timestamp,
-        effect: Effect<WireMessage>,
-        sink: &mut impl Sink<Routed<WireMessage>>,
-    ) {
-        match self {
-            Self::Correct(router) => router.route(now, effect, sink),
-            Self::Behaved(router) => router.route(now, effect, sink),
-        }
-    }
-}
-
 struct Unattached {
     hub: Arc<Hub>,
     node: u64,
@@ -220,25 +195,9 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     let addresses: Vec<_> = (0..needs.nodes).map(synthetic_address).collect();
     let hub = Hub::new(&addresses, INBOUND_QUEUE, end);
     let recorders: Vec<Arc<Mutex<Recorder>>> = (0..needs.nodes).map(|_| Arc::default()).collect();
-    let double_votes: Vec<Arc<AtomicU64>> =
-        needs.double_votes.iter().map(|_| Arc::default()).collect();
-    let behavior = |node: u64| {
-        let behaved = scenario.behaviors.iter().find(|(id, _)| *id == node);
-        let double_vote = || {
-            let (op, fired) = needs
-                .double_votes
-                .iter()
-                .zip(&double_votes)
-                .find(|(op, _)| op.node == node)?;
-            let (from, fired) = (op.from, Arc::clone(fired));
-            Some(Behavior::new(move |inner, config, _| {
-                DoubleVote::new(inner, config, from, Arc::clone(&fired))
-            }))
-        };
-        behaved
-            .map(|(_, behavior)| behavior.clone())
-            .or_else(double_vote)
-    };
+    let lowerings: Vec<_> = (0..needs.nodes)
+        .map(|node| behavior::of_node(&scenario.behaviors, needs, node))
+        .collect();
     let instant = |at: Offset| {
         clock
             .instant_of(at)
@@ -329,7 +288,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
                 panic_at: Faults::at(faults.router_panic, node),
                 boot_panics: faults.boot_panic == Some(node),
                 port_fault: faults.port(node, &clock),
-                behavior: behavior(node),
+                behavior: lowerings[node as usize].0.clone(),
                 injections,
             };
             thread::Builder::new()
@@ -383,9 +342,12 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
             .iter()
             .map(|counters| counters.delivered.load(Ordering::Relaxed))
             .collect(),
-        double_votes: double_votes
-            .iter()
-            .map(|fired| fired.load(Ordering::Relaxed))
+        double_votes: (0..needs.double_votes.len())
+            .map(|op| {
+                let fired = lowerings.iter().filter_map(|(_, fired)| fired.as_ref());
+                let of_op = fired.filter(|(fired_op, _)| *fired_op == op);
+                of_op.map(|(_, fired)| fired.load(Ordering::Relaxed)).sum()
+            })
             .collect(),
         unmeasured: Vec::new(),
     };
@@ -588,11 +550,8 @@ impl NodeRun {
             Err(error) => return Err(NodeFailure::Host(format!("boot failed: {error:?}"))),
         };
         let lower = {
-            let (config, epoch, behavior) = (config(), epoch.clone(), self.behavior.clone());
-            move |inner| match behavior {
-                Some(behavior) => Lowered::Behaved(behavior.wrap(inner, &config, &epoch)),
-                None => Lowered::Correct(inner),
-            }
+            let (config, epoch, behaved) = (config(), epoch.clone(), self.behavior.clone());
+            move |inner| Lowered::new(inner, behaved.as_ref(), &config, &epoch)
         };
         let observer = Observer {
             node,
@@ -615,7 +574,7 @@ impl NodeRun {
             handle
         }));
         let options = HarnessOptions {
-            wrap_router: |inner| Tap::new(lower(inner), observer),
+            wrap_router: move |inner| Tap::new(lower(inner), observer),
             transport,
             wrap_stores: identity,
             clock: self.clock.node_clock(),

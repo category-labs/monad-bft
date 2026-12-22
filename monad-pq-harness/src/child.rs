@@ -23,7 +23,11 @@ use std::{
     panic,
     path::PathBuf,
     process::{self, Child, ChildStdin, ExitStatus, Stdio},
-    sync::{Arc, Mutex, PoisonError, mpsc},
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -42,6 +46,7 @@ use tokio::sync::oneshot;
 use tracing::Instrument as _;
 
 use crate::{
+    behavior::{self, Fired, Lowered},
     needs::Needs,
     observe::{self, Observed, ObservedBlock, RunLog, commit_path, path_name},
     offset::{Offset, WallClock},
@@ -51,7 +56,7 @@ use crate::{
     tap::{Observer, Record, Tap},
 };
 
-const PROTO: u32 = 1;
+const PROTO: u32 = 2;
 const SPEC_VERSION: u32 = 1;
 const MARKER: &str = "@pq-child@ ";
 const TAIL: usize = 64;
@@ -202,6 +207,10 @@ pub(crate) enum Event {
     TornTail {
         file: String,
         dropped: u64,
+    },
+    DoubleVoted {
+        op: usize,
+        count: u64,
     },
     Host {
         failure: String,
@@ -519,6 +528,7 @@ enum Out {
     Block(ObservedBlock),
     Commit(Slot, Metablock, CommitPath, Offset),
     Vote(Vec<u8>, Offset),
+    Sync(mpsc::SyncSender<()>),
     Last,
 }
 
@@ -540,6 +550,10 @@ fn write_out(out: mpsc::Receiver<Out>) {
                 payload: hex::encode(payload),
                 at_ns: nanos(at),
             },
+            Out::Sync(synced) => {
+                let _ = synced.try_send(());
+                continue;
+            }
             Out::Last => return,
         };
         write_line(&event);
@@ -552,10 +566,12 @@ struct Stream {
     order: Mutex<()>,
     out: mpsc::Sender<Out>,
     writer: Mutex<Option<JoinHandle<()>>>,
+    double_vote: Option<Fired>,
+    double_voted: AtomicU64,
 }
 
 impl Stream {
-    fn new(node: u64, run: Arc<RunLog>) -> Self {
+    fn new(node: u64, run: Arc<RunLog>, double_vote: Option<Fired>) -> Self {
         let (out, events) = mpsc::channel();
         let writer = thread::Builder::new()
             .name("pq-child-writer".to_owned())
@@ -567,6 +583,8 @@ impl Stream {
             order: Mutex::new(()),
             out,
             writer: Mutex::new(Some(writer)),
+            double_vote,
+            double_voted: AtomicU64::new(0),
         }
     }
 
@@ -580,6 +598,16 @@ impl Stream {
 
     fn drain(&self) {
         let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((op, fired)) = &self.double_vote {
+            let fired = fired.load(Ordering::Relaxed);
+            let reported = self.double_voted.swap(fired, Ordering::Relaxed);
+            if fired > reported {
+                self.event(Event::DoubleVoted {
+                    op: *op,
+                    count: fired - reported,
+                });
+            }
+        }
         for block in self.run.take_blocks(self.node) {
             self.send(Out::Block(block));
         }
@@ -588,6 +616,12 @@ impl Stream {
                 self.event(Event::TornTail { file, dropped });
             }
         }
+    }
+
+    fn flush_before_abort(&self) {
+        let (synced, flushed) = mpsc::sync_channel(1);
+        self.send(Out::Sync(synced));
+        let _ = flushed.recv_timeout(DRAIN_GRACE);
     }
 
     fn last(&self) -> ! {
@@ -669,7 +703,12 @@ pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
     observe::install_panic_hook();
     observe::abort_on_panic();
     let recorded = panic::take_hook();
+    let streamed: Arc<OnceLock<Arc<Stream>>> = Arc::default();
+    let flushed = Arc::clone(&streamed);
     panic::set_hook(Box::new(move |info| {
+        if let Some(stream) = flushed.get() {
+            stream.flush_before_abort();
+        }
         write_line(&Event::Panicked {
             thread: thread::current().name().unwrap_or("<unnamed>").to_owned(),
             message: info.payload_as_str().unwrap_or("Box<dyn Any>").to_owned(),
@@ -708,7 +747,9 @@ pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
     let run = Arc::new(
         RunLog::register(needs.nodes, None).unwrap_or_else(|error| panic!("the run log: {error}")),
     );
-    let stream = Arc::new(Stream::new(spec.node, Arc::clone(&run)));
+    let (behaved, double_vote) = behavior::of_node(&scenario.behaviors, &needs, spec.node);
+    let stream = Arc::new(Stream::new(spec.node, Arc::clone(&run), double_vote));
+    let _ = streamed.set(Arc::clone(&stream));
     let genesis = Timestamp::from_nanos(spec.genesis_deadline_ns.into());
     let clock = WallClock::at_genesis(Clock::start(), genesis);
     if let Some(at) = spec.faults.exit_at_ns {
@@ -731,6 +772,13 @@ pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
         .epoch_manager()
         .unwrap_or_else(|error| refuse(format!("boot failed: {error:?}")))
         .genesis();
+    let lower = {
+        let (config, epoch) = (
+            generator.node_incarnation(spec.node, spec.incarnation),
+            epoch.clone(),
+        );
+        move |inner| Lowered::new(inner, behaved.as_ref(), &config, &epoch)
+    };
     let observer = Observer {
         node: spec.node,
         incarnation: spec.incarnation,
@@ -752,7 +800,7 @@ pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
     let (stop, stopped) = oneshot::channel();
     let node = async move {
         let options = HarnessOptions {
-            wrap_router: |inner| Tap::new(inner, observer),
+            wrap_router: move |inner| Tap::new(lower(inner), observer),
             transport: HarnessTransport::Udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             wrap_stores: identity,
             clock: clock.node_clock(),
@@ -907,6 +955,16 @@ mod tests {
             .filter(|event| matches!(event, Event::Panicked { .. }))
             .collect();
         assert_eq!(panics.len(), 1, "{events:?}");
+        let panicked = events
+            .iter()
+            .position(|event| matches!(event, Event::Panicked { .. }))
+            .expect("a panic");
+        assert!(
+            events[..panicked]
+                .iter()
+                .any(|event| matches!(event, Event::Vote { .. })),
+            "{events:?}"
+        );
         let Event::Panicked { message, .. } = panics[0] else {
             unreachable!()
         };
@@ -946,7 +1004,7 @@ mod tests {
         let error = child.ready(deadline()).expect_err("refused");
         assert_eq!(
             error,
-            "speaks child protocol 9 with spec version 1; this harness speaks 1 with spec \
+            "speaks child protocol 9 with spec version 1; this harness speaks 2 with spec \
              version 1"
         );
     }
@@ -1049,6 +1107,10 @@ mod tests {
                 },
                 "{\"event\":\"commit\",\"slot\":3,\"metablock\":\"c180\",\"path\":\"Fast\",\
                  \"at_ns\":-5}",
+            ),
+            (
+                Event::DoubleVoted { op: 1, count: 2 },
+                "{\"event\":\"double_voted\",\"op\":1,\"count\":2}",
             ),
             (Event::Stopping, "{\"event\":\"stopping\"}"),
             (

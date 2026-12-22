@@ -210,13 +210,6 @@ impl Backend {
         }
     }
 
-    fn behavior_label(self) -> Label {
-        match self {
-            Self::Sim | Self::InProcess => Label::Native,
-            Self::Udp => Label::Unsupported(NOT_LOWERED_ON_UDP),
-        }
-    }
-
     fn inject_label(self, inject: &Inject) -> Label {
         match self {
             Self::Udp => Label::Unsupported(NOT_LOWERED_ON_UDP),
@@ -287,7 +280,7 @@ impl Backend {
         }));
         labels.extend(needs.behaviors.iter().map(|node| NamedLabel {
             op: format!(".behavior({node}, ..)"),
-            label: self.behavior_label(),
+            label: Label::Native,
             detail: Some(format!(
                 "node {node} is byzantine: counted toward f, scoped for the whole run, out of the \
                  clock quorum and left out of the safety oracles; what its router does is not \
@@ -296,7 +289,7 @@ impl Backend {
         }));
         labels.extend(needs.double_votes.iter().map(|op| NamedLabel {
             op: op.to_string(),
-            label: self.behavior_label(),
+            label: Label::Native,
             detail: Some(format!(
                 "node {node} sends a second, different Cadence vote (entries flipped), signed \
                  with its own key, for the first slot at or after {from} it votes in, once per \
@@ -2871,10 +2864,7 @@ mod tests {
             .collect();
         assert_eq!(scopes, [(".behavior(1, ..)", "it carries a behavior")]);
         assert!(Backend::InProcess.unmet(needs).is_empty());
-        assert_eq!(
-            Backend::Udp.unmet(needs),
-            [".behavior(1, ..) is unsupported: not lowered on UDP yet"]
-        );
+        assert!(Backend::Udp.unmet(needs).is_empty());
         let header = selection.to_string();
         assert!(
             header.contains(".behavior(1, ..): native; node 1 is byzantine"),
@@ -2992,10 +2982,7 @@ mod tests {
         assert!(needs.byzantine.is_empty());
         assert!(needs.scopes.is_empty());
         assert!(Backend::InProcess.unmet(needs).is_empty());
-        assert_eq!(
-            Backend::Udp.unmet(needs),
-            [".double_vote(1, Slot(10)) is unsupported: not lowered on UDP yet"]
-        );
+        assert!(Backend::Udp.unmet(needs).is_empty());
         let header = selection.to_string();
         assert!(
             header.contains(

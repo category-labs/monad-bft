@@ -30,6 +30,8 @@ use monad_pq_node::{
     router::{Effect, NodeRouter, Routed, Router, Sink},
 };
 
+use crate::needs::Needs;
+
 type Wrap = dyn Fn(NodeRouter, &Config, &EpochHandle) -> BehaviorRouter + Send + Sync;
 
 #[derive(Clone)]
@@ -51,6 +53,60 @@ impl Behavior {
         epoch_handle: &EpochHandle,
     ) -> BehaviorRouter {
         (self.0)(inner, config, epoch_handle)
+    }
+}
+
+pub(crate) type Fired = (usize, Arc<AtomicU64>);
+
+pub(crate) fn of_node(
+    behaviors: &[(u64, Behavior)],
+    needs: &Needs,
+    node: u64,
+) -> (Option<Behavior>, Option<Fired>) {
+    if let Some((_, behaved)) = behaviors.iter().find(|(id, _)| *id == node) {
+        return (Some(behaved.clone()), None);
+    }
+    let Some(op) = needs.double_votes.iter().position(|op| op.node == node) else {
+        return (None, None);
+    };
+    let (from, fired) = (needs.double_votes[op].from, Arc::<AtomicU64>::default());
+    let counted = Arc::clone(&fired);
+    let double_vote = Behavior::new(move |inner, config, _| {
+        DoubleVote::new(inner, config, from, Arc::clone(&counted))
+    });
+    (Some(double_vote), Some((op, fired)))
+}
+
+pub(crate) enum Lowered {
+    Correct(NodeRouter),
+    Behaved(BehaviorRouter),
+}
+
+impl Lowered {
+    pub(crate) fn new(
+        inner: NodeRouter,
+        behavior: Option<&Behavior>,
+        config: &Config,
+        epoch: &EpochHandle,
+    ) -> Self {
+        match behavior {
+            Some(behavior) => Self::Behaved(behavior.wrap(inner, config, epoch)),
+            None => Self::Correct(inner),
+        }
+    }
+}
+
+impl Router<WireMessage> for Lowered {
+    fn route(
+        &mut self,
+        now: Timestamp,
+        effect: Effect<WireMessage>,
+        sink: &mut impl Sink<Routed<WireMessage>>,
+    ) {
+        match self {
+            Self::Correct(router) => router.route(now, effect, sink),
+            Self::Behaved(router) => router.route(now, effect, sink),
+        }
     }
 }
 
