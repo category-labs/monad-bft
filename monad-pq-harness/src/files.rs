@@ -56,6 +56,10 @@ impl RunDir {
         self.0.path()
     }
 
+    pub(crate) fn keep(&mut self) {
+        self.0.disable_cleanup(true);
+    }
+
     pub(crate) fn node(&self, node: u64) -> PathBuf {
         node_dir(self.path(), node)
     }

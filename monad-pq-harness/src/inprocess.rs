@@ -19,7 +19,10 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, atomic::Ordering},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -65,6 +68,9 @@ struct Faults {
     router_panic: Option<(u64, Offset)>,
     port_stop: Option<(u64, Offset)>,
     port_panic: Option<(u64, Offset)>,
+    pend_at_end: Option<u64>,
+    block_at_end: Option<(u64, Duration)>,
+    stop_grace: Option<Duration>,
 }
 
 impl Faults {
@@ -96,6 +102,8 @@ struct NodeEnd {
     cpu: Duration,
     carried: Option<(Carried, u32)>,
     late: Vec<(Offset, Duration)>,
+    writer_joined: Option<Arc<AtomicBool>>,
+    cancelled: bool,
 }
 
 impl NodeEnd {
@@ -133,6 +141,9 @@ struct NodeRun {
     panic_at: Option<Offset>,
     boot_panics: bool,
     boot_delay: Option<Duration>,
+    pends_at_end: bool,
+    blocks_at_end: Option<Duration>,
+    stop_grace: Duration,
     port_fault: PortFault,
     behavior: Option<Behavior>,
     injections: Arc<Mutex<Injections>>,
@@ -169,7 +180,8 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     let needs = &selection.needs;
     print!("{selection}");
     let started = Instant::now();
-    let dir = RunDir::new();
+    let mut dir = RunDir::new();
+    let stop_grace = faults.stop_grace.unwrap_or(STOP_GRACE);
     let host::Genesis {
         proposing,
         proposals_open,
@@ -271,6 +283,9 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
                 panic_at: Faults::at(faults.router_panic, node),
                 boot_panics: faults.boot_panic == Some(node),
                 boot_delay: Faults::at(faults.boot_delay, node),
+                pends_at_end: faults.pend_at_end == Some(node),
+                blocks_at_end: Faults::at(faults.block_at_end, node),
+                stop_grace,
                 port_fault: faults.port(node, &clock),
                 behavior: lowerings[node as usize].0.clone(),
                 injections: Arc::clone(injections),
@@ -281,7 +296,19 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
                 .unwrap_or_else(|error| panic!("node {node}'s thread: {error}"))
         })
         .collect();
-    let mut joined = join_by(threads, end + STOP_GRACE);
+    let mut joined = join_by(threads, end + stop_grace);
+    if joined.iter().any(|joined| {
+        matches!(
+            joined,
+            Joined::Stuck
+                | Joined::Ended(NodeEnd {
+                    cancelled: true,
+                    ..
+                })
+        )
+    }) {
+        dir.keep();
+    }
     let carried: Vec<Option<(Carried, u32)>> = joined
         .iter_mut()
         .map(|joined| match joined {
@@ -301,7 +328,15 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
             .into_iter()
             .partition(|panicked| panicked.node == node);
         panics = rest;
+        let stuck = matches!(joined, Joined::Stuck);
         let (end, down) = settle(&mut recorder, joined, node_panics, proposals_open);
+        if stuck {
+            recorder.failed(NodeFailure::Host(format!(
+                "its node thread did not stop within {stop_grace:?} of the run's end; its files \
+                 are kept in {}",
+                dir.node(node).display()
+            )));
+        }
         let counts = hub.counts(node);
         hub_failures(&mut recorder, counts, down);
         let mut record = recorder.run_record();
@@ -452,12 +487,7 @@ fn settle(
             }
             (None, true)
         }
-        Joined::Stuck => {
-            recorder.failed(NodeFailure::Host(format!(
-                "its node thread did not stop within {STOP_GRACE:?} of the run's end"
-            )));
-            (None, true)
-        }
+        Joined::Stuck => (None, true),
     }
 }
 
@@ -484,13 +514,36 @@ fn hub_failures(recorder: &mut Recorder, counts: HubCounts, down: bool) {
 
 fn node_thread(run: NodeRun) -> NodeEnd {
     let _run = run.log.span().entered();
+    run.log.claim_thread();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap_or_else(|error| panic!("node {}'s runtime: {error}", run.node));
-    let node = run.node;
-    let mut end = runtime.block_on(live(run));
-    end.cpu = observe::node_cpu().remove(&node).unwrap_or_default();
+    let cancel_after = run.stop_grace / 2;
+    let cancel_at = run.end + cancel_after;
+    let files = run.dir.clone();
+    let mut end = NodeEnd::default();
+    let finished = runtime
+        .block_on(async { tokio::time::timeout_at(cancel_at.into(), live(run, &mut end)).await })
+        .is_ok();
+    runtime.shutdown_timeout(cancel_after / 2);
+    let writer_leaked = end
+        .writer_joined
+        .take()
+        .is_some_and(|joined| !joined.load(Ordering::Acquire));
+    end.cancelled = !finished;
+    if end.cancelled {
+        let writer = match writer_leaked {
+            true => "; its ledger writer had not stopped",
+            false => "",
+        };
+        end.failures.push(NodeFailure::Host(format!(
+            "its node thread was still running {cancel_after:?} after the run's end and was \
+             cancelled{writer}; its files are kept in {}",
+            files.display()
+        )));
+    }
+    end.cpu = observe::thread_cpu().unwrap_or_default();
     end
 }
 
@@ -574,9 +627,8 @@ impl NodeRun {
     }
 }
 
-async fn live(mut run: NodeRun) -> NodeEnd {
+async fn live(mut run: NodeRun, end: &mut NodeEnd) {
     let node = run.node;
-    let mut end = NodeEnd::default();
     let mut changes = std::mem::take(&mut run.life.changes).into_iter().peekable();
     let mut carried = Carried::new(node);
     let mut incarnation = 0;
@@ -611,7 +663,7 @@ async fn live(mut run: NodeRun) -> NodeEnd {
             Ok(up) => up,
             Err(failure) => {
                 end.failures.push(failure);
-                return end;
+                return;
             }
         };
         end.boots.push((incarnation, up.booted));
@@ -648,7 +700,16 @@ async fn live(mut run: NodeRun) -> NodeEnd {
         }
         drop(future);
         let port = port.await;
-        if writer_crash.join().is_err() {
+        let joined = Arc::new(AtomicBool::new(false));
+        end.writer_joined = Some(Arc::clone(&joined));
+        let writer = tokio::task::spawn_blocking(move || {
+            let writer = writer_crash.join();
+            joined.store(true, Ordering::Release);
+            writer
+        })
+        .await;
+        end.writer_joined = None;
+        if !matches!(writer, Ok(Ok(()))) {
             end.failures
                 .push(NodeFailure::Host("its ledger writer panicked".to_owned()));
         }
@@ -657,7 +718,7 @@ async fn live(mut run: NodeRun) -> NodeEnd {
             Err(error) => {
                 end.failures
                     .push(NodeFailure::Host(format!("its hub port failed: {error}")));
-                return end;
+                return;
             }
         };
         let counters = carried.mover.counters(node, incarnation);
@@ -679,7 +740,12 @@ async fn live(mut run: NodeRun) -> NodeEnd {
     let missed = lock(&run.injections).ticks_before(run.end);
     down_ticks(&mut carried, node, missed, down_since);
     end.carried = Some((carried, incarnation));
-    end
+    if let Some(blocked) = run.blocks_at_end {
+        thread::sleep(blocked);
+    }
+    if run.pends_at_end {
+        std::future::pending::<()>().await;
+    }
 }
 
 fn down_ticks(carried: &mut Carried, node: u64, missed: Vec<Tick>, since: Option<Instant>) {
@@ -822,6 +888,7 @@ mod tests {
             &mut scenario,
             &Faults {
                 boot_delay: Some((1, Duration::from_secs(3))),
+                stop_grace: Some(Duration::from_secs(10)),
                 ..Faults::default()
             },
         ));
@@ -832,6 +899,51 @@ mod tests {
                     == never_ran(&Change::Crash, Offset::deadline(2)).to_string()),
             "{causes:?}"
         );
+    }
+
+    #[test]
+    fn a_node_thread_that_yields_past_its_grace_is_cancelled_and_ends() {
+        let causes = faulted(&Faults {
+            pend_at_end: Some(1),
+            stop_grace: Some(Duration::from_secs(2)),
+            ..Faults::default()
+        });
+        let failures = of_node(&causes, 1);
+        assert!(
+            !failures
+                .iter()
+                .any(|failure| failure.contains("did not stop within")),
+            "{causes:?}"
+        );
+        let kept = failures
+            .iter()
+            .filter(|failure| {
+                failure.starts_with("host: its node thread was still running")
+                    && failure.contains("and was cancelled")
+            })
+            .find_map(|failure| failure.split_once("its files are kept in "))
+            .map(|(_, kept)| PathBuf::from(kept))
+            .unwrap_or_else(|| panic!("{causes:?}"));
+        let root = kept.parent().expect("a run dir");
+        std::fs::remove_dir_all(root).expect("removed the kept run dir");
+    }
+
+    #[test]
+    fn a_node_thread_that_blocks_past_its_grace_is_stuck_and_keeps_its_files() {
+        let causes = faulted(&Faults {
+            block_at_end: Some((1, Duration::from_millis(600))),
+            stop_grace: Some(Duration::from_millis(200)),
+            ..Faults::default()
+        });
+        let failures = of_node(&causes, 1);
+        let kept = failures
+            .iter()
+            .find_map(|failure| failure.split_once("its files are kept in "))
+            .map(|(_, kept)| PathBuf::from(kept))
+            .unwrap_or_else(|| panic!("{causes:?}"));
+        assert!(kept.is_dir(), "{kept:?}");
+        let root = kept.parent().expect("a run dir");
+        std::fs::remove_dir_all(root).expect("removed the kept run dir");
     }
 
     #[test]

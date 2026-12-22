@@ -18,7 +18,6 @@ use std::{
     collections::BTreeMap,
     fmt,
     panic::{self, PanicHookInfo},
-    path::Path,
     pin::Pin,
     sync::{
         Arc, LazyLock, Mutex, Once, OnceLock,
@@ -61,6 +60,7 @@ static ABORT_ON_PANIC: AtomicBool = AtomicBool::new(false);
 thread_local! {
     static ENTERED: RefCell<Vec<Scope>> = const { RefCell::new(Vec::new()) };
     static IN_HARNESS: Cell<bool> = const { Cell::new(false) };
+    static THREAD_RUN: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 struct HarnessScope(bool);
@@ -283,6 +283,10 @@ impl RunLog {
 
     pub fn take_panics(&self) -> Vec<Panicked> {
         take_panics_of(Some(self.id))
+    }
+
+    pub(crate) fn claim_thread(&self) {
+        THREAD_RUN.with(|run| run.set(Some(self.id)));
     }
 }
 
@@ -659,7 +663,9 @@ fn record_panic(info: &PanicHookInfo<'_>) {
     };
     let message = info.payload_as_str().unwrap_or("Box<dyn Any>").to_owned();
     lock(&PANICS).push(Panicked {
-        run: scope.map(|scope| scope.run),
+        run: scope
+            .map(|scope| scope.run)
+            .or_else(|| THREAD_RUN.try_with(Cell::get).ok().flatten()),
         node,
         thread: name,
         message,
@@ -672,22 +678,15 @@ fn node_of_thread(name: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn node_cpu() -> BTreeMap<u64, Duration> {
-    let mut cpu = BTreeMap::new();
-    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
-        return cpu;
-    };
-    for task in tasks.flatten() {
-        if let Some((node, used)) = thread_cpu(&task.path()) {
-            *cpu.entry(node).or_default() += used;
-        }
-    }
-    cpu
+pub(crate) fn thread_cpu() -> Option<Duration> {
+    let schedstat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    let nanos = schedstat.split_whitespace().next()?.parse().ok()?;
+    Some(Duration::from_nanos(nanos))
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn node_cpu() -> BTreeMap<u64, Duration> {
-    BTreeMap::new()
+pub(crate) fn thread_cpu() -> Option<Duration> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -709,15 +708,6 @@ pub(crate) fn process_cpu(pid: u32) -> Option<Duration> {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn process_cpu(_pid: u32) -> Option<Duration> {
     None
-}
-
-#[cfg(target_os = "linux")]
-fn thread_cpu(task: &Path) -> Option<(u64, Duration)> {
-    let name = std::fs::read_to_string(task.join("comm")).ok()?;
-    let node = node_of_thread(name.trim_end())?;
-    let schedstat = std::fs::read_to_string(task.join("schedstat")).ok()?;
-    let nanos = schedstat.split_whitespace().next()?.parse().ok()?;
-    Some((node, Duration::from_nanos(nanos)))
 }
 
 #[cfg(test)]
@@ -1062,23 +1052,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unscoped_panic_on_a_claimed_thread_is_attributed_to_its_run() {
+        install_panic_hook();
+        let run = registered(4);
+        let joined = thread::scope(|scope| {
+            thread::Builder::new()
+                .name("node-2".to_owned())
+                .spawn_scoped(scope, || {
+                    run.claim_thread();
+                    panic!("on a claimed node two");
+                })
+                .expect("spawned")
+                .join()
+        });
+        assert!(joined.is_err());
+        assert_eq!(
+            run.take_panics(),
+            [Panicked {
+                run: Some(run.id),
+                node: 2,
+                thread: "node-2".to_owned(),
+                message: "on a claimed node two".to_owned(),
+                harness: false,
+            }]
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn node_cpu_reports_a_busy_thread_named_node_0() {
-        let used = thread::Builder::new()
-            .name("node-0".to_owned())
-            .spawn(|| {
-                let start = std::time::Instant::now();
-                while start.elapsed() < Duration::from_secs(10) {
-                    if let Some(used) = node_cpu().get(&0).filter(|used| !used.is_zero()) {
-                        return Some(*used);
-                    }
-                }
-                None
-            })
-            .expect("spawned")
-            .join()
-            .expect("joined");
-        assert!(used.is_some());
+    fn thread_cpu_counts_only_the_calling_thread() {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let busy = thread::Builder::new()
+            .name("busy".to_owned())
+            .spawn(move || while stopped.try_recv().is_err() {})
+            .expect("spawned");
+        let before = thread_cpu().expect("a schedstat");
+        thread::sleep(Duration::from_millis(200));
+        let idle = thread_cpu().expect("a schedstat") - before;
+        stop.send(()).expect("the busy thread is running");
+        busy.join().expect("joined");
+        assert!(idle < Duration::from_millis(100), "{idle:?}");
     }
 }
