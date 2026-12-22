@@ -304,6 +304,17 @@ impl Backend {
                  recipient down by then loses it",
                 scope.role
             ),
+            (Self::InProcess, WireAction::Hold) => format!(
+                "{}; the hub keeps each held datagram until the node's boot fires the trigger, \
+                 seen at once from the node thread, or the cap; its release thread then hands it \
+                 to the recipient's queue, and a recipient down by then loses it",
+                scope.role
+            ),
+            (Self::Sim, WireAction::Hold) => format!(
+                "{}; the trigger is the restart's scheduled time, so the release is \
+                 deterministic and the parallel run keeps it",
+                scope.role
+            ),
             _ => scope.role.clone(),
         }
     }
@@ -419,6 +430,17 @@ impl Backend {
                  finalized message, at or below that slot, or a slot it voted on was above the \
                  highest slot final at any correct node when it booted; the hazard is a vote that \
                  differs from one its persist holds under the same key; judged from the \
+                 harness's own-vote, boot and finalization records"
+            )),
+        }));
+        labels.extend(needs.open_revotes.iter().map(|node| NamedLabel {
+            op: format!(".expect_open_revote({node})"),
+            label: Label::Native,
+            detail: Some(format!(
+                "a declared milestone: after each restart of node {node}, the new incarnation \
+                 must have re-voted under a vote key it voted on before while that slot was \
+                 still open at a peer, or the run is vacuous; over lost persist only a vote that \
+                 differs counts, over kept persist a replay counts too; judged from the \
                  harness's own-vote, boot and finalization records"
             )),
         }));

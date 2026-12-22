@@ -38,11 +38,11 @@ use crate::{
     inprocess,
     offset::Offset,
     oracle::{Verdict, judge},
-    rules::{Action, Armed, View, arm_ops, summed},
+    rules::{Action, Armed, Board, Boots, Count, View, arm_ops, summed},
     run_record::{FragmentCount, InjectCount, InjectCounters, RunRecords, RunView},
     scenario::{
         Change, Check, Needs, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild,
-        SimObserver, Storage, WireScope,
+        SimObserver, Storage, WireScope, boots,
     },
     select::{Backend, Env, Refusal, Selection, select},
     sim::{
@@ -321,6 +321,7 @@ fn run_swarm(
     };
     let config = needs.config_gen().node(0);
     let (rules, spans) = wire_rules(hatches, scenario, &config);
+    let board: Arc<dyn Board> = Arc::new(Boots(boots(&needs.schedule)));
     let builds: BTreeMap<u64, &SimNodeBuild> = hatches
         .nodes
         .iter()
@@ -356,7 +357,9 @@ fn run_swarm(
                 }),
                 (None, None) => spec.validator(),
             };
-            let node = node.with_wire_rules(Arc::clone(&rules)).log_sends();
+            let node = node
+                .with_wire_rules(Arc::clone(&rules), Arc::clone(&board))
+                .log_sends();
             let node = match &needs.sim_transport {
                 Some(_) => {
                     assert!(
@@ -483,7 +486,7 @@ fn run_swarm(
             count
         })
         .collect();
-    let per_node: Vec<Vec<u64>> = (0..needs.nodes)
+    let per_node: Vec<Vec<Count>> = (0..needs.nodes)
         .map(|node| swarm.with_node(&NodeId::dummy(node), |sim| sim.wire_counts().to_vec()))
         .collect();
     let wire_counts = summed(spans, &per_node);
@@ -515,7 +518,7 @@ fn run_swarm(
 
 struct SwarmRun {
     swarm: Swarm<SimNode>,
-    wire_counts: Vec<u64>,
+    wire_counts: Vec<Count>,
     injected: Vec<InjectCount>,
     fragments: Vec<FragmentCount>,
     txs_delivered: Vec<u64>,

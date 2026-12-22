@@ -80,7 +80,7 @@ use crate::{
     mover::{Counters, Datagram, Mover, SentFragment},
     offset::Offset,
     recorder::{Recorder, vote_key},
-    rules::{Armed, Engine, Fate, View},
+    rules::{Armed, Board, Count, Engine, Fate, View},
     run_record::InjectCounters,
     scenario::{InjectFragment, PersistLog},
 };
@@ -484,12 +484,16 @@ impl SimNode {
         self
     }
 
-    pub(crate) fn with_wire_rules(mut self, rules: Arc<[Armed<SimMessage>]>) -> Self {
-        self.wire = Engine::new(rules);
+    pub(crate) fn with_wire_rules(
+        mut self,
+        rules: Arc<[Armed<SimMessage>]>,
+        board: Arc<dyn Board>,
+    ) -> Self {
+        self.wire = Engine::watching(rules, board);
         self
     }
 
-    pub(crate) fn wire_counts(&self) -> &[u64] {
+    pub(crate) fn wire_counts(&self) -> &[Count] {
         self.wire.counts()
     }
 
@@ -845,8 +849,10 @@ impl SimNode {
                 message: &copy,
                 now: offset_of(now),
             };
-            if let Fate::After(held) = self.wire.decide(&view) {
-                batches.entry(held).or_default().push((to, copy));
+            match self.wire.decide(&view) {
+                Fate::Drop => {}
+                Fate::After(held) => batches.entry(held).or_default().push((to, copy)),
+                Fate::Wait(wait) => unreachable!("the sim knows when {:?} fires", wait.hold.until),
             }
         }
         if let Some(sends) = &mut self.sends

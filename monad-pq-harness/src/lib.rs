@@ -62,7 +62,7 @@ pub mod prelude {
         configgen::SyncProfile,
         offset::Offset,
         oracle::Safety,
-        rules::{Action, Match, Rule},
+        rules::{Action, Hold, Match, Rule, Trigger},
         run_record::{PathMix, RunView},
         scenario,
         scenario::{

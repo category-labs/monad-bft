@@ -13,22 +13,32 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+use std::ops::Range;
+
 use monad_pq_harness::prelude::*;
 
 const VOTED: Slot = Slot(30);
 const CRASH: Slot = Slot(31);
 const RESTART: Slot = Slot(34);
-const HELD: (Slot, Slot) = (Slot(24), Slot(37));
+const HELD: Range<Slot> = Slot(24)..Slot(37);
+const BOOT_MARGIN: Duration = Duration::from_millis(300);
+const REBOOTED: Trigger = Trigger::Booted {
+    node: 2,
+    incarnation: 1,
+};
 
-fn hold_votes(config: &Config) -> DelayRule {
-    let until = at_deadline(RESTART.0) + config.node.cadence.delta.as_duration() * 2;
-    Box::new(move |now, message, _| {
-        let held = matches!(
-            cadence_of(message),
-            Some(CadenceWireMsg::Vote { slot, .. }) if slot >= VOTED
-        );
-        (held && now < until).then(|| until.abs_diff(now))
-    })
+fn hold_votes(scenario: Scenario, window: Range<Slot>, cap: Offset) -> Scenario {
+    let after = TimingPreset::Sim.delta() * 2;
+    let hold = Hold {
+        until: REBOOTED,
+        after,
+        cap,
+    };
+    scenario.hold_until(window, [2, 3], [0, 1, 2, 3], ["vote"], hold)
+}
+
+fn restart_cap() -> Offset {
+    Offset::deadline(RESTART.0) + TimingPreset::Sim.delta() * 2 + BOOT_MARGIN
 }
 
 pub(crate) fn iii9_unheld(persist: Persist, outcome: Outcome) -> Scenario {
@@ -42,7 +52,11 @@ pub(crate) fn iii9_unheld(persist: Persist, outcome: Outcome) -> Scenario {
 }
 
 fn iii9(persist: Persist, outcome: Outcome) -> Scenario {
-    iii9_unheld(persist, outcome).sim_delay_during(HELD.0, HELD.1, [2, 3], hold_votes)
+    hold_votes(iii9_unheld(persist, outcome), HELD, restart_cap())
+}
+
+fn iii9_held(persist: Persist, outcome: Outcome) -> Scenario {
+    iii9(persist, outcome).expect_open_revote(2)
 }
 
 fn open_at_restart(scenario: Scenario) -> Scenario {
@@ -68,7 +82,7 @@ scenario! {
     }
 
     fn iii9_negative_control_persist_kept_never_revotes() {
-        iii9(Persist::Kept, Outcome::Assert)
+        iii9_held(Persist::Kept, Outcome::Assert)
             .expect_restart_hazard(2)
             .sim_check(|swarm, needs| {
                 let last = swarm.with_node(&NodeId::dummy(2), |node| {
@@ -79,7 +93,7 @@ scenario! {
     }
 
     fn iii9_positive_control_persist_lost_revotes_the_open_slot() {
-        open_at_restart(iii9(
+        open_at_restart(iii9_held(
             Persist::Lost,
             Outcome::ExpectViolation(Some(Safety::LostPersistRevote)),
         ))
@@ -87,18 +101,50 @@ scenario! {
     }
 
     fn iii9_negative_control_persist_kept_on_file_stores_never_revotes() {
-        iii9(Persist::Kept, Outcome::Assert)
+        iii9_held(Persist::Kept, Outcome::Assert)
             .expect_restart_hazard(2)
             .storage(Storage::File)
     }
 
     fn iii9_positive_control_persist_lost_on_file_stores_revotes_the_open_slot() {
-        open_at_restart(iii9(
+        open_at_restart(iii9_held(
             Persist::Lost,
             Outcome::ExpectViolation(Some(Safety::LostPersistRevote)),
         ))
         .storage(Storage::File)
         .sim_check(|swarm, _| assert!(revoted_at(swarm, VOTED)))
+    }
+
+    fn iii9_held_persist_kept_never_revotes_in_process() {
+        iii9_held(Persist::Kept, Outcome::Assert)
+            .expect_restart_hazard(2)
+            .pin(Backend::InProcess)
+    }
+
+    fn iii9_held_persist_lost_revotes_the_open_slot_in_process() {
+        iii9_held(
+            Persist::Lost,
+            Outcome::ExpectViolation(Some(Safety::LostPersistRevote)),
+        )
+        .pin(Backend::InProcess)
+    }
+
+    #[should_panic(expected = "is not before its cap")]
+    fn a_hold_capped_before_its_trigger_fires_is_refused() {
+        hold_votes(
+            iii9_unheld(Persist::Kept, Outcome::Assert),
+            HELD,
+            Offset::deadline(RESTART.0 - 1),
+        )
+    }
+
+    #[should_panic(expected = "released nothing by its trigger: 6 held, 6 matched after it fired")]
+    fn a_hold_that_only_matches_after_its_trigger_fired_is_vacuous() {
+        hold_votes(
+            iii9_unheld(Persist::Kept, Outcome::Assert),
+            RESTART..Slot(37),
+            restart_cap(),
+        )
     }
 
     fn iii9_torn_cadence_log_drops_the_torn_tail_and_keeps_safety() {
@@ -136,12 +182,13 @@ scenario! {
     }
 
     #[should_panic(expected = "refused")]
-    fn iii9_torn_cadence_log_is_refused_on_memory_stores() {
+    fn iii9_torn_cadence_log_is_refused_on_sim_memory_stores() {
         iii9(
             Persist::Torn {
                 logs: vec![PersistLog::Cadence],
             },
             Outcome::Characterize,
         )
+        .pin(Backend::Sim)
     }
 }

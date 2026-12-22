@@ -32,10 +32,11 @@ use crate::{
     configgen::{ConfigGen, SyncProfile, schemes},
     offset::Offset,
     oracle::{CATCH_UP_K, IN_FLIGHT, Incarnations, RECOVERY_ALLOWANCE, Scope, Until},
+    rules::{Action, Hold, Rule, Trigger},
     scenario::{
         ClockOffset, DoubleVoteOp, Hatch, Inject, InjectFragment, LinkLatency, Op, OpKind, Outcome,
         Persist, Question, Scenario, Source, Step, Storage, Stores, TimingPreset, Txs, WireAction,
-        WireScope, f, millis, serialize_scheme, some_micros,
+        WireScope, boots, f, millis, serialize_scheme, some_micros,
     },
     select::{Backend, Refusal},
     sim::LATENCY,
@@ -184,7 +185,7 @@ impl Scenario {
             if scope.hatch && scope.nodes.is_empty() {
                 let whose = match scope.action {
                     WireAction::Drop => "whose messages it may drop",
-                    WireAction::Delay => "whose sends it may delay",
+                    WireAction::Delay | WireAction::Hold => "whose sends it may delay",
                 };
                 reasons.push(format!("{scope}: name the nodes {whose}"));
             }
@@ -199,7 +200,9 @@ impl Scenario {
                         "{scope}: the window must be non-empty and end by slot {}",
                         self.slots
                     ));
-                } else if let Some(short) = self.recovery_past_end(&scope, to, 0) {
+                } else if let Some(short) =
+                    self.recovery_past_end(&scope, scope.released_by(to, self.slots), 0)
+                {
                     reasons.push(short);
                 }
             }
@@ -243,6 +246,8 @@ impl Scenario {
         let sim_transport =
             transport_need(injects.iter().flatten(), &self.fragment_injects, self.nodes);
         let clock_tail = self.clock_tail(&schedule, &byzantine);
+        reasons.extend(self.hold_errors(&schedule, clock_tail.as_ref()));
+        reasons.extend(self.open_revote_errors(&behaved));
         match (self.scheme, sync) {
             (Some(scheme), Some(sync)) if reasons.is_empty() => Ok(Needs {
                 question: self.question,
@@ -269,6 +274,7 @@ impl Scenario {
                 behaviors: behaved,
                 double_votes: self.sorted_double_votes(),
                 restart_hazards: self.restart_hazards.clone(),
+                open_revotes: self.open_revotes.clone(),
                 node_configs: configured,
                 sim_nodes: self.sim.nodes.iter().map(|(node, _)| *node).collect(),
                 scopes,
@@ -361,6 +367,85 @@ impl Scenario {
                     "{op}: node {node} has no .restart(..) that keeps its persist (Kept, Torn or \
                      LedgerLost) to judge"
                 ));
+            }
+        }
+        errors
+    }
+
+    fn hold_errors(&self, schedule: &[Step], tail: Option<&ClockTail>) -> Vec<String> {
+        let end = Offset::end_of(self.slots) + tail.map_or(Duration::ZERO, |tail| tail.extension);
+        let boots = boots(schedule);
+        let mut errors = Vec::new();
+        let mut holds: Vec<(&WireScope, &Rule)> = Vec::new();
+        for op in &self.wire {
+            for rule in &op.rules {
+                let Action::Hold(Hold { until, after, cap }) = rule.action else {
+                    continue;
+                };
+                let scope = &op.scope;
+                holds.push((scope, rule));
+                if cap >= end {
+                    errors.push(format!(
+                        "{scope}: its cap {cap:?} must fall before the run's end {end:?}"
+                    ));
+                }
+                let Trigger::Booted { node, .. } = until;
+                if self.sim.nodes.iter().any(|(built, _)| *built == node) {
+                    errors.push(format!(
+                        "{scope}: node {node} carries a .sim_node(..), which may restart it \
+                         outside the schedule, so {until:?} cannot be placed"
+                    ));
+                }
+                match boots.get(&until) {
+                    None => errors.push(format!(
+                        "{scope}: {until:?} never fires: no .restart(..) or .join(..) boots it"
+                    )),
+                    Some(at) if *at >= end => errors.push(format!(
+                        "{scope}: {until:?} boots at {at:?}, at or after the run's end {end:?}"
+                    )),
+                    Some(at) if *at + after >= cap => errors.push(format!(
+                        "{scope}: {until:?} boots at {at:?}, so its release at {:?} is not before \
+                         its cap {cap:?}",
+                        *at + after
+                    )),
+                    Some(_) => {}
+                }
+            }
+        }
+        for (index, (first, one)) in holds.iter().enumerate() {
+            for (second, other) in &holds[index + 1..] {
+                if one.window.start < other.window.end
+                    && other.window.start < one.window.end
+                    && one.matcher.overlaps(&other.matcher)
+                {
+                    errors.push(format!(
+                        "{first} and {second}: both holds may match one message; give them \
+                         disjoint windows, senders, recipients or kinds"
+                    ));
+                }
+            }
+        }
+        errors
+    }
+
+    fn open_revote_errors(&self, behaved: &BTreeSet<u64>) -> Vec<String> {
+        let mut errors = Vec::new();
+        for node in &self.open_revotes {
+            let op = format!(".expect_open_revote({node})");
+            if *node >= self.nodes {
+                errors.push(format!("{op}: node ids are 0..{}", self.nodes));
+                continue;
+            }
+            if self.byzantine.contains(node) || behaved.contains(node) {
+                errors.push(format!(
+                    "{op}: node {node} is byzantine and left out of the safety oracles"
+                ));
+            }
+            let restarts = self.schedule.iter().any(
+                |step| matches!(&step.op, Op::Restart { node: restarted, .. } if restarted == node),
+            );
+            if !restarts {
+                errors.push(format!("{op}: node {node} has no .restart(..) to judge"));
             }
         }
         errors
@@ -854,12 +939,13 @@ impl Scenario {
             let what = match scope.action {
                 WireAction::Drop => "its messages may be dropped",
                 WireAction::Delay => "its sends may be delayed",
+                WireAction::Hold => "its sends may be held",
             };
             let (from, end, why) = match scope.window {
                 None => (0, Until::End, what.to_owned()),
                 Some((from, to)) => (
                     from.saturating_sub(IN_FLIGHT),
-                    until(to + RECOVERY_ALLOWANCE),
+                    until(to.max(scope.held_to.unwrap_or(to)) + RECOVERY_ALLOWANCE),
                     format!(
                         "{what} ({IN_FLIGHT} slots in flight before it), then the recovery \
                          allowance ({RECOVERY_ALLOWANCE} slots)"
@@ -869,7 +955,10 @@ impl Scenario {
             for node in &scope.nodes {
                 let rule = Scope::node(*node, from, end, scope.to_string(), why.clone());
                 scopes.push(match scope.window {
-                    Some((_, to)) => rule.anchored_in(Incarnations::ALL, to + SYNC_ROOM),
+                    Some((_, to)) => {
+                        let to = to.max(scope.held_to.unwrap_or(to));
+                        rule.anchored_in(Incarnations::ALL, to + SYNC_ROOM)
+                    }
                     None => rule,
                 });
             }
@@ -1256,6 +1345,7 @@ pub struct Needs {
     pub(crate) behaviors: BTreeSet<u64>,
     pub(crate) double_votes: Vec<DoubleVoteOp>,
     pub(crate) restart_hazards: BTreeSet<u64>,
+    pub(crate) open_revotes: BTreeSet<u64>,
     pub(crate) node_configs: BTreeSet<u64>,
     pub(crate) sim_nodes: BTreeSet<u64>,
     pub(crate) scopes: Vec<Scope>,

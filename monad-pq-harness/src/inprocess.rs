@@ -52,7 +52,7 @@ use crate::{
     offset::{Offset, WallClock},
     oracle::Verdict,
     recorder::Recorder,
-    rules::{Armed, TIMER_RESOLUTION, arm_ops, summed},
+    rules::{Action, Armed, Count, TIMER_RESOLUTION, Trigger, arm_ops, summed},
     run_record::{
         FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, ReleaseLag, RunRecords,
         late_unmeasured,
@@ -72,6 +72,7 @@ struct Faults {
     lead: Option<Duration>,
     boot_panic: Option<u64>,
     boot_delay: Option<(u64, Duration)>,
+    reboot_delay: Option<(u64, Duration)>,
     router_panic: Option<(u64, Offset)>,
     port_stop: Option<(u64, Offset)>,
     port_panic: Option<(u64, Offset)>,
@@ -143,6 +144,7 @@ struct NodeRun {
     panic_at: Option<Offset>,
     boot_panics: bool,
     boot_delay: Option<Duration>,
+    reboot_delay: Option<Duration>,
     pends_at_end: bool,
     blocks_at_end: Option<Duration>,
     stop_grace: Duration,
@@ -205,14 +207,14 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     }
     let run = Arc::new(RunLog::register(needs.nodes));
     let addresses: Vec<_> = (0..needs.nodes).map(synthetic_address).collect();
-    let hub = Hub::new(&addresses, INBOUND_QUEUE, end);
+    let hub = Hub::new(&addresses, INBOUND_QUEUE, end, clock);
     let mut armed = Vec::new();
     let spans = arm_ops(&mut armed, scenario.wire_ops());
     let rules: Arc<[Armed<WireMessage>]> = armed.into();
     let delaying = needs
         .wire_rules
         .iter()
-        .any(|scope| scope.action == WireAction::Delay);
+        .any(|scope| scope.action != WireAction::Drop);
     let release = delaying.then(|| {
         let hub = Arc::clone(&hub);
         thread::Builder::new()
@@ -274,7 +276,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
         })
         .collect();
     let lives: Vec<Lifecycle> = (0..needs.nodes)
-        .map(|node| Lifecycle::of(needs, node))
+        .map(|node| Lifecycle::of(&needs.schedule, node))
         .collect();
     for (node, life) in (0..).zip(&lives) {
         if life.unborn {
@@ -300,6 +302,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
                 panic_at: Faults::at(faults.router_panic, node),
                 boot_panics: faults.boot_panic == Some(node),
                 boot_delay: Faults::at(faults.boot_delay, node),
+                reboot_delay: Faults::at(faults.reboot_delay, node),
                 pends_at_end: faults.pend_at_end == Some(node),
                 blocks_at_end: Faults::at(faults.block_at_end, node),
                 stop_grace,
@@ -334,15 +337,16 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
             Joined::Panicked | Joined::Stuck => None,
         })
         .collect();
-    let per_node: Vec<Vec<u64>> = carried
+    let releases = release.map(|thread| thread.join());
+    let mut per_node: Vec<Vec<Count>> = carried
         .iter()
         .map(|carried| match carried {
             Some((carried, _)) => carried.wire.counts().to_vec(),
-            None => vec![0; rules.len()],
+            None => vec![Count::default(); rules.len()],
         })
         .collect();
+    per_node.push(hub.released(rules.len()));
     let wire_counts = summed(spans, &per_node);
-    let releases = release.map(|thread| thread.join());
     let unreleased = hub.unreleased();
     let expiry = hub.timestamp_at(end) + REASSEMBLY_TIMEOUT;
     let (fragments, drops) = fragment_counts(needs, carried, expiry, &run);
@@ -413,6 +417,23 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     print_host(&settled, proposing, started.elapsed());
     if let Some(lag) = lag {
         print_release_lag(lag);
+    }
+    let awaited: Vec<Trigger> = scenario
+        .wire_ops()
+        .iter()
+        .flat_map(|op| &op.rules)
+        .filter_map(|rule| match rule.action {
+            Action::Hold(hold) => Some(hold.until),
+            Action::Drop | Action::Delay(_) => None,
+        })
+        .collect();
+    let fires = hub.board().fires().into_iter();
+    for (trigger, fired) in fires.filter(|(trigger, _)| awaited.contains(trigger)) {
+        println!(
+            "  trigger {trigger:?} fired at {:?}, seen {:?} later",
+            fired.event_at,
+            fired.lag()
+        );
     }
     if injecting {
         println!("  injections and txs ran late by at most {late:?}");
@@ -673,7 +694,8 @@ impl NodeRun {
             })
         }));
         let options = host::options(config(), self.behavior.clone(), observer, transport);
-        if let Some(delay) = self.boot_delay {
+        let reboot_delay = self.reboot_delay.filter(|_| incarnation > 0);
+        if let Some(delay) = self.boot_delay.or(reboot_delay) {
             tokio::time::sleep(delay).await;
         }
         let harnessed = run_node_with(config(), options)
@@ -707,7 +729,7 @@ impl NodeRun {
 async fn live(mut run: NodeRun, end: &mut NodeEnd) {
     let node = run.node;
     end.changes = host::ChangeCursor::new(std::mem::take(&mut run.life.changes), run.end_at);
-    let mut carried = Carried::new(node, Arc::clone(&run.rules));
+    let mut carried = Carried::new(node, Arc::clone(&run.rules), run.hub.board());
     let mut incarnation = 0;
     let mut down = run.life.unborn;
     let mut down_since = down.then(Instant::now);
@@ -738,6 +760,8 @@ async fn live(mut run: NodeRun, end: &mut NodeEnd) {
                 return;
             }
         };
+        run.hub
+            .fire(Trigger::Booted { node, incarnation }, up.booted);
         end.boots.push((incarnation, up.booted));
         run.recorder().booted(incarnation, up.booted);
         run.torn_tails(incarnation);
@@ -870,6 +894,7 @@ mod tests {
     use super::*;
     use crate::{
         oracle::Final,
+        rules::Hold,
         run_record::never_ran,
         scenario::{Loses, Persist, Question, Stores},
         select::{Env, select},
@@ -926,6 +951,42 @@ mod tests {
                 "{causes:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_reboot_seen_too_late_for_the_cap_releases_the_hold_there_and_is_vacuous() {
+        let after = Duration::from_millis(100);
+        let hold = Hold {
+            until: Trigger::Booted {
+                node: 1,
+                incarnation: 1,
+            },
+            after,
+            cap: Offset::deadline(14) + after + Duration::from_millis(50),
+        };
+        let mut scenario = faulted_scenario()
+            .slots(36)
+            .crash(Slot(10), 1, Loses::Memory)
+            .restart(Slot(14), 1, Persist::Kept)
+            .hold_until(Slot(8)..Slot(16), [2], [0, 1, 3], ["vote"], hold);
+        let verdict = faulted_run(
+            &mut scenario,
+            &Faults {
+                reboot_delay: Some((1, Duration::from_millis(300))),
+                ..Faults::default()
+            },
+        );
+        let Final::Vacuous { reasons } = &verdict.result else {
+            panic!("not vacuous: {verdict}");
+        };
+        assert!(
+            reasons
+                .iter()
+                .any(|why| why.contains("released nothing by its trigger")),
+            "{reasons:?}"
+        );
+        let released = verdict.wire_rules[0].released.expect("a hold");
+        assert!(released.by_cap > 0 && released.by_trigger == 0, "{verdict}");
     }
 
     #[test]
@@ -1142,7 +1203,7 @@ mod tests {
             .expect("needs");
         let kept = Change::Restart(Persist::Kept);
         assert_eq!(
-            Lifecycle::of(&needs, 3),
+            Lifecycle::of(&needs.schedule, 3),
             Lifecycle {
                 unborn: false,
                 changes: vec![
@@ -1152,12 +1213,12 @@ mod tests {
             }
         );
         assert_eq!(
-            Lifecycle::of(&needs, 1).changes,
+            Lifecycle::of(&needs.schedule, 1).changes,
             [
                 (Offset::deadline(10), Change::Crash),
                 (Offset::deadline(20), Change::Restart(Persist::Lost))
             ]
         );
-        assert_eq!(Lifecycle::of(&needs, 0), Lifecycle::default());
+        assert_eq!(Lifecycle::of(&needs.schedule, 0), Lifecycle::default());
     }
 }

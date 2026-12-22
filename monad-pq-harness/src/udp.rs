@@ -486,7 +486,7 @@ fn run_with(
         + READY_GRACE;
     let mut nodes: Vec<Node> = (0..needs.nodes)
         .map(|node| {
-            let life = Lifecycle::of(needs, node);
+            let life = Lifecycle::of(&needs.schedule, node);
             let mut state = Node {
                 changes: host::ChangeCursor::new(life.changes, needs.run_end()),
                 double_votes: needs.double_votes.iter().any(|op| op.node == node),

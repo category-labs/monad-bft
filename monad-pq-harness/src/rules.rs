@@ -15,14 +15,14 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::Range,
-    sync::Arc,
+    ops::{Add, Range},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use monad_pq_api::Slot;
 
-use crate::{offset::Offset, scenario::WireOp};
+use crate::{lock, offset::Offset, scenario::WireOp};
 
 pub(crate) const TIMER_RESOLUTION: Duration = Duration::from_millis(1);
 
@@ -38,6 +38,89 @@ pub(crate) struct View<'a, M> {
 pub enum Action {
     Drop,
     Delay(Duration),
+    Hold(Hold),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hold {
+    pub until: Trigger,
+    pub after: Duration,
+    pub cap: Offset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Trigger {
+    Booted { node: u64, incarnation: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fired {
+    pub event_at: Offset,
+    pub seen_at: Offset,
+}
+
+impl Fired {
+    fn release(self, after: Duration) -> Offset {
+        (self.event_at + after).max(self.seen_at)
+    }
+
+    pub(crate) fn lag(self) -> Duration {
+        self.seen_at.since(self.event_at)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Known {
+    Fired(Fired),
+    Never,
+    NotYet,
+}
+
+pub(crate) trait Board: Send + Sync {
+    fn known(&self, trigger: Trigger) -> Known;
+}
+
+#[derive(Default)]
+pub(crate) struct Boots(pub BTreeMap<Trigger, Offset>);
+
+impl Board for Boots {
+    fn known(&self, trigger: Trigger) -> Known {
+        match self.0.get(&trigger) {
+            Some(at) => Known::Fired(Fired {
+                event_at: *at,
+                seen_at: *at,
+            }),
+            None => Known::Never,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LiveBoard {
+    fired: Mutex<BTreeMap<Trigger, Fired>>,
+}
+
+impl LiveBoard {
+    pub(crate) fn fire(&self, trigger: Trigger, event_at: Offset, seen_at: Offset) {
+        lock(&self.fired)
+            .entry(trigger)
+            .or_insert(Fired { event_at, seen_at });
+    }
+
+    pub(crate) fn fires(&self) -> Vec<(Trigger, Fired)> {
+        lock(&self.fired)
+            .iter()
+            .map(|(trigger, fired)| (*trigger, *fired))
+            .collect()
+    }
+}
+
+impl Board for LiveBoard {
+    fn known(&self, trigger: Trigger) -> Known {
+        lock(&self.fired)
+            .get(&trigger)
+            .map_or(Known::NotYet, |fired| Known::Fired(*fired))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -65,6 +148,18 @@ impl Match {
     pub fn kinds(mut self, kinds: impl IntoIterator<Item = &'static str>) -> Self {
         self.kinds = Some(kinds.into_iter().collect());
         self
+    }
+
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        fn meet<T: Ord>(one: &Option<BTreeSet<T>>, other: &Option<BTreeSet<T>>) -> bool {
+            match (one, other) {
+                (Some(one), Some(other)) => !one.is_disjoint(other),
+                _ => true,
+            }
+        }
+        meet(&self.from, &other.from)
+            && meet(&self.to, &other.to)
+            && meet(&self.kinds, &other.kinds)
     }
 
     fn matches<M>(&self, view: &View<'_, M>) -> bool {
@@ -121,17 +216,90 @@ impl<M> Armed<M> {
 pub(crate) enum Fate {
     Drop,
     After(Duration),
+    Wait(Wait),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Wait {
+    pub rule: usize,
+    pub hold: Hold,
+    pub then: Duration,
+    pub matched: Offset,
+}
+
+impl Wait {
+    pub(crate) fn settle(&self, known: Known, now: Offset) -> Option<(Offset, Release)> {
+        let Hold { after, cap, .. } = self.hold;
+        match known {
+            Known::Fired(fired) if fired.release(after) <= cap => {
+                let release = match self.matched < fired.event_at {
+                    true => Release::ByTrigger,
+                    false => Release::ByAfter,
+                };
+                Some((fired.release(after), release))
+            }
+            Known::NotYet if now < cap => None,
+            Known::Fired(_) | Known::Never | Known::NotYet => Some((cap, Release::ByCap)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Release {
+    ByTrigger,
+    ByAfter,
+    ByCap,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Count {
+    pub acted: u64,
+    pub by_trigger: u64,
+    pub by_after: u64,
+    pub by_cap: u64,
+}
+
+impl Count {
+    pub(crate) fn released(&mut self, release: Release) {
+        match release {
+            Release::ByTrigger => self.by_trigger += 1,
+            Release::ByAfter => self.by_after += 1,
+            Release::ByCap => self.by_cap += 1,
+        }
+    }
+}
+
+impl Add for Count {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            acted: self.acted + other.acted,
+            by_trigger: self.by_trigger + other.by_trigger,
+            by_after: self.by_after + other.by_after,
+            by_cap: self.by_cap + other.by_cap,
+        }
+    }
 }
 
 pub(crate) struct Engine<M> {
     rules: Arc<[Armed<M>]>,
-    counts: Vec<u64>,
+    board: Arc<dyn Board>,
+    counts: Vec<Count>,
 }
 
 impl<M> Engine<M> {
     pub(crate) fn new(rules: Arc<[Armed<M>]>) -> Self {
-        let counts = vec![0; rules.len()];
-        Self { rules, counts }
+        Self::watching(rules, Arc::new(Boots::default()))
+    }
+
+    pub(crate) fn watching(rules: Arc<[Armed<M>]>, board: Arc<dyn Board>) -> Self {
+        let counts = vec![Count::default(); rules.len()];
+        Self {
+            rules,
+            board,
+            counts,
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -145,25 +313,51 @@ impl<M> Engine<M> {
             .enumerate()
             .filter_map(|(index, rule)| Some((index, rule.act(view)?)))
             .collect();
-        let dropped = acted.iter().any(|(_, action)| *action == Action::Drop);
-        let mut delay = Duration::ZERO;
-        for (index, action) in acted {
-            match action {
-                Action::Drop => self.counts[index] += 1,
-                Action::Delay(by) if !dropped => {
-                    self.counts[index] += 1;
-                    delay += by;
+        if acted.iter().any(|(_, action)| *action == Action::Drop) {
+            for (index, action) in &acted {
+                if *action == Action::Drop {
+                    self.counts[*index].acted += 1;
                 }
-                Action::Delay(_) => {}
+            }
+            return Fate::Drop;
+        }
+        let mut delay = Duration::ZERO;
+        for (index, action) in &acted {
+            if let Action::Delay(by) = action {
+                self.counts[*index].acted += 1;
+                delay += *by;
             }
         }
-        match dropped {
-            true => Fate::Drop,
-            false => Fate::After(delay),
+        let held = acted.iter().find_map(|(index, action)| match action {
+            Action::Hold(hold) => Some((*index, *hold)),
+            Action::Drop | Action::Delay(_) => None,
+        });
+        let Some((rule, hold)) = held else {
+            return Fate::After(delay);
+        };
+        let now = view.now;
+        let wait = Wait {
+            rule,
+            hold,
+            then: delay,
+            matched: now,
+        };
+        match wait.settle(self.board.known(hold.until), now) {
+            Some((at, _)) if at <= now => Fate::After(delay),
+            Some((at, release)) => {
+                let count = &mut self.counts[wait.rule];
+                count.acted += 1;
+                count.released(release);
+                Fate::After(at.since(now) + delay)
+            }
+            None => {
+                self.counts[wait.rule].acted += 1;
+                Fate::Wait(wait)
+            }
         }
     }
 
-    pub(crate) fn counts(&self) -> &[u64] {
+    pub(crate) fn counts(&self) -> &[Count] {
         &self.counts
     }
 }
@@ -178,12 +372,12 @@ pub(crate) fn arm_ops<M>(rules: &mut Vec<Armed<M>>, ops: &[WireOp]) -> Vec<Range
         .collect()
 }
 
-pub(crate) fn summed(spans: Vec<Range<usize>>, per_node: &[Vec<u64>]) -> Vec<u64> {
+pub(crate) fn summed(spans: Vec<Range<usize>>, per_node: &[Vec<Count>]) -> Vec<Count> {
     spans
         .into_iter()
         .map(|span| {
             let counts = per_node.iter().flat_map(|counts| &counts[span.clone()]);
-            counts.sum()
+            counts.copied().fold(Count::default(), Add::add)
         })
         .collect()
 }
@@ -221,6 +415,11 @@ impl<A: Copy + Ord, T> Pending<A, T> {
     pub(crate) fn unreleased(self) -> impl Iterator<Item = (A, T)> {
         self.queue.into_iter().map(|((at, _), item)| (at, item))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn acted(counts: &[Count]) -> Vec<u64> {
+    counts.iter().map(|count| count.acted).collect()
 }
 
 #[cfg(test)]
@@ -277,7 +476,7 @@ mod tests {
         ] {
             assert_eq!(engine.decide(&miss), Fate::After(Duration::ZERO));
         }
-        assert_eq!(engine.counts(), [2]);
+        assert_eq!(acted(engine.counts()), [2]);
     }
 
     #[test]
@@ -308,7 +507,7 @@ mod tests {
         );
         assert_eq!(engine.decide(&view(1, 3, VOTE, now)), Fate::Drop);
         assert_eq!(engine.decide(&view(1, 3, "chunk", now)), Fate::Drop);
-        assert_eq!(engine.counts(), [2, 2, 1, 1]);
+        assert_eq!(acted(engine.counts()), [2, 2, 1, 1]);
     }
 
     #[test]
@@ -332,7 +531,7 @@ mod tests {
             engine.decide(&view(7, 2, VOTE, ms(20))),
             Fate::After(Duration::ZERO)
         );
-        assert_eq!(engine.counts(), [1]);
+        assert_eq!(acted(engine.counts()), [1]);
     }
 
     #[test]
@@ -354,5 +553,178 @@ mod tests {
         assert_eq!(pending.due(ms(26)), [(ms(25), "e")]);
         let rest: Vec<(Offset, &str)> = pending.unreleased().collect();
         assert_eq!(rest, [(ms(30), "d")]);
+    }
+
+    const BOOTED: Trigger = Trigger::Booted {
+        node: 2,
+        incarnation: 1,
+    };
+
+    fn hold(after: i64, cap: i64) -> Action {
+        Action::Hold(Hold {
+            until: BOOTED,
+            after: Duration::from_millis(after as u64),
+            cap: ms(cap),
+        })
+    }
+
+    fn held(board: Arc<dyn Board>, rules: Vec<(Match, Action)>) -> Engine<()> {
+        let armed = rules
+            .into_iter()
+            .map(|(matcher, action)| {
+                Armed::opaque(
+                    None,
+                    Box::new(move |view| matcher.matches(view).then_some(action)),
+                )
+            })
+            .collect::<Vec<_>>();
+        Engine::watching(armed.into(), board)
+    }
+
+    fn booted_at(at: i64) -> Arc<dyn Board> {
+        Arc::new(Boots(BTreeMap::from([(BOOTED, ms(at))])))
+    }
+
+    #[test]
+    fn a_known_trigger_releases_at_its_event_plus_after_then_adds_the_delays() {
+        let mut engine = held(
+            booted_at(100),
+            vec![
+                (Match::any(), hold(50, 400)),
+                (
+                    Match::any().from([1]),
+                    Action::Delay(Duration::from_millis(5)),
+                ),
+                (Match::any(), hold(500, 900)),
+            ],
+        );
+        assert_eq!(
+            engine.decide(&view(1, 2, VOTE, ms(20))),
+            Fate::After(Duration::from_millis(135))
+        );
+        assert_eq!(
+            engine.decide(&view(0, 2, VOTE, ms(140))),
+            Fate::After(Duration::from_millis(10))
+        );
+        assert_eq!(
+            engine.decide(&view(0, 2, VOTE, ms(150))),
+            Fate::After(Duration::ZERO)
+        );
+        let counts = engine.counts();
+        assert_eq!(
+            counts[0],
+            Count {
+                acted: 2,
+                by_trigger: 1,
+                by_after: 1,
+                by_cap: 0
+            }
+        );
+        assert_eq!(counts[2], Count::default());
+    }
+
+    #[test]
+    fn a_trigger_that_fires_after_the_cap_or_never_releases_at_the_cap() {
+        for board in [booted_at(500), Arc::new(Boots::default()) as Arc<dyn Board>] {
+            let mut engine = held(board, vec![(Match::any(), hold(50, 300))]);
+            assert_eq!(
+                engine.decide(&view(1, 2, VOTE, ms(100))),
+                Fate::After(Duration::from_millis(200))
+            );
+            assert_eq!(
+                engine.decide(&view(1, 2, VOTE, ms(300))),
+                Fate::After(Duration::ZERO)
+            );
+            let by_cap = Count {
+                acted: 1,
+                by_cap: 1,
+                ..Count::default()
+            };
+            assert_eq!(engine.counts(), [by_cap]);
+        }
+    }
+
+    #[test]
+    fn a_drop_wins_over_a_hold() {
+        let mut engine = held(
+            booted_at(100),
+            vec![(Match::any(), hold(50, 400)), (Match::any(), Action::Drop)],
+        );
+        assert_eq!(engine.decide(&view(1, 2, VOTE, ms(20))), Fate::Drop);
+        assert_eq!(acted(engine.counts()), [0, 1]);
+    }
+
+    #[test]
+    fn an_unfired_live_trigger_waits_and_settles_on_its_first_fire_or_cap() {
+        let board = Arc::new(LiveBoard::default());
+        let mut engine = held(
+            Arc::clone(&board) as Arc<dyn Board>,
+            vec![
+                (Match::any(), hold(50, 400)),
+                (Match::any(), Action::Delay(Duration::from_millis(5))),
+            ],
+        );
+        let Fate::Wait(wait) = engine.decide(&view(1, 2, VOTE, ms(20))) else {
+            panic!("an unfired trigger waits");
+        };
+        assert_eq!(wait.then, Duration::from_millis(5));
+        assert_eq!(wait.settle(board.known(BOOTED), ms(399)), None);
+        assert_eq!(
+            wait.settle(board.known(BOOTED), ms(400)),
+            Some((ms(400), Release::ByCap))
+        );
+        let late = Wait {
+            matched: ms(120),
+            ..wait
+        };
+        board.fire(BOOTED, ms(100), ms(180));
+        board.fire(BOOTED, ms(200), ms(200));
+        assert_eq!(
+            late.settle(board.known(BOOTED), ms(180)),
+            Some((ms(180), Release::ByAfter))
+        );
+        assert_eq!(
+            wait.settle(board.known(BOOTED), ms(180)),
+            Some((ms(180), Release::ByTrigger))
+        );
+        assert_eq!(
+            engine.decide(&view(1, 2, VOTE, ms(400))),
+            Fate::After(Duration::from_millis(5))
+        );
+        assert_eq!(acted(engine.counts()), [1, 2]);
+    }
+
+    #[test]
+    fn a_trigger_seen_too_late_for_its_release_to_beat_the_cap_releases_at_the_cap() {
+        let board = Arc::new(LiveBoard::default());
+        let mut engine = held(
+            Arc::clone(&board) as Arc<dyn Board>,
+            vec![(Match::any(), hold(50, 400))],
+        );
+        let Fate::Wait(wait) = engine.decide(&view(1, 2, VOTE, ms(20))) else {
+            panic!("an unfired trigger waits");
+        };
+        board.fire(BOOTED, ms(380), ms(390));
+        assert_eq!(
+            wait.settle(board.known(BOOTED), ms(390)),
+            Some((ms(400), Release::ByCap))
+        );
+    }
+
+    #[test]
+    fn matches_only_after_the_trigger_fired_release_nothing_by_it() {
+        let mut engine = held(booted_at(100), vec![(Match::any(), hold(50, 400))]);
+        for at in [100, 120, 140] {
+            assert!(matches!(
+                engine.decide(&view(1, 2, VOTE, ms(at))),
+                Fate::After(by) if by > Duration::ZERO
+            ));
+        }
+        let after = Count {
+            acted: 3,
+            by_after: 3,
+            ..Count::default()
+        };
+        assert_eq!(engine.counts(), [after]);
     }
 }

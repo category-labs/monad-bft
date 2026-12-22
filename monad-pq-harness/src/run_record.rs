@@ -32,7 +32,7 @@ use crate::{
     fragment_attack::{AttackTicks, Poisoned},
     offset::Offset,
     recorder::VoteKey,
-    rules::TIMER_RESOLUTION,
+    rules::{Count, TIMER_RESOLUTION},
     scenario::{Change, PersistLog},
 };
 
@@ -314,7 +314,7 @@ impl RunRecord {
 #[derive(Debug)]
 pub(crate) struct RunRecords {
     pub nodes: Vec<RunRecord>,
-    pub wire_counts: Vec<u64>,
+    pub wire_counts: Vec<Count>,
     pub injected: Vec<InjectCount>,
     pub fragments: Vec<FragmentCount>,
     pub txs_delivered: Vec<u64>,

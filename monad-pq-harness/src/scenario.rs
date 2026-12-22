@@ -41,7 +41,7 @@ use crate::{
     mover::frameable,
     offset::Offset,
     oracle::Safety,
-    rules::{Action, Match, Rule},
+    rules::{Action, Hold, Match, Rule, Trigger},
     run_record::RunView,
     select::Backend,
     sim::{DelayRule, DropRule, NodeSpec, SimMessage, SimNode, WIRE_KINDS, cadence_of, wire_kind},
@@ -176,6 +176,10 @@ impl TimingPreset {
             Self::Sim => Timing::sim(),
             Self::Wan { delta_ms } => Timing::wan(TimestampDelta::from_millis(delta_ms)),
         }
+    }
+
+    pub fn delta(self) -> Duration {
+        self.timing().delta.as_duration()
     }
 }
 
@@ -351,6 +355,21 @@ impl Step {
     }
 }
 
+pub(crate) fn boots(schedule: &[Step]) -> BTreeMap<Trigger, Offset> {
+    let nodes: BTreeSet<u64> = schedule.iter().map(|step| step.op.node()).collect();
+    let mut boots = BTreeMap::new();
+    for node in nodes {
+        let changes = Lifecycle::of(schedule, node).changes;
+        let restarts = changes
+            .into_iter()
+            .filter(|(_, change)| matches!(change, Change::Restart(_)));
+        for (incarnation, (at, _)) in (1..).zip(restarts) {
+            boots.insert(Trigger::Booted { node, incarnation }, at);
+        }
+    }
+    boots
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Lifecycle {
     pub unborn: bool,
@@ -358,9 +377,9 @@ pub(crate) struct Lifecycle {
 }
 
 impl Lifecycle {
-    pub(crate) fn of(needs: &Needs, node: u64) -> Self {
+    pub(crate) fn of(schedule: &[Step], node: u64) -> Self {
         let mut life = Self::default();
-        for step in needs.schedule.iter().filter(|step| step.op.node() == node) {
+        for step in schedule.iter().filter(|step| step.op.node() == node) {
             life.unborn |= step.starts_down();
             for (slot, change) in step.changes() {
                 life.changes.push((Offset::deadline(slot.0), change));
@@ -473,6 +492,7 @@ impl fmt::Display for Hatch {
 pub(crate) enum WireAction {
     Drop,
     Delay,
+    Hold,
 }
 
 impl WireAction {
@@ -480,6 +500,7 @@ impl WireAction {
         match self {
             Self::Drop => "dropped",
             Self::Delay => "delayed",
+            Self::Hold => "held",
         }
     }
 }
@@ -498,10 +519,17 @@ pub(crate) struct WireScope {
         skip_serializing_if = "Option::is_none"
     )]
     pub delay: Option<Duration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_to: Option<u64>,
     pub hatch: bool,
 }
 
 impl WireScope {
+    pub(crate) fn released_by(&self, to: u64, slots: u64) -> u64 {
+        let held = self.held_to.filter(|held| *held <= slots);
+        held.map_or(to, |held| held.max(to))
+    }
+
     fn typed(
         rule: String,
         role: String,
@@ -517,6 +545,7 @@ impl WireScope {
             withholds: BTreeSet::new(),
             window: Some((window.start.0, window.end.0)),
             delay: None,
+            held_to: None,
             hatch: false,
         }
     }
@@ -531,7 +560,7 @@ impl WireScope {
                 ),
                 scoped.clone(),
             ),
-            WireAction::Delay => {
+            WireAction::Delay | WireAction::Hold => {
                 let sends = match scoped.len() {
                     1 => "sends",
                     _ => "send",
@@ -561,6 +590,7 @@ impl WireScope {
             withholds,
             window,
             delay: None,
+            held_to: None,
             hatch: true,
         }
     }
@@ -916,6 +946,7 @@ pub struct Scenario {
     pub(crate) behaviors: Vec<(u64, Behavior)>,
     pub(crate) double_votes: Vec<DoubleVoteOp>,
     pub(crate) restart_hazards: BTreeSet<u64>,
+    pub(crate) open_revotes: BTreeSet<u64>,
     pub(crate) node_configs: Vec<(u64, ConfigTweak)>,
     pub(crate) allow_emulated: BTreeSet<OpKind>,
     pub(crate) pin: Option<Backend>,
@@ -950,6 +981,7 @@ impl Scenario {
             behaviors: Vec::new(),
             double_votes: Vec::new(),
             restart_hazards: BTreeSet::new(),
+            open_revotes: BTreeSet::new(),
             node_configs: Vec::new(),
             allow_emulated: BTreeSet::new(),
             pin: None,
@@ -1090,6 +1122,11 @@ impl Scenario {
 
     pub fn expect_restart_hazard(mut self, node: u64) -> Self {
         self.restart_hazards.insert(node);
+        self
+    }
+
+    pub fn expect_open_revote(mut self, node: u64) -> Self {
+        self.open_revotes.insert(node);
         self
     }
 
@@ -1360,6 +1397,39 @@ impl Scenario {
         self.delayed(scope, window, matcher, by)
     }
 
+    pub fn hold_until(
+        self,
+        window: Range<Slot>,
+        from: impl IntoIterator<Item = u64>,
+        to: impl IntoIterator<Item = u64>,
+        kinds: impl IntoIterator<Item = &'static str>,
+        hold: Hold,
+    ) -> Self {
+        let Hold { until, after, cap } = hold;
+        let matcher = Match::any().from(from).to(to).kinds(kinds);
+        let (from, to, kinds) = named(&matcher);
+        let name = format!(
+            ".hold_until({window:?}, [{}], [{}], {kinds:?}, {until:?}, {after:?}, {cap:?})",
+            list(&from),
+            list(&to)
+        );
+        let role = format!(
+            "holds {} messages from {} to {} until {after:?} after {until:?}, or its cap {cap:?}; \
+             scopes the senders, not counted toward f",
+            list(&kinds),
+            nodes(&from),
+            nodes(&to)
+        );
+        let scope = WireScope::typed(name, role, WireAction::Hold, &window, from);
+        let rule = Rule {
+            name: scope.rule.clone(),
+            window,
+            matcher,
+            action: Action::Hold(hold),
+        };
+        self.wire_op(scope, vec![rule], Vec::new())
+    }
+
     fn delayed(self, scope: WireScope, window: Range<Slot>, matcher: Match, by: Duration) -> Self {
         let rule = Rule {
             name: scope.rule.clone(),
@@ -1385,6 +1455,11 @@ impl Scenario {
                 WireAction::Delay,
                 "delays what it matches; scopes its senders and recipients, not counted toward f",
             ),
+            Action::Hold(_) => (
+                WireAction::Hold,
+                "holds what it matches until its trigger fires or its cap; scopes its senders and \
+                 recipients, not counted toward f",
+            ),
         };
         let scoped = from.union(&to).copied().collect();
         let mut scope = WireScope::typed(name, role.to_owned(), action, &rule.window, scoped);
@@ -1404,9 +1479,16 @@ impl Scenario {
             .iter()
             .filter_map(|rule| match rule.action {
                 Action::Delay(by) => Some(by),
-                Action::Drop => None,
+                Action::Drop | Action::Hold(_) => None,
             })
             .min();
+        scope.held_to = rules
+            .iter()
+            .filter_map(|rule| match rule.action {
+                Action::Hold(Hold { cap, .. }) => Some(cap.slot() + 1),
+                Action::Drop | Action::Delay(_) => None,
+            })
+            .max();
         for rule in &rules {
             for refusal in self.rule_refusals(&scope, rule) {
                 if !refusals.contains(&refusal) {
@@ -1452,6 +1534,14 @@ impl Scenario {
         }
         if rule.action == Action::Delay(Duration::ZERO) {
             refusals.push(format!("{scope}: a zero delay changes nothing"));
+        }
+        if let Action::Hold(Hold { cap, .. }) = rule.action
+            && cap <= Offset::deadline(rule.window.start.0)
+        {
+            refusals.push(format!(
+                "{scope}: its cap {cap:?} falls before its window opens at slot {}",
+                rule.window.start.0
+            ));
         }
         refusals
     }

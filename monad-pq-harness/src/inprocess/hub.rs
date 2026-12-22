@@ -41,7 +41,7 @@ use crate::{
     mover::{Datagram, Mover},
     mux::hold_histogram,
     offset::{Offset, WallClock},
-    rules::{Armed, Engine, Fate, Pending, View},
+    rules::{Armed, Board, Count, Engine, Fate, LiveBoard, Pending, Trigger, View, Wait},
     run_record::{HubCounts, InjectCounters},
     scenario::FragmentAttack,
     sim::wire_kind,
@@ -104,12 +104,12 @@ pub(crate) struct Carried {
 }
 
 impl Carried {
-    pub(crate) fn new(node: u64, rules: Arc<[Armed<WireMessage>]>) -> Self {
+    pub(crate) fn new(node: u64, rules: Arc<[Armed<WireMessage>]>, board: Arc<LiveBoard>) -> Self {
         Self {
             mover: Mover::default(),
             attacker: Attacker::default(),
             victim: Victim::new(node),
-            wire: Engine::new(rules),
+            wire: Engine::watching(rules, board),
         }
     }
 }
@@ -145,13 +145,36 @@ struct Inbound {
     poisoned: Notify,
 }
 
+struct Waiting {
+    wait: Wait,
+    cap: Instant,
+    from: u64,
+    datagram: Datagram,
+}
+
+#[derive(Default)]
+struct Held {
+    due: Pending<Instant, (u64, Datagram)>,
+    waiting: Vec<Waiting>,
+    released: BTreeMap<usize, Count>,
+}
+
+impl Held {
+    fn next_wake(&self) -> Option<Instant> {
+        let caps = self.waiting.iter().map(|waiting| waiting.cap);
+        caps.chain(self.due.next_wake()).min()
+    }
+}
+
 pub(crate) struct Hub {
     book: BTreeMap<SocketAddr, u64>,
     inbound: Vec<Inbound>,
     capacity: usize,
     start: Instant,
     end: Instant,
-    held: Mutex<Pending<Instant, (u64, Datagram)>>,
+    clock: WallClock,
+    board: Arc<LiveBoard>,
+    held: Mutex<Held>,
     held_changed: Notify,
 }
 
@@ -162,7 +185,12 @@ pub(crate) struct PortFault {
 }
 
 impl Hub {
-    pub(crate) fn new(addresses: &[SocketAddr], capacity: usize, end: Instant) -> Arc<Self> {
+    pub(crate) fn new(
+        addresses: &[SocketAddr],
+        capacity: usize,
+        end: Instant,
+        clock: WallClock,
+    ) -> Arc<Self> {
         let inbound = addresses
             .iter()
             .map(|_| {
@@ -187,9 +215,20 @@ impl Hub {
             capacity,
             start: Instant::now(),
             end,
+            clock,
+            board: Arc::default(),
             held: Mutex::default(),
             held_changed: Notify::new(),
         })
+    }
+
+    pub(crate) fn board(&self) -> Arc<LiveBoard> {
+        Arc::clone(&self.board)
+    }
+
+    pub(crate) fn fire(&self, trigger: Trigger, event_at: Offset) {
+        self.board.fire(trigger, event_at, self.clock.now());
+        self.held_changed.notify_one();
     }
 
     fn inbound(&self, node: u64) -> &Inbound {
@@ -349,7 +388,22 @@ impl Hub {
                 Fate::Drop => {}
                 Fate::After(Duration::ZERO) => self.deliver(from, datagram),
                 Fate::After(by) => {
-                    lock(&self.held).push(Instant::now() + by, (from, datagram));
+                    lock(&self.held)
+                        .due
+                        .push(Instant::now() + by, (from, datagram));
+                    self.held_changed.notify_one();
+                }
+                Fate::Wait(wait) => {
+                    let cap = self
+                        .clock
+                        .instant_of(wait.hold.cap)
+                        .unwrap_or_else(Instant::now);
+                    lock(&self.held).waiting.push(Waiting {
+                        wait,
+                        cap,
+                        from,
+                        datagram,
+                    });
                     self.held_changed.notify_one();
                 }
             }
@@ -373,7 +427,11 @@ impl Hub {
         let mut probe = Instant::now() + IDLE_PROBE;
         loop {
             let woken = self.held_changed.notified();
-            let next = lock(&self.held).next_wake();
+            let next = {
+                let mut held = lock(&self.held);
+                self.settle(&mut held);
+                held.next_wake()
+            };
             let ended = tokio::select! {
                 () = until(next) => false,
                 () = woken => false,
@@ -385,7 +443,11 @@ impl Hub {
                 () = tokio::time::sleep_until(self.end.into()) => true,
             };
             let now = Instant::now();
-            let due = lock(&self.held).due(if ended { self.end } else { now });
+            let due = {
+                let mut held = lock(&self.held);
+                self.settle(&mut held);
+                held.due.due(if ended { self.end } else { now })
+            };
             for (at, (from, datagram)) in due {
                 releases.lag.saturating_record(nanos(now - at));
                 self.deliver(from, datagram);
@@ -396,9 +458,35 @@ impl Hub {
         }
     }
 
+    fn settle(&self, held: &mut Held) {
+        let now = self.clock.now();
+        for waiting in std::mem::take(&mut held.waiting) {
+            let known = self.board.known(waiting.wait.hold.until);
+            let Some((at, release)) = waiting.wait.settle(known, now) else {
+                held.waiting.push(waiting);
+                continue;
+            };
+            held.released
+                .entry(waiting.wait.rule)
+                .or_default()
+                .released(release);
+            let at = self.clock.instant_of(at).unwrap_or_else(Instant::now) + waiting.wait.then;
+            held.due.push(at, (waiting.from, waiting.datagram));
+        }
+    }
+
+    pub(crate) fn released(&self, rules: usize) -> Vec<Count> {
+        let held = lock(&self.held);
+        (0..rules)
+            .map(|rule| held.released.get(&rule).copied().unwrap_or_default())
+            .collect()
+    }
+
     pub(crate) fn unreleased(&self) -> Unreleased {
+        let Held { due, waiting, .. } = std::mem::take(&mut *lock(&self.held));
         let mut unreleased = Unreleased::default();
-        for (at, _) in std::mem::take(&mut *lock(&self.held)).unreleased() {
+        let caps = waiting.into_iter().map(|waiting| waiting.cap);
+        for at in caps.chain(due.unreleased().map(|(at, _)| at)) {
             match at < self.end {
                 true => unreleased.due_before_end += 1,
                 false => unreleased.not_due_by_end += 1,
@@ -583,7 +671,7 @@ mod tests {
     use crate::{
         configgen::{ConfigGen, synthetic_address},
         mover::Origin,
-        rules::{Action, Match, Rule},
+        rules::{Action, Hold, Match, Rule, acted},
     };
 
     const NODES: u64 = 4;
@@ -612,7 +700,7 @@ mod tests {
             Self {
                 generator,
                 epoch,
-                hub: Hub::new(&addresses, capacity, end),
+                hub: Hub::new(&addresses, capacity, end, first().clock),
             }
         }
 
@@ -629,7 +717,7 @@ mod tests {
         fn carried(&self, node: u64) -> Carried {
             Carried {
                 mover: self.mover(node),
-                ..Carried::new(node, Arc::new([]))
+                ..Carried::new(node, Arc::new([]), Arc::default())
             }
         }
 
@@ -845,7 +933,7 @@ mod tests {
             .join()
             .expect("the release thread ends at the run's end");
         assert!(port.receiver.try_recv().is_ok());
-        assert_eq!(wire.counts(), [1, 1, 1]);
+        assert_eq!(acted(wire.counts()), [1, 1, 1]);
         assert_eq!(releases.lag.len(), 2);
         assert!(!releases.idle.is_empty());
         let unreleased = Unreleased {
@@ -855,6 +943,63 @@ mod tests {
         assert_eq!(net.hub.unreleased(), unreleased);
         assert_eq!(net.hub.counts(2).to_scheduled_down, 1);
         assert_eq!(net.hub.counts(3), HubCounts::default());
+    }
+
+    #[test]
+    fn held_datagrams_wait_for_their_trigger_or_else_their_cap() {
+        let clock = first().clock;
+        let net = Net::new(4, Instant::now() + Duration::from_millis(400));
+        let booted = |node| Trigger::Booted {
+            node,
+            incarnation: 1,
+        };
+        let cap = clock.now() + Duration::from_millis(200);
+        let hold = |to, node| {
+            Armed::typed(&Rule {
+                name: "held".to_owned(),
+                window: Slot(0)..Slot(100_000),
+                matcher: Match::any().to([to]),
+                action: Action::Hold(Hold {
+                    until: booted(node),
+                    after: Duration::from_millis(20),
+                    cap,
+                }),
+            })
+        };
+        let rules = vec![hold(1, 2), hold(2, 3)];
+        let mut wire = Engine::watching(rules.into(), net.hub.board());
+        let (_one, mut one) = net.port(1);
+        let (_two, mut two) = net.port(2);
+        let hub = Arc::clone(&net.hub);
+        let release = thread::spawn(move || hub.release());
+        let mut sender = net.mover(0);
+        for to in [1, 2] {
+            let datagrams = sender.send(0, to_wire(to, cadence()));
+            net.hub
+                .route(0, &mut wire, Some(&cadence()), datagrams, clock.now());
+        }
+        thread::sleep(Duration::from_millis(50));
+        assert!(one.receiver.try_recv().is_err());
+        net.hub.fire(booted(2), clock.now());
+        let releases = release
+            .join()
+            .expect("the release thread ends at the run's end");
+        assert!(one.receiver.try_recv().is_ok());
+        assert!(two.receiver.try_recv().is_ok());
+        assert_eq!(acted(wire.counts()), [1, 1]);
+        let (by_trigger, by_cap) = (
+            Count {
+                by_trigger: 1,
+                ..Count::default()
+            },
+            Count {
+                by_cap: 1,
+                ..Count::default()
+            },
+        );
+        assert_eq!(net.hub.released(2), [by_trigger, by_cap]);
+        assert_eq!(releases.lag.len(), 2);
+        assert_eq!(net.hub.unreleased(), Unreleased::default());
     }
 
     #[test]

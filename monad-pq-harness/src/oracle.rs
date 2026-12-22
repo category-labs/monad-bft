@@ -410,6 +410,7 @@ pub(crate) enum RestartCheck {
     Hazard {
         eligibility: Eligibility,
         conflicting: Vec<Key>,
+        while_open: Vec<Key>,
     },
     Lost {
         revotes: usize,
@@ -428,6 +429,8 @@ pub(crate) struct RestartReport {
     pub last_voted: Option<u64>,
     pub at_or_below: Vec<Key>,
     pub check: RestartCheck,
+    #[serde(skip)]
+    pub open_required: bool,
 }
 
 impl RestartReport {
@@ -439,6 +442,14 @@ impl RestartReport {
                 ..
             }
         )
+    }
+
+    fn while_open(&self) -> &[Key] {
+        match &self.check {
+            RestartCheck::Hazard { while_open, .. } | RestartCheck::Lost { while_open, .. } => {
+                while_open
+            }
+        }
     }
 
     fn never_eligible(&self) -> String {
@@ -457,6 +468,7 @@ impl RestartReport {
         incarnation: u32,
         lost: bool,
         held: bool,
+        open_required: bool,
         decided: &Decided,
     ) -> Result<Self, String> {
         let booted = *record.boots.get(&incarnation).ok_or_else(|| {
@@ -540,6 +552,11 @@ impl RestartReport {
                 .filter(|slot| final_up_to.is_none_or(|up_to| *slot > up_to))
                 .max();
             let conflicting = unique(revotes.iter().map(|vote| vote.key));
+            let while_open = new
+                .iter()
+                .filter(|vote| a_vote(vote) && voted.contains_key(&vote.key))
+                .filter(|vote| decided.open_at_a_peer(vote.key.0.0, node, vote.at));
+            let while_open = unique(while_open.map(|vote| vote.key));
             let eligibility = match open {
                 _ if !conflicting.is_empty() => Eligibility::Conflicting {
                     keys: conflicting.len(),
@@ -551,6 +568,7 @@ impl RestartReport {
             RestartCheck::Hazard {
                 eligibility,
                 conflicting,
+                while_open,
             }
         };
         Ok(Self {
@@ -561,6 +579,7 @@ impl RestartReport {
             last_voted,
             at_or_below,
             check,
+            open_required,
         })
     }
 }
@@ -609,7 +628,17 @@ impl fmt::Display for RestartReport {
             RestartCheck::Hazard {
                 eligibility,
                 conflicting,
+                while_open,
             } => {
+                if self.open_required {
+                    let state = match while_open.len() {
+                        0 => "NOT reached, it replayed no vote key while the slot was open at a \
+                              peer"
+                            .to_owned(),
+                        _ => format!("reached, {}", at_slots(while_open)),
+                    };
+                    writeln!(f, "    {open}: {state}")?;
+                }
                 let state = match eligibility {
                     Eligibility::Conflicting { .. } => format!(
                         "VIOLATED, eligible by a conflicting vote: it sent a different vote under \
@@ -653,8 +682,8 @@ impl fmt::Display for RestartReport {
                 let state = match (while_open.len(), held) {
                     (0, true) => format!("NOT reached, of {revotes} re-voted keys"),
                     (0, false) => format!(
-                        "NOT reached, of {revotes} re-voted keys; forcing it needs the \
-                         event-triggered hold"
+                        "NOT reached, of {revotes} re-voted keys; forcing it needs \
+                         .hold_until(..) and .expect_open_revote({node})"
                     ),
                     _ => format!(
                         "reached, {} (of {revotes} re-voted keys)",
@@ -680,6 +709,15 @@ pub(crate) struct WireRule {
     pub rule: String,
     pub action: WireAction,
     pub count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub released: Option<Released>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Released {
+    pub by_trigger: u64,
+    pub by_after: u64,
+    pub by_cap: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1107,9 +1145,14 @@ impl fmt::Display for Judged<'_> {
         };
         for rule in &verdict.wire_rules {
             let past = rule.action.past();
-            let state = match rule.count {
-                0 => format!("{past} NOTHING"),
-                count => format!("{past} {count} {counted}"),
+            let state = match (rule.count, rule.released) {
+                (0, _) => format!("{past} NOTHING"),
+                (count, None) => format!("{past} {count} {counted}"),
+                (count, Some(released)) => format!(
+                    "{past} {count} {counted}: {} across its trigger, {} matched after it fired, \
+                     {} released at its cap",
+                    released.by_trigger, released.by_after, released.by_cap
+                ),
             };
             writeln!(f, "  wire rule {}: {state}", rule.rule)?;
         }
@@ -1458,7 +1501,8 @@ fn activations(records: &RunRecords, needs: &Needs) -> Vec<Activation> {
     let held = needs
         .wire_rules
         .iter()
-        .any(|rule| matches!(rule.action, WireAction::Delay));
+        .zip(&records.wire_counts)
+        .any(|(rule, count)| rule.action == WireAction::Hold && count.by_trigger > 0);
     let mut ups: BTreeMap<u64, u32> = BTreeMap::new();
     let mut downs: BTreeMap<u64, u32> = BTreeMap::new();
     let mut incarnations: BTreeMap<u64, u32> = BTreeMap::new();
@@ -1499,7 +1543,10 @@ fn activations(records: &RunRecords, needs: &Needs) -> Vec<Activation> {
         };
         let restart = lost
             .filter(|_| activated && !needs.byzantine.contains(&node))
-            .map(|lost| RestartReport::of(record, node, next_up, lost, held, &decided));
+            .map(|lost| {
+                let required = needs.open_revotes.contains(&node);
+                RestartReport::of(record, node, next_up, lost, held, required, &decided)
+            });
         activations.push(Activation {
             step: step.to_string(),
             activated,
@@ -1690,6 +1737,15 @@ fn vacuity(
     for rule in wire_rules.iter().filter(|rule| rule.count == 0) {
         reasons.push(format!("{} {} nothing", rule.rule, rule.action.past()));
     }
+    for rule in wire_rules.iter().filter(|rule| rule.count > 0) {
+        if let Some(released) = rule.released.filter(|released| released.by_trigger == 0) {
+            reasons.push(format!(
+                "{} released nothing by its trigger: {} held, {} matched after it fired, {} \
+                 released at its cap",
+                rule.rule, rule.count, released.by_after, released.by_cap
+            ));
+        }
+    }
     for injected in injected.iter().filter(|injected| injected.delivered == 0) {
         reasons.push(format!(
             "{} delivered nothing: every recipient was down",
@@ -1801,6 +1857,34 @@ fn restart_hazards(needs: &Needs, ops: &[Activation]) -> Vec<String> {
                 ".expect_restart_hazard({node}): no restart of node {node} that keeps its persist \
                  took effect"
             ));
+        }
+    }
+    reasons
+}
+
+fn open_revotes(needs: &Needs, ops: &[Activation]) -> Vec<String> {
+    let mut reasons = Vec::new();
+    for node in &needs.open_revotes {
+        let reports: Vec<(&str, &RestartReport)> = ops
+            .iter()
+            .filter(|op| !op.stale_join)
+            .filter_map(|op| match &op.restart {
+                Some(Ok(report)) if report.node == *node => Some((op.step.as_str(), report)),
+                _ => None,
+            })
+            .collect();
+        if reports.is_empty() {
+            reasons.push(format!(
+                ".expect_open_revote({node}): no restart of node {node} took effect"
+            ));
+        }
+        for (step, report) in reports {
+            if report.while_open().is_empty() {
+                reasons.push(format!(
+                    "{step}: node {node} re-voted no slot still open at a peer, so the milestone \
+                     .expect_open_revote({node}) declares is vacuous"
+                ));
+            }
         }
     }
     reasons
@@ -1996,7 +2080,12 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         .map(|(scope, count)| WireRule {
             rule: scope.to_string(),
             action: scope.action,
-            count: *count,
+            count: count.acted,
+            released: (scope.action == WireAction::Hold).then_some(Released {
+                by_trigger: count.by_trigger,
+                by_after: count.by_after,
+                by_cap: count.by_cap,
+            }),
         })
         .collect();
     let injected: Vec<Injected> = needs
@@ -2068,6 +2157,7 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         &anchored,
     );
     vacuous.extend(restart_hazards(needs, &ops));
+    vacuous.extend(open_revotes(needs, &ops));
     for txs in txs.iter().filter(|txs| txs.delivered == 0) {
         vacuous.push(format!(
             "{} delivered nothing: every target was down",
@@ -2230,6 +2320,7 @@ mod tests {
         behavior::{DoubleVote, other},
         configgen::SyncProfile,
         observe::{Observed, Panicked, RunLog, observed_on},
+        rules::{Hold, Trigger},
         run_record::Equivocated,
         runner::{SimRun, sequential_run, verdict_of},
         scenario::{
@@ -2762,7 +2853,8 @@ mod tests {
         held: bool,
         at: &[(u64, u64, i64)],
     ) -> RestartReport {
-        RestartReport::of(record, 2, 1, lost, held, &decided(at)).expect("incarnation 1 booted")
+        RestartReport::of(record, 2, 1, lost, held, false, &decided(at))
+            .expect("incarnation 1 booted")
     }
 
     fn kept_record() -> RunRecord {
@@ -2781,6 +2873,7 @@ mod tests {
             RestartCheck::Hazard {
                 eligibility,
                 conflicting,
+                ..
             } => (eligibility, conflicting),
             check => panic!("{check:?}"),
         }
@@ -3019,7 +3112,7 @@ mod tests {
     #[test]
     fn a_restart_without_a_boot_or_an_earlier_vote_is_vacuous() {
         let record = kept_record();
-        let missing = RestartReport::of(&record, 2, 2, false, false, &decided(&[]));
+        let missing = RestartReport::of(&record, 2, 2, false, false, false, &decided(&[]));
         assert_eq!(
             missing,
             Err("incarnation 2 of node 2 has no recorded boot".to_owned())
@@ -3088,8 +3181,8 @@ mod tests {
         let text = closed.to_string();
         assert!(
             text.contains(
-                "while open (node 2): NOT reached, of 1 re-voted keys; forcing it needs the \
-                 event-triggered hold\n"
+                "while open (node 2): NOT reached, of 1 re-voted keys; forcing it needs \
+                 .hold_until(..) and .expect_open_revote(2)\n"
             ),
             "{text}"
         );
@@ -3117,6 +3210,110 @@ mod tests {
         );
         assert!(!text.contains("restart-safety hazard"), "{text}");
         assert!(!text.contains("step 4"), "{text}");
+    }
+
+    #[test]
+    fn a_hold_is_refused_past_the_run_s_end_or_on_a_boot_never_scheduled() {
+        let refused = |scenario: Scenario| match scenario.needs() {
+            Err(Refusal::Scenario(reasons)) => reasons,
+            other => panic!("{other:?}"),
+        };
+        let hold = |scenario: Scenario, incarnation, cap| {
+            let until = Trigger::Booted {
+                node: 2,
+                incarnation,
+            };
+            let after = Duration::from_millis(10);
+            let hold = Hold { until, after, cap };
+            scenario.hold_until(Slot(10)..Slot(30), [2], [0], ["vote"], hold)
+        };
+        let name = |incarnation, cap: Offset| {
+            format!(
+                ".hold_until(Slot(10)..Slot(30), [2], [0], {{\"vote\"}}, Booted {{ node: 2, \
+                 incarnation: {incarnation} }}, 10ms, {cap:?})"
+            )
+        };
+        let end = Offset::end_of(45);
+        assert_eq!(
+            refused(hold(lost(), 1, end)),
+            [format!(
+                "{}: its cap {end:?} must fall before the run's end {end:?}",
+                name(1, end)
+            )]
+        );
+        let cap = Offset::deadline(30);
+        assert_eq!(
+            refused(hold(lost(), 2, cap)),
+            [format!(
+                "{}: Booted {{ node: 2, incarnation: 2 }} never fires: no .restart(..) or \
+                 .join(..) boots it",
+                name(2, cap)
+            )]
+        );
+        let early = Offset::deadline(5);
+        let boot = Offset::deadline(24);
+        assert_eq!(
+            refused(hold(lost(), 1, early)),
+            [
+                format!(
+                    "{}: its cap {early:?} falls before its window opens at slot 10",
+                    name(1, early)
+                ),
+                format!(
+                    "{}: Booted {{ node: 2, incarnation: 1 }} boots at {boot:?}, so its release \
+                     at {:?} is not before its cap {early:?}",
+                    name(1, early),
+                    boot + Duration::from_millis(10)
+                )
+            ]
+        );
+        let built = hold(lost(), 1, cap).sim_node(2, |spec| spec.validator());
+        assert_eq!(
+            refused(built),
+            [format!(
+                "{}: node 2 carries a .sim_node(..), which may restart it outside the schedule, \
+                 so Booted {{ node: 2, incarnation: 1 }} cannot be placed",
+                name(1, cap)
+            )]
+        );
+        let twice = hold(hold(lost(), 1, cap), 1, cap);
+        assert_eq!(
+            refused(twice),
+            [format!(
+                "{} and {}: both holds may match one message; give them disjoint windows, \
+                 senders, recipients or kinds",
+                name(1, cap),
+                name(1, cap)
+            )]
+        );
+        let elsewhere = hold(lost(), 1, cap).hold_until(
+            Slot(10)..Slot(30),
+            [3],
+            [0],
+            ["vote"],
+            Hold {
+                until: Trigger::Booted {
+                    node: 2,
+                    incarnation: 1,
+                },
+                after: Duration::from_millis(10),
+                cap,
+            },
+        );
+        assert!(elsewhere.needs().is_ok());
+        assert!(hold(lost(), 1, cap).needs().is_ok());
+    }
+
+    #[test]
+    fn an_open_revote_is_refused_without_a_restart() {
+        let refused = match plain().expect_open_revote(2).needs() {
+            Err(Refusal::Scenario(reasons)) => reasons,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            refused,
+            [".expect_open_revote(2): node 2 has no .restart(..) to judge"]
+        );
     }
 
     #[test]
@@ -3334,6 +3531,7 @@ mod tests {
                 RestartCheck::Hazard {
                     eligibility: Eligibility::Never,
                     ref conflicting,
+                    ..
                 } if conflicting.is_empty()
             ),
             "{verdict}"
