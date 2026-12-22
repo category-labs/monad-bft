@@ -37,7 +37,7 @@ use crate::{
     scenario::{
         FragmentAttack, InjectFragment, Needs, Op, Outcome, Persist, Stores, Txs, WireAction,
     },
-    select::Selection,
+    select::{Backend, Selection},
     text::{declared_byzantine, list, nodes},
 };
 
@@ -1101,11 +1101,15 @@ impl fmt::Display for Judged<'_> {
                 None => {}
             }
         }
+        let counted = match verdict.selection.backend {
+            Backend::InProcess => "datagrams",
+            Backend::Sim | Backend::Udp => "messages",
+        };
         for rule in &verdict.wire_rules {
             let past = rule.action.past();
             let state = match rule.count {
                 0 => format!("{past} NOTHING"),
-                count => format!("{past} {count} messages"),
+                count => format!("{past} {count} {counted}"),
             };
             writeln!(f, "  wire rule {}: {state}", rule.rule)?;
         }

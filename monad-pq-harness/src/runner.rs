@@ -38,7 +38,7 @@ use crate::{
     inprocess,
     offset::Offset,
     oracle::{Verdict, judge},
-    rules::{Action, Armed, View},
+    rules::{Action, Armed, View, arm_ops, summed},
     run_record::{FragmentCount, InjectCount, InjectCounters, RunRecords, RunView},
     scenario::{
         Change, Check, Needs, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild,
@@ -262,11 +262,7 @@ fn wire_rules(
         rules.push(Armed::opaque(window_of(scope), Box::new(decide)));
     }
     let mut spans: Vec<Range<usize>> = (0..rules.len()).map(|rule| rule..rule + 1).collect();
-    for op in scenario.wire_ops() {
-        let start = rules.len();
-        rules.extend(op.rules.iter().map(Armed::typed));
-        spans.push(start..rules.len());
-    }
+    spans.extend(arm_ops(&mut rules, scenario.wire_ops()));
     (rules.into(), spans)
 }
 
@@ -490,13 +486,7 @@ fn run_swarm(
     let per_node: Vec<Vec<u64>> = (0..needs.nodes)
         .map(|node| swarm.with_node(&NodeId::dummy(node), |sim| sim.wire_counts().to_vec()))
         .collect();
-    let wire_counts = spans
-        .into_iter()
-        .map(|span| {
-            let counts = per_node.iter().flat_map(|counts| &counts[span.clone()]);
-            counts.sum()
-        })
-        .collect();
+    let wire_counts = summed(spans, &per_node);
     let injected = injected
         .iter()
         .map(|counters| InjectCount {

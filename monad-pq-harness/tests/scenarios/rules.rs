@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! Typed wire rules on the sim: late votes, a vacuity control and the in-process refusal.
+//! Typed wire rules: late votes on the sim and in-process, a vacuity control and the UDP refusal.
 
 use monad_pq_harness::prelude::*;
 
@@ -29,6 +29,20 @@ fn base() -> Scenario {
 
 fn lag_ms(slot: Slot, at: Offset) -> i128 {
     (at.as_nanos() - Offset::deadline(slot.0).as_nanos()) / 1_000_000
+}
+
+fn median_lag_ms(run: &RunView<'_>, node: u64, slots: std::ops::Range<u64>) -> i128 {
+    let mut lags: Vec<i128> = run
+        .commits(node)
+        .filter(|(slot, _)| slots.contains(&slot.0))
+        .map(|(slot, at)| lag_ms(slot, at))
+        .collect();
+    lags.sort_unstable();
+    assert!(
+        lags.len() >= 5,
+        "node {node} committed {lags:?} in {slots:?}"
+    );
+    lags[lags.len() / 2]
 }
 
 scenario! {
@@ -65,10 +79,35 @@ scenario! {
         base().drop_kind(WINDOW, [1], [0, 2, 3], ["tx"])
     }
 
+    fn late_votes_from_two_nodes_delay_commits_by_about_the_delay_in_process() {
+        const BY: Duration = Duration::from_millis(200);
+        base()
+            .late_votes(WINDOW, 2, BY)
+            .late_votes(WINDOW, 3, BY)
+            .check(|run, _| {
+                let by = i128::try_from(BY.as_millis()).expect("in range");
+                for node in 0..run.nodes() {
+                    let before = median_lag_ms(run, node, 5..15);
+                    let during = median_lag_ms(run, node, 25..40);
+                    let after = median_lag_ms(run, node, 50..60);
+                    let added = during - before;
+                    assert!(
+                        (by * 3 / 4..=by * 3 / 2).contains(&added),
+                        "node {node}: {before} ms before, {during} ms during"
+                    );
+                    assert!(
+                        after - before < by / 4,
+                        "node {node}: {before} ms before, {after} ms after"
+                    );
+                }
+            })
+            .pin(Backend::InProcess)
+    }
+
     #[should_panic(expected = "wire rules land on this backend in a later step")]
-    fn a_partition_is_refused_in_process() {
+    fn a_partition_is_refused_on_udp() {
         base()
             .partition(WINDOW, [[0, 1], [2, 3]])
-            .pin(Backend::InProcess)
+            .pin(Backend::Udp)
     }
 }

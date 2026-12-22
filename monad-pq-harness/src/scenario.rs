@@ -492,6 +492,12 @@ pub(crate) struct WireScope {
     pub nodes: BTreeSet<u64>,
     pub withholds: BTreeSet<u64>,
     pub window: Option<(u64, u64)>,
+    #[serde(
+        serialize_with = "some_micros",
+        rename = "delay_us",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delay: Option<Duration>,
     pub hatch: bool,
 }
 
@@ -510,6 +516,7 @@ impl WireScope {
             nodes,
             withholds: BTreeSet::new(),
             window: Some((window.start.0, window.end.0)),
+            delay: None,
             hatch: false,
         }
     }
@@ -553,6 +560,7 @@ impl WireScope {
             nodes: scoped,
             withholds,
             window,
+            delay: None,
             hatch: true,
         }
     }
@@ -1386,7 +1394,19 @@ impl Scenario {
         self.wire_op(scope, vec![rule], Vec::new())
     }
 
-    fn wire_op(mut self, scope: WireScope, rules: Vec<Rule>, mut refusals: Vec<String>) -> Self {
+    fn wire_op(
+        mut self,
+        mut scope: WireScope,
+        rules: Vec<Rule>,
+        mut refusals: Vec<String>,
+    ) -> Self {
+        scope.delay = rules
+            .iter()
+            .filter_map(|rule| match rule.action {
+                Action::Delay(by) => Some(by),
+                Action::Drop => None,
+            })
+            .min();
         for rule in &rules {
             for refusal in self.rule_refusals(&scope, rule) {
                 if !refusals.contains(&refusal) {

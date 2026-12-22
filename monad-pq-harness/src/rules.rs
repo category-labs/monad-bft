@@ -13,11 +13,18 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{collections::BTreeSet, ops::Range, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    sync::Arc,
+    time::Duration,
+};
 
 use monad_pq_api::Slot;
 
-use crate::offset::Offset;
+use crate::{offset::Offset, scenario::WireOp};
+
+pub(crate) const TIMER_RESOLUTION: Duration = Duration::from_millis(1);
 
 pub(crate) struct View<'a, M> {
     pub origin: u64,
@@ -127,6 +134,10 @@ impl<M> Engine<M> {
         Self { rules, counts }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
     pub(crate) fn decide(&mut self, view: &View<'_, M>) -> Fate {
         let acted: Vec<(usize, Action)> = self
             .rules
@@ -154,6 +165,61 @@ impl<M> Engine<M> {
 
     pub(crate) fn counts(&self) -> &[u64] {
         &self.counts
+    }
+}
+
+pub(crate) fn arm_ops<M>(rules: &mut Vec<Armed<M>>, ops: &[WireOp]) -> Vec<Range<usize>> {
+    ops.iter()
+        .map(|op| {
+            let start = rules.len();
+            rules.extend(op.rules.iter().map(Armed::typed));
+            start..rules.len()
+        })
+        .collect()
+}
+
+pub(crate) fn summed(spans: Vec<Range<usize>>, per_node: &[Vec<u64>]) -> Vec<u64> {
+    spans
+        .into_iter()
+        .map(|span| {
+            let counts = per_node.iter().flat_map(|counts| &counts[span.clone()]);
+            counts.sum()
+        })
+        .collect()
+}
+
+pub(crate) struct Pending<A, T> {
+    queue: BTreeMap<(A, u64), T>,
+    pushed: u64,
+}
+
+impl<A, T> Default for Pending<A, T> {
+    fn default() -> Self {
+        Self {
+            queue: BTreeMap::new(),
+            pushed: 0,
+        }
+    }
+}
+
+impl<A: Copy + Ord, T> Pending<A, T> {
+    pub(crate) fn push(&mut self, at: A, item: T) {
+        self.queue.insert((at, self.pushed), item);
+        self.pushed += 1;
+    }
+
+    pub(crate) fn next_wake(&self) -> Option<A> {
+        self.queue.first_key_value().map(|((at, _), _)| *at)
+    }
+
+    pub(crate) fn due(&mut self, now: A) -> Vec<(A, T)> {
+        let later = self.queue.split_off(&(now, u64::MAX));
+        let due = std::mem::replace(&mut self.queue, later);
+        due.into_iter().map(|((at, _), item)| (at, item)).collect()
+    }
+
+    pub(crate) fn unreleased(self) -> impl Iterator<Item = (A, T)> {
+        self.queue.into_iter().map(|((at, _), item)| (at, item))
     }
 }
 
@@ -267,5 +333,26 @@ mod tests {
             Fate::After(Duration::ZERO)
         );
         assert_eq!(engine.counts(), [1]);
+    }
+
+    #[test]
+    fn pending_releases_in_time_order_and_fifo_within_a_time() {
+        let mut pending = Pending::default();
+        assert_eq!(pending.next_wake(), None);
+        pending.push(ms(20), "c");
+        pending.push(ms(10), "a");
+        pending.push(ms(10), "b");
+        pending.push(ms(30), "d");
+        assert_eq!(pending.next_wake(), Some(ms(10)));
+        assert!(pending.due(ms(9)).is_empty());
+        assert_eq!(
+            pending.due(ms(20)),
+            [(ms(10), "a"), (ms(10), "b"), (ms(20), "c")]
+        );
+        assert_eq!(pending.next_wake(), Some(ms(30)));
+        pending.push(ms(25), "e");
+        assert_eq!(pending.due(ms(26)), [(ms(25), "e")]);
+        let rest: Vec<(Offset, &str)> = pending.unreleased().collect();
+        assert_eq!(rest, [(ms(30), "d")]);
     }
 }

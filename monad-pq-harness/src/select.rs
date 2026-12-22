@@ -28,9 +28,10 @@ use crate::{
     configgen::{SIM_SCHEME_ENV, needs_hollow, parse_scheme, scheme_name, scheme_spellings},
     needs::{CLOCK_TAIL_DELTAS, outages},
     offset::Offset,
+    rules::TIMER_RESOLUTION,
     scenario::{
         FragmentAttack, Inject, InjectFragment, Loses, Needs, Op, Outcome, Persist, Question,
-        Storage, TimingPreset,
+        Storage, TimingPreset, WireAction, WireScope,
     },
     sim::{LATENCY, parallel_check_threads},
     text::{declared_byzantine, list, nodes},
@@ -282,12 +283,28 @@ impl Backend {
         }
     }
 
-    fn wire_label(self) -> Label {
+    fn wire_label(self, scope: &WireScope) -> Label {
         match self {
             Self::Sim => Label::Native,
-            Self::InProcess | Self::Udp => {
-                Label::Unsupported("wire rules land on this backend in a later step")
+            Self::InProcess if scope.delay.is_some_and(|by| by < TIMER_RESOLUTION) => {
+                Label::Unsupported(
+                    "a delay under the hub's timer resolution cannot be released on time",
+                )
             }
+            Self::InProcess => Label::Native,
+            Self::Udp => Label::Unsupported("wire rules land on this backend in a later step"),
+        }
+    }
+
+    fn wire_detail(self, scope: &WireScope) -> String {
+        match (self, scope.action) {
+            (Self::InProcess, WireAction::Delay) => format!(
+                "{}; the hub holds each delayed datagram and one release thread, on a \
+                 {TIMER_RESOLUTION:?} timer, hands it to the recipient's queue when due; a \
+                 recipient down by then loses it",
+                scope.role
+            ),
+            _ => scope.role.clone(),
         }
     }
 
@@ -318,8 +335,8 @@ impl Backend {
                 .filter(|scope| !scope.hatch)
                 .map(|scope| NamedLabel {
                     op: scope.rule.clone(),
-                    label: self.wire_label(),
-                    detail: Some(scope.role.clone()),
+                    label: self.wire_label(scope),
+                    detail: Some(self.wire_detail(scope)),
                 }),
         );
         labels.extend(needs.injects.iter().map(|inject| {
@@ -2205,7 +2222,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_wire_rules_count_outbound_drops_toward_f_and_run_only_on_the_sim() {
+    fn typed_wire_rules_count_outbound_drops_toward_f_and_run_on_the_sim_and_in_process() {
         let window = Slot(10)..Slot(20);
         let by = std::time::Duration::from_millis(5);
         let withheld = plan(
@@ -2223,32 +2240,57 @@ mod tests {
             ),
             "{withheld}"
         );
-        let typed = plain(4)
-            .byzantine(1)
-            .partition(window.clone(), [[0, 1], [2, 3]])
-            .isolate(window.clone(), 2)
-            .delay(window.clone(), [2], [0], ["vote"], by)
-            .late_votes(window.clone(), 3, by);
-        let needs = typed.needs().expect("needs");
+        let typed = || {
+            plain(4)
+                .byzantine(1)
+                .partition(window.clone(), [[0, 1], [2, 3]])
+                .isolate(window.clone(), 2)
+                .delay(window.clone(), [2], [0], ["vote"], by)
+                .late_votes(window.clone(), 3, by)
+        };
+        let needs = typed().needs().expect("needs");
         let scoped: Vec<Vec<u64>> = needs
             .wire_rules
             .iter()
             .map(|scope| scope.nodes.iter().copied().collect())
             .collect();
         assert_eq!(scoped, [vec![0, 1, 2, 3], vec![2], vec![2], vec![3]]);
-        let selection = plan(&typed, Env::default()).expect("selected");
+        let selection = plan(&typed(), Env::default()).expect("selected");
         assert_eq!(selection.backend, Backend::Sim);
         assert!(!selection.to_string().contains("exceeds f"), "{selection}");
         let op = ".partition(Slot(10)..Slot(20), [[0, 1], [2, 3]])";
-        let refusal = plan(&typed.pin(Backend::InProcess), Env::default()).expect_err("refused");
-        for backend in [Backend::InProcess, Backend::Udp] {
-            assert!(
-                unmet(&refusal, backend).contains(&format!(
-                    "{op} is unsupported: wire rules land on this backend in a later step"
-                )),
-                "{refusal}"
-            );
-        }
+        let refusal = plan(&typed().pin(Backend::Udp), Env::default()).expect_err("refused");
+        assert!(
+            unmet(&refusal, Backend::Udp).contains(&format!(
+                "{op} is unsupported: wire rules land on this backend in a later step"
+            )),
+            "{refusal}"
+        );
+        let in_process = plan(&typed().pin(Backend::InProcess), Env::default()).expect("selected");
+        assert!(
+            in_process
+                .to_string()
+                .contains("the hub holds each delayed datagram"),
+            "{in_process}"
+        );
+        let fine = plain(4)
+            .delay(
+                window.clone(),
+                [2],
+                [0],
+                ["vote"],
+                std::time::Duration::from_micros(900),
+            )
+            .pin(Backend::InProcess);
+        let refusal = plan(&fine, Env::default()).expect_err("refused");
+        assert!(
+            unmet(&refusal, Backend::InProcess).contains(
+                &".delay(Slot(10)..Slot(20), [2], [0], {\"vote\"}, 900µs) is unsupported: a \
+                  delay under the hub's timer resolution cannot be released on time"
+                    .to_owned()
+            ),
+            "{refusal}"
+        );
         let zero = Rule {
             name: "zero".to_owned(),
             window: window.clone(),

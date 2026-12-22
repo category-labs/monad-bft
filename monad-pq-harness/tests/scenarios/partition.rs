@@ -16,9 +16,10 @@
 //! A partition window. Split in halves, no side has a quorum: nothing
 //! commits during the split, and everything resumes, in agreement, once it
 //! heals. With a minority cut off, the majority carries on and the
-//! minority catches up after the heal.
+//! minority catches up after the heal. The four-validator cases also run
+//! in-process.
 
-use monad_pq_harness::{prelude::*, sim::timestamp_of};
+use monad_pq_harness::prelude::*;
 
 const SEED: u64 = 0x5717;
 const SLOTS: u64 = 80;
@@ -31,69 +32,92 @@ fn split(validators: u64) -> Scenario {
         .scheme(Scheme::D33LeanSig)
 }
 
-// the blocks a node finalized itself (by its clock) inside a time range
-fn finalized_within(swarm: &Swarm<SimNode>, id: NodeId, from: Time, to: Time) -> usize {
-    let (from, to) = (timestamp_of(from), timestamp_of(to));
-    swarm.with_node(&id, |node| {
-        node.blocks()
-            .values()
-            .filter(|record| (from..to).contains(&record.finalized_at))
-            .count()
-    })
+fn commits_within(run: &RunView<'_>, node: u64, from: Offset, to: Offset) -> usize {
+    run.commits(node)
+        .filter(|(_, at)| (from..to).contains(at))
+        .count()
 }
 
 // a margin for the slots already decided when the split starts
 const SETTLE: Duration = Duration::from_millis(500);
 
-fn stall_and_resume(name: &'static str, scenario: Scenario) -> Scenario {
+fn split_offsets() -> (Offset, Offset) {
+    (
+        Offset::deadline(SPLIT.0) + SETTLE,
+        Offset::deadline(SPLIT.1),
+    )
+}
+
+fn halves<G: IntoIterator<Item = u64>>(
+    validators: u64,
+    groups: impl IntoIterator<Item = G>,
+) -> Scenario {
+    split(validators)
+        .partition(Slot(SPLIT.0)..Slot(SPLIT.1), groups)
+        .check(|run, _| {
+            let (settled, healed) = split_offsets();
+            for node in 0..run.nodes() {
+                assert_eq!(commits_within(run, node, settled, healed), 0, "node {node}");
+                let after = commits_within(run, node, healed, Offset::end_of(SLOTS));
+                assert!(after > 0, "node {node} did not resume");
+            }
+        })
+}
+
+fn minority() -> Scenario {
+    split(4)
+        .isolate(Slot(SPLIT.0)..Slot(SPLIT.1), 3)
+        .check(|run, _| {
+            let (settled, healed) = split_offsets();
+            assert_eq!(commits_within(run, 3, settled, healed), 0);
+            let filled = run
+                .commits(3)
+                .filter(|(slot, at)| (SPLIT.0..SPLIT.1).contains(&slot.0) && *at >= healed)
+                .count();
+            assert!(filled >= 10, "node 3 filled {filled} of the split's slots");
+            for node in 0..3 {
+                let during = commits_within(run, node, settled, healed);
+                assert!(
+                    during >= 10,
+                    "node {node} stalled in the majority: {during}"
+                );
+            }
+        })
+}
+
+fn agreed(name: &'static str, scenario: Scenario) -> Scenario {
     scenario.sim_check(move |swarm, _| {
-        let summary = summarize(name, swarm);
+        summarize(name, swarm);
         assert_blocks_agree(swarm, Slot(SLOTS));
-        let (start, end) = (at_deadline(SPLIT.0), at_deadline(SPLIT.1));
-        for id in swarm.node_ids() {
-            let during = finalized_within(swarm, id, start + SETTLE, end);
-            assert_eq!(during, 0, "{id:?} finalized during the split\n{summary}");
-            let after = finalized_within(swarm, id, end, end_of(SLOTS));
-            assert!(after > 0, "{id:?} did not resume\n{summary}");
-        }
     })
 }
 
 scenario! {
     fn halves_without_a_quorum_stall_and_resume() {
-        stall_and_resume(
-            "partition halves",
-            split(4).partition(Slot(SPLIT.0)..Slot(SPLIT.1), [[0, 1], [2, 3]]),
-        )
+        agreed("partition halves", halves(4, [[0, 1], [2, 3]]))
     }
 
     fn an_isolated_minority_catches_up() {
-        split(4).isolate(Slot(SPLIT.0)..Slot(SPLIT.1), 3).sim_check(|swarm, _| {
-            let summary = summarize("partition minority", swarm);
-            assert_blocks_agree(swarm, Slot(SLOTS));
-            let (start, end) = (at_deadline(SPLIT.0), at_deadline(SPLIT.1));
-            let cut = NodeId::dummy(3);
-            assert_eq!(
-                finalized_within(swarm, cut, start + SETTLE, end),
-                0,
-                "{summary}"
-            );
+        agreed("partition minority", minority()).sim_check(|swarm, _| {
             // the majority closed the split's slots with chain certs, so no repeat
             // reaches the minority after the heal: it fills the gap by Chain Sync,
             // deviation(F-repeat-minority)
-            let pulled = swarm.with_node(&cut, |node| node.blocks_on(CommitPath::ChainSync));
-            assert!(!pulled.is_empty(), "{summary}");
-            for id in (0..3).map(NodeId::dummy) {
-                let during = finalized_within(swarm, id, start + SETTLE, end);
-                assert!(during >= 10, "{id:?} stalled in the majority\n{summary}");
-            }
+            let pulled = swarm.with_node(&NodeId::dummy(3), |node| {
+                node.blocks_on(CommitPath::ChainSync)
+            });
+            assert!(!pulled.is_empty(), "{}", summarize("partition minority", swarm));
         })
     }
 
     fn eight_validators_split_in_halves() {
-        stall_and_resume(
-            "partition halves 8",
-            split(8).partition(Slot(SPLIT.0)..Slot(SPLIT.1), [[0, 1, 2, 3], [4, 5, 6, 7]]),
-        )
+        agreed("partition halves 8", halves(8, [[0, 1, 2, 3], [4, 5, 6, 7]]))
+    }
+
+    fn halves_without_a_quorum_stall_and_resume_in_process() {
+        halves(4, [[0, 1], [2, 3]]).pin(Backend::InProcess)
+    }
+
+    fn an_isolated_minority_catches_up_in_process() {
+        minority().pin(Backend::InProcess)
     }
 }

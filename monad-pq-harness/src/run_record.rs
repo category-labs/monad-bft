@@ -32,6 +32,7 @@ use crate::{
     fragment_attack::{AttackTicks, Poisoned},
     offset::Offset,
     recorder::VoteKey,
+    rules::TIMER_RESOLUTION,
     scenario::{Change, PersistLog},
 };
 
@@ -141,6 +142,52 @@ pub(crate) fn late_unmeasured(late: Duration) -> Option<String> {
     (late > LATE_TOLERANCE).then(|| {
         format!("an injection or tx ran {late:?} late, past the {LATE_TOLERANCE:?} tolerance")
     })
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReleaseLag {
+    pub baseline: Duration,
+    pub probes: u64,
+    pub p50: Duration,
+    pub p99: Duration,
+    pub max: Duration,
+    pub released: u64,
+    pub due_before_end: u64,
+    pub not_due_by_end: u64,
+}
+
+impl ReleaseLag {
+    pub(crate) fn unmeasured(&self, delta: Duration) -> Vec<String> {
+        let bound = (delta / 20).max(TIMER_RESOLUTION);
+        let mut reasons = Vec::new();
+        if self.baseline > bound {
+            reasons.push(format!(
+                "the hub's idle timer baseline was {:?}, past the {bound:?} bound (max({:?}, \
+                 Δ/20)), so release lateness under it is unmeasured",
+                self.baseline, TIMER_RESOLUTION
+            ));
+        }
+        if self.p99 > bound {
+            reasons.push(format!(
+                "delayed datagrams were released {:?} past their time over the idle timer \
+                 baseline of {:?} at p99, past the {bound:?} bound (max({:?}, Δ/20))",
+                self.p99, self.baseline, TIMER_RESOLUTION
+            ));
+        }
+        if self.due_before_end > 0 {
+            reasons.push(format!(
+                "{} delayed datagrams were due before the run's end but never released",
+                self.due_before_end
+            ));
+        }
+        let held = self.due_before_end + self.not_due_by_end;
+        if self.released == 0 && held > 0 {
+            reasons.push(format!(
+                "{held} datagrams were delayed but none was released"
+            ));
+        }
+        reasons
+    }
 }
 
 pub(crate) fn ran_late(change: &Change, at: Offset, late: Duration) -> Option<NodeFailure> {

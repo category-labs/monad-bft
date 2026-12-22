@@ -149,7 +149,7 @@ type Clock = Box<dyn Fn() -> Offset + Send>;
 
 type Ended = (BTreeMap<u64, String>, Vec<Option<u64>>);
 
-fn hold_histogram() -> Histogram<u64> {
+pub(crate) fn hold_histogram() -> Histogram<u64> {
     Histogram::new_with_bounds(1, 60_000_000_000, 3).expect("valid bounds")
 }
 

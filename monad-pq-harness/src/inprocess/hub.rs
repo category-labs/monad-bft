@@ -24,7 +24,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use monad_pq_api::{NodeId, Timestamp, transport::TransportOutput};
+use hdrhistogram::Histogram;
+use monad_pq_api::{
+    NodeId, Timestamp,
+    transport::{TransportInput, TransportOutput},
+};
 use monad_pq_net::{transport::NodeLink, wire::WireMessage};
 use tokio::sync::{
     Notify,
@@ -35,10 +39,15 @@ use crate::{
     fragment_attack::{Attacker, Poison, Victim},
     lock,
     mover::{Datagram, Mover},
-    offset::WallClock,
+    mux::hold_histogram,
+    offset::{Offset, WallClock},
+    rules::{Armed, Engine, Fate, Pending, View},
     run_record::{HubCounts, InjectCounters},
     scenario::FragmentAttack,
+    sim::wire_kind,
 };
+
+const IDLE_PROBE: Duration = Duration::from_millis(10);
 
 pub(crate) struct Due {
     pub at: Instant,
@@ -91,16 +100,29 @@ pub(crate) struct Carried {
     pub mover: Mover,
     pub attacker: Attacker,
     pub victim: Victim,
+    pub wire: Engine<WireMessage>,
 }
 
 impl Carried {
-    pub(crate) fn new(node: u64) -> Self {
+    pub(crate) fn new(node: u64, rules: Arc<[Armed<WireMessage>]>) -> Self {
         Self {
             mover: Mover::default(),
             attacker: Attacker::default(),
             victim: Victim::new(node),
+            wire: Engine::new(rules),
         }
     }
+}
+
+pub(crate) struct Releases {
+    pub lag: Histogram<u64>,
+    pub idle: Histogram<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Unreleased {
+    pub due_before_end: u64,
+    pub not_due_by_end: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -129,6 +151,8 @@ pub(crate) struct Hub {
     capacity: usize,
     start: Instant,
     end: Instant,
+    held: Mutex<Pending<Instant, (u64, Datagram)>>,
+    held_changed: Notify,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -163,6 +187,8 @@ impl Hub {
             capacity,
             start: Instant::now(),
             end,
+            held: Mutex::default(),
+            held_changed: Notify::new(),
         })
     }
 
@@ -291,6 +317,99 @@ impl Hub {
     fn now(&self) -> Timestamp {
         Timestamp::from_nanos(self.start.elapsed().as_nanos())
     }
+
+    fn route(
+        &self,
+        from: u64,
+        wire: &mut Engine<WireMessage>,
+        message: Option<&WireMessage>,
+        datagrams: Vec<Datagram>,
+        now: Offset,
+    ) {
+        let Some(message) = message else {
+            for datagram in datagrams {
+                self.deliver(from, datagram);
+            }
+            return;
+        };
+        let kind = wire_kind(message);
+        for datagram in datagrams {
+            let Some(&dst) = self.book.get(&datagram.to) else {
+                self.deliver(from, datagram);
+                continue;
+            };
+            let view = View {
+                origin: from,
+                dst,
+                kind,
+                message,
+                now,
+            };
+            match wire.decide(&view) {
+                Fate::Drop => {}
+                Fate::After(Duration::ZERO) => self.deliver(from, datagram),
+                Fate::After(by) => {
+                    lock(&self.held).push(Instant::now() + by, (from, datagram));
+                    self.held_changed.notify_one();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn release(&self) -> Releases {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("the hub's release runtime");
+        let mut releases = Releases {
+            lag: hold_histogram(),
+            idle: hold_histogram(),
+        };
+        runtime.block_on(self.release_until(&mut releases));
+        releases
+    }
+
+    async fn release_until(&self, releases: &mut Releases) {
+        let mut probe = Instant::now() + IDLE_PROBE;
+        loop {
+            let woken = self.held_changed.notified();
+            let next = lock(&self.held).next_wake();
+            let ended = tokio::select! {
+                () = until(next) => false,
+                () = woken => false,
+                () = tokio::time::sleep_until(probe.into()) => {
+                    releases.idle.saturating_record(nanos(probe.elapsed()));
+                    probe = Instant::now() + IDLE_PROBE;
+                    false
+                }
+                () = tokio::time::sleep_until(self.end.into()) => true,
+            };
+            let now = Instant::now();
+            let due = lock(&self.held).due(if ended { self.end } else { now });
+            for (at, (from, datagram)) in due {
+                releases.lag.saturating_record(nanos(now - at));
+                self.deliver(from, datagram);
+            }
+            if ended {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn unreleased(&self) -> Unreleased {
+        let mut unreleased = Unreleased::default();
+        for (at, _) in std::mem::take(&mut *lock(&self.held)).unreleased() {
+            match at < self.end {
+                true => unreleased.due_before_end += 1,
+                false => unreleased.not_due_by_end += 1,
+            }
+        }
+        unreleased
+    }
+}
+
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 pub(crate) struct Port {
@@ -402,11 +521,16 @@ impl Port {
                     let Some(input) = input else {
                         break;
                     };
-                    let Carried { mover, attacker, .. } = &mut self.carried;
-                    for datagram in mover.send(self.node, input) {
-                        self.hub.deliver(self.node, datagram);
-                    }
+                    let Carried { mover, attacker, wire, .. } = &mut self.carried;
+                    let message = match &input {
+                        TransportInput::ToWire(outbound) if !wire.is_empty() => {
+                            Some(outbound.message.clone())
+                        }
+                        _ => None,
+                    };
+                    let datagrams = mover.send(self.node, input);
                     let now = self.incarnation.clock.now();
+                    self.hub.route(self.node, wire, message.as_ref(), datagrams, now);
                     attacker.note_spent(mover, self.node, self.incarnation.number, now);
                 }
                 Some(datagram) = self.receiver.recv() => {
@@ -446,7 +570,7 @@ mod tests {
 
     use bytes::Bytes;
     use monad_pq_api::{
-        EpochHandle, NodeId, Outbound, Recipients, WirePriority, da::Scheme,
+        EpochHandle, NodeId, Outbound, Recipients, Slot, WirePriority, da::Scheme,
         transport::TransportInput,
     };
     use monad_pq_net::{
@@ -459,6 +583,7 @@ mod tests {
     use crate::{
         configgen::{ConfigGen, synthetic_address},
         mover::Origin,
+        rules::{Action, Match, Rule},
     };
 
     const NODES: u64 = 4;
@@ -504,7 +629,7 @@ mod tests {
         fn carried(&self, node: u64) -> Carried {
             Carried {
                 mover: self.mover(node),
-                ..Carried::new(node)
+                ..Carried::new(node, Arc::new([]))
             }
         }
 
@@ -690,5 +815,75 @@ mod tests {
             )
         };
         assert_eq!((count(&member), count(&stranger)), ((1, 1), (1, 0)));
+    }
+
+    #[test]
+    fn held_datagrams_are_released_when_due_and_counted_against_their_recipient() {
+        let clock = first().clock;
+        let net = Net::new(4, Instant::now() + Duration::from_millis(400));
+        let held = |to, millis| {
+            Armed::typed(&Rule {
+                name: "held".to_owned(),
+                window: Slot(0)..Slot(100_000),
+                matcher: Match::any().to([to]),
+                action: Action::Delay(Duration::from_millis(millis)),
+            })
+        };
+        let mut wire = Engine::new(vec![held(1, 50), held(2, 50), held(3, 5_000)].into());
+        let (_handle, mut port) = net.port(1);
+        net.hub.down(2);
+        let hub = Arc::clone(&net.hub);
+        let release = thread::spawn(move || hub.release());
+        let mut sender = net.mover(0);
+        for to in 1..4 {
+            let datagrams = sender.send(0, to_wire(to, cadence()));
+            net.hub
+                .route(0, &mut wire, Some(&cadence()), datagrams, clock.now());
+        }
+        assert!(port.receiver.try_recv().is_err());
+        let releases = release
+            .join()
+            .expect("the release thread ends at the run's end");
+        assert!(port.receiver.try_recv().is_ok());
+        assert_eq!(wire.counts(), [1, 1, 1]);
+        assert_eq!(releases.lag.len(), 2);
+        assert!(!releases.idle.is_empty());
+        let unreleased = Unreleased {
+            due_before_end: 0,
+            not_due_by_end: 1,
+        };
+        assert_eq!(net.hub.unreleased(), unreleased);
+        assert_eq!(net.hub.counts(2).to_scheduled_down, 1);
+        assert_eq!(net.hub.counts(3), HubCounts::default());
+    }
+
+    #[test]
+    fn a_datagram_due_in_the_last_tick_is_released_not_tallied() {
+        let clock = first().clock;
+        let end = Instant::now() + Duration::from_millis(100);
+        let net = Net::new(4, end);
+        let (_handle, mut port) = net.port(1);
+        let hub = Arc::clone(&net.hub);
+        let release = thread::spawn(move || hub.release());
+        let mut sender = net.mover(0);
+        let datagrams = sender.send(0, to_wire(1, cadence()));
+        let by = end - Instant::now() - Duration::from_micros(100);
+        let mut wire = Engine::new(
+            vec![Armed::typed(&Rule {
+                name: "last tick".to_owned(),
+                window: Slot(0)..Slot(100_000),
+                matcher: Match::any(),
+                action: Action::Delay(by),
+            })]
+            .into(),
+        );
+        net.hub
+            .route(0, &mut wire, Some(&cadence()), datagrams, clock.now());
+        let releases = release
+            .join()
+            .expect("the release thread ends at the run's end");
+        assert_eq!(releases.lag.len(), 1);
+        assert_eq!(net.hub.unreleased(), Unreleased::default());
+        assert!(port.receiver.try_recv().is_ok());
     }
 }

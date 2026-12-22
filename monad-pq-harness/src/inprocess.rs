@@ -27,13 +27,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+use hdrhistogram::Histogram;
 use monad_pq_api::Timestamp;
-use monad_pq_net::transport::{Link, REASSEMBLY_TIMEOUT};
+use monad_pq_net::{
+    transport::{Link, REASSEMBLY_TIMEOUT},
+    wire::WireMessage,
+};
 use monad_pq_node::harness::{HarnessTransport, WriterCrash, run_node_with};
 use tokio::{sync::oneshot, task};
 use tracing::Instrument;
 
-use self::hub::{Carried, Due, Hub, Incarnation, Injections, PortFault, Tick};
+use self::hub::{
+    Carried, Due, Hub, Incarnation, Injections, PortFault, Releases, Tick, Unreleased,
+};
 use crate::{
     behavior::{self, Behavior},
     configgen::{ConfigGen, SLOT_INTERVAL, synthetic_address},
@@ -46,12 +52,13 @@ use crate::{
     offset::{Offset, WallClock},
     oracle::Verdict,
     recorder::Recorder,
+    rules::{Armed, TIMER_RESOLUTION, arm_ops, summed},
     run_record::{
-        FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, RunRecords,
+        FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, ReleaseLag, RunRecords,
         late_unmeasured,
     },
     runner::judge_and_check,
-    scenario::{Change, Lifecycle, Needs, Scenario},
+    scenario::{Change, Lifecycle, Needs, Scenario, WireAction},
     select::Selection,
     tap::{Observer, Record, finality},
 };
@@ -142,6 +149,7 @@ struct NodeRun {
     port_fault: PortFault,
     behavior: Option<Behavior>,
     injections: Arc<Mutex<Injections>>,
+    rules: Arc<[Armed<WireMessage>]>,
 }
 
 struct Up {
@@ -198,6 +206,20 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     let run = Arc::new(RunLog::register(needs.nodes));
     let addresses: Vec<_> = (0..needs.nodes).map(synthetic_address).collect();
     let hub = Hub::new(&addresses, INBOUND_QUEUE, end);
+    let mut armed = Vec::new();
+    let spans = arm_ops(&mut armed, scenario.wire_ops());
+    let rules: Arc<[Armed<WireMessage>]> = armed.into();
+    let delaying = needs
+        .wire_rules
+        .iter()
+        .any(|scope| scope.action == WireAction::Delay);
+    let release = delaying.then(|| {
+        let hub = Arc::clone(&hub);
+        thread::Builder::new()
+            .name("hub-release".to_owned())
+            .spawn(move || hub.release())
+            .expect("the hub's release thread")
+    });
     let recorders: Vec<Arc<Mutex<Recorder>>> = (0..needs.nodes).map(|_| Arc::default()).collect();
     let lowerings: Vec<_> = (0..needs.nodes)
         .map(|node| behavior::of_node(&scenario.behaviors, needs, node))
@@ -284,6 +306,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
                 port_fault: faults.port(node, &clock),
                 behavior: lowerings[node as usize].0.clone(),
                 injections: Arc::clone(injections),
+                rules: Arc::clone(&rules),
             };
             thread::Builder::new()
                 .name(format!("node-{node}"))
@@ -311,6 +334,16 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
             Joined::Panicked | Joined::Stuck => None,
         })
         .collect();
+    let per_node: Vec<Vec<u64>> = carried
+        .iter()
+        .map(|carried| match carried {
+            Some((carried, _)) => carried.wire.counts().to_vec(),
+            None => vec![0; rules.len()],
+        })
+        .collect();
+    let wire_counts = summed(spans, &per_node);
+    let releases = release.map(|thread| thread.join());
+    let unreleased = hub.unreleased();
     let expiry = hub.timestamp_at(end) + REASSEMBLY_TIMEOUT;
     let (fragments, drops) = fragment_counts(needs, carried, expiry, &run);
     let mut panics = run.take_panics();
@@ -344,10 +377,23 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
         .map(|injections| lock(injections).late())
         .max()
         .unwrap_or_default();
-    let unmeasured = late_unmeasured(late).into_iter().collect();
+    let mut unmeasured: Vec<String> = late_unmeasured(late).into_iter().collect();
+    let delta = generator.node(0).node.cadence.delta.as_duration();
+    let lag = match &releases {
+        Some(Ok(releases)) => {
+            let lag = release_lag(releases, unreleased);
+            unmeasured.extend(lag.unmeasured(delta));
+            Some(lag)
+        }
+        Some(Err(_)) => {
+            unmeasured.push("the hub's release thread panicked".to_owned());
+            None
+        }
+        None => None,
+    };
     let records = RunRecords {
         nodes,
-        wire_counts: Vec::new(),
+        wire_counts,
         injected: injected
             .iter()
             .map(|counters| InjectCount {
@@ -365,6 +411,9 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     };
     let verdict = judge_and_check(scenario, selection, &records);
     print_host(&settled, proposing, started.elapsed());
+    if let Some(lag) = lag {
+        print_release_lag(lag);
+    }
     if injecting {
         println!("  injections and txs ran late by at most {late:?}");
     }
@@ -372,6 +421,39 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
         print_drops(node, drops);
     }
     verdict
+}
+
+fn release_lag(releases: &Releases, unreleased: Unreleased) -> ReleaseLag {
+    let at = |histogram: &Histogram<u64>, quantile| {
+        Duration::from_nanos(histogram.value_at_quantile(quantile))
+    };
+    let baseline = at(&releases.idle, 0.99).max(TIMER_RESOLUTION);
+    let excess = |raw: Duration| raw.saturating_sub(baseline);
+    ReleaseLag {
+        baseline,
+        probes: releases.idle.len(),
+        p50: excess(at(&releases.lag, 0.5)),
+        p99: excess(at(&releases.lag, 0.99)),
+        max: excess(Duration::from_nanos(releases.lag.max())),
+        released: releases.lag.len(),
+        due_before_end: unreleased.due_before_end,
+        not_due_by_end: unreleased.not_due_by_end,
+    }
+}
+
+fn print_release_lag(lag: ReleaseLag) {
+    println!(
+        "  hub release lag over idle baseline {:?} ({} probes) p50 {:?} p99 {:?} max {:?}, \
+         released {}, held at end {} ({} due before it)",
+        lag.baseline,
+        lag.probes,
+        lag.p50,
+        lag.p99,
+        lag.max,
+        lag.released,
+        lag.due_before_end + lag.not_due_by_end,
+        lag.due_before_end
+    );
 }
 
 fn fragment_counts(
@@ -625,7 +707,7 @@ impl NodeRun {
 async fn live(mut run: NodeRun, end: &mut NodeEnd) {
     let node = run.node;
     end.changes = host::ChangeCursor::new(std::mem::take(&mut run.life.changes), run.end_at);
-    let mut carried = Carried::new(node);
+    let mut carried = Carried::new(node, Arc::clone(&run.rules));
     let mut incarnation = 0;
     let mut down = run.life.unborn;
     let mut down_since = down.then(Instant::now);
