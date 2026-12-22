@@ -311,6 +311,8 @@ pub(crate) struct Activation {
     pub torn: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restart: Option<Result<RestartReport, String>>,
+    #[serde(skip)]
+    pub stale_join: bool,
 }
 
 pub(crate) type Key = (u64, &'static str, u64);
@@ -1305,6 +1307,7 @@ impl fmt::Display for Judged<'_> {
         let unexercised = verdict
             .ops
             .iter()
+            .filter(|op| !op.stale_join)
             .filter(|op| matches!(&op.restart, Some(Ok(restart)) if restart.vacuous()));
         let unexercised: Vec<&str> = unexercised.map(|op| op.step.as_str()).collect();
         if needs.outcome == Outcome::Assert && verdict.result.passed() && !unexercised.is_empty() {
@@ -1454,6 +1457,7 @@ fn activations(records: &RunRecords, needs: &Needs) -> Vec<Activation> {
         .any(|rule| matches!(rule.action, WireAction::Delay));
     let mut ups: BTreeMap<u64, u32> = BTreeMap::new();
     let mut downs: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut incarnations: BTreeMap<u64, u32> = BTreeMap::new();
     let mut activations = Vec::new();
     for step in &needs.schedule {
         let node = step.op.node();
@@ -1464,41 +1468,52 @@ fn activations(records: &RunRecords, needs: &Needs) -> Vec<Activation> {
             *count += 1;
             *count
         };
-        let next_up = ups.get(&node).copied().unwrap_or(0) + 1;
+        let stale = matches!(
+            step.op,
+            Op::Join {
+                stores: Stores::Stale { .. },
+                ..
+            }
+        );
+        let previous = incarnations.get(&node).copied().unwrap_or(0);
+        let next_up = booted_after(record, previous, Offset::deadline(step.at.0));
         let torn = torn_tails_of(&step.op, record, next_up);
         let activated = match &step.op {
             Op::Crash { .. } => crashes >= bump(&mut downs),
             Op::Restart { .. } | Op::Join { .. } => {
-                let stale = matches!(
-                    step.op,
-                    Op::Join {
-                        stores: Stores::Stale { .. },
-                        ..
-                    }
-                );
+                incarnations.insert(node, next_up);
                 let crashed = !stale || crashes >= bump(&mut downs);
                 crashed
                     && restarts >= bump(&mut ups)
                     && torn.as_ref().is_none_or(|(dropped, _)| *dropped)
             }
         };
-        let restart = match &step.op {
-            Op::Restart { persist, .. } if activated && !needs.byzantine.contains(&node) => {
-                let lost = matches!(persist, Persist::Lost);
-                Some(RestartReport::of(
-                    record, node, next_up, lost, held, &decided,
-                ))
-            }
-            _ => None,
+        let lost = match &step.op {
+            Op::Restart { persist, .. } => Some(matches!(persist, Persist::Lost)),
+            Op::Join { .. } if stale => Some(false),
+            Op::Crash { .. } | Op::Join { .. } => None,
         };
+        let restart = lost
+            .filter(|_| activated && !needs.byzantine.contains(&node))
+            .map(|lost| RestartReport::of(record, node, next_up, lost, held, &decided));
         activations.push(Activation {
             step: step.to_string(),
             activated,
             torn: torn.map(|(_, described)| described),
             restart,
+            stale_join: stale,
         });
     }
     activations
+}
+
+// unscheduled restarts (a sim crash_on_send hatch) also take incarnations
+fn booted_after(record: &RunRecord, previous: u32, from: Offset) -> u32 {
+    record
+        .boots
+        .range(previous + 1..)
+        .find(|(_, booted)| **booted >= from)
+        .map_or(previous + 1, |(incarnation, _)| *incarnation)
 }
 
 fn torn_tails_of(op: &Op, record: &RunRecord, incarnation: u32) -> Option<(bool, String)> {
@@ -1751,7 +1766,8 @@ fn vacuity(
 
 fn restart_hazards(needs: &Needs, ops: &[Activation]) -> Vec<String> {
     let mut reasons = Vec::new();
-    for op in ops {
+    let restarts: Vec<&Activation> = ops.iter().filter(|op| !op.stale_join).collect();
+    for op in &restarts {
         match &op.restart {
             Some(Err(why)) => reasons.push(format!("{}: {why}", op.step)),
             Some(Ok(report))
@@ -1769,7 +1785,7 @@ fn restart_hazards(needs: &Needs, ops: &[Activation]) -> Vec<String> {
         }
     }
     for node in &needs.restart_hazards {
-        let judged = ops.iter().any(|op| {
+        let judged = restarts.iter().any(|op| {
             matches!(
                 &op.restart,
                 Some(Ok(report)) if report.node == *node
@@ -3257,6 +3273,69 @@ mod tests {
             vacuous(&verdict),
             [".crash(Slot(18), 2, Loses::Memory) never took effect"]
         );
+    }
+
+    fn restart_of(verdict: &Verdict, step: &str) -> RestartReport {
+        let op = verdict.ops.iter().find(|op| op.step == step);
+        match op.map(|op| &op.restart) {
+            Some(Some(Ok(report))) => report.clone(),
+            _ => panic!("{step}\n{verdict}"),
+        }
+    }
+
+    #[test]
+    fn a_restart_after_a_hatch_restart_judges_the_incarnation_it_booted() {
+        let vote = |message: &WireMessage| matches!(cadence_of(message), Some(CadenceWireMsg::Vote { slot, .. }) if slot == Slot(8));
+        let torn = Persist::Torn {
+            logs: vec![PersistLog::Cadence, PersistLog::Ledger],
+        };
+        let mut scenario = plain()
+            .slots(60)
+            .storage(Storage::File)
+            .sim_node(3, move |spec| {
+                spec.validator()
+                    .crash_on_send(vote, Duration::from_millis(300))
+            })
+            .crash(Slot(20), 3, Loses::Memory)
+            .restart(Slot(24), 3, torn.clone());
+        let (run, selection) = sequential_run(&mut scenario);
+        let verdict = judge(&run.records, &selection);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert!(verdict.ops.iter().all(|op| op.activated), "{verdict}");
+        let tears = &run.records.node(3).tears;
+        assert!(
+            !tears.is_empty() && tears.iter().all(|tear| tear.incarnation == 2),
+            "{tears:?}"
+        );
+        let report = restart_of(&verdict, &format!(".restart(Slot(24), 3, {torn})"));
+        assert_eq!(report.incarnation, 2);
+        assert_eq!(report.booted, Offset::deadline(24));
+    }
+
+    #[test]
+    fn a_stale_join_reports_a_restart_over_its_kept_persist() {
+        let stale = Stores::Stale {
+            frozen_at: Slot(20),
+        };
+        let mut scenario = plain().slots(60).join(Slot(30), 3, stale);
+        let verdict = verdict_of(&mut scenario);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert!(verdict.ops.iter().all(|op| op.activated), "{verdict}");
+        let report = restart_of(&verdict, &format!(".join(Slot(30), 3, {stale})"));
+        assert_eq!(report.incarnation, 1);
+        assert_eq!(report.booted, Offset::deadline(30));
+        assert!(
+            matches!(
+                report.check,
+                RestartCheck::Hazard {
+                    eligibility: Eligibility::Never,
+                    ref conflicting,
+                } if conflicting.is_empty()
+            ),
+            "{verdict}"
+        );
+        let text = verdict.to_string();
+        assert!(text.ends_with("oracle verdict: pass"), "{text}");
     }
 
     #[test]
