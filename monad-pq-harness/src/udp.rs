@@ -938,7 +938,7 @@ mod tests {
     }
 
     fn of_node(verdict: &Verdict, node: u64) -> Vec<String> {
-        let Final::Fail { causes } = &verdict.result else {
+        let Final::Fail { causes, .. } = &verdict.result else {
             panic!("not a failure: {}", verdict.result);
         };
         let prefix = format!("node {node} failed: ");

@@ -478,7 +478,7 @@ scenario! {
     // What an authenticated channel gives: the chain goes on. Today the test
     // fails: no validator emits a block past the slots that were final at the
     // forgery (the next test pins the details).
-    #[ignore = "F-sender-auth, F-cs-echo-forged: chain votes are unsigned and echoed on f+1 without a chain behind them, so f+1 forged senders at every validator close the chain up to the forged cap"]
+    #[ignore = "F-sender-auth, F-cs-echo-above: chain votes are unsigned and echoed on f+1 without a chain behind them, so f+1 forged senders at every validator close the chain up to the forged cap"]
     fn chain_votes_forged_from_f_plus_one_senders_change_nothing() {
         untouched("spoofing chain votes f+1".to_owned(), forge_chain_votes_everywhere())
     }

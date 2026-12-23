@@ -723,6 +723,8 @@ pub(crate) struct Inject {
     pub signed_as: BTreeSet<u64>,
     pub signed_as_honest: BTreeSet<u64>,
     pub oversized: u64,
+    #[serde(skip)]
+    pub forged: BTreeMap<&'static str, BTreeMap<u64, BTreeSet<u64>>>,
 }
 
 impl Inject {
@@ -734,8 +736,21 @@ impl Inject {
         let first = injections.iter().map(|injection| injection.at).min()?;
         let last = injections.iter().map(|injection| injection.at).max()?;
         let mut kinds: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let mut forged: BTreeMap<&'static str, BTreeMap<u64, BTreeSet<u64>>> = BTreeMap::new();
         for injection in injections {
-            *kinds.entry(wire_kind(&injection.message)).or_default() += 1;
+            let kind = wire_kind(&injection.message);
+            *kinds.entry(kind).or_default() += 1;
+            if injection.taken_as_claimed(nodes)
+                && injection.claimed < nodes
+                && injection.claimed != injection.to
+            {
+                forged
+                    .entry(kind)
+                    .or_default()
+                    .entry(injection.to)
+                    .or_default()
+                    .insert(injection.claimed);
+            }
         }
         let own_id_claims = injections
             .iter()
@@ -775,6 +790,7 @@ impl Inject {
                 .iter()
                 .filter(|injection| !frameable(&injection.message))
                 .count() as u64,
+            forged,
         })
     }
 

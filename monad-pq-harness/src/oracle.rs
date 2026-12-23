@@ -27,6 +27,7 @@ use crate::{
     configgen::scheme_name,
     files::Tear,
     fragment_attack::{AttackTicks, Poisoned},
+    known::{self, Failure},
     needs::{CatchUp, outages},
     offset::Offset,
     recorder::{VoteKey, era_of},
@@ -953,12 +954,24 @@ pub(crate) struct ScopeMix {
 #[serde(tag = "verdict", rename_all = "kebab-case")]
 pub(crate) enum Final {
     Pass,
-    SafetyPassLivenessNotJudged { scoped_out_by: Vec<String> },
-    Fail { causes: Vec<String> },
-    ExpectedViolationObserved { oracles: Vec<Safety> },
+    SafetyPassLivenessNotJudged {
+        scoped_out_by: Vec<String>,
+    },
+    Fail {
+        causes: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        known: Option<&'static str>,
+    },
+    ExpectedViolationObserved {
+        oracles: Vec<Safety>,
+    },
     Characterized,
-    Vacuous { reasons: Vec<String> },
-    Inconclusive { reasons: Vec<String> },
+    Vacuous {
+        reasons: Vec<String>,
+    },
+    Inconclusive {
+        reasons: Vec<String>,
+    },
 }
 
 impl Final {
@@ -982,7 +995,17 @@ impl fmt::Display for Final {
                 "safety pass; liveness NOT judged (every (node, slot) scoped out by {})",
                 list(scoped_out_by)
             ),
-            Self::Fail { causes } => write!(f, "fail: {}", causes.join("; ")),
+            Self::Fail { causes, known } => {
+                f.write_str("fail")?;
+                if let Some(issue) = known.and_then(known::issue) {
+                    write!(
+                        f,
+                        " (known {} — {}; pinned by {})",
+                        issue.id, issue.summary, issue.pinned_test
+                    )?;
+                }
+                write!(f, ": {}", causes.join("; "))
+            }
             Self::ExpectedViolationObserved { oracles } => {
                 write!(f, "expected-violation-observed: {}", list(oracles))
             }
@@ -1982,11 +2005,17 @@ fn result(
     unseen: Vec<String>,
 ) -> Final {
     let expected = expected(needs.outcome);
+    let violated: Vec<Safety> = safety
+        .iter()
+        .filter(|report| report.fired() && !expected.contains(&report.oracle))
+        .map(|report| report.oracle)
+        .collect();
+    let mut other = !unconditional.is_empty();
     let mut causes: Vec<String> = unconditional;
     causes.extend(
         safety
             .iter()
-            .filter(|report| report.fired() && !expected.contains(&report.oracle))
+            .filter(|report| violated.contains(&report.oracle))
             .map(|report| {
                 let cited: Vec<String> = report.violations.iter().map(|v| v.to_string()).collect();
                 format!("{} violated: {}", report.oracle, cited.join(", "))
@@ -2028,9 +2057,16 @@ fn result(
         causes.push(format!(
             "the expected violation of {what} was not observed{hints}"
         ));
+        other = true;
     }
     if !causes.is_empty() {
-        return Final::Fail { causes };
+        let known = known::classify(&Failure {
+            needs,
+            violated: &violated,
+            floor: floor.status == FloorStatus::Failed,
+            other,
+        });
+        return Final::Fail { causes, known };
     }
     if !vacuous.is_empty() {
         return Final::Vacuous { reasons: vacuous };
@@ -2415,7 +2451,7 @@ mod tests {
 
     fn causes(verdict: &Verdict) -> Vec<String> {
         match &verdict.result {
-            Final::Fail { causes } => causes.clone(),
+            Final::Fail { causes, .. } => causes.clone(),
             result => panic!("not a failure: {result}\n{verdict}"),
         }
     }

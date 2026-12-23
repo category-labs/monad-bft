@@ -855,7 +855,7 @@ mod tests {
 
     fn causes(verdict: &Verdict) -> Vec<String> {
         match &verdict.result {
-            Final::Fail { causes } => causes.clone(),
+            Final::Fail { causes, .. } => causes.clone(),
             result => panic!("not a failure: {result}"),
         }
     }

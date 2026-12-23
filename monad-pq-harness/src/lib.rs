@@ -22,6 +22,7 @@ mod files;
 mod fragment_attack;
 mod host;
 mod inprocess;
+mod known;
 mod mover;
 mod mux;
 mod needs;
