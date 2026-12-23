@@ -35,6 +35,7 @@ monad-sim = { workspace = true }
 monad-sim-swarm = { workspace = true }
 
 [dev-dependencies]
+monad-mcp-rpc = { path = "../monad-mcp-rpc" }
 # turns on hollow for the tests
 monad-pq-harness = { path = ".", features = ["hollow"] }
 

@@ -306,14 +306,14 @@ pub(crate) fn pairing_failures(run: &RunLog, node: u64) -> Vec<String> {
 #[derive(Clone, Copy)]
 pub(crate) enum SendOp {
     Inject(usize, usize),
-    Txs(usize),
+    Txs(usize, usize),
 }
 
 impl SendOp {
     pub(crate) fn what(self) -> &'static str {
         match self {
             Self::Inject(..) => "an injection",
-            Self::Txs(_) => "a tx",
+            Self::Txs(..) => "a tx",
         }
     }
 }
@@ -337,13 +337,13 @@ pub(crate) fn planned(scenario: &Scenario, needs: &Needs) -> Vec<Planned> {
             message: injection.message.clone(),
         }));
     }
-    for (op, txs) in needs.txs.iter().enumerate() {
-        planned.extend(txs.sends(op).map(|(at, to, tx)| Planned {
-            at,
-            op: SendOp::Txs(op),
-            to,
-            claimed: to,
-            message: WireMessage::Tx(tx.to_rlp()),
+    for ((op, txs), sends) in needs.txs.iter().enumerate().zip(needs.tx_plan()) {
+        planned.extend(sends.iter().enumerate().map(|(index, send)| Planned {
+            at: send.at,
+            op: SendOp::Txs(op, index),
+            to: send.to,
+            claimed: send.to,
+            message: WireMessage::Tx(txs.tx(op, send.tx).to_rlp()),
         }));
     }
     planned.sort_by_key(|planned| planned.at);

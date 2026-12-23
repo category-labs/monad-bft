@@ -19,7 +19,7 @@ use std::{
 };
 
 use monad_pq_api::{
-    CommitPath, EpochHandle, Metablock, Slot, Timestamp, state_sync::StateSyncOutput,
+    CommitPath, EpochHandle, Metablock, NodeId, Slot, Timestamp, state_sync::StateSyncOutput,
     transport::TransportInput,
 };
 use monad_pq_net::{network::node_ids, wire::WireMessage};
@@ -36,6 +36,7 @@ pub(crate) trait Record: Send + Sync {
     fn commit(&self, slot: Slot, metablock: &Metablock, path: CommitPath, at: Offset);
     fn anchor(&self, incarnation: u32, slot: Slot);
     fn vote_sent(&self, key: VoteKey, incarnation: u32, bytes: &[u8], at: Offset);
+    fn sent(&self, _message: &WireMessage, _to: &[NodeId]) {}
     fn routed(&self) {}
 }
 
@@ -53,6 +54,10 @@ impl Record for Mutex<Recorder> {
     fn vote_sent(&self, key: VoteKey, incarnation: u32, bytes: &[u8], at: Offset) {
         let mut recorder = lock(self);
         recorder.vote_sent(key, incarnation, bytes, at);
+    }
+
+    fn sent(&self, message: &WireMessage, to: &[NodeId]) {
+        lock(self).sent(message, to);
     }
 }
 
@@ -79,12 +84,13 @@ impl Observer {
             }
             Routed::Transport(TransportInput::Epoch(epoch)) => self.epoch = epoch.clone(),
             Routed::Transport(TransportInput::ToWire(outbound)) => {
-                if node_ids(&outbound.to, &self.epoch).is_some()
-                    && let Some(key) = vote_key(&outbound.message)
-                {
-                    let bytes = outbound.message.payload();
-                    let at = self.clock.now();
-                    self.recorder.vote_sent(key, self.incarnation, bytes, at);
+                if let Some(to) = node_ids(&outbound.to, &self.epoch) {
+                    if let Some(key) = vote_key(&outbound.message) {
+                        let bytes = outbound.message.payload();
+                        let at = self.clock.now();
+                        self.recorder.vote_sent(key, self.incarnation, bytes, at);
+                    }
+                    self.recorder.sent(&outbound.message, &to);
                 }
             }
             _ => {}

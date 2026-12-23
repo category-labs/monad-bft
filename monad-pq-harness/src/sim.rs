@@ -808,6 +808,7 @@ impl SimNode {
             self.unroutable += 1;
             return;
         };
+        self.recorder.sent(&message, &to);
         let message = SimMessage::new(message, qos);
         if let Some(key) = vote_key(&message.message) {
             let bytes = message.message.payload();

@@ -21,7 +21,7 @@ use std::{
 };
 
 use monad_mcp_common::MAX_VALIDATORS;
-use monad_mcp_ledger::Hash;
+use monad_mcp_ledger::{Hash, MAX_TX_PAYLOAD};
 use monad_mcp_node::config::SourceKind;
 use monad_pq_api::{Slot, da::Scheme};
 use monad_pq_net::transport::{MAX_IN_FLIGHT, REASSEMBLY_TIMEOUT};
@@ -31,16 +31,17 @@ use serde::Serialize;
 use crate::{
     configgen::{ConfigGen, SyncProfile, schemes},
     offset::Offset,
-    oracle::{CATCH_UP_K, IN_FLIGHT, Incarnations, RECOVERY_ALLOWANCE, Scope, Until},
+    oracle::{CATCH_UP_K, IN_FLIGHT, Incarnations, RECOVERY_ALLOWANCE, Safety, Scope, Until},
     rules::{Action, Hold, Rule, Trigger},
     scenario::{
         ClockOffset, DoubleVoteOp, Hatch, Inject, InjectFragment, LinkLatency, Op, OpKind, Outcome,
-        Persist, Question, Repeater, Scenario, Source, Step, Storage, Stores, TimingPreset, Txs,
-        WireAction, WireScope, boots, f, millis, serialize_scheme, some_micros,
+        Persist, Question, Repeater, Scenario, Source, Step, Storage, Stores, Target, TimingPreset,
+        Txs, WireAction, WireScope, boots, f, millis, serialize_scheme, some_micros,
     },
     select::{Backend, Refusal},
     sim::LATENCY,
     text::{declared_byzantine, nodes},
+    workload::{Routes, TxSend},
 };
 
 const SYNC_MARGIN: u64 = 10;
@@ -251,7 +252,7 @@ impl Scenario {
         reasons.extend(self.hold_errors(&schedule, clock_tail.as_ref()));
         reasons.extend(self.open_revote_errors(&behaved));
         match (self.scheme, sync) {
-            (Some(scheme), Some(sync)) if reasons.is_empty() => Ok(Needs {
+            (Some(scheme), Some(sync)) if reasons.is_empty() => Ok(Needs::planned(Needs {
                 question: self.question,
                 outcome: self.outcome,
                 nodes: self.nodes,
@@ -272,6 +273,9 @@ impl Scenario {
                 injects: injects.into_iter().flatten().collect(),
                 fragment_injects: self.fragment_injects.clone(),
                 txs: self.txs.clone(),
+                max_duplicate_commits: self.max_duplicate_commits,
+                judge_scoped_txs: self.judge_scoped_txs,
+                tx_plan: Vec::new(),
                 sim_transport,
                 byzantine,
                 behaviors: behaved,
@@ -287,7 +291,7 @@ impl Scenario {
                 sim_hatches: self.sim.names(),
                 sim_parallel_check: !self.sim_sequential,
                 checks: self.checks.len() as u64,
-            }),
+            })),
             _ => Err(Refusal::Scenario(reasons)),
         }
     }
@@ -734,26 +738,76 @@ impl Scenario {
 
     fn tx_errors(&self) -> Vec<String> {
         let mut errors = Vec::new();
+        if self.txs.is_empty() {
+            if let Some(max) = self.max_duplicate_commits {
+                errors.push(format!(
+                    ".max_duplicate_commits({max}): the scenario sends no tx"
+                ));
+            }
+            if self.judge_scoped_txs {
+                errors.push(".judge_scoped_txs(): the scenario sends no tx".to_owned());
+            }
+        }
+        match self.outcome {
+            Outcome::ExpectViolation(Some(
+                oracle @ (Safety::TxCommitted | Safety::TxDuplicates),
+            )) if self.txs.is_empty() => {
+                errors.push(format!(
+                    "expect-violation of {oracle}: the scenario sends no tx"
+                ));
+            }
+            Outcome::ExpectViolation(Some(Safety::TxDuplicates))
+                if self.max_duplicate_commits.is_none() =>
+            {
+                errors.push(
+                    "expect-violation of tx-duplicates: it fires only above a declared \
+                     .max_duplicate_commits(n)"
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
         for txs in &self.txs {
             if txs.count == 0 {
                 errors.push(format!("{txs}: sends no tx"));
             }
-            if txs.to.is_empty() {
+            if txs.senders == 0 {
+                errors.push(format!("{txs}: give it at least one sender"));
+            }
+            if txs.size.is_some_and(|size| size > MAX_TX_PAYLOAD) {
+                errors.push(format!(
+                    "{txs}: a payload over {MAX_TX_PAYLOAD} bytes is invalid at every node"
+                ));
+            }
+            if txs.target == Target::RpcLike && !self.node_configs.is_empty() {
+                errors.push(format!(
+                    "{txs}: Target::RpcLike routes by the generated config, which a .node_config \
+                     may change"
+                ));
+            }
+            if txs.resend.is_some_and(|resend| resend.times == 0) {
+                errors.push(format!("{txs}: resend at least once"));
+            }
+            let targets: Vec<u64> = match &txs.target {
+                Target::Nodes(nodes) => nodes.iter().copied().collect(),
+                Target::Random | Target::RpcLike => (0..self.nodes).collect(),
+            };
+            if targets.is_empty() {
                 errors.push(format!("{txs}: name the target nodes"));
             }
-            for to in &txs.to {
-                if *to >= self.nodes {
+            for to in targets {
+                if to >= self.nodes {
                     errors.push(format!(
                         "{txs}: target {to} is out of range, node ids are 0..{}",
                         self.nodes
                     ));
                     continue;
                 }
-                let (source, fix) = match self.configured_source(*to) {
+                let (source, fix) = match self.configured_source(to) {
                     Some(source) => (source, format!("set it in node {to}'s .node_config")),
                     None => (
                         self.node_sources
-                            .get(to)
+                            .get(&to)
                             .copied()
                             .unwrap_or(self.source)
                             .kind(),
@@ -770,9 +824,10 @@ impl Scenario {
             if txs.from < Offset::ZERO {
                 errors.push(format!("{txs}: the window starts before genesis"));
             }
-            if txs.from >= txs.until || txs.until.slot() >= self.slots {
+            if txs.from >= txs.until || txs.last_send().slot() >= self.slots {
                 errors.push(format!(
-                    "{txs}: the window must be non-empty and end before the run ends at slot {}",
+                    "{txs}: the window, with its resends, must be non-empty and end before the \
+                     run ends at slot {}",
                     self.slots
                 ));
             }
@@ -1395,6 +1450,10 @@ pub struct Needs {
     pub(crate) injects: Vec<Inject>,
     pub(crate) fragment_injects: Vec<InjectFragment>,
     pub(crate) txs: Vec<Txs>,
+    pub(crate) max_duplicate_commits: Option<u64>,
+    pub(crate) judge_scoped_txs: bool,
+    #[serde(skip)]
+    pub(crate) tx_plan: Vec<Vec<TxSend>>,
     pub(crate) sim_transport: Option<String>,
     pub(crate) byzantine: BTreeSet<u64>,
     pub(crate) behaviors: BTreeSet<u64>,
@@ -1445,8 +1504,25 @@ impl Needs {
     }
 
     pub fn injected_txs(&self) -> Vec<Hash> {
-        let ops = self.txs.iter().enumerate();
-        ops.flat_map(|(op, txs)| txs.hashes(op)).collect()
+        (0..self.txs.len()).flat_map(|op| self.txs_of(op)).collect()
+    }
+
+    pub fn txs_of(&self, op: usize) -> Vec<Hash> {
+        let txs = &self.txs[op];
+        (0..txs.count)
+            .map(|index| txs.tx(op, index).hash())
+            .collect()
+    }
+
+    fn planned(mut self) -> Self {
+        let rpc_like = self.txs.iter().any(|txs| txs.target == Target::RpcLike);
+        let config = rpc_like.then(|| self.config_gen().node(0));
+        self.tx_plan = Routes::new(self.nodes, self.seed, config).plan(&self.txs);
+        self
+    }
+
+    pub(crate) fn tx_plan(&self) -> &[Vec<TxSend>] {
+        &self.tx_plan
     }
 
     pub fn f(&self) -> u64 {

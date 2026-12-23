@@ -18,7 +18,6 @@ use std::{
     fmt,
 };
 
-use monad_mcp_ledger::Hash;
 use monad_pq_api::{Metablock, Slot, chain_sync::BlockEntry};
 use monad_pq_net::transport::REASSEMBLY_TIMEOUT;
 use serde::Serialize;
@@ -35,9 +34,7 @@ use crate::{
         FragmentCount, HubCounts, NodeFailure, OwnVote, PathMix, RunRecord, RunRecords,
         all_excluded,
     },
-    scenario::{
-        FragmentAttack, InjectFragment, Needs, Op, Outcome, Persist, Stores, Txs, WireAction,
-    },
+    scenario::{FragmentAttack, InjectFragment, Needs, Op, Outcome, Persist, Stores, WireAction},
     select::{Backend, Selection},
     text::{declared_byzantine, list, nodes},
 };
@@ -47,12 +44,18 @@ pub(crate) const CATCH_UP_K: u64 = 10;
 pub(crate) const IN_FLIGHT: u64 = 2;
 const LISTED: usize = 8;
 
+mod txs;
+
+use txs::{TxReport, judge_txs};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Safety {
     Agreement,
     NoEquivocation,
     LostPersistRevote,
+    TxCommitted,
+    TxDuplicates,
 }
 
 impl fmt::Display for Safety {
@@ -61,6 +64,8 @@ impl fmt::Display for Safety {
             Self::Agreement => "agreement",
             Self::NoEquivocation => "no-equivocation",
             Self::LostPersistRevote => "lost-persist-revote",
+            Self::TxCommitted => "tx-committed",
+            Self::TxDuplicates => "tx-duplicates",
         })
     }
 }
@@ -300,6 +305,22 @@ impl SafetyReport {
                 "vote keys of correct nodes (vote, path-vote, finalized, Coda prepare, vote1 and \
                  vote2; proposals are not covered)"
             }
+            Safety::TxCommitted => {
+                "txs judged committed at least once in time after a delivered send, over every \
+                 node's ledger"
+            }
+            Safety::TxDuplicates => {
+                "committed txs, a copy per block entry over every node's ledger"
+            }
+        }
+    }
+
+    fn by(&self) -> &'static str {
+        match self.oracle {
+            Safety::Agreement | Safety::NoEquivocation | Safety::LostPersistRevote => {
+                "by origin (the sending node)"
+            }
+            Safety::TxCommitted | Safety::TxDuplicates => "by target",
         }
     }
 }
@@ -731,58 +752,6 @@ pub(crate) struct Injected {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct TxReport {
-    pub op: String,
-    pub sent: u64,
-    pub delivered: u64,
-    pub counted: BTreeSet<u64>,
-    pub everywhere: u64,
-    pub anywhere: u64,
-}
-
-impl TxReport {
-    fn of(op: usize, txs: &Txs, delivered: u64, records: &RunRecords, needs: &Needs) -> Self {
-        let down: BTreeSet<u64> = outages(&needs.schedule)
-            .into_iter()
-            .filter(|outage| outage.restart.is_none())
-            .map(|outage| outage.node)
-            .collect();
-        let counted: BTreeSet<u64> = (0..needs.nodes)
-            .filter(|node| !down.contains(node))
-            .collect();
-        let committed: Vec<BTreeMap<Hash, Slot>> = records
-            .nodes
-            .iter()
-            .map(|record| {
-                let txs = record.txs.iter().rev();
-                txs.map(|(slot, hash)| (*hash, *slot)).collect()
-            })
-            .collect();
-        let (mut everywhere, mut anywhere) = (0, 0);
-        for hash in txs.hashes(op) {
-            let Some(slot) = committed.iter().filter_map(|node| node.get(&hash)).min() else {
-                continue;
-            };
-            anywhere += 1;
-            let held = |node: &u64| {
-                let anchored = records.node(*node).anchors.last();
-                committed[*node as usize].contains_key(&hash)
-                    || anchored.is_some_and(|(_, anchor)| slot <= anchor)
-            };
-            everywhere += u64::from(counted.iter().all(held));
-        }
-        Self {
-            op: txs.to_string(),
-            sent: txs.count,
-            delivered,
-            counted,
-            everywhere,
-            anywhere,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct FragmentReport {
     pub op: String,
     pub kind: FragmentAttack,
@@ -1115,6 +1084,9 @@ impl fmt::Display for Judged<'_> {
                 (true, _) if expected.contains(&report.oracle) => {
                     "VIOLATED, as expected".to_owned()
                 }
+                (true, _) if !judges(needs, report.oracle) => {
+                    "missed, reported, not judged in this outcome mode".to_owned()
+                }
                 (true, _) => "VIOLATED".to_owned(),
                 (false, 0) => "held".to_owned(),
                 (false, exempt) => format!("held, {exempt} exempt re-votes"),
@@ -1126,12 +1098,19 @@ impl fmt::Display for Judged<'_> {
                 }
                 empty => format!(", {empty} of them empty (every lane excluded)"),
             };
+            let state = match report.oracle {
+                Safety::TxDuplicates if needs.max_duplicate_commits.is_none() => {
+                    "characterized, no .max_duplicate_commits".to_owned()
+                }
+                _ => state,
+            };
             writeln!(
                 f,
-                "  safety {}: {state}; over {} {}{empty}, by origin (the sending node)",
+                "  safety {}: {state}; over {} {}{empty}, {}",
                 report.oracle,
                 report.compared,
-                report.unit()
+                report.unit(),
+                report.by()
             )?;
             for violation in &report.violations {
                 writeln!(f, "    {violation}")?;
@@ -1245,19 +1224,7 @@ impl fmt::Display for Judged<'_> {
             writeln!(f, "    poison tail: {tail}; victims: {}", list(victims))?;
         }
         for report in &verdict.txs {
-            writeln!(
-                f,
-                "  op {}: delivered {} of {} txs to a live target; {} of {} committed at every \
-                 node up at the run's end ({}; a tx at or below a node's latest State Sync anchor \
-                 counts as held there), {} at least once anywhere; reported, not judged",
-                report.op,
-                report.delivered,
-                report.sent,
-                report.everywhere,
-                report.sent,
-                nodes(&report.counted),
-                report.anywhere
-            )?;
+            write!(f, "{report}")?;
         }
         for milestone in &verdict.anchored {
             let (node, joined_at) = (milestone.node, milestone.joined_at);
@@ -1747,7 +1714,10 @@ fn vacuity(
     anchored: &[Anchored],
 ) -> Vec<String> {
     let mut reasons = Vec::new();
-    for report in safety.iter().filter(|report| report.compared == 0) {
+    let compared_nothing = |report: &&SafetyReport| {
+        report.compared == 0 && !matches!(report.oracle, Safety::TxCommitted | Safety::TxDuplicates)
+    };
+    for report in safety.iter().filter(compared_nothing) {
         reasons.push(format!(
             "{} compared nothing: no {}",
             report.oracle,
@@ -1913,6 +1883,16 @@ fn open_revotes(needs: &Needs, ops: &[Activation]) -> Vec<String> {
     reasons
 }
 
+fn judges(needs: &Needs, oracle: Safety) -> bool {
+    match oracle {
+        Safety::TxCommitted => matches!(
+            needs.outcome,
+            Outcome::Assert | Outcome::ExpectViolation(Some(Safety::TxCommitted))
+        ),
+        _ => true,
+    }
+}
+
 fn expected(outcome: Outcome) -> BTreeSet<Safety> {
     match outcome {
         Outcome::ExpectViolation(Some(expectation)) => BTreeSet::from([expectation]),
@@ -1964,6 +1944,14 @@ fn hints(needs: &Needs, safety: &[SafetyReport], expected: &BTreeSet<Safety>) ->
              no-equivocation violations: expect Safety::LostPersistRevote by name"
         ));
     }
+    let unjudged = report(safety, Safety::TxCommitted).map_or(0, |report| report.unjudged.len());
+    if expected.contains(&Safety::TxCommitted) && unjudged > 0 {
+        hints.push(
+            "some txs were not judged (listed under tx-committed): txs sent only to a target \
+             scoped out by a disruption are judged under .judge_scoped_txs()"
+                .to_owned(),
+        );
+    }
     hints
 }
 
@@ -2007,7 +1995,9 @@ fn result(
     let expected = expected(needs.outcome);
     let violated: Vec<Safety> = safety
         .iter()
-        .filter(|report| report.fired() && !expected.contains(&report.oracle))
+        .filter(|report| {
+            report.fired() && !expected.contains(&report.oracle) && judges(needs, report.oracle)
+        })
         .map(|report| report.oracle)
         .collect();
     let mut other = !unconditional.is_empty();
@@ -2103,7 +2093,7 @@ fn filled<'a, T>(counts: &'a [T], ops: usize, field: &str) -> &'a [T] {
 
 pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
     let needs = &selection.needs;
-    let safety = vec![agreement(records, needs), equivocation(records, needs)];
+    let mut safety = vec![agreement(records, needs), equivocation(records, needs)];
     let ops = activations(records, needs);
     let wire_rules: Vec<WireRule> = needs
         .wire_rules
@@ -2134,17 +2124,6 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
             delivered: count.delivered,
             accepted: count.accepted,
         })
-        .collect();
-    let txs: Vec<TxReport> = needs
-        .txs
-        .iter()
-        .enumerate()
-        .zip(filled(
-            &records.txs_delivered,
-            needs.txs.len(),
-            "txs_delivered",
-        ))
-        .map(|((op, txs), delivered)| TxReport::of(op, txs, *delivered, records, needs))
         .collect();
     let mut resolved = resolve(records, needs);
     let mut fragments: Vec<FragmentReport> = needs
@@ -2180,6 +2159,14 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
             }
         }
     }
+    let txs = match needs.txs.is_empty() {
+        true => Vec::new(),
+        false => {
+            let judged = judge_txs(records, needs, &resolved, selection.backend);
+            safety.extend([judged.committed, judged.duplicates]);
+            judged.reports
+        }
+    };
     let anchored = anchored(needs, &resolved);
     let scope_mix = scope_mix(records, needs, &resolved);
     let floor = floor(records, needs, resolved);
@@ -2194,6 +2181,14 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
     );
     vacuous.extend(restart_hazards(needs, &ops));
     vacuous.extend(open_revotes(needs, &ops));
+    let delivered: u64 = txs.iter().map(|txs| txs.delivered).sum();
+    if judges(needs, Safety::TxCommitted) && delivered > 0 && txs.iter().all(|txs| txs.judged == 0)
+    {
+        vacuous.push(format!(
+            "{} judged no tx: every delivered tx was scoped out or sent too late to judge",
+            Safety::TxCommitted
+        ));
+    }
     for txs in txs.iter().filter(|txs| txs.delivered == 0) {
         vacuous.push(format!(
             "{} delivered nothing: every target was down",
@@ -3613,6 +3608,65 @@ mod tests {
         assert_eq!(report.counted, BTreeSet::from([0, 1, 3]));
         assert!(report.anywhere > 0);
         assert_eq!(report.everywhere, report.anywhere);
+    }
+
+    #[test]
+    fn tx_commits_are_judged_only_under_assert_or_their_own_expectation() {
+        let isolated = |outcome: Outcome| {
+            plain()
+                .slots(100)
+                .source(Source::Mempool)
+                .isolate(Slot(40)..Slot(75), 0)
+                .txs([0], Offset::deadline(44)..Offset::deadline(52), 8)
+                .judge_scoped_txs()
+                .outcome(outcome)
+        };
+        let missed = |verdict: &Verdict| {
+            report(&verdict.safety, Safety::TxCommitted).is_some_and(SafetyReport::fired)
+        };
+        let verdict = verdict_of(&mut isolated(Outcome::Characterize));
+        assert!(missed(&verdict));
+        assert_eq!(verdict.result, Final::Characterized);
+        let other = Outcome::ExpectViolation(Some(Safety::NoEquivocation));
+        let verdict = verdict_of(&mut isolated(other));
+        assert!(missed(&verdict));
+        assert!(
+            matches!(&verdict.result, Final::Fail { causes, .. }
+                if causes.iter().all(|cause| !cause.starts_with("tx-committed"))),
+            "{:?}",
+            verdict.result
+        );
+        let verdict = verdict_of(&mut isolated(Outcome::Assert));
+        assert!(
+            matches!(&verdict.result, Final::Fail { causes, .. }
+                if causes.iter().any(|cause| cause.starts_with("tx-committed violated"))),
+            "{:?}",
+            verdict.result
+        );
+    }
+
+    #[test]
+    fn scoped_txs_that_commit_in_time_count_as_judged_and_say_so() {
+        let mut scenario = plain().source(Source::Mempool).byzantine(1).txs(
+            [1],
+            Offset::deadline(10)..Offset::deadline(20),
+            4,
+        );
+        let verdict = verdict_of(&mut scenario);
+        let [report] = &verdict.txs[..] else {
+            panic!("{:?}", verdict.txs);
+        };
+        assert_eq!(
+            (report.judged, report.in_time, report.scoped_in_time),
+            (4, 4, 4)
+        );
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert!(
+            verdict
+                .to_string()
+                .contains("    4 txs sent only to scoped-out targets committed in time anyway\n"),
+            "{verdict}"
+        );
     }
 
     #[test]

@@ -17,7 +17,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     ops::Range,
-    sync::{Arc, atomic::AtomicU64},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -317,6 +320,7 @@ pub(crate) struct RunRecord {
     pub lost_persist_at: Vec<u32>,
     pub equivocations: Vec<Equivocated>,
     pub txs: Vec<(Slot, Hash)>,
+    pub forwards: BTreeMap<Hash, BTreeSet<u64>>,
     pub torn_tails: Vec<TornTail>,
     pub tears: Vec<TornLog>,
     pub crashes: u32,
@@ -352,7 +356,7 @@ pub(crate) struct RunRecords {
     pub wire_counts: Vec<Count>,
     pub injected: Vec<InjectCount>,
     pub fragments: Vec<FragmentCount>,
-    pub txs_delivered: Vec<u64>,
+    pub txs_delivered: Vec<Vec<bool>>,
     pub double_votes: Vec<Option<u64>>,
     pub unmeasured: Vec<String>,
 }
@@ -396,6 +400,14 @@ impl<'a> RunView<'a> {
 pub(crate) struct InjectCounters {
     pub delivered: Arc<AtomicU64>,
     pub accepted: Arc<AtomicU64>,
+}
+
+pub(crate) fn delivered_flags(sends: &[Vec<InjectCounters>]) -> Vec<Vec<bool>> {
+    let delivered = |counters: &InjectCounters| counters.delivered.load(Ordering::Relaxed) > 0;
+    sends
+        .iter()
+        .map(|op| op.iter().map(delivered).collect())
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug)]

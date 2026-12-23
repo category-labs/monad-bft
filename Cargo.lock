@@ -6190,6 +6190,7 @@ dependencies = [
  "monad-mcp-common",
  "monad-mcp-ledger",
  "monad-mcp-node",
+ "monad-mcp-rpc",
  "monad-pq-api",
  "monad-pq-cadence",
  "monad-pq-coda",

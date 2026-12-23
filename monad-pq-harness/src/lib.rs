@@ -39,6 +39,7 @@ pub mod sim;
 mod tap;
 mod text;
 mod udp;
+mod workload;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -68,7 +69,7 @@ pub mod prelude {
         scenario,
         scenario::{
             FragmentAttack, Injection, Loses, Needs, OpKind, Outcome, Persist, PersistLog,
-            Question, Scenario, Source, Storage, Stores, TimingPreset, f,
+            Question, Scenario, Source, Storage, Stores, Target, TimingPreset, Txs, f,
         },
         select::Backend,
         sim::{

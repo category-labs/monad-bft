@@ -52,7 +52,7 @@ use crate::{
     rules::{Armed, Count, Trigger, arm_ops, summed},
     run_record::{
         FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, ReleaseLag, RunRecords,
-        late_unmeasured,
+        delivered_flags, late_unmeasured,
     },
     runner::judge_and_check,
     scenario::{Change, Lifecycle, Needs, Scenario},
@@ -229,16 +229,16 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
         .iter()
         .map(|_| InjectCounters::default())
         .collect();
-    let txs: Vec<InjectCounters> = needs
-        .txs
+    let txs: Vec<Vec<InjectCounters>> = needs
+        .tx_plan()
         .iter()
-        .map(|_| InjectCounters::default())
+        .map(|sends| sends.iter().map(|_| InjectCounters::default()).collect())
         .collect();
     let mut due: Vec<Vec<Due>> = (0..needs.nodes).map(|_| Vec::new()).collect();
     for planned in host::planned(scenario, needs) {
         let counters = match planned.op {
             SendOp::Inject(op, _) => &injected[op],
-            SendOp::Txs(op) => &txs[op],
+            SendOp::Txs(op, index) => &txs[op][index],
         };
         due[usize::try_from(planned.to).expect("a node index")].push(Due {
             at: instant(planned.at),
@@ -399,10 +399,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
             })
             .collect(),
         fragments,
-        txs_delivered: txs
-            .iter()
-            .map(|counters| counters.delivered.load(Ordering::Relaxed))
-            .collect(),
+        txs_delivered: delivered_flags(&txs),
         double_votes: behavior::double_votes(&lowerings, needs.double_votes.len()),
         unmeasured,
     };

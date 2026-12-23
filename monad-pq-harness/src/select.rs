@@ -32,7 +32,7 @@ use crate::{
     rules::TIMER_RESOLUTION,
     scenario::{
         FragmentAttack, Inject, InjectFragment, Loses, Needs, Op, OpKind, Outcome, Persist,
-        Question, Storage, TimingPreset, WireAction, WireScope,
+        Question, Storage, Target, TimingPreset, Txs, WireAction, WireScope,
     },
     sim::{LATENCY, parallel_check_threads},
     text::{declared_byzantine, list, nodes},
@@ -278,6 +278,35 @@ impl Backend {
         }
     }
 
+    fn txs_detail(self, txs: &Txs) -> String {
+        let to = match &txs.target {
+            Target::Nodes(targets) => format!("to {} in turn", nodes(targets)),
+            Target::Random => "each to a node drawn from the seed".to_owned(),
+            Target::RpcLike => "each to the node the rpc's choose_leader picks (mirrored: the \
+                                most tenured proposer one lead ahead)"
+                .to_owned(),
+        };
+        let resent = match txs.resend {
+            Some(resend) => format!(
+                ", each sent again {} times {:?} apart to the next target",
+                resend.times, resend.after
+            ),
+            None => String::new(),
+        };
+        let stranded = match self {
+            Self::Udp => {
+                "; stranded per target is unsupported on UDP (a child reports no forwards)"
+            }
+            Self::Sim | Self::InProcess => "",
+        };
+        format!(
+            "{} client txs as Tx messages {to}, evenly over the window{resent}, each claiming its \
+             recipient's own id (the rpc's self-send case); judged by tx-committed, duplicate \
+             commits counted{stranded}",
+            txs.count
+        )
+    }
+
     fn inject_label(self, inject: &Inject) -> Label {
         match self {
             Self::InProcess | Self::Udp if !inject.frameable() => Label::Unsupported(
@@ -424,13 +453,7 @@ impl Backend {
         labels.extend(needs.txs.iter().map(|txs| NamedLabel {
             op: txs.to_string(),
             label: Label::Native,
-            detail: Some(format!(
-                "{} client txs as Tx messages to {} in turn, evenly over the window, each \
-                 claiming its recipient's own id (the rpc's self-send case); committed txs are \
-                 reported, not judged",
-                txs.count,
-                nodes(&txs.to)
-            )),
+            detail: Some(self.txs_detail(txs)),
         }));
         labels.extend((0..needs.checks).map(|_| {
             NamedLabel {
@@ -2127,6 +2150,81 @@ mod tests {
               .node_config"
             ]
         );
+    }
+
+    #[test]
+    fn tx_workloads_and_their_oracles_refuse_what_cannot_be_judged() {
+        let window = Offset::deadline(10)..Offset::deadline(20);
+        let mempools = || plain(4).source(Source::Mempool);
+        let reasons = refused(
+            mempools()
+                .workload(Txs::new(Target::Random, window.clone(), 4).size(2_000))
+                .workload(Txs::new(Target::RpcLike, window.clone(), 4).senders(0))
+                .workload(
+                    Txs::new(Target::nodes([1]), window.clone(), 4)
+                        .resend(Duration::from_secs(10), 1),
+                ),
+        );
+        assert_eq!(
+            reasons,
+            [
+                ".workload(Txs::new(Target::Random, 1.2s..2.2s, 4).size(2000)): a payload over \
+                 1024 bytes is invalid at every node",
+                ".workload(Txs::new(Target::RpcLike, 1.2s..2.2s, 4).senders(0)): give it at least \
+                 one sender",
+                ".workload(Txs::new(Target::nodes([1]), 1.2s..2.2s, 4).resend(10s, 1)): the \
+                 window, with its resends, must be non-empty and end before the run ends at slot \
+                 100",
+            ]
+        );
+        let reasons = refused(plain(4).node_source(1, Source::Mempool).workload(Txs::new(
+            Target::RpcLike,
+            window.clone(),
+            4,
+        )));
+        let expected: Vec<String> = [0, 2, 3]
+            .iter()
+            .map(|to| {
+                format!(
+                    ".workload(Txs::new(Target::RpcLike, 1.2s..2.2s, 4)): target {to}'s proposal \
+                     source is Source::Random, and only a mempool takes a client tx: set \
+                     .source(Source::Mempool) or .node_source({to}, Source::Mempool)"
+                )
+            })
+            .collect();
+        assert_eq!(reasons, expected);
+        let tweaked = mempools().node_config(2, |_| {}).workload(Txs::new(
+            Target::RpcLike,
+            window.clone(),
+            4,
+        ));
+        assert_eq!(
+            refused(tweaked),
+            [
+                ".workload(Txs::new(Target::RpcLike, 1.2s..2.2s, 4)): Target::RpcLike routes by \
+                 the generated config, which a .node_config may change"
+            ]
+        );
+        let duplicates = Outcome::ExpectViolation(Some(Safety::TxDuplicates));
+        assert_eq!(
+            refused(mempools().txs([1], window.clone(), 4).outcome(duplicates)),
+            [
+                "expect-violation of tx-duplicates: it fires only above a declared \
+                 .max_duplicate_commits(n)"
+            ]
+        );
+        assert_eq!(
+            refused(plain(4).max_duplicate_commits(0).judge_scoped_txs()),
+            [
+                ".max_duplicate_commits(0): the scenario sends no tx",
+                ".judge_scoped_txs(): the scenario sends no tx",
+            ]
+        );
+        let bounded = mempools()
+            .txs([1], window, 4)
+            .max_duplicate_commits(0)
+            .outcome(duplicates);
+        assert!(bounded.needs().is_ok());
     }
 
     #[test]

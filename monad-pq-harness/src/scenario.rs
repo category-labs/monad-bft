@@ -22,7 +22,6 @@ use std::{
 };
 
 use monad_mcp_common::spec::KeyPair as _;
-use monad_mcp_ledger::{Hash, Tx};
 use monad_mcp_node::{common::ValidatorData, config::SourceKind, da};
 use monad_pq_api::{EpochHandle, NodeId, Slot, Timestamp, TimestampDelta, da::Scheme};
 use monad_pq_cadence::CadenceWireMsg;
@@ -34,7 +33,6 @@ use monad_pq_node::{
 use monad_sim_swarm::{Network, Swarm};
 use serde::{Serialize, Serializer};
 
-pub use crate::needs::Needs;
 use crate::{
     behavior::Behavior,
     configgen::{ConfigGen, ConfigTweak, SyncProfile, Timing, scheme_name},
@@ -46,6 +44,10 @@ use crate::{
     select::Backend,
     sim::{DelayRule, DropRule, NodeSpec, SimMessage, SimNode, WIRE_KINDS, cadence_of, wire_kind},
     text::{list, nodes},
+};
+pub use crate::{
+    needs::Needs,
+    workload::{Target, Txs},
 };
 
 #[macro_export]
@@ -902,55 +904,6 @@ impl fmt::Display for InjectFragment {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Txs {
-    pub to: BTreeSet<u64>,
-    #[serde(rename = "from_ns")]
-    pub from: Offset,
-    #[serde(rename = "until_ns")]
-    pub until: Offset,
-    pub count: u64,
-}
-
-impl Txs {
-    pub(crate) fn sends(&self, op: usize) -> impl Iterator<Item = (Offset, u64, Tx)> + '_ {
-        let targets: Vec<u64> = self.to.iter().copied().collect();
-        let span = self.until.as_nanos() - self.from.as_nanos();
-        let mut sender = [0x7a; 20];
-        sender[..8].copy_from_slice(&(op as u64).to_be_bytes());
-        (0..self.count).map(move |i| {
-            let at = self.from.as_nanos() + span * i128::from(i) / i128::from(self.count);
-            let tx = Tx {
-                sender,
-                nonce: i,
-                payload: format!("pq-harness txs {op} {i}").into_bytes().into(),
-                sent_at_ns: 0,
-                rpc_received_at_ns: 0,
-                mempool_admitted_at_ns: 0,
-            };
-            let to = targets[usize::try_from(i).expect("an index") % targets.len()];
-            (Offset::from_nanos(at), to, tx)
-        })
-    }
-
-    pub(crate) fn hashes(&self, op: usize) -> impl Iterator<Item = Hash> + '_ {
-        self.sends(op).map(|(.., tx)| tx.hash())
-    }
-}
-
-impl fmt::Display for Txs {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            ".txs([{}], {:?}..{:?}, {})",
-            list(&self.to),
-            self.from,
-            self.until,
-            self.count
-        )
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct DoubleVoteOp {
     pub node: u64,
@@ -983,6 +936,8 @@ pub struct Scenario {
     pub(crate) injections: Vec<Vec<Injection>>,
     pub(crate) fragment_injects: Vec<InjectFragment>,
     pub(crate) txs: Vec<Txs>,
+    pub(crate) max_duplicate_commits: Option<u64>,
+    pub(crate) judge_scoped_txs: bool,
     pub(crate) byzantine: BTreeSet<u64>,
     pub(crate) behaviors: Vec<(u64, Behavior)>,
     pub(crate) double_votes: Vec<DoubleVoteOp>,
@@ -1019,6 +974,8 @@ impl Scenario {
             injections: Vec::new(),
             fragment_injects: Vec::new(),
             txs: Vec::new(),
+            max_duplicate_commits: None,
+            judge_scoped_txs: false,
             byzantine: BTreeSet::new(),
             behaviors: Vec::new(),
             double_votes: Vec::new(),
@@ -1136,18 +1093,22 @@ impl Scenario {
         self
     }
 
-    pub fn txs(
-        mut self,
-        to: impl IntoIterator<Item = u64>,
-        window: Range<Offset>,
-        count: u64,
-    ) -> Self {
-        self.txs.push(Txs {
-            to: to.into_iter().collect(),
-            from: window.start,
-            until: window.end,
-            count,
-        });
+    pub fn txs(self, to: impl IntoIterator<Item = u64>, window: Range<Offset>, count: u64) -> Self {
+        self.workload(Txs::new(Target::nodes(to), window, count))
+    }
+
+    pub fn workload(mut self, txs: Txs) -> Self {
+        self.txs.push(txs);
+        self
+    }
+
+    pub fn max_duplicate_commits(mut self, max: u64) -> Self {
+        self.max_duplicate_commits = Some(max);
+        self
+    }
+
+    pub fn judge_scoped_txs(mut self) -> Self {
+        self.judge_scoped_txs = true;
         self
     }
 
@@ -1307,7 +1268,7 @@ impl Scenario {
         let name = format!(".partition({window:?}, [{listed}])");
         let named: BTreeSet<u64> = groups.iter().flatten().copied().collect();
         let mut refusals = Vec::new();
-        if named.len() < groups.iter().map(BTreeSet::len).sum() {
+        if named.len() < groups.iter().map(BTreeSet::len).sum::<usize>() {
             refusals.push(format!("{name}: a node belongs to one group"));
         }
         if groups.iter().any(BTreeSet::is_empty) {

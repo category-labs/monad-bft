@@ -39,7 +39,9 @@ use crate::{
     offset::Offset,
     oracle::{Verdict, judge},
     rules::{Action, Armed, Board, Boots, Count, View, arm_ops, summed},
-    run_record::{FragmentCount, InjectCount, InjectCounters, RunRecords, RunView},
+    run_record::{
+        FragmentCount, InjectCount, InjectCounters, RunRecords, RunView, delivered_flags,
+    },
     scenario::{
         Change, Check, Needs, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild,
         SimObserver, Storage, WireScope, boots,
@@ -426,17 +428,24 @@ fn run_swarm(
             inject_at(&mut swarm, at, to, claimed, message, counters.clone());
         }
     }
-    let txs_counters: Vec<InjectCounters> = needs
-        .txs
-        .iter()
-        .map(|_| InjectCounters::default())
-        .collect();
-    for ((op, txs), counters) in needs.txs.iter().enumerate().zip(&txs_counters) {
-        for (at, to, tx) in txs.sends(op) {
-            let to = NodeId::dummy(to);
-            let message = WireMessage::Tx(tx.to_rlp());
-            inject_at(&mut swarm, time_at(at), to, to, message, counters.clone());
+    let mut txs_counters: Vec<Vec<InjectCounters>> = Vec::new();
+    for ((op, txs), sends) in needs.txs.iter().enumerate().zip(needs.tx_plan()) {
+        let mut counters = Vec::new();
+        for send in sends {
+            let to = NodeId::dummy(send.to);
+            let message = WireMessage::Tx(txs.tx(op, send.tx).to_rlp());
+            let counter = InjectCounters::default();
+            inject_at(
+                &mut swarm,
+                time_at(send.at),
+                to,
+                to,
+                message,
+                counter.clone(),
+            );
+            counters.push(counter);
         }
+        txs_counters.push(counters);
     }
     for (op, inject) in needs.fragment_injects.iter().enumerate() {
         let claimed = NodeId::dummy(inject.claimed);
@@ -500,10 +509,7 @@ fn run_swarm(
                 .then(|| counters.accepted.load(Ordering::Relaxed)),
         })
         .collect();
-    let txs_delivered = txs_counters
-        .iter()
-        .map(|counters| counters.delivered.load(Ordering::Relaxed))
-        .collect();
+    let txs_delivered = delivered_flags(&txs_counters);
     let double_votes = behavior::double_votes(&lowerings, needs.double_votes.len());
     SwarmRun {
         swarm,
@@ -521,7 +527,7 @@ struct SwarmRun {
     wire_counts: Vec<Count>,
     injected: Vec<InjectCount>,
     fragments: Vec<FragmentCount>,
-    txs_delivered: Vec<u64>,
+    txs_delivered: Vec<Vec<bool>>,
     double_votes: Vec<Option<u64>>,
     store_dir: Option<RunDir>,
 }

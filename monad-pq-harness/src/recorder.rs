@@ -16,8 +16,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_rlp::Decodable as _;
-use monad_mcp_ledger::{Hash, decode_sealed_batch};
-use monad_pq_api::{CommitPath, Metablock, Slot, chain_sync::BlockEntry};
+use monad_mcp_ledger::{Hash, Tx, decode_sealed_batch};
+use monad_pq_api::{CommitPath, Metablock, NodeId, Slot, chain_sync::BlockEntry};
 use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_coda::{CodaMessage, View};
 use monad_pq_net::wire::WireMessage;
@@ -82,9 +82,19 @@ pub struct Recorder {
     crashes: u32,
     restarts: u32,
     failures: Vec<NodeFailure>,
+    forwards: BTreeMap<Hash, BTreeSet<u64>>,
 }
 
 impl Recorder {
+    pub(crate) fn sent(&mut self, message: &WireMessage, to: &[NodeId]) {
+        if let WireMessage::Tx(bytes) = message
+            && let Ok(tx) = Tx::decode_exact(bytes)
+        {
+            let recipients = self.forwards.entry(tx.hash()).or_default();
+            recipients.extend(to.iter().map(|node| u64::from(*node)));
+        }
+    }
+
     pub fn block(&mut self, entry: BlockEntry, path: CommitPath, at: Offset) -> bool {
         let slot = entry.slot;
         if let Some((previous, _)) = self.blocks.get(&slot) {
@@ -311,6 +321,7 @@ impl Recorder {
             lost_persist_at: self.lost_persist_at.clone(),
             equivocations: equivocations.collect(),
             txs: self.committed_txs(),
+            forwards: self.forwards.clone(),
             torn_tails: self.torn_tails.clone(),
             tears: self.tears.clone(),
             crashes: self.crashes,

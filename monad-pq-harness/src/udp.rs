@@ -355,7 +355,7 @@ struct Scheduled {
 struct Sent {
     injected: Vec<u64>,
     undelivered: Vec<(usize, usize)>,
-    txs: Vec<u64>,
+    txs: Vec<Vec<bool>>,
     late: Duration,
     failures: Vec<String>,
 }
@@ -374,7 +374,7 @@ fn schedule(scenario: &Scenario, needs: &Needs, clock: WallClock) -> Vec<Schedul
                     SendOp::Inject(..) => {
                         (planned.claimed < needs.nodes).then_some(planned.claimed)
                     }
-                    SendOp::Txs(_) => None,
+                    SendOp::Txs(..) => None,
                 },
                 to: planned.to,
                 datagrams: frames_of(NodeId::dummy(planned.claimed), msg_id, &planned.message)
@@ -387,7 +387,11 @@ fn schedule(scenario: &Scenario, needs: &Needs, clock: WallClock) -> Vec<Schedul
 fn run_injector(forger: &Forger, scheduled: Vec<Scheduled>, needs: &Needs, end: Instant) -> Sent {
     let mut sent = Sent {
         injected: vec![0; needs.injects.len()],
-        txs: vec![0; needs.txs.len()],
+        txs: needs
+            .tx_plan()
+            .iter()
+            .map(|sends| vec![false; sends.len()])
+            .collect(),
         ..Sent::default()
     };
     for send in scheduled.into_iter().take_while(|send| send.at < end) {
@@ -402,7 +406,7 @@ fn run_injector(forger: &Forger, scheduled: Vec<Scheduled>, needs: &Needs, end: 
                     sent.undelivered.push((op, index));
                 }
             }
-            SendOp::Txs(op) => sent.txs[op] += u64::from(delivered),
+            SendOp::Txs(op, index) => sent.txs[op][index] = delivered,
         }
         if let Err(error) = forged {
             sent.failures.push(format!(
