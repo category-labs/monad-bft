@@ -30,6 +30,7 @@ use crate::{
     needs::{CatchUp, outages},
     offset::Offset,
     recorder::{VoteKey, era_of},
+    rules::FrameMatch,
     run_record::{
         FragmentCount, HubCounts, NodeFailure, OwnVote, PathMix, RunRecord, RunRecords,
         all_excluded,
@@ -733,6 +734,8 @@ pub(crate) struct WireRule {
     pub count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub released: Option<Released>,
+    #[serde(skip)]
+    pub frames: Option<FrameMatch>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -1142,8 +1145,8 @@ impl fmt::Display for Judged<'_> {
             }
         }
         let counted = match verdict.selection.backend {
-            Backend::InProcess | Backend::Udp => "datagrams",
-            Backend::Sim => "messages",
+            Backend::Sim if verdict.selection.needs.sim_transport.is_none() => "messages",
+            Backend::Sim | Backend::InProcess | Backend::Udp => "datagrams",
         };
         for rule in &verdict.wire_rules {
             let past = rule.action.past();
@@ -1728,7 +1731,21 @@ fn vacuity(
         reasons.push(format!("{} never took effect", op.step));
     }
     for rule in wire_rules.iter().filter(|rule| rule.count == 0) {
-        reasons.push(format!("{} {} nothing", rule.rule, rule.action.past()));
+        let why = match rule.frames {
+            Some(FrameMatch::LastFragment { every: 1 }) => {
+                ": no fragmented message it matches was sent".to_owned()
+            }
+            Some(FrameMatch::LastFragment { every }) => format!(
+                ": it matches the last fragment of one in {every} fragmented messages (by \
+                 msg_id), and none it matches was sent; expiry past the reassembly timeout is \
+                 checked only on the sim"
+            ),
+            Some(FrameMatch::LongerThan(limit)) => {
+                format!(": no frame over {limit} bytes it matches was sent")
+            }
+            None => String::new(),
+        };
+        reasons.push(format!("{} {} nothing{why}", rule.rule, rule.action.past()));
     }
     for rule in wire_rules.iter().filter(|rule| rule.count > 0) {
         if let Some(released) = rule.released.filter(|released| released.by_trigger == 0) {
@@ -2112,6 +2129,7 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
                 by_after: count.by_after,
                 by_cap: count.by_cap,
             }),
+            frames: scope.frames,
         })
         .collect();
     let injected: Vec<Injected> = needs

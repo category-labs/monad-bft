@@ -43,7 +43,7 @@ use crate::{
 };
 
 const SPAWN_LEAD: Duration = Duration::from_millis(300);
-const POLL: Duration = Duration::from_millis(20);
+pub(crate) const POLL: Duration = Duration::from_millis(20);
 const READY_GRACE: Duration = Duration::from_secs(5);
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const FLUSH_GRACE: Duration = Duration::from_millis(250);
@@ -479,6 +479,7 @@ fn run_with(
         move || clock.now(),
         armed.into(),
         delaying,
+        needs.seed,
     )
     .unwrap_or_else(|error| panic!("the mux: {error}"));
     let board = mux.board();
@@ -589,7 +590,7 @@ fn run_with(
         }
     };
     if let Some(lag) = lag {
-        unmeasured.extend(lag.unmeasured(needs.timing.delta()));
+        unmeasured.extend(lag.unmeasured(needs.delta()));
     }
     unmeasured.extend(possibly_missed(scenario, &spans, &report.possibly_missed));
     reused_addresses(&mut nodes, &report.reused, &needs.restart_hazards);

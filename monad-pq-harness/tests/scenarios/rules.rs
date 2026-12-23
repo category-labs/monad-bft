@@ -27,11 +27,13 @@ fn base() -> Scenario {
         .scheme(Scheme::D33LeanSig)
 }
 
+const LATE_BY: Duration = Duration::from_millis(200);
+
 fn lag_ms(slot: Slot, at: Offset) -> i128 {
     (at.as_nanos() - Offset::deadline(slot.0).as_nanos()) / 1_000_000
 }
 
-fn median_lag_ms(run: &RunView<'_>, node: u64, slots: std::ops::Range<u64>) -> i128 {
+pub(crate) fn median_lag_ms(run: &RunView<'_>, node: u64, slots: std::ops::Range<u64>) -> i128 {
     let mut lags: Vec<i128> = run
         .commits(node)
         .filter(|(slot, _)| slots.contains(&slot.0))
@@ -45,38 +47,37 @@ fn median_lag_ms(run: &RunView<'_>, node: u64, slots: std::ops::Range<u64>) -> i
     lags[lags.len() / 2]
 }
 
-fn about_the_delay() -> Scenario {
-    const BY: Duration = Duration::from_millis(200);
+fn late_votes() -> Scenario {
     base()
-        .late_votes(WINDOW, 2, BY)
-        .late_votes(WINDOW, 3, BY)
-        .check(|run, _| {
-            let by = i128::try_from(BY.as_millis()).expect("in range");
-            for node in 0..run.nodes() {
-                let before = median_lag_ms(run, node, 5..15);
-                let during = median_lag_ms(run, node, 25..40);
-                let after = median_lag_ms(run, node, 50..60);
-                let added = during - before;
-                assert!(
-                    (by * 3 / 4..=by * 3 / 2).contains(&added),
-                    "node {node}: {before} ms before, {during} ms during"
-                );
-                assert!(
-                    after - before < by / 4,
-                    "node {node}: {before} ms before, {after} ms after"
-                );
-            }
-        })
+        .late_votes(WINDOW, 2, LATE_BY)
+        .late_votes(WINDOW, 3, LATE_BY)
+}
+
+fn about_the_delay() -> Scenario {
+    late_votes().check(|run, _| {
+        let by = i128::try_from(LATE_BY.as_millis()).expect("in range");
+        for node in 0..run.nodes() {
+            let before = median_lag_ms(run, node, 5..15);
+            let during = median_lag_ms(run, node, 25..40);
+            let after = median_lag_ms(run, node, 50..60);
+            let added = during - before;
+            assert!(
+                (by * 3 / 4..=by * 3 / 2).contains(&added),
+                "node {node}: {before} ms before, {during} ms during"
+            );
+            assert!(
+                after - before < by / 4,
+                "node {node}: {before} ms before, {after} ms after"
+            );
+        }
+    })
 }
 
 scenario! {
     fn late_votes_from_two_nodes_delay_commits_by_the_delay() {
-        const BY: Duration = Duration::from_millis(200);
-        base()
-            .late_votes(WINDOW, 2, BY)
-            .late_votes(WINDOW, 3, BY)
+        late_votes()
             .check(|run, _| {
-                let by = i128::try_from(BY.as_millis()).expect("in range");
+                let by = i128::try_from(LATE_BY.as_millis()).expect("in range");
                 for node in 0..run.nodes() {
                     let lags: Vec<(Slot, i128)> = run
                         .commits(node)

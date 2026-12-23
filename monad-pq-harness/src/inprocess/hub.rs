@@ -39,7 +39,7 @@ use crate::{
     lock,
     mover::{Datagram, Mover},
     offset::{Offset, WallClock},
-    rules::{Armed, Count, Engine, Fate, Held, LiveBoard, Trigger, View},
+    rules::{Armed, Count, Engine, Fate, Held, LiveBoard, Trigger, View, framing},
     run_record::{HubCounts, InjectCounters},
     scenario::FragmentAttack,
     sim::wire_kind,
@@ -96,16 +96,21 @@ pub(crate) struct Carried {
     pub mover: Mover,
     pub attacker: Attacker,
     pub victim: Victim,
-    pub wire: Engine<WireMessage>,
+    pub wire: Engine<()>,
 }
 
 impl Carried {
-    pub(crate) fn new(node: u64, rules: Arc<[Armed<WireMessage>]>, board: Arc<LiveBoard>) -> Self {
+    pub(crate) fn new(
+        node: u64,
+        rules: Arc<[Armed<()>]>,
+        board: Arc<LiveBoard>,
+        seed: u64,
+    ) -> Self {
         Self {
             mover: Mover::default(),
             attacker: Attacker::default(),
             victim: Victim::new(node),
-            wire: Engine::watching(rules, board),
+            wire: Engine::watching(rules, board, seed),
         }
     }
 }
@@ -324,19 +329,18 @@ impl Hub {
 
     fn route(
         &self,
-        from: u64,
-        wire: &mut Engine<WireMessage>,
-        message: Option<&WireMessage>,
+        (from, incarnation): (u64, u32),
+        wire: &mut Engine<()>,
+        kind: Option<&'static str>,
         datagrams: Vec<Datagram>,
         now: Offset,
     ) {
-        let Some(message) = message else {
+        let Some(kind) = kind else {
             for datagram in datagrams {
                 self.deliver(from, datagram);
             }
             return;
         };
-        let kind = wire_kind(message);
         for datagram in datagrams {
             let Some(&dst) = self.book.get(&datagram.to) else {
                 self.deliver(from, datagram);
@@ -344,11 +348,13 @@ impl Hub {
             };
             let view = View {
                 origin: from,
-                incarnation: None,
+                incarnation,
                 dst,
                 kind,
-                message,
+                message: &(),
                 now,
+                bytes: &datagram.bytes,
+                framing: framing(&datagram.bytes),
             };
             match wire.decide(&view) {
                 Fate::Drop => {}
@@ -510,15 +516,16 @@ impl Port {
                         break;
                     };
                     let Carried { mover, attacker, wire, .. } = &mut self.carried;
-                    let message = match &input {
+                    let kind = match &input {
                         TransportInput::ToWire(outbound) if !wire.is_empty() => {
-                            Some(outbound.message.clone())
+                            Some(wire_kind(&outbound.message))
                         }
                         _ => None,
                     };
                     let datagrams = mover.send(self.node, input);
                     let now = self.incarnation.clock.now();
-                    self.hub.route(self.node, wire, message.as_ref(), datagrams, now);
+                    let origin = (self.node, self.incarnation.number);
+                    self.hub.route(origin, wire, kind, datagrams, now);
                     attacker.note_spent(mover, self.node, self.incarnation.number, now);
                 }
                 Some(datagram) = self.receiver.recv() => {
@@ -617,7 +624,7 @@ mod tests {
         fn carried(&self, node: u64) -> Carried {
             Carried {
                 mover: self.mover(node),
-                ..Carried::new(node, Arc::new([]), Arc::default())
+                ..Carried::new(node, Arc::new([]), Arc::default(), 0)
             }
         }
 
@@ -825,8 +832,13 @@ mod tests {
         let mut sender = net.mover(0);
         for to in 1..4 {
             let datagrams = sender.send(0, to_wire(to, cadence()));
-            net.hub
-                .route(0, &mut wire, Some(&cadence()), datagrams, clock.now());
+            net.hub.route(
+                (0, 0),
+                &mut wire,
+                Some(wire_kind(&cadence())),
+                datagrams,
+                clock.now(),
+            );
         }
         assert!(port.receiver.try_recv().is_err());
         let releases = release
@@ -867,7 +879,7 @@ mod tests {
             })
         };
         let rules = vec![hold(1, 2), hold(2, 3)];
-        let mut wire = Engine::watching(rules.into(), net.hub.board());
+        let mut wire = Engine::watching(rules.into(), net.hub.board(), 0);
         let (_one, mut one) = net.port(1);
         let (_two, mut two) = net.port(2);
         let hub = Arc::clone(&net.hub);
@@ -875,8 +887,13 @@ mod tests {
         let mut sender = net.mover(0);
         for to in [1, 2] {
             let datagrams = sender.send(0, to_wire(to, cadence()));
-            net.hub
-                .route(0, &mut wire, Some(&cadence()), datagrams, clock.now());
+            net.hub.route(
+                (0, 0),
+                &mut wire,
+                Some(wire_kind(&cadence())),
+                datagrams,
+                clock.now(),
+            );
         }
         thread::sleep(Duration::from_millis(50));
         assert!(one.receiver.try_recv().is_err());
@@ -922,8 +939,13 @@ mod tests {
             })]
             .into(),
         );
-        net.hub
-            .route(0, &mut wire, Some(&cadence()), datagrams, clock.now());
+        net.hub.route(
+            (0, 0),
+            &mut wire,
+            Some(wire_kind(&cadence())),
+            datagrams,
+            clock.now(),
+        );
         let releases = release
             .join()
             .expect("the release thread ends at the run's end");

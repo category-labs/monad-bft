@@ -14,25 +14,63 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::{Add, Range},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use monad_pq_api::Slot;
+use monad_pq_net::wire::{FRAGMENT, HEADER_LEN};
+use rapidhash::v3::{DEFAULT_RAPID_SECRETS, RapidStreamHasherV3};
+use serde::Serialize;
 
 use crate::{host::Unreleased, lock, offset::Offset, scenario::WireOp};
 
 pub(crate) const TIMER_RESOLUTION: Duration = Duration::from_millis(1);
+const SENT_HORIZON: Duration = Duration::from_secs(10);
 
 pub(crate) struct View<'a, M> {
     pub origin: u64,
-    pub incarnation: Option<u32>,
+    pub incarnation: u32,
     pub dst: u64,
     pub kind: &'static str,
     pub message: &'a M,
     pub now: Offset,
+    pub bytes: &'a [u8],
+    pub framing: Framing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Framing {
+    Whole,
+    Frame,
+    Fragment(FragmentHeader),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FragmentHeader {
+    pub msg_id: u64,
+    pub index: u16,
+    pub count: u16,
+}
+
+pub(crate) fn framing(frame: &[u8]) -> Framing {
+    let fragment = || {
+        let (header, fields) = frame.split_first_chunk::<HEADER_LEN>()?;
+        if header[HEADER_LEN - 1] != FRAGMENT {
+            return None;
+        }
+        let (msg_id, fields) = fields.split_first_chunk::<8>()?;
+        let (index, fields) = fields.split_first_chunk::<2>()?;
+        let (count, _) = fields.split_first_chunk::<2>()?;
+        Some(FragmentHeader {
+            msg_id: u64::from_le_bytes(*msg_id),
+            index: u16::from_le_bytes(*index),
+            count: u16::from_le_bytes(*count),
+        })
+    };
+    fragment().map_or(Framing::Frame, Framing::Fragment)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +78,14 @@ pub enum Action {
     Drop,
     Delay(Duration),
     Hold(Hold),
+    Loss { per_million: u32 },
+    Jitter { delay: Duration, max: Duration },
+}
+
+impl Action {
+    fn rolls(self) -> bool {
+        matches!(self, Self::Loss { .. } | Self::Jitter { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +175,14 @@ pub struct Match {
     pub from: Option<BTreeSet<u64>>,
     pub to: Option<BTreeSet<u64>>,
     pub kinds: Option<BTreeSet<&'static str>>,
+    pub frame: Option<FrameMatch>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameMatch {
+    LastFragment { every: u64 },
+    LongerThan(usize),
 }
 
 impl Match {
@@ -148,6 +202,11 @@ impl Match {
 
     pub fn kinds(mut self, kinds: impl IntoIterator<Item = &'static str>) -> Self {
         self.kinds = Some(kinds.into_iter().collect());
+        self
+    }
+
+    pub fn frame(mut self, frame: FrameMatch) -> Self {
+        self.frame = Some(frame);
         self
     }
 
@@ -175,6 +234,17 @@ impl Match {
                 .kinds
                 .as_ref()
                 .is_none_or(|kinds| kinds.contains(view.kind))
+            && self.frame.is_none_or(|frame| match (frame, view.framing) {
+                (_, Framing::Whole) => false,
+                (FrameMatch::LastFragment { every }, Framing::Fragment(fragment)) => {
+                    fragment.index.checked_add(1) == Some(fragment.count)
+                        && fragment.msg_id.checked_rem(every) == Some(0)
+                }
+                (FrameMatch::LastFragment { .. }, Framing::Frame) => false,
+                (FrameMatch::LongerThan(limit), Framing::Frame | Framing::Fragment(_)) => {
+                    view.bytes.len() > limit
+                }
+            })
     }
 
     fn names_any(&self, family: &[&str]) -> bool {
@@ -311,24 +381,83 @@ pub(crate) struct Engine<M> {
     rules: Arc<[Armed<M>]>,
     board: Arc<dyn Board>,
     counts: Vec<Count>,
+    seed: u64,
+    sent: HashMap<(u64, u64, u64), (u64, Offset)>,
+    swept: Offset,
 }
 
 impl<M> Engine<M> {
     pub(crate) fn new(rules: Arc<[Armed<M>]>) -> Self {
-        Self::watching(rules, Arc::new(Boots::default()))
+        Self::watching(rules, Arc::new(Boots::default()), 0)
     }
 
-    pub(crate) fn watching(rules: Arc<[Armed<M>]>, board: Arc<dyn Board>) -> Self {
+    pub(crate) fn watching(rules: Arc<[Armed<M>]>, board: Arc<dyn Board>, seed: u64) -> Self {
         let counts = vec![Count::default(); rules.len()];
         Self {
             rules,
             board,
             counts,
+            seed,
+            sent: HashMap::new(),
+            swept: Offset::ZERO,
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    fn transmission(&mut self, view: &View<'_, M>) -> u64 {
+        if let Framing::Fragment(fragment) = view.framing {
+            return hash(&[u64::from(view.incarnation), fragment.msg_id], &[]);
+        }
+        let digest = hash(&[], &[view.kind.as_bytes(), view.bytes]);
+        if view.now.since(self.swept) >= SENT_HORIZON {
+            let now = view.now;
+            self.sent
+                .retain(|_, (_, last)| now.since(*last) < SENT_HORIZON);
+            self.swept = now;
+        }
+        let (sent, last) = self
+            .sent
+            .entry((view.origin, view.dst, digest))
+            .or_insert((0, view.now));
+        *sent += 1;
+        *last = view.now;
+        hash(&[digest, *sent], &[])
+    }
+
+    fn rolled(&mut self, view: &View<'_, M>, acted: Vec<(usize, Action)>) -> Vec<(usize, Action)> {
+        if !acted.iter().any(|(_, action)| action.rolls()) {
+            return acted;
+        }
+        let transmission = self.transmission(view);
+        let seed = self.seed;
+        let roll = |index: usize, salt: u64| {
+            let words = [
+                seed,
+                index as u64,
+                salt,
+                view.origin,
+                view.dst,
+                transmission,
+            ];
+            hash(&words, &[])
+        };
+        acted
+            .into_iter()
+            .filter_map(|(index, action)| match action {
+                Action::Loss { per_million } => (roll(index, 0) % 1_000_000
+                    < u64::from(per_million))
+                .then_some((index, Action::Drop)),
+                Action::Jitter { delay, max } => {
+                    let micros = roll(index, 1) % (max.as_micros() as u64 + 1);
+                    let by = delay + Duration::from_micros(micros);
+                    (!by.is_zero()).then_some((index, Action::Delay(by)))
+                }
+                Action::Drop | Action::Delay(_) | Action::Hold(_) => Some((index, action)),
+            })
+            .collect()
     }
 
     pub(crate) fn decide(&mut self, view: &View<'_, M>) -> Fate {
@@ -338,6 +467,7 @@ impl<M> Engine<M> {
             .enumerate()
             .filter_map(|(index, rule)| Some((index, rule.act(view)?)))
             .collect();
+        let acted = self.rolled(view, acted);
         if acted.iter().any(|(_, action)| *action == Action::Drop) {
             for (index, action) in &acted {
                 if *action == Action::Drop {
@@ -355,7 +485,7 @@ impl<M> Engine<M> {
         }
         let held = acted.iter().find_map(|(index, action)| match action {
             Action::Hold(hold) => Some((*index, *hold)),
-            Action::Drop | Action::Delay(_) => None,
+            _ => None,
         });
         let Some((rule, hold)) = held else {
             return Fate::After(delay);
@@ -367,7 +497,7 @@ impl<M> Engine<M> {
             hold,
             then: delay,
             matched: now,
-            reborn: view.origin == node && view.incarnation.is_some_and(|own| own >= incarnation),
+            reborn: view.origin == node && view.incarnation >= incarnation,
         };
         match wait.settle(self.board.known(hold.until), now) {
             Some((at, _)) if at <= now => Fate::After(delay),
@@ -395,6 +525,17 @@ impl<M> Engine<M> {
     }
 }
 
+fn hash(words: &[u64], bytes: &[&[u8]]) -> u64 {
+    let mut hasher = RapidStreamHasherV3::new(&DEFAULT_RAPID_SECRETS);
+    for word in words {
+        hasher.write(&word.to_le_bytes());
+    }
+    for bytes in bytes {
+        hasher.write(bytes);
+    }
+    hasher.finish()
+}
+
 pub(crate) fn arm_ops<M>(rules: &mut Vec<Armed<M>>, ops: &[WireOp]) -> Vec<Range<usize>> {
     ops.iter()
         .map(|op| {
@@ -415,12 +556,12 @@ pub(crate) fn summed(spans: Vec<Range<usize>>, per_node: &[Vec<Count>]) -> Vec<C
         .collect()
 }
 
-pub(crate) struct Pending<A, T> {
-    queue: BTreeMap<(A, u64), T>,
+pub(crate) struct Pending<T> {
+    queue: BTreeMap<(Instant, u64), T>,
     pushed: u64,
 }
 
-impl<A, T> Default for Pending<A, T> {
+impl<T> Default for Pending<T> {
     fn default() -> Self {
         Self {
             queue: BTreeMap::new(),
@@ -429,23 +570,23 @@ impl<A, T> Default for Pending<A, T> {
     }
 }
 
-impl<A: Copy + Ord, T> Pending<A, T> {
-    pub(crate) fn push(&mut self, at: A, item: T) {
+impl<T> Pending<T> {
+    pub(crate) fn push(&mut self, at: Instant, item: T) {
         self.queue.insert((at, self.pushed), item);
         self.pushed += 1;
     }
 
-    pub(crate) fn next_wake(&self) -> Option<A> {
+    pub(crate) fn next_wake(&self) -> Option<Instant> {
         self.queue.first_key_value().map(|((at, _), _)| *at)
     }
 
-    pub(crate) fn due(&mut self, now: A) -> Vec<(A, T)> {
+    pub(crate) fn due(&mut self, now: Instant) -> Vec<(Instant, T)> {
         let later = self.queue.split_off(&(now, u64::MAX));
         let due = std::mem::replace(&mut self.queue, later);
         due.into_iter().map(|((at, _), item)| (at, item)).collect()
     }
 
-    pub(crate) fn unreleased(self) -> impl Iterator<Item = (A, T)> {
+    pub(crate) fn unreleased(self) -> impl Iterator<Item = (Instant, T)> {
         self.queue.into_iter().map(|((at, _), item)| (at, item))
     }
 
@@ -455,7 +596,7 @@ impl<A: Copy + Ord, T> Pending<A, T> {
     }
 }
 
-pub(crate) fn instant_at(at: Offset, now: Offset, instant: Instant) -> Instant {
+fn instant_at(at: Offset, now: Offset, instant: Instant) -> Instant {
     match at >= now {
         true => instant + at.since(now),
         false => instant.checked_sub(now.since(at)).unwrap_or(instant),
@@ -463,8 +604,8 @@ pub(crate) fn instant_at(at: Offset, now: Offset, instant: Instant) -> Instant {
 }
 
 pub(crate) struct Held<T> {
-    pub due: Pending<Instant, T>,
-    waiting: Pending<Instant, (Wait, T)>,
+    pub due: Pending<T>,
+    waiting: Pending<(Wait, T)>,
     fired: bool,
     released: BTreeMap<usize, Count>,
 }
@@ -549,6 +690,9 @@ pub(crate) fn acted(counts: &[Count]) -> Vec<u64> {
 
 #[cfg(test)]
 mod tests {
+    use monad_pq_api::NodeId;
+    use monad_pq_net::wire::{WireMessage, frames_of};
+
     use super::*;
 
     const VOTE: &str = "vote";
@@ -560,11 +704,13 @@ mod tests {
     fn view(origin: u64, dst: u64, kind: &'static str, now: Offset) -> View<'static, ()> {
         View {
             origin,
-            incarnation: None,
+            incarnation: 0,
             dst,
             kind,
             message: &(),
             now,
+            bytes: &[],
+            framing: Framing::Whole,
         }
     }
 
@@ -662,23 +808,158 @@ mod tests {
 
     #[test]
     fn pending_releases_in_time_order_and_fifo_within_a_time() {
+        let base = Instant::now();
+        let at = |millis| base + Duration::from_millis(millis);
         let mut pending = Pending::default();
         assert_eq!(pending.next_wake(), None);
-        pending.push(ms(20), "c");
-        pending.push(ms(10), "a");
-        pending.push(ms(10), "b");
-        pending.push(ms(30), "d");
-        assert_eq!(pending.next_wake(), Some(ms(10)));
-        assert!(pending.due(ms(9)).is_empty());
+        pending.push(at(20), "c");
+        pending.push(at(10), "a");
+        pending.push(at(10), "b");
+        pending.push(at(30), "d");
+        assert_eq!(pending.next_wake(), Some(at(10)));
+        assert!(pending.due(at(9)).is_empty());
         assert_eq!(
-            pending.due(ms(20)),
-            [(ms(10), "a"), (ms(10), "b"), (ms(20), "c")]
+            pending.due(at(20)),
+            [(at(10), "a"), (at(10), "b"), (at(20), "c")]
         );
-        assert_eq!(pending.next_wake(), Some(ms(30)));
-        pending.push(ms(25), "e");
-        assert_eq!(pending.due(ms(26)), [(ms(25), "e")]);
-        let rest: Vec<(Offset, &str)> = pending.unreleased().collect();
-        assert_eq!(rest, [(ms(30), "d")]);
+        assert_eq!(pending.next_wake(), Some(at(30)));
+        pending.push(at(25), "e");
+        assert_eq!(pending.due(at(26)), [(at(25), "e")]);
+        let rest: Vec<(Instant, &str)> = pending.unreleased().collect();
+        assert_eq!(rest, [(at(30), "d")]);
+    }
+
+    fn fragment(msg_id: u64, index: u16, count: u16) -> Framing {
+        Framing::Fragment(FragmentHeader {
+            msg_id,
+            index,
+            count,
+        })
+    }
+
+    fn fates(engine: &mut Engine<()>, views: &[View<'_, ()>]) -> Vec<Fate> {
+        views.iter().map(|view| engine.decide(view)).collect()
+    }
+
+    #[test]
+    fn a_loss_draws_per_transmission_from_the_seed_and_a_resend_draws_again() {
+        let lossy = || {
+            let loss = Action::Loss {
+                per_million: 500_000,
+            };
+            let rules = vec![rule(0..10, Match::any(), loss)];
+            Engine::watching(rules.into(), Arc::new(Boots::default()), 7)
+        };
+        let now = Offset::deadline(1);
+        let resends: Vec<View<'_, ()>> = (0..64)
+            .map(|_| View {
+                bytes: b"same",
+                ..view(1, 2, VOTE, now)
+            })
+            .collect();
+        let first = fates(&mut lossy(), &resends);
+        assert_eq!(fates(&mut lossy(), &resends), first);
+        assert!(first.contains(&Fate::Drop));
+        assert!(first.contains(&Fate::After(Duration::ZERO)));
+        let mut engine = lossy();
+        for msg_id in 0..32 {
+            let pieces: Vec<View<'_, ()>> = (0..3)
+                .map(|index| View {
+                    framing: fragment(msg_id, index, 3),
+                    ..view(1, 2, VOTE, now)
+                })
+                .collect();
+            let fates = fates(&mut engine, &pieces);
+            assert!(fates.iter().all(|fate| *fate == fates[0]), "{fates:?}");
+        }
+    }
+
+    #[test]
+    fn transmissions_unseen_for_the_horizon_are_forgotten() {
+        let loss = Action::Loss { per_million: 1 };
+        let mut engine = engine(vec![rule(0..1_000, Match::any(), loss)]);
+        for dst in 0..8 {
+            engine.decide(&view(1, dst, VOTE, Offset::deadline(1)));
+        }
+        assert_eq!(engine.sent.len(), 8);
+        let later = Offset::deadline(1) + SENT_HORIZON;
+        engine.decide(&view(1, 0, VOTE, later));
+        assert_eq!(engine.sent.len(), 1);
+    }
+
+    #[test]
+    fn a_jitter_adds_a_seeded_draw_up_to_its_max_and_a_zero_draw_delays_nothing() {
+        let (delay, max) = (Duration::from_millis(5), Duration::from_millis(3));
+        let jitter = rule(0..10, Match::any(), Action::Jitter { delay, max });
+        let mut wide = engine(vec![jitter]);
+        let mut drawn = BTreeSet::new();
+        for dst in 0..32 {
+            let Fate::After(by) = wide.decide(&view(1, dst, VOTE, Offset::deadline(1))) else {
+                panic!("a jitter delays");
+            };
+            assert!((delay..=delay + max).contains(&by), "{by:?}");
+            drawn.insert(by);
+        }
+        assert!(drawn.len() > 1);
+        let max = Duration::from_micros(1);
+        let jitter = Action::Jitter {
+            delay: Duration::ZERO,
+            max,
+        };
+        let mut tiny = engine(vec![rule(0..10, Match::any(), jitter)]);
+        let draws = (0..32).map(|dst| tiny.decide(&view(1, dst, VOTE, Offset::deadline(1))));
+        let delayed = draws.filter(|fate| *fate == Fate::After(max)).count() as u64;
+        assert!(delayed < 32);
+        assert_eq!(acted(tiny.counts()), [delayed]);
+    }
+
+    #[test]
+    fn frame_matchers_need_a_frame_and_judge_its_header_or_length() {
+        let now = Offset::deadline(1);
+        let mut engine = engine(vec![
+            rule(
+                0..10,
+                Match::any().frame(FrameMatch::LastFragment { every: 2 }),
+                Action::Drop,
+            ),
+            rule(
+                0..10,
+                Match::any().frame(FrameMatch::LongerThan(3)),
+                Action::Delay(Duration::from_millis(1)),
+            ),
+        ]);
+        let framed = |framing, bytes| View {
+            framing,
+            bytes,
+            ..view(1, 2, VOTE, now)
+        };
+        assert_eq!(engine.decide(&framed(fragment(8, 2, 3), b"ab")), Fate::Drop);
+        for kept in [
+            framed(fragment(8, 1, 3), b"ab"),
+            framed(fragment(9, 2, 3), b"ab"),
+            framed(fragment(8, u16::MAX, 0), b"ab"),
+            framed(Framing::Whole, b"abcd"),
+            framed(Framing::Frame, b"abc"),
+        ] {
+            assert_eq!(engine.decide(&kept), Fate::After(Duration::ZERO));
+        }
+        assert_eq!(
+            engine.decide(&framed(Framing::Frame, b"abcd")),
+            Fate::After(Duration::from_millis(1))
+        );
+        assert_eq!(acted(engine.counts()), [1, 1]);
+    }
+
+    #[test]
+    fn a_fragment_header_is_read_from_the_frame() {
+        let message = WireMessage::SignedHeader(vec![7; 4_000].into());
+        let frames = frames_of(NodeId::dummy(3), 42, &message).expect("it frames");
+        let Framing::Fragment(header) = framing(frames.last().expect("fragments")) else {
+            panic!("a fragment");
+        };
+        assert_eq!((header.msg_id, header.index + 1), (42, header.count));
+        let small = frames_of(NodeId::dummy(3), 43, &WireMessage::Pull(vec![1; 10].into()));
+        assert_eq!(framing(&small.expect("it frames")[0]), Framing::Frame);
     }
 
     const BOOTED: Trigger = Trigger::Booted {
@@ -704,7 +985,7 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        Engine::watching(armed.into(), board)
+        Engine::watching(armed.into(), board, 0)
     }
 
     fn booted_at(at: i64) -> Arc<dyn Board> {
@@ -840,7 +1121,7 @@ mod tests {
     #[test]
     fn a_match_from_the_rebooted_incarnation_itself_releases_after_not_by_the_trigger() {
         let mut engine = held(booted_at(100), vec![(Match::any(), hold(50, 400))]);
-        for incarnation in [Some(1), Some(2), Some(0), None] {
+        for incarnation in [1, 2, 0] {
             let view = View {
                 incarnation,
                 ..view(2, 1, VOTE, ms(20))
@@ -848,8 +1129,8 @@ mod tests {
             engine.decide(&view);
         }
         let count = Count {
-            acted: 4,
-            by_trigger: 2,
+            acted: 3,
+            by_trigger: 1,
             by_after: 2,
             by_cap: 0,
         };

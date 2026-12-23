@@ -28,10 +28,7 @@ use std::{
 };
 
 use monad_pq_api::Timestamp;
-use monad_pq_net::{
-    transport::{Link, REASSEMBLY_TIMEOUT},
-    wire::WireMessage,
-};
+use monad_pq_net::transport::{Link, REASSEMBLY_TIMEOUT};
 use monad_pq_node::harness::{HarnessTransport, WriterCrash, run_node_with};
 use tokio::{sync::oneshot, task};
 use tracing::Instrument;
@@ -60,7 +57,7 @@ use crate::{
     tap::{Observer, Record, finality},
 };
 
-const INBOUND_QUEUE: usize = 4096;
+pub(crate) const INBOUND_QUEUE: usize = 4096;
 const BOOT_MARGIN: Duration = Duration::from_millis(300);
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
@@ -148,7 +145,8 @@ struct NodeRun {
     port_fault: PortFault,
     behavior: Option<Behavior>,
     injections: Arc<Mutex<Injections>>,
-    rules: Arc<[Armed<WireMessage>]>,
+    rules: Arc<[Armed<()>]>,
+    seed: u64,
 }
 
 struct Up {
@@ -207,7 +205,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     let hub = Hub::new(&addresses, INBOUND_QUEUE, end, clock);
     let mut armed = Vec::new();
     let spans = arm_ops(&mut armed, scenario.wire_ops());
-    let rules: Arc<[Armed<WireMessage>]> = armed.into();
+    let rules: Arc<[Armed<()>]> = armed.into();
     let release = needs.delaying().then(|| {
         let hub = Arc::clone(&hub);
         thread::Builder::new()
@@ -303,6 +301,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
                 behavior: lowerings[node as usize].0.clone(),
                 injections: Arc::clone(injections),
                 rules: Arc::clone(&rules),
+                seed: needs.seed,
             };
             thread::Builder::new()
                 .name(format!("node-{node}"))
@@ -375,15 +374,16 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
         .max()
         .unwrap_or_default();
     let mut unmeasured: Vec<String> = late_unmeasured(late).into_iter().collect();
-    let delta = generator.node(0).node.cadence.delta.as_duration();
     let lag = match &releases {
         Some(Ok(releases)) => {
             let lag = ReleaseLag::of(releases, unreleased);
-            unmeasured.extend(lag.unmeasured(delta));
+            unmeasured.extend(lag.unmeasured(needs.delta()));
             Some(lag)
         }
         Some(Err(_)) => {
-            unmeasured.push("the hub's release thread panicked".to_owned());
+            unmeasured.push(
+                "the hub's release thread panicked, so release lateness is unmeasured".to_owned(),
+            );
             None
         }
         None => None,
@@ -675,7 +675,7 @@ impl NodeRun {
 async fn live(mut run: NodeRun, end: &mut NodeEnd) {
     let node = run.node;
     end.changes = host::ChangeCursor::new(std::mem::take(&mut run.life.changes), run.end_at);
-    let mut carried = Carried::new(node, Arc::clone(&run.rules), run.hub.board());
+    let mut carried = Carried::new(node, Arc::clone(&run.rules), run.hub.board(), run.seed);
     let mut incarnation = 0;
     let mut down = run.life.unborn;
     let mut down_since = down.then(Instant::now);

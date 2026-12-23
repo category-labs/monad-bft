@@ -391,6 +391,11 @@ impl<'a> RunView<'a> {
         decided.map(|(slot, at, _)| (*slot, *at))
     }
 
+    pub fn commit_paths(&self, node: u64) -> impl Iterator<Item = (Slot, CommitPath)> + 'a {
+        let decided = self.records.node(node).decided.iter();
+        decided.map(|(slot, _, path)| (*slot, *path))
+    }
+
     pub fn booted(&self, node: u64, incarnation: u32) -> Option<Offset> {
         self.records.node(node).boots.get(&incarnation).copied()
     }

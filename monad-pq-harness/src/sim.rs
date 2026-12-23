@@ -83,7 +83,7 @@ use crate::{
     mover::{Counters, Datagram, Mover, SentFragment},
     offset::Offset,
     recorder::{Recorder, vote_key},
-    rules::{Armed, Board, Count, Engine, Fate, View},
+    rules::{Armed, Board, Count, Engine, Fate, Framing, View, framing},
     run_record::InjectCounters,
     scenario::{InjectFragment, PersistLog},
 };
@@ -491,8 +491,9 @@ impl SimNode {
         mut self,
         rules: Arc<[Armed<SimMessage>]>,
         board: Arc<dyn Board>,
+        seed: u64,
     ) -> Self {
-        self.wire = Engine::watching(rules, board);
+        self.wire = Engine::watching(rules, board, seed);
         self
     }
 
@@ -846,18 +847,8 @@ impl SimNode {
         let now = ctx.now();
         let mut batches: BTreeMap<Duration, Vec<(NodeId, SimMessage)>> = BTreeMap::new();
         for (to, copy) in deliveries {
-            let view = View {
-                origin: u64::from(self.id),
-                incarnation: None,
-                dst: u64::from(to),
-                kind: copy.kind,
-                message: &copy,
-                now: offset_of(now),
-            };
-            match self.wire.decide(&view) {
-                Fate::Drop => {}
-                Fate::After(held) => batches.entry(held).or_default().push((to, copy)),
-                Fate::Wait(wait) => unreachable!("the sim knows when {:?} fires", wait.hold.until),
+            for (held, copy) in self.fates(to, copy, offset_of(now)) {
+                batches.entry(held).or_default().push((to, copy));
             }
         }
         if let Some(sends) = &mut self.sends
@@ -886,6 +877,48 @@ impl SimNode {
                 },
             );
         }
+    }
+
+    fn fates(&mut self, to: NodeId, copy: SimMessage, now: Offset) -> Vec<(Duration, SimMessage)> {
+        let (origin, dst, incarnation) = (u64::from(self.id), u64::from(to), self.incarnation);
+        let wire = &mut self.wire;
+        let mut decide = |bytes: &[u8], framing| {
+            let view = View {
+                origin,
+                incarnation,
+                dst,
+                kind: copy.kind,
+                message: &copy,
+                now,
+                bytes,
+                framing,
+            };
+            match wire.decide(&view) {
+                Fate::Drop => None,
+                Fate::After(held) => Some(held),
+                Fate::Wait(wait) => unreachable!("the sim knows when {:?} fires", wait.hold.until),
+            }
+        };
+        if copy.frames.is_empty() {
+            let held = decide(copy.message.payload(), Framing::Whole);
+            return held.map(|held| (held, copy)).into_iter().collect();
+        }
+        let mut parts: BTreeMap<Duration, Vec<Datagram>> = BTreeMap::new();
+        for datagram in &copy.frames {
+            if let Some(held) = decide(&datagram.bytes, framing(&datagram.bytes)) {
+                parts.entry(held).or_default().push(datagram.clone());
+            }
+        }
+        let last = parts.keys().next_back().copied();
+        let split = |(held, frames)| {
+            let part = SimMessage {
+                frames,
+                last_part: Some(held) == last,
+                ..copy.clone()
+            };
+            (held, part)
+        };
+        parts.into_iter().map(split).collect()
     }
 
     // one step at next_due; a due already passed fires now
@@ -965,6 +998,7 @@ impl SimNode {
             kind,
             resend,
             frames,
+            last_part,
             ..
         } = message;
         let inbound = match &mut self.mover {
@@ -980,12 +1014,12 @@ impl SimNode {
                     }
                 };
                 let inbound = mover.receive_all(now, &frames);
-                if honest {
+                if honest && last_part {
                     let arrivals = self.arrivals.entry(sender).or_default();
                     arrivals.0 += 1;
                     arrivals.1 += u64::from(inbound.is_some());
                 }
-                if inbound.is_none() {
+                if inbound.is_none() && last_part {
                     let traffic = self.traffic.entry(kind).or_default();
                     traffic.dropped_by_receiving_transport.add(&message);
                 }
@@ -1057,6 +1091,16 @@ impl SimNode {
 
     pub fn arrivals_from(&self, sender: NodeId) -> (u64, u64) {
         self.arrivals.get(&sender).copied().unwrap_or_default()
+    }
+
+    pub fn partials_lost_from(&self, sender: NodeId) -> (u64, u64) {
+        let Some(mover) = &self.mover else {
+            return (0, 0);
+        };
+        let (node, incarnation) = (u64::from(self.id), self.incarnation);
+        let evicted = mover.evicted(node, incarnation, sender).len() as u64;
+        let closed = mover.incomplete(node, incarnation, sender).messages;
+        (evicted, closed.saturating_sub(evicted))
     }
 
     fn span(&self) -> tracing::Span {

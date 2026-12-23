@@ -25,7 +25,10 @@ use monad_mcp_common::spec::KeyPair as _;
 use monad_mcp_node::{common::ValidatorData, config::SourceKind, da};
 use monad_pq_api::{EpochHandle, NodeId, Slot, Timestamp, TimestampDelta, da::Scheme};
 use monad_pq_cadence::CadenceWireMsg;
-use monad_pq_net::wire::WireMessage;
+use monad_pq_net::{
+    transport::{MAX_IN_FLIGHT, REASSEMBLY_TIMEOUT},
+    wire::{MAX_FRAME_LEN, WireMessage},
+};
 use monad_pq_node::{
     config::Config,
     router::{Effect, NodeRouter, Router},
@@ -39,7 +42,7 @@ use crate::{
     mover::frameable,
     offset::Offset,
     oracle::Safety,
-    rules::{Action, Hold, Match, Rule, Trigger},
+    rules::{Action, FrameMatch, Hold, Match, Rule, Trigger},
     run_record::RunView,
     select::Backend,
     sim::{DelayRule, DropRule, NodeSpec, SimMessage, SimNode, WIRE_KINDS, cadence_of, wire_kind},
@@ -427,6 +430,16 @@ pub(crate) struct SimHatches {
     pub checks: Vec<SimCheck>,
 }
 
+const PAST_TTL_MARGIN: Duration = Duration::from_millis(100);
+pub const PAST_TTL_EVERY: u64 = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LinkFault {
+    pub delay: Duration,
+    pub jitter: Duration,
+    pub loss: f64,
+}
+
 const OPAQUE: &str = "a sim-only closure, not minimizable; activation not checked by the harness";
 
 impl SimHatches {
@@ -525,8 +538,18 @@ pub(crate) struct WireScope {
     pub delay: Option<Duration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held_to: Option<u64>,
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub kinds: BTreeSet<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frames: Option<FrameMatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loss_per_million: Option<u32>,
+    #[serde(
+        serialize_with = "some_micros",
+        rename = "jitter_us",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub jitter: Option<Duration>,
     pub hatch: bool,
 }
 
@@ -553,6 +576,9 @@ impl WireScope {
             delay: None,
             held_to: None,
             kinds: BTreeSet::new(),
+            frames: None,
+            loss_per_million: None,
+            jitter: None,
             hatch: false,
         }
     }
@@ -599,6 +625,9 @@ impl WireScope {
             delay: None,
             held_to: None,
             kinds: BTreeSet::new(),
+            frames: None,
+            loss_per_million: None,
+            jitter: None,
             hatch: true,
         }
     }
@@ -1362,13 +1391,7 @@ impl Scenario {
         let scoped = from.union(&to).copied().collect();
         let mut scope = WireScope::typed(name, role, WireAction::Drop, &window, scoped);
         scope.withholds = from;
-        let rule = Rule {
-            name: scope.rule.clone(),
-            window,
-            matcher,
-            action: Action::Drop,
-        };
-        self.wire_op(scope, vec![rule], Vec::new())
+        self.single(scope, window, matcher, Action::Drop, Vec::new())
     }
 
     pub fn delay(
@@ -1393,7 +1416,7 @@ impl Scenario {
             nodes(&to)
         );
         let scope = WireScope::typed(name, role, WireAction::Delay, &window, from);
-        self.delayed(scope, window, matcher, by)
+        self.single(scope, window, matcher, Action::Delay(by), Vec::new())
     }
 
     pub fn late_votes(self, window: Range<Slot>, node: u64, by: Duration) -> Self {
@@ -1405,7 +1428,149 @@ impl Scenario {
         let matcher = Match::any().from([node]).kinds(["vote", "path-vote"]);
         let scoped = BTreeSet::from([node]);
         let scope = WireScope::typed(name, role, WireAction::Delay, &window, scoped);
-        self.delayed(scope, window, matcher, by)
+        self.single(scope, window, matcher, Action::Delay(by), Vec::new())
+    }
+
+    pub fn link(
+        self,
+        window: Range<Slot>,
+        from: impl IntoIterator<Item = u64>,
+        to: impl IntoIterator<Item = u64>,
+        link: LinkFault,
+    ) -> Self {
+        let matcher = Match::any().from(from).to(to);
+        let (from, to, _) = named(&matcher);
+        let name = format!(
+            ".link({window:?}, [{}], [{}], {link:?})",
+            list(&from),
+            list(&to)
+        );
+        let LinkFault {
+            delay,
+            jitter,
+            loss,
+        } = link;
+        let per_million = (loss.clamp(0.0, 1.0) * 1_000_000.0).round() as u32;
+        let mut refusals = Vec::new();
+        if !(0.0..=1.0).contains(&loss) {
+            refusals.push(format!("{name}: a loss is a chance between 0 and 1"));
+        } else if loss > 0.0 && per_million == 0 {
+            refusals.push(format!(
+                "{name}: a loss under one in a million rounds to none"
+            ));
+        }
+        if delay.is_zero() && jitter.is_zero() && loss == 0.0 {
+            refusals.push(format!(
+                "{name}: a link with no delay, jitter or loss changes nothing"
+            ));
+        }
+        let (from_nodes, to_nodes) = (nodes(&from), nodes(&to));
+        let mut ops = Vec::new();
+        if !(delay.is_zero() && jitter.is_zero()) {
+            let drawn = match jitter.is_zero() {
+                true => String::new(),
+                false => format!(" plus a per-transmission draw from the seed up to {jitter:?}"),
+            };
+            let role = format!(
+                "delays every message from {from_nodes} to {to_nodes} by {delay:?}{drawn}; scopes \
+                 the senders, not counted toward f"
+            );
+            let slowed = match jitter.is_zero() {
+                true => Action::Delay(delay),
+                false => Action::Jitter { delay, max: jitter },
+            };
+            let scope =
+                WireScope::typed(name.clone(), role, WireAction::Delay, &window, from.clone());
+            ops.push((scope, slowed));
+        }
+        if per_million > 0 {
+            let full = per_million == 1_000_000;
+            let counted = match full {
+                true => "counts the senders toward f",
+                false => "counts none toward f",
+            };
+            let role = format!(
+                "loses each message from {from_nodes} to {to_nodes} with chance {loss}, drawn per \
+                 transmission from the seed (a resend draws again, every fragment of one \
+                 transmission shares its fate); scopes the senders and recipients and {counted}"
+            );
+            let scoped = from.union(&to).copied().collect();
+            let mut scope = WireScope::typed(name.clone(), role, WireAction::Drop, &window, scoped);
+            if full {
+                scope.withholds = from;
+            }
+            ops.push((scope, Action::Loss { per_million }));
+        }
+        if ops.is_empty() {
+            let role = "changes nothing".to_owned();
+            let scope = WireScope::typed(name, role, WireAction::Delay, &window, BTreeSet::new());
+            return self.wire_op(scope, Vec::new(), refusals);
+        }
+        ops.into_iter().fold(self, |scenario, (scope, action)| {
+            let refusals = std::mem::take(&mut refusals);
+            scenario.single(scope, window.clone(), matcher.clone(), action, refusals)
+        })
+    }
+
+    pub fn drop_last_fragment(self, window: Range<Slot>, victim: u64) -> Self {
+        let name = format!(".drop_last_fragment({window:?}, {victim})");
+        let role = format!(
+            "drops the last fragment of every fragmented message to node {victim}, so none \
+             reassembles; scopes node {victim} and counts none toward f"
+        );
+        let matcher = Match::any()
+            .to([victim])
+            .frame(FrameMatch::LastFragment { every: 1 });
+        let scoped = BTreeSet::from([victim]);
+        let scope = WireScope::typed(name, role, WireAction::Drop, &window, scoped);
+        self.single(scope, window, matcher, Action::Drop, Vec::new())
+    }
+
+    pub fn delay_past_ttl(
+        self,
+        window: Range<Slot>,
+        victim: u64,
+        kinds: impl IntoIterator<Item = &'static str>,
+    ) -> Self {
+        let ttl = REASSEMBLY_TIMEOUT.as_duration();
+        let by = ttl + PAST_TTL_MARGIN;
+        let matcher = Match::any()
+            .to([victim])
+            .kinds(kinds)
+            .frame(FrameMatch::LastFragment {
+                every: PAST_TTL_EVERY,
+            });
+        let (_, _, kinds) = named(&matcher);
+        let name = format!(".delay_past_ttl({window:?}, {victim}, {kinds:?})");
+        let role = format!(
+            "delays by {by:?} the last fragment of one in {PAST_TTL_EVERY} fragmented {} \
+             messages to node {victim} (by msg_id), past the {ttl:?} reassembly timeout, so the \
+             partial expires by the timeout; sparse so the receiver's in-flight cap \
+             ({MAX_IN_FLIGHT} per sender) does not evict it first; scopes node {victim}, not \
+             counted toward f",
+            list(&kinds)
+        );
+        let scoped = BTreeSet::from([victim]);
+        let scope = WireScope::typed(name, role, WireAction::Delay, &window, scoped);
+        self.single(scope, window, matcher, Action::Delay(by), Vec::new())
+    }
+
+    pub fn mtu(self, window: Range<Slot>, limit: usize) -> Self {
+        let name = format!(".mtu({window:?}, {limit})");
+        let role = format!(
+            "drops every frame longer than {limit} bytes on every link; scopes every node and \
+             counts none toward f"
+        );
+        let mut refusals = Vec::new();
+        if limit >= MAX_FRAME_LEN {
+            refusals.push(format!(
+                "{name}: no frame is longer than {MAX_FRAME_LEN} bytes, so it drops nothing"
+            ));
+        }
+        let matcher = Match::any().frame(FrameMatch::LongerThan(limit));
+        let everyone = (0..self.nodes).collect();
+        let scope = WireScope::typed(name, role, WireAction::Drop, &window, everyone);
+        self.single(scope, window, matcher, Action::Drop, refusals)
     }
 
     pub fn hold_until(
@@ -1432,23 +1597,24 @@ impl Scenario {
             nodes(&to)
         );
         let scope = WireScope::typed(name, role, WireAction::Hold, &window, from);
-        let rule = Rule {
-            name: scope.rule.clone(),
-            window,
-            matcher,
-            action: Action::Hold(hold),
-        };
-        self.wire_op(scope, vec![rule], Vec::new())
+        self.single(scope, window, matcher, Action::Hold(hold), Vec::new())
     }
 
-    fn delayed(self, scope: WireScope, window: Range<Slot>, matcher: Match, by: Duration) -> Self {
+    fn single(
+        self,
+        scope: WireScope,
+        window: Range<Slot>,
+        matcher: Match,
+        action: Action,
+        refusals: Vec<String>,
+    ) -> Self {
         let rule = Rule {
             name: scope.rule.clone(),
             window,
             matcher,
-            action: Action::Delay(by),
+            action,
         };
-        self.wire_op(scope, vec![rule], Vec::new())
+        self.wire_op(scope, vec![rule], refusals)
     }
 
     pub fn rule(self, rule: Rule) -> Self {
@@ -1462,9 +1628,21 @@ impl Scenario {
                 "drops what it matches; scopes its senders and recipients and counts the senders \
                  toward f",
             ),
-            Action::Delay(_) => (
+            Action::Delay(_) | Action::Jitter { .. } => (
                 WireAction::Delay,
                 "delays what it matches; scopes its senders and recipients, not counted toward f",
+            ),
+            Action::Loss {
+                per_million: 1_000_000,
+            } => (
+                WireAction::Drop,
+                "loses all it matches; scopes its senders and recipients and counts the senders \
+                 toward f",
+            ),
+            Action::Loss { .. } => (
+                WireAction::Drop,
+                "loses what it matches by a per-transmission draw from the seed; scopes its \
+                 senders and recipients and counts none toward f",
             ),
             Action::Hold(_) => (
                 WireAction::Hold,
@@ -1474,7 +1652,11 @@ impl Scenario {
         };
         let scoped = from.union(&to).copied().collect();
         let mut scope = WireScope::typed(name, role.to_owned(), action, &rule.window, scoped);
-        if action == WireAction::Drop {
+        if let Action::Drop
+        | Action::Loss {
+            per_million: 1_000_000,
+        } = rule.action
+        {
             scope.withholds = from;
         }
         self.wire_op(scope, vec![rule], Vec::new())
@@ -1489,17 +1671,28 @@ impl Scenario {
         scope.delay = rules
             .iter()
             .filter_map(|rule| match rule.action {
-                Action::Delay(by) => Some(by),
-                Action::Drop | Action::Hold(_) => None,
+                Action::Delay(by) | Action::Jitter { delay: by, .. } => Some(by),
+                Action::Drop | Action::Hold(_) | Action::Loss { .. } => None,
             })
             .min();
+        scope.jitter = rules.iter().find_map(|rule| match rule.action {
+            Action::Jitter { max, .. } => Some(max),
+            Action::Drop | Action::Delay(_) | Action::Hold(_) | Action::Loss { .. } => None,
+        });
+        scope.loss_per_million = rules.iter().find_map(|rule| match rule.action {
+            Action::Loss { per_million } => Some(per_million),
+            Action::Drop | Action::Delay(_) | Action::Hold(_) | Action::Jitter { .. } => None,
+        });
         scope.held_to = rules
             .iter()
             .filter_map(|rule| match rule.action {
                 Action::Hold(Hold { cap, .. }) => Some(cap.slot() + 1),
-                Action::Drop | Action::Delay(_) => None,
+                Action::Drop | Action::Delay(_) | Action::Loss { .. } | Action::Jitter { .. } => {
+                    None
+                }
             })
             .max();
+        scope.frames = rules.iter().find_map(|rule| rule.matcher.frame);
         scope.kinds = rules
             .iter()
             .flat_map(|rule| rule.matcher.kinds.iter().flatten())
@@ -1521,7 +1714,9 @@ impl Scenario {
     }
 
     fn rule_refusals(&self, scope: &WireScope, rule: &Rule) -> Vec<String> {
-        let Match { from, to, kinds } = &rule.matcher;
+        let Match {
+            from, to, kinds, ..
+        } = &rule.matcher;
         let mut refusals = Vec::new();
         for (nodes, what) in [(from, "senders"), (to, "recipients")] {
             let Some(nodes) = nodes else {
@@ -1548,8 +1743,25 @@ impl Scenario {
                 ));
             }
         }
-        if rule.action == Action::Delay(Duration::ZERO) {
+        if matches!(
+            rule.action,
+            Action::Delay(Duration::ZERO)
+                | Action::Jitter {
+                    delay: Duration::ZERO,
+                    max: Duration::ZERO
+                }
+        ) {
             refusals.push(format!("{scope}: a zero delay changes nothing"));
+        }
+        if let Some(FrameMatch::LastFragment { every: 0 }) = rule.matcher.frame {
+            refusals.push(format!("{scope}: a last-fragment matcher takes every >= 1"));
+        }
+        if let Action::Loss { per_million } = rule.action
+            && !(1..=1_000_000).contains(&per_million)
+        {
+            refusals.push(format!(
+                "{scope}: a loss is between 1 and 1000000 per million, not {per_million}"
+            ));
         }
         if let Action::Hold(Hold { cap, .. }) = rule.action
             && cap <= Offset::deadline(rule.window.start.0)

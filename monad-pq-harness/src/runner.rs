@@ -360,7 +360,7 @@ fn run_swarm(
                 (None, None) => spec.validator(),
             };
             let node = node
-                .with_wire_rules(Arc::clone(&rules), Arc::clone(&board))
+                .with_wire_rules(Arc::clone(&rules), Arc::clone(&board), needs.seed)
                 .log_sends();
             let node = match &needs.sim_transport {
                 Some(_) => {

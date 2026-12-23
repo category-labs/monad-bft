@@ -34,7 +34,7 @@ pub(crate) struct KnownIssue {
     pub matches: fn(&Failure) -> bool,
 }
 
-pub(crate) const KNOWN: &[KnownIssue] = &[
+const KNOWN: &[KnownIssue] = &[
     KnownIssue {
         id: "F-sender-auth",
         summary: "the transport takes the claimed sender as is, so f+1 forged Finalized \

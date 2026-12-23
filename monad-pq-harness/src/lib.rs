@@ -64,12 +64,12 @@ pub mod prelude {
         configgen::SyncProfile,
         offset::Offset,
         oracle::Safety,
-        rules::{Action, Hold, Match, Rule, Trigger},
+        rules::{Action, FrameMatch, Hold, Match, Rule, Trigger},
         run_record::{PathMix, RunView},
         scenario,
         scenario::{
-            FragmentAttack, Injection, Loses, Needs, OpKind, Outcome, Persist, PersistLog,
-            Question, Scenario, Source, Storage, Stores, Target, TimingPreset, Txs, f,
+            FragmentAttack, Injection, LinkFault, Loses, Needs, OpKind, Outcome, Persist,
+            PersistLog, Question, Scenario, Source, Storage, Stores, Target, TimingPreset, Txs, f,
         },
         select::Backend,
         sim::{

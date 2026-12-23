@@ -23,6 +23,7 @@ mod fast;
 mod fragments;
 mod hatches;
 mod inprocess;
+mod links;
 mod loss;
 mod partition;
 mod persist;

@@ -18,6 +18,7 @@ use std::{
     env,
     ffi::OsString,
     fmt,
+    time::Duration,
 };
 
 use monad_pq_api::da::Scheme;
@@ -26,23 +27,29 @@ use serde::Serialize;
 
 use crate::{
     configgen::{SIM_SCHEME_ENV, needs_hollow, parse_scheme, scheme_name, scheme_spellings},
+    inprocess::INBOUND_QUEUE,
     mux::FRAGMENTED_KINDS,
     needs::{CLOCK_TAIL_DELTAS, outages},
     offset::Offset,
-    rules::TIMER_RESOLUTION,
+    rules::{FrameMatch, TIMER_RESOLUTION},
     scenario::{
         FragmentAttack, Inject, InjectFragment, Loses, Needs, Op, OpKind, Outcome, Persist,
         Question, Storage, Target, TimingPreset, Txs, WireAction, WireScope,
     },
     sim::{LATENCY, parallel_check_threads},
     text::{declared_byzantine, list, nodes},
+    udp::POLL,
 };
 
 const MEASURED: &str = "measured on one host, 2026-12-21: clean 30-slot runs, release build, \
                         tmpfs, sim timing preset";
 const UDP_HOLD: &str = "the mux sends a fired hold's datagrams one at a time: a 2k-datagram \
                         release at n=16 went out up to ~10 ms past its time at p99, measured on \
-                        one host, 2026-12-22; each run gates its own release lateness";
+                        one host, 2026-12-22; each run gates its own release lateness; the \
+                        trigger fires when the mux binds the child, up to the supervisor's 20 ms \
+                        poll after the child is ready";
+const PAST_WIRE_RULES: &str = "; sent by the harness past the wire rules: a partition, isolate or \
+                               link rule does not act on it";
 
 struct Limits {
     max_nodes: u64,
@@ -318,8 +325,13 @@ impl Backend {
 
     fn wire_label(self, scope: &WireScope) -> Label {
         let sub_timer = scope.delay.is_some_and(|by| by < TIMER_RESOLUTION);
+        let unanchored = scope.jitter.is_some() && scope.delay == Some(Duration::ZERO);
         match (self, scope.action) {
             (Self::Sim, _) => Label::Native,
+            (Self::InProcess | Self::Udp, _) if unanchored => Label::Unsupported(
+                "a jitter with no base delay draws delays under the timer resolution, which \
+                 cannot be released on time",
+            ),
             (Self::InProcess, _) if sub_timer => Label::Unsupported(
                 "a delay under the hub's timer resolution cannot be released on time",
             ),
@@ -344,23 +356,44 @@ impl Backend {
     }
 
     fn wire_detail(self, scope: &WireScope) -> String {
+        let detail = self.action_detail(scope);
+        let reader = match self {
+            Self::Sim => {
+                "the rule turns on the sim transport, so each message is framed and each of its \
+                 frames judged on its own: a message whose frames meet different fates arrives \
+                 in parts"
+            }
+            Self::InProcess | Self::Udp => {
+                "each datagram is judged by its length and fragment header alone"
+            }
+        };
+        match scope.frames {
+            Some(_) => format!("{detail}; {reader}"),
+            None => detail,
+        }
+    }
+
+    fn action_detail(self, scope: &WireScope) -> String {
         match (self, scope.action) {
             (Self::InProcess, WireAction::Delay) => format!(
                 "{}; the hub holds each delayed datagram and one release thread, on a \
                  {TIMER_RESOLUTION:?} timer, hands it to the recipient's queue when due; a \
-                 recipient down by then loses it",
-                scope.role
+                 recipient down by then loses it; {}",
+                scope.role,
+                in_process_release()
             ),
             (Self::InProcess, WireAction::Hold) => format!(
                 "{}; the hub keeps each held datagram until the node's boot fires the trigger, \
                  seen at once from the node thread, or the cap; its release thread then hands it \
-                 to the recipient's queue, and a recipient down by then loses it",
-                scope.role
+                 to the recipient's queue, and a recipient down by then loses it; {}",
+                scope.role,
+                in_process_release()
             ),
             (Self::Udp, _) => format!(
                 "{}; the mux judges each datagram as it arrives, after recording any vote in it \
-                 as sent, and gives every fragment of one message to one recipient the fate of \
-                 its first; a fragment of a Cadence, chain-sync or state-sync message shows only \
+                 as sent; every fragment of one message to one recipient is judged at its first \
+                 fragment's time, so all share its window, while a frame rule (.mtu, \
+                 .drop_last_fragment, .delay_past_ttl) still judges each fragment; a fragment of a Cadence, chain-sync or state-sync message shows only \
                  its family (cadence-fragment, chain-sync-fragment, state-sync-fragment): a \
                  kind matcher naming proposal-resp, metablock-resp or state-resp is refused, and \
                  one naming another of their kinds makes the run inconclusive when a fragment it \
@@ -376,7 +409,8 @@ impl Backend {
                     ),
                     WireAction::Hold => format!(
                         "; a held datagram waits until the mux binds the restarted child's ready \
-                         address, which fires the trigger, or the cap; the mux's release thread \
+                         address (up to the supervisor's {POLL:?} poll after the child is ready), \
+                         which fires the trigger, or the cap; the mux's release thread \
                          then sends it on a {TIMER_RESOLUTION:?} timer, outside the mux's lock, \
                          and a recipient down (or restarting in that microsecond) loses it"
                     ),
@@ -442,18 +476,30 @@ impl Backend {
             NamedLabel {
                 op: inject.to_string(),
                 label: self.inject_label(inject),
-                detail: Some(format!("{}{checked}{observed}", inject.summary())),
+                detail: Some(format!(
+                    "{}{checked}{observed}{}",
+                    inject.summary(),
+                    past_wire_rules(needs)
+                )),
             }
         }));
         labels.extend(needs.fragment_injects.iter().map(|inject| NamedLabel {
             op: inject.to_string(),
             label: self.fragment_label(inject.kind),
-            detail: Some(fragment_detail(inject)),
+            detail: Some(format!(
+                "{}{}",
+                fragment_detail(inject),
+                past_wire_rules(needs)
+            )),
         }));
         labels.extend(needs.txs.iter().map(|txs| NamedLabel {
             op: txs.to_string(),
             label: Label::Native,
-            detail: Some(self.txs_detail(txs)),
+            detail: Some(format!(
+                "{}{}",
+                self.txs_detail(txs),
+                past_wire_rules(needs)
+            )),
         }));
         labels.extend((0..needs.checks).map(|_| {
             NamedLabel {
@@ -711,8 +757,9 @@ impl Selection {
                 "the sans-IO transport per node: real frames, fragments, reassembly and sender \
                  check; a .sim_drop, .sim_delay or link loss acts on a whole message before \
                  framing, and every frame of a message arrives at once and in order (no partial \
-                 loss, reordering or reassembly timeout for honest traffic); compute cost not \
-                 modelled, virtual time (transport derived: {why})"
+                 loss, reordering or reassembly timeout for honest traffic) unless a typed wire \
+                 rule judges its frames apart; compute cost not modelled, virtual time \
+                 (transport derived: {why})"
             ),
             (backend, _) => backend.model().to_owned(),
         }
@@ -868,6 +915,19 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
             ));
         }
     }
+    for scope in &needs.wire_rules {
+        let acts_on = match scope.frames {
+            None => continue,
+            Some(FrameMatch::LastFragment { .. }) => "fragmented messages".to_owned(),
+            Some(FrameMatch::LongerThan(limit)) => format!("frames over {limit} bytes"),
+        };
+        preconditions.push(format!(
+            "{scope} acts only on {acts_on}, which need a fragmenting scheme: only a message \
+             over one frame fragments (leanSig signed headers, large chain-sync responses), and \
+             under scheme {} the run reports it vacuous if none was sent",
+            scheme_name(needs.scheme)
+        ));
+    }
     for inject in &needs.fragment_injects {
         preconditions.push(format!(
             "{inject} needs a fragmenting scheme: it acts only on messages node {} fragments, \
@@ -965,6 +1025,20 @@ fn build_profile() -> Option<String> {
     let exe = env::current_exe().ok()?;
     let deps = exe.parent().filter(|dir| dir.ends_with("deps"))?;
     Some(deps.parent()?.file_name()?.to_string_lossy().into_owned())
+}
+
+fn in_process_release() -> String {
+    format!(
+        "native by the per-run lateness gate, not separately measured; a burst released at once \
+         beyond the receiver's inbound queue ({INBOUND_QUEUE} datagrams) surfaces as queue_full"
+    )
+}
+
+fn past_wire_rules(needs: &Needs) -> &'static str {
+    match needs.wire_rules.is_empty() {
+        true => "",
+        false => PAST_WIRE_RULES,
+    }
 }
 
 fn fragment_detail(inject: &InjectFragment) -> String {
@@ -1201,7 +1275,7 @@ mod tests {
     use monad_mcp_node::config::SourceKind;
     use monad_pq_api::{Entry, Lanes, NodeId, Slot};
     use monad_pq_cadence::CadenceWireMsg;
-    use monad_pq_net::wire::{MAX_MESSAGE_LEN, WireMessage};
+    use monad_pq_net::wire::{MAX_FRAME_LEN, MAX_MESSAGE_LEN, WireMessage};
     use monad_pq_node::config::Config;
 
     use super::*;
@@ -1212,8 +1286,8 @@ mod tests {
         rules::{Action, Hold, Match, Rule, Trigger},
         runner::sequential_run,
         scenario::{
-            FragmentAttack, Injection, OpKind, Outcome, PersistLog, Scenario, Source, Stores,
-            TimingPreset,
+            FragmentAttack, Injection, LinkFault, OpKind, Outcome, PersistLog, Scenario, Source,
+            Stores, TimingPreset,
         },
         sim::{Mute, WIRE_KINDS, cadence_message},
     };
@@ -2951,6 +3025,106 @@ mod tests {
         let value = serde_json::to_value(&needs.injects[0]).expect("serializes");
         assert_eq!(value["kinds"], serde_json::json!({ "finalized": 2 }));
         assert_eq!(value["first_ns"], 700_000_000);
+    }
+
+    #[test]
+    fn a_frame_template_derives_the_sim_transport_and_runs_natively_everywhere() {
+        let window = Slot(10)..Slot(20);
+        let framed = || plain(4).drop_last_fragment(window.clone(), 3);
+        let needs = framed().needs().expect("needs");
+        assert_eq!(
+            needs.sim_transport.as_deref(),
+            Some(
+                ".drop_last_fragment(Slot(10)..Slot(20), 3) acts on frames, which only a \
+                 transport makes"
+            )
+        );
+        for backend in [Backend::Sim, Backend::InProcess, Backend::Udp] {
+            let selection = plan(&framed().pin(backend), Env::default());
+            let selection = selection.expect("selected");
+            assert_eq!(selection.labels[0].label, Label::Native, "{backend}");
+            assert!(
+                selection
+                    .preconditions
+                    .iter()
+                    .any(|line| line.contains("fragmenting scheme")),
+                "{selection}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_or_mtu_that_changes_nothing_or_too_little_is_refused() {
+        let window = Slot(10)..Slot(20);
+        let link = |link: LinkFault| plain(4).link(window.clone(), [0], [1], link);
+        let on_hub = |fault: LinkFault| plan(&link(fault).pin(Backend::InProcess), Env::default());
+        let unanchored = on_hub(LinkFault {
+            jitter: Duration::from_millis(5),
+            ..LinkFault::default()
+        });
+        let refusal = unanchored.expect_err("refused");
+        assert!(
+            unmet(&refusal, Backend::InProcess)
+                .iter()
+                .any(|why| why.contains("a jitter with no base delay")),
+            "{refusal}"
+        );
+        let short = on_hub(LinkFault {
+            delay: Duration::from_micros(500),
+            jitter: Duration::from_millis(5),
+            ..LinkFault::default()
+        });
+        assert!(
+            unmet(&short.expect_err("refused"), Backend::InProcess)
+                .iter()
+                .any(|why| why.contains("under the hub's timer resolution"))
+        );
+        on_hub(LinkFault {
+            delay: Duration::from_millis(5),
+            jitter: Duration::from_micros(500),
+            ..LinkFault::default()
+        })
+        .expect("a base delay over the timer carries a short jitter");
+        assert_eq!(
+            refused(link(LinkFault::default())),
+            [
+                ".link(Slot(10)..Slot(20), [0], [1], LinkFault { delay: 0ns, jitter: 0ns, loss: 0.0 }): \
+              a link with no delay, jitter or loss changes nothing"
+            ]
+        );
+        assert!(
+            refused(link(LinkFault {
+                loss: 1.5,
+                ..LinkFault::default()
+            }))[0]
+                .ends_with("a loss is a chance between 0 and 1")
+        );
+        assert!(
+            refused(link(LinkFault {
+                loss: 1e-7,
+                ..LinkFault::default()
+            }))[0]
+                .ends_with("a loss under one in a million rounds to none")
+        );
+        assert!(
+            refused(plain(4).mtu(window.clone(), MAX_FRAME_LEN))[0]
+                .ends_with("so it drops nothing")
+        );
+    }
+
+    #[test]
+    fn a_full_loss_counts_its_senders_toward_f_and_a_partial_one_does_not() {
+        let window = Slot(10)..Slot(20);
+        let lossy = |loss| {
+            let link = LinkFault {
+                loss,
+                ..LinkFault::default()
+            };
+            let needs = plain(4).link(window.clone(), [0], [1], link).needs();
+            needs.expect("needs").wire_rules[0].withholds.clone()
+        };
+        assert_eq!(lossy(1.0), BTreeSet::from([0]));
+        assert!(lossy(0.5).is_empty());
     }
 
     #[test]

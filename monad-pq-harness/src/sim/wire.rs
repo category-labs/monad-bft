@@ -159,6 +159,7 @@ pub struct SimMessage {
     // a Cadence message its sender already sent to this recipient (a repeat)
     pub resend: bool,
     pub(crate) frames: Vec<Datagram>,
+    pub(crate) last_part: bool,
 }
 
 impl SimMessage {
@@ -171,6 +172,7 @@ impl SimMessage {
             kind,
             resend: false,
             frames: Vec::new(),
+            last_part: true,
         }
     }
 }

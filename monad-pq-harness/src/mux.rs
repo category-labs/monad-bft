@@ -40,7 +40,9 @@ use crate::{
     host::{Releaser, Releases, Unreleased, hold_histogram, release_until},
     offset::Offset,
     recorder::{Recorder, VoteKey, cadence_vote_key},
-    rules::{Armed, Board, Count, Engine, Fate, Held, LiveBoard, Trigger, View},
+    rules::{
+        Armed, Board, Count, Engine, Fate, FragmentHeader, Framing, Held, LiveBoard, Trigger, View,
+    },
     sim::{cadence_kind, wire_kind},
 };
 
@@ -53,7 +55,7 @@ const UDP_TABLE_READS: usize = 3;
 
 pub type CountKey = (u64, u32);
 
-pub(crate) type MuxRules = Arc<[Armed<Option<WireMessage>>]>;
+pub(crate) type MuxRules = Arc<[Armed<()>]>;
 
 const CADENCE_KINDS: [&str; 8] = [
     "vote",
@@ -298,7 +300,7 @@ struct State {
     max_per_wake: u64,
     hold: Histogram<u64>,
     votes: BTreeMap<u64, BTreeMap<(VoteKey, u32, Bytes), Offset>>,
-    wire: Engine<Option<WireMessage>>,
+    wire: Engine<()>,
     fragments: FirstFragments,
     possibly_missed: Vec<u64>,
     queued: Arc<Mutex<Held<Delayed>>>,
@@ -392,7 +394,7 @@ impl State {
     fn route(&mut self, origin: (u64, u32), to: u64, datagram: &[u8], received: Instant) -> bool {
         let at = self.arrived(received);
         let seen = self.observe(origin, datagram, at);
-        match self.fate(origin, to, seen, at) {
+        match self.fate(origin, to, datagram, seen, at) {
             Fate::Drop => false,
             Fate::After(Duration::ZERO) => self.forward(origin, to, datagram),
             Fate::After(by) => {
@@ -418,19 +420,20 @@ impl State {
         &mut self,
         (origin, incarnation): (u64, u32),
         dst: u64,
+        datagram: &[u8],
         seen: Option<Seen>,
         at: Offset,
     ) -> Fate {
         if self.wire.is_empty() {
             return Fate::After(Duration::ZERO);
         }
-        let (kind, message, now, family) = match seen {
+        let (kind, now, family, framing) = match seen {
             Some(Seen {
                 frame: Frame::Message(message),
                 cadence,
             }) => {
                 let kind = cadence.unwrap_or_else(|| wire_kind(&message));
-                (kind, Some(message), at, &[][..])
+                (kind, at, &[][..], Framing::Frame)
             }
             Some(Seen {
                 frame: Frame::Fragment(fragment),
@@ -444,17 +447,25 @@ impl State {
                 };
                 let first = self.fragments.first(message, at);
                 let kind = fragment_kind(fragment.inner_kind);
-                (kind, None, first, fragment_family(fragment.inner_kind))
+                let header = FragmentHeader {
+                    msg_id: fragment.msg_id,
+                    index: fragment.index,
+                    count: fragment.count,
+                };
+                let family = fragment_family(fragment.inner_kind);
+                (kind, first, family, Framing::Fragment(header))
             }
-            None => ("undecodable", None, at, &[][..]),
+            None => ("undecodable", at, &[][..], Framing::Frame),
         };
         let view = View {
             origin,
-            incarnation: Some(incarnation),
+            incarnation,
             dst,
             kind,
-            message: &message,
+            message: &(),
             now,
+            bytes: datagram,
+            framing,
         };
         if !family.is_empty() {
             for rule in self.wire.blind_to(&view, family) {
@@ -669,6 +680,7 @@ impl Mux {
         now: impl Fn() -> Offset + Send + Sync + 'static,
         rules: MuxRules,
         delaying: bool,
+        seed: u64,
     ) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -718,7 +730,7 @@ impl Mux {
             hold: hold_histogram(),
             votes: BTreeMap::new(),
             possibly_missed: vec![0; rules.len()],
-            wire: Engine::watching(rules, Arc::clone(&board) as Arc<dyn Board>),
+            wire: Engine::watching(rules, Arc::clone(&board) as Arc<dyn Board>, seed),
             fragments: FirstFragments::default(),
             queued: Arc::clone(&queued),
             board: Arc::clone(&board),
@@ -1038,6 +1050,7 @@ mod tests {
             || Offset::ZERO,
             Arc::new([]),
             false,
+            0,
         )
         .expect("binds")
     }
@@ -1359,7 +1372,7 @@ mod tests {
         );
 
         let ended =
-            Mux::start(2, Instant::now(), || Offset::ZERO, Arc::new([]), false).expect("binds");
+            Mux::start(2, Instant::now(), || Offset::ZERO, Arc::new([]), false, 0).expect("binds");
         ended.up(0, 0, address(&sender));
         sender
             .send_to(&frame(0, &tx(b"t")), ended.addresses()[1])
@@ -1463,7 +1476,7 @@ mod tests {
         };
         let delaying = rules.iter().any(|rule| rule.action != Action::Drop);
         let rules: MuxRules = rules.iter().map(Armed::typed).collect();
-        let mux = Mux::start(validators, end, now, rules, delaying).expect("binds");
+        let mux = Mux::start(validators, end, now, rules, delaying, 0).expect("binds");
         (mux, clock)
     }
 

@@ -246,8 +246,12 @@ impl Scenario {
             .map_or(SyncProfile::Default, |sync| sync.profile);
         let scopes = self.scopes(&schedule, profile, &injects, &behaved, &byzantine);
         reasons.extend(self.repeater_recovery_errors(&scopes));
-        let sim_transport =
-            transport_need(injects.iter().flatten(), &self.fragment_injects, self.nodes);
+        let sim_transport = transport_need(
+            injects.iter().flatten(),
+            &self.fragment_injects,
+            self.wire_scopes(),
+            self.nodes,
+        );
         let clock_tail = self.clock_tail(&schedule, &byzantine);
         reasons.extend(self.hold_errors(&schedule, clock_tail.as_ref()));
         reasons.extend(self.open_revote_errors(&behaved));
@@ -1411,6 +1415,7 @@ fn sync_labels(schedule: &[Step], profile: SyncProfile) -> Vec<String> {
 fn transport_need<'a>(
     injects: impl Iterator<Item = &'a Inject>,
     fragments: &[InjectFragment],
+    mut wire: impl Iterator<Item = &'a WireScope>,
     nodes: u64,
 ) -> Option<String> {
     let mut claims = injects.filter_map(|inject| {
@@ -1419,11 +1424,17 @@ fn transport_need<'a>(
             "{inject} claims {claim}, which a real transport's sender check drops"
         ))
     });
-    claims.next().or_else(|| {
-        fragments
-            .first()
-            .map(|inject| format!("{inject} forges fragments, which only a transport reassembles"))
-    })
+    claims
+        .next()
+        .or_else(|| {
+            fragments.first().map(|inject| {
+                format!("{inject} forges fragments, which only a transport reassembles")
+            })
+        })
+        .or_else(|| {
+            wire.find(|scope| scope.frames.is_some())
+                .map(|scope| format!("{scope} acts on frames, which only a transport makes"))
+        })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
