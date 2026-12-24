@@ -18,8 +18,12 @@
 //! slot) or a value in the range of the inputs (the Conductor's deadlines).
 
 mod coda;
+#[cfg(test)]
+mod diff_tests;
 mod message;
 mod quorum;
+#[cfg(test)]
+mod reference;
 mod rule;
 #[cfg(test)]
 mod tests;

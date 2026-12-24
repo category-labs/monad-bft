@@ -38,13 +38,13 @@ use monad_pq_api::{
     chain_sync::{ChainCert, ChainHash, ChainVote},
     persist::PersistStore,
 };
-use monad_pq_coda::{Choice, CodaMessage, DUMMY_VIEW, Step};
+use monad_pq_coda::{Choice, CodaMessage, CodaPersist, DUMMY_VIEW, Step};
 
 use super::{
     Cadence, CadenceConfig, CadenceWireMsg, LaneMessage, PathEntry, SlotCodaMessage,
     conductor::ConductorConfig,
     message::WindowMessage,
-    persist::{PersistKey, PersistValue, SlotPersist, WindowPersist},
+    persist::{PersistKey, PersistValue, SlotPersist, WindowPersist, tests::is_accounted_for},
     slot::test_util::{decoded, invalid, proposal_header},
 };
 
@@ -54,6 +54,8 @@ const INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
 const GENESIS: Timestamp = Timestamp::from_millis(200);
 const REPEAT: TimestampDelta = TimestampDelta::from_millis(60);
 const SLOTS_PER_WINDOW: u64 = 4;
+
+type Store = PersistStore<PersistKey, PersistValue>;
 
 fn deadline(slot: u64) -> Timestamp {
     GENESIS.checked_add_deltas(INTERVAL, slot).unwrap()
@@ -218,7 +220,7 @@ struct Trace {
 
 struct Node {
     cadence: Option<Cadence>,
-    store: PersistStore<PersistKey, PersistValue>,
+    store: Store,
     // messages repeated until CapAgreed
     live: Vec<(Slot, Recipients, CadenceWireMsg)>,
     da: SimDa,
@@ -419,7 +421,8 @@ impl Sim {
                 return;
             }
             self.now = next;
-            if next_due == Some(next) {
+            // the messages of an instant go before its timers
+            if next_ev != Some(next) {
                 for id in 0..self.n {
                     let due = self.nodes[id as usize]
                         .cadence
@@ -518,6 +521,7 @@ impl Sim {
                 describe(output)
             );
         }
+        let before = node.store.clone();
         for command in persists {
             node.store.apply(command);
         }
@@ -526,16 +530,17 @@ impl Sim {
             outputs.push(output);
         }
         for output in outputs {
-            self.handle_output(id, output);
+            self.handle_output(id, &before, output);
         }
     }
 
-    fn handle_output(&mut self, id: u64, output: CadenceOutput<CadenceWireMsg>) {
+    // `before`: the store that the call found
+    fn handle_output(&mut self, id: u64, before: &Store, output: CadenceOutput<CadenceWireMsg>) {
         let now = self.now;
         match output {
             CadenceOutput::Message(outbound) => {
                 assert!(
-                    self.is_persisted(id, &outbound.message),
+                    is_persisted(before, &self.nodes[id as usize].store, &outbound.message),
                     "node {id} sent what it did not persist: {:?}",
                     outbound.message
                 );
@@ -844,36 +849,12 @@ impl Sim {
 
     // the stored record of a slot
     fn record(&self, id: u64, slot: u64) -> Option<&SlotPersist> {
-        let mut entries = self.nodes[id as usize].store.entries();
-        entries.find_map(|(key, value)| match value {
-            PersistValue::Slot(record) if *key == PersistKey::Slot(Slot(slot)) => Some(record),
-            _ => None,
-        })
+        slot_record(&self.nodes[id as usize].store, slot)
     }
 
     // the stored record of the agreement on a window
     fn window_record(&self, id: u64, window: u64) -> Option<&WindowPersist> {
-        let mut entries = self.nodes[id as usize].store.entries();
-        let records = entries.find_map(|(key, value)| match value {
-            PersistValue::Windows(records) if *key == PersistKey::Windows => Some(records),
-            _ => None,
-        })?;
-        let mut windows = records.windows.iter();
-        windows.find(|record| record.window == window)
-    }
-
-    // whether a restart from the store would send the message again
-    fn is_persisted(&self, id: u64, message: &CadenceWireMsg) -> bool {
-        let slot = message.slot().get();
-        if let CadenceWireMsg::Window { message, .. } = message {
-            let record = self.window_record(id, slot / SLOTS_PER_WINDOW);
-            return record.is_some_and(|record| match message {
-                WindowMessage::Coda(message) => record.coda.sent.contains(message),
-                WindowMessage::Finalized(deadline) => record.deadline == Some(*deadline),
-            });
-        }
-        let record = self.record(id, slot);
-        record.is_some_and(|record| is_recorded(record, message))
+        window_record(&self.nodes[id as usize].store, window)
     }
 
     // the entry of one lane that the node gave to the fallback
@@ -956,8 +937,47 @@ fn describe(output: &CadenceOutput<CadenceWireMsg>) -> String {
     }
 }
 
-// whether a restart from the record would send the message again
-fn is_recorded(record: &SlotPersist, message: &CadenceWireMsg) -> bool {
+fn slot_record(store: &Store, slot: u64) -> Option<&SlotPersist> {
+    let mut entries = store.entries();
+    entries.find_map(|(key, value)| match value {
+        PersistValue::Slot(record) if *key == PersistKey::Slot(Slot(slot)) => Some(record),
+        _ => None,
+    })
+}
+
+fn window_record(store: &Store, window: u64) -> Option<&WindowPersist> {
+    let mut entries = store.entries();
+    let records = entries.find_map(|(key, value)| match value {
+        PersistValue::Windows(records) if *key == PersistKey::Windows => Some(records),
+        _ => None,
+    })?;
+    let mut windows = records.windows.iter();
+    windows.find(|record| record.window == window)
+}
+
+// Whether a restart from the store would send the message again, or the call
+// that sent it discarded its view in Coda.
+fn is_persisted(before: &Store, after: &Store, message: &CadenceWireMsg) -> bool {
+    let slot = message.slot().get();
+    if let CadenceWireMsg::Window { message, .. } = message {
+        let window = slot / SLOTS_PER_WINDOW;
+        let before = window_record(before, window).map(|record| &record.coda);
+        let record = window_record(after, window);
+        return record.is_some_and(|record| match message {
+            WindowMessage::Coda(message) => is_accounted_for(before, &record.coda, message),
+            WindowMessage::Finalized(deadline) => record.deadline == Some(*deadline),
+        });
+    }
+    let record = slot_record(after, slot);
+    record.is_some_and(|record| is_recorded(slot_record(before, slot), record, message))
+}
+
+// the same for a slot
+fn is_recorded(
+    before: Option<&SlotPersist>,
+    record: &SlotPersist,
+    message: &CadenceWireMsg,
+) -> bool {
     match message {
         CadenceWireMsg::Vote { entries, .. } => record.vote.as_ref() == Some(entries),
         CadenceWireMsg::PathVote { entries, .. } => record.path_vote.as_ref() == Some(entries),
@@ -965,9 +985,11 @@ fn is_recorded(record: &SlotPersist, message: &CadenceWireMsg) -> bool {
             matches!(&record.finalized, Some((finalized, _)) if finalized == metablock)
         }
         CadenceWireMsg::Coda { messages, .. } => {
+            let before = before.and_then(|record| record.coda.as_ref());
             messages.iter().all(|LaneMessage { lane, message }| {
+                let before = before.map(|lanes| &lanes[*lane]);
                 let coda = record.coda.as_ref();
-                coda.is_some_and(|lanes| lanes[*lane].sent.contains(message))
+                coda.is_some_and(|lanes| is_accounted_for(before, &lanes[*lane], message))
             })
         }
         CadenceWireMsg::Window { .. } => false,
@@ -1680,6 +1702,11 @@ fn coda_sent(trace: &Trace, slot: u64, lane: u8) -> Vec<(Timestamp, SlotCodaMess
     sent
 }
 
+fn stored_coda(sim: &Sim, id: u64, slot: u64, lane: u8) -> Option<CodaPersist<Choice<Entry>>> {
+    let lanes = sim.record(id, slot)?.coda.as_ref()?;
+    Some(lanes[Lane::new_unchecked(lane)].clone())
+}
+
 #[test]
 fn a_crash_inside_coda_recovers_its_votes() {
     let mut sim = Sim::new(4, 3);
@@ -1848,7 +1875,7 @@ fn coda_decides_in_view_one_with_its_leader_offline() {
         let sent = coda_sent(sim.trace(id), 0, 0);
         let proposed = |m: &SlotCodaMessage| (m.step, m.view) == (Step::Proposal, 1);
         assert!(!sent.iter().any(|(_, m)| proposed(m)));
-        // the quick timeout of 2Δ after entering the view, not the full 4Δ
+        // rule C: the timeout of 2Δ after entering the view, not the full 5Δ
         let first = |step, view| {
             let mut sent = sent.iter();
             sent.find(|(_, m)| (m.step, m.view) == (step, view))
@@ -1869,18 +1896,24 @@ fn coda_decides_in_view_one_with_its_leader_offline() {
 fn a_crash_anywhere_inside_coda_sends_no_conflicting_message() {
     let d = deadline(0);
     let mut inside = 0;
-    for offset in (95..270).step_by(5) {
+    // The inputs come at D + 2Δ. The dummy timer and rule C take 2Δ each, and
+    // SAFE, VOTE-1 and VOTE-2 one delay each: the decision is at D + 330.
+    for offset in (95..345).step_by(5) {
         let mut sim = a_split_with_an_offline_leader();
         let crash = d + TimestampDelta::from_millis(offset);
         let restart = crash + TimestampDelta::from_millis(35);
         sim.schedule_at(crash, Ev::Crash(2));
         sim.schedule_at(restart, Ev::Restart(2));
         sim.start();
+        sim.run_until(crash);
+        // is_persisted checked that the rest went with its view
+        let stored = stored_coda(&sim, 2, 0, 0).map_or(Vec::new(), |coda| coda.sent);
         sim.run_until(deadline(12));
         sim.check_invariants();
         let sent = coda_sent(sim.trace(2), 0, 0);
         let (before, after): (Vec<_>, Vec<_>) = sent.into_iter().partition(|(t, _)| *t <= crash);
-        for (_, message) in &before {
+        assert_eq!(before.is_empty(), stored.is_empty());
+        for message in &stored {
             assert!(
                 after.iter().any(|(_, again)| again == message),
                 "crash at D + {offset}: {message:?} is not repeated"
@@ -2053,7 +2086,8 @@ fn a_restart_of_all_validators_after_f_plus_one_finalized_recovers() {
 #[test]
 fn a_restart_of_all_validators_inside_coda_recovers() {
     let mut inside = 0;
-    for offset in (100..=120).step_by(5) {
+    // the timer of the adoption fires last at D + 100
+    for offset in (101..=121).step_by(5) {
         let mut sim = Sim::new(4, 2);
         sim.plan(0, 1, vec![partial(1, 0, &[0, 1])]);
         let crash = deadline(0) + TimestampDelta::from_millis(offset);
@@ -2069,6 +2103,46 @@ fn a_restart_of_all_validators_inside_coda_recovers() {
         check_recovered(&sim, &full, &format!("crash at D + {offset}"));
     }
     assert!(inside > 0, "every crash came after the decision");
+}
+
+// The three correct validators crash together at every stage of a fallback
+// that needs view 1.
+#[test]
+fn a_restart_of_all_validators_inside_a_view_change_recovers() {
+    let d = deadline(0);
+    let (mut in_dummy_view, mut in_view_one) = (0, 0);
+    for offset in (95..345).step_by(7) {
+        let mut sim = a_split_with_an_offline_leader();
+        let crash = d + TimestampDelta::from_millis(offset);
+        restart_together(&mut sim, crash, &[1, 2, 3]);
+        sim.start();
+        sim.run_until(crash);
+        let stored: Vec<_> = (1..4).map(|id| stored_coda(&sim, id, 0, 0)).collect();
+        let is_open = (1..4).all(|id| sim.commit(id, 0).is_none());
+        let views: BTreeSet<_> = stored.iter().flatten().map(|coda| coda.view).collect();
+        in_dummy_view += usize::from(is_open && views == BTreeSet::from([DUMMY_VIEW]));
+        in_view_one += usize::from(is_open && views == BTreeSet::from([1]));
+
+        sim.run_until(deadline(20));
+        sim.check_invariants();
+        for (id, coda) in (1..4).zip(stored) {
+            let case = format!("crash at D + {offset}: node {id}");
+            let after = coda_sent(sim.trace(id), 0, 0).into_iter();
+            let after: Vec<_> = after.filter(|(at, _)| *at > crash).collect();
+            for message in coda.iter().flat_map(|coda| &coda.sent) {
+                let is_repeated = after.iter().any(|(_, again)| again == message);
+                assert!(is_repeated, "{case} does not repeat {message:?}");
+            }
+            let (_, _, metablock, _) = sim.commit(id, 0).expect(&case);
+            if !views.is_empty() {
+                // the only value with support beyond f
+                assert_eq!(*metablock, sim.full_metablock(0), "{case}");
+            }
+            assert!(sim.commit(id, 11).is_some(), "{case} is stuck");
+        }
+    }
+    let covered = format!("{in_dummy_view} in the dummy view, {in_view_one} in view 1");
+    assert!(in_dummy_view > 5 && in_view_one > 5, "{covered}");
 }
 
 // Three of four crash together after every path vote and before they commit.

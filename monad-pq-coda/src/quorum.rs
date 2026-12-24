@@ -124,10 +124,6 @@ impl<V: Clone + PartialEq> VotePool<V> {
         true
     }
 
-    pub fn has_voted(&self, voter: ValidatorIndex) -> bool {
-        self.voters.contains(voter)
-    }
-
     pub fn voters(&self) -> &ValidatorSet {
         &self.voters
     }
@@ -136,10 +132,6 @@ impl<V: Clone + PartialEq> VotePool<V> {
     pub(crate) fn remove(&mut self, voter: ValidatorIndex) {
         self.voters.remove(voter);
         remove_from_buckets(&mut self.buckets, voter);
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.buckets.is_empty()
     }
 
     pub fn voters_of(&self, vote: &V) -> ValidatorSet {
@@ -206,10 +198,6 @@ impl<V: Clone + PartialEq> MultiPool<V> {
     pub(crate) fn remove(&mut self, voter: ValidatorIndex) {
         self.num_named.remove(&voter);
         remove_from_buckets(&mut self.buckets, voter);
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.buckets.is_empty()
     }
 
     pub fn voters_of(&self, value: &V) -> ValidatorSet {
@@ -351,7 +339,7 @@ pub(crate) mod tests {
         pool.add(index(0), 'a');
         pool.add(index(1), 'b');
         pool.remove(index(0));
-        assert!(!pool.has_voted(index(0)));
+        assert_eq!(pool.voters(), &set(&[1]));
         assert_eq!(pool.iter().collect::<Vec<_>>(), [(&'b', &set(&[1]))]);
         assert!(pool.add(index(0), 'b'));
         assert_eq!(pool.voters_of(&'b'), set(&[0, 1]));
@@ -398,6 +386,6 @@ pub(crate) mod tests {
 
         pool.remove(index(0));
         pool.remove(index(1));
-        assert!(pool.is_empty());
+        assert!(pool.buckets.is_empty());
     }
 }

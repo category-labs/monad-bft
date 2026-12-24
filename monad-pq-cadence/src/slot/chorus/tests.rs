@@ -28,7 +28,10 @@ use monad_pq_coda::{CodaMessage, CodaPersist, CountedVote, Step};
 use monad_pq_test_util::{epoch_with, epoch_with_stakes};
 
 use super::{
-    super::test_util::{decoded, invalid, proposal_header},
+    super::{
+        super::persist::tests::is_accounted_for,
+        test_util::{decoded, invalid, proposal_header},
+    },
     *,
 };
 
@@ -108,7 +111,9 @@ impl Node {
         node
     }
 
+    // the outputs of one call
     fn drain(&mut self) {
+        let before = self.stored.clone();
         while let Some(output) = self.chorus.poll() {
             match output {
                 PqSlotOutput::ScheduleAt(at, timer) => self.wakes.push((at, timer)),
@@ -116,7 +121,7 @@ impl Node {
                     assert_eq!(outbound.to, SlotRecipients::Broadcast);
                     let repeat = Some(RepeatUntil::CapAdvanced(SLOT));
                     assert_eq!(outbound.qos.repeat_until, repeat);
-                    self.assert_stored(&outbound.message);
+                    self.assert_stored(&before, &outbound.message);
                     self.sent.push(outbound.message);
                 }
                 PqSlotOutput::Local(command) => self.da.push(command),
@@ -135,7 +140,7 @@ impl Node {
     }
 
     // what leaves is in the record already
-    fn assert_stored(&self, message: &CadenceWireMsg) {
+    fn assert_stored(&self, before: &SlotPersist, message: &CadenceWireMsg) {
         let stored = &self.stored;
         let is_stored = match message {
             CadenceWireMsg::Vote { entries, .. } => stored.vote.as_ref() == Some(entries),
@@ -144,8 +149,9 @@ impl Node {
                 matches!(&stored.finalized, Some((finalized, _)) if finalized == metablock)
             }
             CadenceWireMsg::Coda { messages, .. } => messages.iter().all(|sent| {
+                let before = before.coda.as_ref().map(|lanes| &lanes[sent.lane]);
                 let coda = stored.coda.as_ref().unwrap();
-                coda[sent.lane].sent.contains(&sent.message)
+                is_accounted_for(before, &coda[sent.lane], &sent.message)
             }),
             CadenceWireMsg::Window { .. } => false,
         };
@@ -873,14 +879,15 @@ fn what_the_fallback_sends_while_it_recovers_is_stored_first() {
         value: input,
     };
     let counted = [1, 2].map(|sender| CountedVote {
-        view: 0,
         sender: ValidatorIndex::new_unchecked(sender),
         value: input,
     });
     let coda = CodaPersist {
+        started: true,
+        timer_start: Some(at(D + 2 * DELTA)),
         sent: vec![vote1],
         counted: counted.to_vec(),
-        decided: None,
+        ..CodaPersist::default()
     };
     let finalized = Some((lanes(vec![OUT]), CommitPath::HaltingGadget));
     for (halted, finalized) in [(false, None), (true, finalized)] {
@@ -894,6 +901,42 @@ fn what_the_fallback_sends_while_it_recovers_is_stored_first() {
         let node = Node::in_epoch(epoch_with(4, 1), stored).restarted(D + 3 * DELTA);
         let sent = &node.stored.coda.as_ref().unwrap()[Lane::new_unchecked(0)].sent;
         assert!(sent.iter().any(|message| message.step == Step::Vote2));
+    }
+}
+
+// The peers are in view 1 of the fallback before this node adopts: its entry
+// comes too late for the dummy vote, also after a restart.
+#[test]
+fn an_adoption_after_the_dummy_view_gives_no_vote_there() {
+    let mut node = Node::new(4, 1);
+    let lane = Lane::new_unchecked(0);
+    let message = CodaMessage {
+        step: Step::Safe,
+        view: 1,
+        value: Choice::Value(OUT),
+    };
+    for from in 1..3 {
+        let messages = vec![LaneMessage { lane, message }];
+        let slot = SLOT;
+        node.deliver(D + DELTA, from, CadenceWireMsg::Coda { slot, messages });
+    }
+    let coda = |node: &Node| node.stored.coda.as_ref().unwrap()[lane].clone();
+    assert_eq!((coda(&node).view, coda(&node).started), (1, false));
+
+    for from in 1..4 {
+        node.vote(D + DELTA, from, &[OUT]);
+        node.path(D + DELTA, from, &[OUT_FALLBACK]);
+    }
+    assert_eq!(node.adopted(), None);
+    node.wake(D + 2 * DELTA);
+    assert_eq!(node.adopted(), Some(vec![OUT]));
+    assert!(coda(&node).started);
+    let restarted = node.restarted(D + 3 * DELTA);
+    for node in [node, restarted] {
+        assert!(node.sent.iter().all(|message| match message {
+            CadenceWireMsg::Coda { messages, .. } => messages.iter().all(|m| m.message.view == 1),
+            _ => true,
+        }));
     }
 }
 
@@ -941,4 +984,56 @@ fn thresholds_weigh_stake() {
     node.finalized(D, 1, &[root(0, 0)]);
     assert_eq!(node.commits.len(), 1);
     assert_eq!(node.halts, 1);
+}
+
+// lem:qv:speculation, for four correct validators. DA resolves the root at one
+// of them only, and each hears two votes of the others before D + 2 Delta.
+#[test]
+#[ignore = "P-fallback-wait: ⊥ for an unresolved root reverses a speculation though nobody is faulty"]
+fn a_speculation_holds_if_nobody_is_faulty() {
+    let heard_votes = [[1, 2], [2, 3], [0, 3], [0, 1]];
+    let epoch = epoch_with(4, 1);
+    let instance = |me| {
+        let config = ChorusConfig {
+            delta: TimestampDelta::from_millis(DELTA),
+            credential: NodeCredential::dummy(me),
+        };
+        let context = QuantumChorus::context_at(&config, SLOT, &epoch).unwrap();
+        QuantumChorus::new(context, at(D))
+    };
+    let mut all: Vec<_> = (0..4).map(instance).collect();
+    let mut report = |to: usize, event| {
+        let j = Lane::new_unchecked(0);
+        all[to].handle_input(at(D - 1), ChorusDAEvent { j, event });
+    };
+    for to in 0..3 {
+        report(to, ProposalDAEvent::HeaderReceived(header(0, 0)));
+        report(to, ProposalDAEvent::ObligationFulfilled(pid(0, 0)));
+    }
+    report(0, decoded(pid(0, 0)));
+
+    let (mut speculated, mut finalized) = (None, None);
+    for step in 0..8 {
+        let now = at(D + step * DELTA);
+        for from in 0..4 {
+            let sender = NodeId::dummy(from as u64);
+            all[from].handle_deadline(now);
+            while let Some(output) = all[from].poll() {
+                match output {
+                    PqSlotOutput::Send(outbound) => {
+                        let message = outbound.message;
+                        let hears = |to: &usize| heard_votes[*to].contains(&from);
+                        for to in (0..4).filter(|to| !is_vote(&message) || hears(to)) {
+                            all[to].handle_message(now, sender, message.clone());
+                        }
+                    }
+                    PqSlotOutput::SpeculativeCommit(x) if from == 0 => speculated = Some(x),
+                    PqSlotOutput::Commit(x, _) if from == 0 => finalized = Some(x),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(speculated, Some(lanes(vec![root(0, 0)])));
+    assert_eq!(finalized, speculated, "finalized, not what was speculated");
 }

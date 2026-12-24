@@ -578,4 +578,8 @@ fn roots(metablock: &Metablock) -> Vec<(Lane, ProposalId)> {
 }
 
 #[cfg(test)]
+mod diff_tests;
+#[cfg(test)]
+mod reference;
+#[cfg(test)]
 mod tests;

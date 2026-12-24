@@ -41,6 +41,12 @@ pub trait Rule {
     // whether the value may be a vote in the dummy view
     fn is_input(value: &Self::Value) -> bool;
 
+    // how many values of CANDIDATE and of SAFE are kept of a sender in a view:
+    // no correct one names more
+    fn max_candidates(num_validators: usize) -> usize;
+
+    fn max_safe(num_validators: usize) -> usize;
+
     // the values with support >= 2f+1, which VOTE-2 may name
     fn supported(votes: &VotePool<Self::Value>, quorums: &Quorums) -> Vec<Self::Value>;
 
@@ -94,6 +100,14 @@ impl<T: CodaValue> Rule for Exact<T> {
         *value != Choice::Empty
     }
 
+    fn max_candidates(_: usize) -> usize {
+        4
+    }
+
+    fn max_safe(_: usize) -> usize {
+        4
+    }
+
     fn supported(votes: &VotePool<Choice<T>>, quorums: &Quorums) -> Vec<Choice<T>> {
         exact_support(votes, quorums, |voters| quorums.is_strong(voters))
     }
@@ -113,6 +127,15 @@ impl<T: CodaValue + Ord> Rule for InRange<T> {
 
     fn is_input(_: &T) -> bool {
         true
+    }
+
+    // the f+1 and 2f+1 of the sheet assume equal stake; n and 2n always hold
+    fn max_candidates(num_validators: usize) -> usize {
+        num_validators
+    }
+
+    fn max_safe(num_validators: usize) -> usize {
+        2 * num_validators
     }
 
     fn supported(votes: &VotePool<T>, quorums: &Quorums) -> Vec<T> {

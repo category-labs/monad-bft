@@ -16,7 +16,7 @@
 //! Test helpers shared by the tests of the monad-pq crates (dev-only).
 //! It depends on the mcp crates only, so monad-pq-api's tests can use it.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use bytes::Bytes;
 use monad_mcp_cadence::stub::types::{ProposalId, SignedProposalHeader};
@@ -72,6 +72,14 @@ pub fn epoch_of(n: u64) -> EpochHandle {
 
 pub fn single_proposer_epoch(n: u64) -> EpochHandle {
     epoch_with(n, 1)
+}
+
+// L42, L43 of Coda: whether an instance in view `current` keeps its own
+// messages of source view `view`, by the source views of those it recorded
+pub fn keeps_own_view(current: u64, recorded: impl Iterator<Item = u64>, view: u64) -> bool {
+    let future: BTreeSet<_> = recorded.filter(|recorded| *recorded > current).collect();
+    let lowest = future.iter().nth_back(1);
+    view == current || view > current && lowest.is_none_or(|lowest| view >= *lowest)
 }
 
 // the stub credential of `node`: its proposal keys derive from the node id

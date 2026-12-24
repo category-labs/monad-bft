@@ -19,9 +19,9 @@
 use alloy_rlp::{Decodable, Encodable, Header};
 use bytes::BufMut;
 use monad_mcp_common::MAX_VALIDATORS;
-use monad_pq_api::ValidatorIndex;
+use monad_pq_api::{Timestamp, ValidatorIndex};
 
-// 0 is the dummy view, which has no leader and no timer
+// 0 is the dummy view, which has no leader
 pub type View = u64;
 
 pub const DUMMY_VIEW: View = 0;
@@ -50,22 +50,40 @@ pub struct CodaMessage<V> {
     pub value: V,
 }
 
-// The first VOTE-1 this node counted of another validator in a view.
+impl<V> CodaMessage<V> {
+    // The view whose votes the message comes from, which it is stored and
+    // discarded with. CANDIDATE for the dummy view is malformed.
+    pub(crate) fn source_view(&self) -> View {
+        match self.step {
+            Step::Candidate => self.view.saturating_sub(1),
+            _ => self.view,
+        }
+    }
+}
+
+// The first VOTE-1 this node counted of another validator in its view.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CountedVote<V> {
-    pub view: View,
     pub sender: ValidatorIndex,
     pub value: V,
 }
 
-// What survives a crash. The sending rules read only the own messages, so a
-// restart keeps every restriction; peers repeat what this node received.
+// What survives a crash; peers repeat what this node received.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CodaPersist<V> {
-    // every message this validator broadcast, in order
+    // it has its input
+    pub started: bool,
+    // the current one
+    pub view: View,
+    // of its timer; None in the dummy view before the start
+    pub timer_start: Option<Timestamp>,
+    pub expired: bool,
+    // the 2f+1 SAFE that led into the view; None in the dummy view
+    pub entry_value: Option<V>,
+    // the own messages of the view and of the future ones kept, in order
     pub sent: Vec<CodaMessage<V>>,
-    // The votes behind each CANDIDATE. A faulty validator that could change
-    // them at a restart would make this node name ever more values.
+    // The votes of the view behind an own CANDIDATE or VOTE-2. A faulty voter
+    // that changed its vote over a restart could make the two contradict.
     pub counted: Vec<CountedVote<V>>,
     pub decided: Option<V>,
 }
@@ -73,6 +91,11 @@ pub struct CodaPersist<V> {
 impl<V> Default for CodaPersist<V> {
     fn default() -> Self {
         Self {
+            started: false,
+            view: DUMMY_VIEW,
+            timer_start: None,
+            expired: false,
+            entry_value: None,
             sent: Vec::new(),
             counted: Vec::new(),
             decided: None,
@@ -184,13 +207,13 @@ impl<V: Decodable> Decodable for CodaMessage<V> {
 impl<V: Encodable> Encodable for CountedVote<V> {
     fn encode(&self, out: &mut dyn BufMut) {
         let sender = self.sender.get();
-        let fields: [&dyn Encodable; 3] = [&self.view, &sender, &self.value];
+        let fields: [&dyn Encodable; 2] = [&sender, &self.value];
         alloy_rlp::encode_list::<_, dyn Encodable>(&fields, out);
     }
 
     fn length(&self) -> usize {
         let sender = self.sender.get();
-        let fields: [&dyn Encodable; 3] = [&self.view, &sender, &self.value];
+        let fields: [&dyn Encodable; 2] = [&sender, &self.value];
         alloy_rlp::list_length::<_, dyn Encodable>(&fields)
     }
 }
@@ -198,22 +221,17 @@ impl<V: Encodable> Encodable for CountedVote<V> {
 impl<V: Decodable> Decodable for CountedVote<V> {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let mut payload = Header::decode_bytes(buf, true)?;
-        let view = View::decode(&mut payload)?;
         let sender = ValidatorIndex::new(usize::decode(&mut payload)?, MAX_VALIDATORS)
             .ok_or(alloy_rlp::Error::Custom("validator index out of range"))?;
         let value = V::decode(&mut payload)?;
         finish(payload)?;
-        Ok(Self {
-            view,
-            sender,
-            value,
-        })
+        Ok(Self { sender, value })
     }
 }
 
-struct Decided<'a, V>(Option<&'a V>);
+struct Optional<'a, T>(Option<&'a T>);
 
-impl<V: Encodable> Encodable for Decided<'_, V> {
+impl<T: Encodable> Encodable for Optional<'_, T> {
     fn encode(&self, out: &mut dyn BufMut) {
         encode_option(self.0, out);
     }
@@ -223,17 +241,28 @@ impl<V: Encodable> Encodable for Decided<'_, V> {
     }
 }
 
+impl<V: Encodable> CodaPersist<V> {
+    fn with_fields<T>(&self, f: impl FnOnce(&[&dyn Encodable]) -> T) -> T {
+        f(&[
+            &self.started,
+            &self.view,
+            &Optional(self.timer_start.as_ref()),
+            &self.expired,
+            &Optional(self.entry_value.as_ref()),
+            &self.sent,
+            &self.counted,
+            &Optional(self.decided.as_ref()),
+        ])
+    }
+}
+
 impl<V: Encodable> Encodable for CodaPersist<V> {
     fn encode(&self, out: &mut dyn BufMut) {
-        let decided = Decided(self.decided.as_ref());
-        let fields: [&dyn Encodable; 3] = [&self.sent, &self.counted, &decided];
-        alloy_rlp::encode_list::<_, dyn Encodable>(&fields, out);
+        self.with_fields(|fields| alloy_rlp::encode_list::<_, dyn Encodable>(fields, out));
     }
 
     fn length(&self) -> usize {
-        let decided = Decided(self.decided.as_ref());
-        let fields: [&dyn Encodable; 3] = [&self.sent, &self.counted, &decided];
-        alloy_rlp::list_length::<_, dyn Encodable>(&fields)
+        self.with_fields(|fields| alloy_rlp::list_length::<_, dyn Encodable>(fields))
     }
 }
 
@@ -241,6 +270,11 @@ impl<V: Decodable> Decodable for CodaPersist<V> {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let mut payload = Header::decode_bytes(buf, true)?;
         let persist = Self {
+            started: bool::decode(&mut payload)?,
+            view: View::decode(&mut payload)?,
+            timer_start: decode_option(&mut payload)?,
+            expired: bool::decode(&mut payload)?,
+            entry_value: decode_option(&mut payload)?,
             sent: Vec::decode(&mut payload)?,
             counted: Vec::decode(&mut payload)?,
             decided: decode_option(&mut payload)?,
@@ -252,7 +286,7 @@ impl<V: Decodable> Decodable for CodaPersist<V> {
 
 #[cfg(test)]
 mod tests {
-    use monad_pq_api::{Entry, Timestamp};
+    use monad_pq_api::Entry;
     use monad_pq_test_util::pid;
 
     use super::*;
@@ -318,25 +352,29 @@ mod tests {
 
     fn counted<V: CodaValue>(values: &[V]) -> Vec<CountedVote<V>> {
         let mut votes = Vec::new();
-        for view in [DUMMY_VIEW, 1, View::MAX] {
-            for sender in [0, 1, MAX_VALIDATORS - 1] {
-                votes.extend(values.iter().cloned().map(|value| CountedVote {
-                    view,
-                    sender: index(sender),
-                    value,
-                }));
-            }
+        for sender in [0, 1, MAX_VALIDATORS - 1] {
+            votes.extend(values.iter().cloned().map(|value| CountedVote {
+                sender: index(sender),
+                value,
+            }));
         }
         votes
     }
 
     fn check_records<V: CodaValue>(values: &[V]) {
         for decided in values.iter().cloned().map(Some).chain([None]) {
-            check_codec(&CodaPersist {
-                sent: messages(values),
-                counted: counted(values),
-                decided,
-            });
+            for timer_start in times().map(Some).into_iter().chain([None]) {
+                check_codec(&CodaPersist {
+                    started: true,
+                    view: View::MAX,
+                    timer_start,
+                    expired: true,
+                    entry_value: decided.clone(),
+                    sent: messages(values),
+                    counted: counted(values),
+                    decided: decided.clone(),
+                });
+            }
         }
         check_codec(&CodaPersist {
             counted: counted(values),
@@ -357,7 +395,7 @@ mod tests {
     fn a_counted_vote_of_no_possible_validator_is_rejected() {
         let value = Timestamp::from_nanos(9);
         let decode = |sender: usize| {
-            let bytes = list(&[&1u64, &sender, &value]);
+            let bytes = list(&[&sender, &value]);
             alloy_rlp::decode_exact::<CountedVote<Timestamp>>(&bytes)
         };
         assert!(decode(MAX_VALIDATORS - 1).is_ok());

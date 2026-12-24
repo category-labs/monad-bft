@@ -15,9 +15,10 @@
 
 //! The conductor of Quantum Cadence. Slots are grouped into windows, counted
 //! from 0; the validators agree on the first deadline of every window after
-//! the first (`window`), and a window opens when its agreement halts. A
-//! validator gives its input to the agreement on window v once it knows the
-//! deadline of window v - 1 and completed that window past its sync boundary.
+//! the first (`window`). A validator gives its input to the agreement on window
+//! v once it knows the deadline of window v - 1 and completed that window past
+//! its sync boundary. It opens v once the agreement halted and window v - 1 is
+//! wholly complete, or itself open here and complete past that boundary.
 //! deviation(F-conductor-cap): no CapAdvance message. The mcp conductor
 //! trusts one peer's unsigned CapAdvance >= lag_threshold as a certificate;
 //! here the only jump is `handle_chain_cert`, from a ChainCert of Chain Sync.
@@ -68,7 +69,7 @@ impl ConductorConfig {
         slot_interval: TimestampDelta,
         genesis_deadline: Timestamp,
     ) -> Result<Self, InvalidConductorConfig> {
-        if sync_boundary_slots > slots_per_window {
+        if sync_boundary_slots >= slots_per_window {
             return Err(InvalidConductorConfig);
         }
         Ok(Self {
@@ -200,6 +201,8 @@ struct Window {
     // the table the instance was built with; it outlives an epoch change
     validators: Arc<ValidatorData>,
     agreement: WindowAgreement,
+    // by this process: a restart opens the window again
+    is_open: bool,
 }
 
 pub struct Conductor {
@@ -209,15 +212,15 @@ pub struct Conductor {
     // the highest ChainCert cap seen; slots below it are closed
     agreed_cap: Slot,
     // the agreements of windows 1.. that a peer or this node may still need;
-    // a window is open iff its agreement halted (window 0 always is)
+    // window 0 is always open
     windows: BTreeMap<u64, Window>,
     windows_changed: bool,
     outputs: VecDeque<ConductorOutput>,
 }
 
 impl Conductor {
-    // Opens window 0 and every window with a halted agreement, without the
-    // slots that are complete.
+    // Opens window 0 and every halted window that `may_open`, without the slots
+    // that are complete.
     pub fn recover(
         config: ConductorConfig,
         context: ConductorContext,
@@ -254,6 +257,7 @@ impl Conductor {
             let recovered = Window {
                 validators,
                 agreement,
+                is_open: false,
             };
             conductor.windows.insert(window, recovered);
         }
@@ -394,7 +398,31 @@ impl Conductor {
 
     fn is_open(&self, window: u64) -> bool {
         let live = self.windows.get(&window);
-        window == 0 || live.is_some_and(|live| live.agreement.is_halted())
+        window == 0 || live.is_some_and(|live| live.is_open)
+    }
+
+    // Bounds the open slots, as in the paper: the window before is wholly
+    // complete, or itself open here and complete past its sync boundary.
+    fn may_open(&self, window: u64) -> bool {
+        let Some(previous) = window.checked_sub(1) else {
+            return true;
+        };
+        let cap = self.completion.cap;
+        cap > self.config.last_slot(previous)
+            || self.is_open(previous) && cap > self.config.sync_boundary_slot(previous)
+    }
+
+    // ascending: a window that opens can let the next one open
+    fn open_halted(&mut self) {
+        let windows: Vec<u64> = self.windows.keys().copied().collect();
+        for window in windows {
+            let may_open = self.may_open(window);
+            let live = self.windows.get_mut(&window).expect("a live window");
+            if may_open && !live.is_open && live.agreement.is_halted() {
+                live.is_open = true;
+                self.open_window(window);
+            }
+        }
     }
 
     fn first_deadline(&self, window: u64) -> Option<Timestamp> {
@@ -413,6 +441,7 @@ impl Conductor {
             let created = Window {
                 validators,
                 agreement,
+                is_open: false,
             };
             self.windows.insert(window, created);
         }
@@ -454,12 +483,10 @@ impl Conductor {
     }
 
     fn drain_agreements(&mut self) {
-        let mut halted = Vec::new();
         for (window, live) in &mut self.windows {
             while let Some(output) = live.agreement.poll() {
                 match output {
                     WindowOutput::PersistChanged => self.windows_changed = true,
-                    WindowOutput::Halted => halted.push(*window),
                     WindowOutput::Broadcast(message) => {
                         let slot = self.config.first_slot(*window);
                         let everyone = ValidatorSet::full(live.validators.len());
@@ -475,12 +502,10 @@ impl Conductor {
                 }
             }
         }
-        for window in halted {
-            self.open_window(window);
-        }
+        self.open_halted();
     }
 
-    // once per window and process: a halted agreement does nothing more
+    // once per window and process
     fn open_window(&mut self, window: u64) {
         let Some(first_deadline) = self.first_deadline(window) else {
             return;
@@ -503,6 +528,9 @@ impl Conductor {
 }
 
 #[cfg(test)]
+mod long_runs;
+
+#[cfg(test)]
 mod tests {
     use std::{cell::Cell, iter};
 
@@ -511,7 +539,7 @@ mod tests {
     use monad_pq_test_util::epoch_of;
 
     use super::*;
-    use crate::persist::WindowPersist;
+    use crate::persist::{WindowPersist, tests::is_accounted_for};
 
     const W: u64 = 4;
     const INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
@@ -700,7 +728,8 @@ mod tests {
                     return;
                 }
                 self.now = self.now.max(next);
-                if next_due != Some(next) {
+                // the messages of an instant go before its timers
+                if next_ev == Some(next) {
                     let (_, ev) = self.queue.pop_first().unwrap();
                     self.handle(ev);
                     continue;
@@ -871,6 +900,7 @@ mod tests {
             }
             let is_torn = crash.is_some_and(|(_, when)| when == CrashAt::BetweenPersists);
             let store = &mut self.nodes[id as usize].store;
+            let before = store.windows.clone();
             let mut released = Vec::new();
             for (position, output) in outputs.into_iter().enumerate() {
                 match output {
@@ -892,13 +922,14 @@ mod tests {
             }
             if crash.is_none() {
                 for output in released {
-                    self.release(id, output);
+                    self.release(id, &before, output);
                 }
             }
             true
         }
 
-        fn release(&mut self, id: u64, output: ConductorOutput) {
+        // `before`: the records that the call found
+        fn release(&mut self, id: u64, before: &WindowsPersist, output: ConductorOutput) {
             match output {
                 ConductorOutput::PersistWindows(_) => unreachable!("written"),
                 ConductorOutput::CloseSlots { cap } => {
@@ -918,10 +949,16 @@ mod tests {
                     };
                     let node = &mut self.nodes[id as usize];
                     let window = slot.get() / W;
-                    let mut records = node.store.windows.windows.iter();
-                    let record = records.find(|record| record.window == window).unwrap();
+                    let record_in = |records: &WindowsPersist| {
+                        let mut records = records.windows.iter();
+                        records.find(|record| record.window == window).cloned()
+                    };
+                    let record = record_in(&node.store.windows).unwrap();
+                    let before = record_in(before).map(|record| record.coda);
                     let written = match &message {
-                        WindowMessage::Coda(message) => record.coda.sent.contains(message),
+                        WindowMessage::Coda(message) => {
+                            is_accounted_for(before.as_ref(), &record.coda, message)
+                        }
                         WindowMessage::Finalized(value) => record.deadline == Some(*value),
                     };
                     assert!(written, "sent before it was persisted");
@@ -939,6 +976,8 @@ mod tests {
             let node = &mut self.nodes[id as usize];
             let first = *slots.keys().next().expect("not empty");
             let window = first.get() / W;
+            let last = node.open.keys().next_back();
+            assert!(last.is_none_or(|last| *last < first), "out of order");
             node.window_order.push(window);
             let incomplete = |slot: &u64| {
                 let slot = Slot(*slot);
@@ -967,6 +1006,12 @@ mod tests {
                     self.queue.insert((time, self.seq), complete);
                 }
             }
+            // the conductor knows of the completion that this call reports
+            let conductor = node.conductor.as_ref().expect("a live node");
+            let incomplete = |slot: &&Slot| !conductor.is_completed(**slot);
+            let left = node.open.keys().filter(incomplete).count() as u64;
+            let most = 2 * W - config().sync_boundary_slots.get();
+            assert!(left <= most, "node {id} has {left} open slots");
         }
 
         // the inputs of the correct validators, as they sent them
@@ -1204,12 +1249,130 @@ mod tests {
     }
 
     #[test]
-    fn a_window_learned_before_its_predecessor_opens_first() {
+    fn a_window_learned_before_its_predecessor_opens_after_it() {
         let mut sim = Sim::new(4);
-        sim.drop = Box::new(|now, _, to, slot, _| to == 3 && slot == Slot(4) && now < at(1_800));
+        let learned = at(1_800);
+        sim.drop = Box::new(move |now, _, to, slot, _| to == 3 && slot == Slot(4) && now < learned);
+        sim.run(at(1_790));
+        let halted = |record: &WindowPersist| record.window == 2 && record.halted;
+        assert!(sim.nodes[3].store.windows.windows.iter().any(halted));
+        assert_eq!(sim.nodes[3].window_order, [0]);
         sim.run(at(4_000));
         sim.check(&[0, 1, 2, 3], 7);
-        assert_eq!(sim.nodes[3].window_order[..4], [0, 2, 3, 1]);
+        assert_eq!(sim.nodes[3].window_order[..4], [0, 1, 2, 3]);
+    }
+
+    fn halted(window: u64, deadline: Timestamp) -> WindowPersist {
+        WindowPersist {
+            window,
+            deadline: Some(deadline),
+            halted: true,
+            ..WindowPersist::default()
+        }
+    }
+
+    // by the Finalized of a quorum of the others
+    fn halt(conductor: &mut Conductor, window: u64, deadline: Timestamp) -> Vec<u64> {
+        for from in [1, 2, 3] {
+            let finalized = WindowMessage::Finalized(deadline);
+            conductor.handle_message(at(1), NodeId::dummy(from), Slot(window * W), finalized);
+        }
+        assert!(conductor.windows[&window].agreement.is_halted());
+        opened(&drain(conductor))
+    }
+
+    #[test]
+    fn a_restart_keeps_a_halted_window_closed_until_the_sync_boundary() {
+        let progress = ConductorProgress {
+            windows: WindowsPersist {
+                windows: vec![halted(1, at(5_000))],
+            },
+            ..genesis()
+        };
+        let mut conductor = conductor(4, 0, progress, at(0));
+        assert_eq!(opened(&drain(&mut conductor)), [0, 1, 2, 3]);
+        assert_eq!(conductor.deadline_of(Slot(4)), Some(at(5_000)));
+        conductor.handle_slot_completed(at(1), Slot(0));
+        assert!(opened(&drain(&mut conductor)).is_empty());
+        assert!(!conductor.has_opened(Slot(4)));
+        conductor.handle_slot_completed(at(1), Slot(1));
+        assert_eq!(opened(&drain(&mut conductor)), [4, 5, 6, 7]);
+        assert!(conductor.has_opened(Slot(4)));
+    }
+
+    #[test]
+    fn a_window_waits_for_the_halt_before_it_after_a_cert_past_the_sync_boundary() {
+        let mut conductor = conductor(4, 0, genesis(), at(0));
+        drain(&mut conductor);
+        assert!(halt(&mut conductor, 2, natural(2)).is_empty());
+        assert!(conductor.handle_chain_cert(at(1), Slot(6)));
+        assert!(opened(&drain(&mut conductor)).is_empty());
+        assert_eq!(
+            halt(&mut conductor, 1, natural(1)),
+            [6, 7, 8, 9, 10, 11],
+            "both windows, in their order"
+        );
+    }
+
+    #[test]
+    fn a_cert_past_the_last_slot_of_a_window_opens_the_next_one_at_once() {
+        let mut conductor = conductor(4, 0, genesis(), at(0));
+        drain(&mut conductor);
+        assert!(halt(&mut conductor, 2, natural(2)).is_empty());
+        // all of window 1 but its last slot
+        assert!(conductor.handle_chain_cert(at(1), Slot(7)));
+        assert!(opened(&drain(&mut conductor)).is_empty());
+        assert!(conductor.handle_chain_cert(at(1), Slot(8)));
+        assert_eq!(opened(&drain(&mut conductor)), [8, 9, 10, 11]);
+        assert!(!conductor.has_opened(Slot(7)), "window 1 is not known");
+    }
+
+    // Both agreements have an input, so nothing else opens a window later on.
+    #[test]
+    fn one_call_opens_two_halted_windows_in_their_order() {
+        let decided = |window| WindowPersist {
+            coda: CodaPersist {
+                started: true,
+                ..CodaPersist::default()
+            },
+            ..halted(window, natural(window))
+        };
+        let progress = |agreed_cap| ConductorProgress {
+            agreed_cap,
+            halted: BTreeSet::new(),
+            windows: WindowsPersist {
+                windows: vec![decided(1), decided(2)],
+            },
+        };
+        // past the sync boundary of window 1
+        let cap = Slot(6);
+        let mut restarted = conductor(4, 0, progress(cap), at(0));
+        assert_eq!(opened(&drain(&mut restarted)), [6, 7, 8, 9, 10, 11]);
+
+        let mut waiting = conductor(4, 0, progress(Slot::FIRST), at(0));
+        assert_eq!(opened(&drain(&mut waiting)), [0, 1, 2, 3]);
+        assert!(waiting.handle_chain_cert(at(1), cap));
+        assert_eq!(opened(&drain(&mut waiting)), [6, 7, 8, 9, 10, 11]);
+    }
+
+    // the cap is in window 3, whose first slot is 12
+    #[test]
+    fn recovery_opens_the_windows_above_the_trimmed_ones() {
+        let above = [halted(3, natural(3)), halted(4, natural(4))];
+        for below in [vec![], vec![halted(2, natural(2))]] {
+            let progress = ConductorProgress {
+                agreed_cap: Slot(13),
+                halted: BTreeSet::new(),
+                windows: WindowsPersist {
+                    windows: below.into_iter().chain(above.clone()).collect(),
+                },
+            };
+            let mut conductor = conductor(4, 0, progress, at(0));
+            assert_eq!(opened(&drain(&mut conductor)), [13, 14, 15]);
+            assert!(!conductor.has_opened(Slot(16)));
+            conductor.handle_slot_completed(at(1), Slot(13));
+            assert_eq!(opened(&drain(&mut conductor)), [16, 17, 18, 19]);
+        }
     }
 
     #[test]

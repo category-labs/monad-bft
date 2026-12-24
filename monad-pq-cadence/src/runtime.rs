@@ -301,6 +301,7 @@ mod tests {
     use crate::{
         conductor::{ConductorConfig, ConductorContext, ConductorProgress},
         message::WindowMessage,
+        persist::WindowPersist,
     };
 
     const DELTA: TimestampDelta = TimestampDelta::from_millis(50);
@@ -523,10 +524,13 @@ mod tests {
         }
     }
 
+    // window 1 may open: the cert passes the sync boundary of window 0
     fn learn_window_1(
         runtime: &mut Runtime<StubSlot>,
         store: &mut Store,
     ) -> Vec<RuntimeOutput<StubSlot>> {
+        runtime.handle_chain_cert(at(5), Slot(2));
+        drain(runtime, store);
         for from in [1, 2] {
             let message = WindowMessage::Finalized(at(700));
             runtime.receive(at(10), NodeId::dummy(from), window_message(4, message));
@@ -581,7 +585,35 @@ mod tests {
         // 4 is armed, 5 is not
         runtime.handle_due(at(850));
         let outputs = drain(&mut runtime, &mut store);
-        assert_eq!(committed(&outputs), vec![0, 1, 2, 3, 4]);
+        assert_eq!(committed(&outputs), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn a_record_waits_until_its_halted_window_may_open() {
+        let mut store = store_without_windows(&[(4, false), (5, true)]);
+        store.windows.windows.push(WindowPersist {
+            window: 1,
+            deadline: Some(at(700)),
+            halted: true,
+            ..WindowPersist::default()
+        });
+        let mut runtime = start(4, &store, at(0));
+        let outputs = drain(&mut runtime, &mut store);
+        assert_eq!(opened(&outputs).len(), 4);
+        // slot 0 completes, which is not enough
+        runtime.handle_due(at(200));
+        let outputs = drain(&mut runtime, &mut store);
+        assert_eq!(committed(&outputs), vec![0]);
+        let waiting: Vec<_> = runtime.unopened.keys().copied().collect();
+        assert_eq!(waiting, vec![Slot(4), Slot(5)]);
+
+        runtime.handle_due(at(300));
+        let outputs = drain(&mut runtime, &mut store);
+        let window_1 = vec![(4, at(700)), (5, at(800)), (6, at(900)), (7, at(1_000))];
+        assert_eq!(opened(&outputs), window_1);
+        assert_eq!(persisted(&outputs), vec![1, 6, 7]);
+        assert_eq!(committed(&outputs), vec![1, 5]);
+        assert!(runtime.unopened.is_empty());
     }
 
     #[test]
@@ -600,6 +632,8 @@ mod tests {
     fn a_finalized_window_that_is_not_halted_replays_nothing() {
         let mut store = store_without_windows(&[(4, true)]);
         let mut runtime = start(7, &store, at(0));
+        // past the sync boundary of window 0
+        runtime.handle_chain_cert(at(5), Slot(2));
         drain(&mut runtime, &mut store);
         let finalized = |from| {
             let message = window_message(4, WindowMessage::Finalized(at(700)));
@@ -672,6 +706,9 @@ mod tests {
         let outputs = drain(&mut runtime, &mut store);
         assert!(matches!(outputs[..], [RuntimeOutput::Local(Slot(0), _)]));
 
+        // past the sync boundary of window 0
+        runtime.handle_chain_cert(at(1), Slot(2));
+        drain(&mut runtime, &mut store);
         for from in [1, 2] {
             let message = WindowMessage::Finalized(at(700));
             runtime.receive(at(1), NodeId::dummy(from), window_message(4, message));

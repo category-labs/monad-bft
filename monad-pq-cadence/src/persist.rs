@@ -321,15 +321,38 @@ impl Decodable for PersistValue {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use monad_pq_api::ValidatorIndex;
-    use monad_pq_coda::{CodaMessage, CountedVote, Step};
+    use monad_pq_coda::{CodaMessage, CountedVote, Step, View};
+    use monad_pq_test_util::keeps_own_view;
 
     use super::*;
     use crate::message::tests::{assert_roundtrip, included};
 
     fn lanes<T>(values: Vec<T>) -> Lanes<T> {
         Lanes::from_vec(values).unwrap()
+    }
+
+    // the view a message is discarded with; Coda does not export its own
+    fn source_view<V>(message: &CodaMessage<V>) -> View {
+        let is_candidate = message.step == Step::Candidate;
+        message.view - u64::from(is_candidate)
+    }
+
+    fn keeps<V>(record: &CodaPersist<V>, view: View) -> bool {
+        keeps_own_view(record.view, record.sent.iter().map(source_view), view)
+    }
+
+    // Whether what a call sent is in the record, or its view was discarded by
+    // that very call. `before` is the record stored when the call began.
+    pub(crate) fn is_accounted_for<V: PartialEq>(
+        before: Option<&CodaPersist<V>>,
+        after: &CodaPersist<V>,
+        message: &CodaMessage<V>,
+    ) -> bool {
+        let view = source_view(message);
+        let was_kept = before.is_none_or(|before| keeps(before, view));
+        after.sent.contains(message) || was_kept && !keeps(after, view)
     }
 
     #[test]
@@ -345,6 +368,11 @@ mod tests {
     fn records_round_trip() {
         let metablock = lanes(vec![included(1), Entry::Excluded, included(3)]);
         let coda = metablock.clone().map(|entry| CodaPersist {
+            started: true,
+            view: 1,
+            timer_start: Some(Timestamp::from_millis(5)),
+            expired: true,
+            entry_value: Some(Choice::Value(entry)),
             sent: vec![
                 CodaMessage {
                     step: Step::Vote1,
@@ -358,7 +386,6 @@ mod tests {
                 },
             ],
             counted: vec![CountedVote {
-                view: 0,
                 sender: ValidatorIndex::new_unchecked(2),
                 value: Choice::Value(entry),
             }],
@@ -393,8 +420,8 @@ mod tests {
                     view: 0,
                     value: deadline,
                 }],
-                counted: Vec::new(),
                 decided: Some(deadline),
+                ..CodaPersist::default()
             },
             deadline: Some(deadline),
             halted: true,

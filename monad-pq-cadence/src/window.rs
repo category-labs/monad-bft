@@ -19,7 +19,7 @@
 use std::collections::VecDeque;
 
 use monad_pq_api::{Timestamp, ValidatorIndex};
-use monad_pq_coda::{Coda, CodaConfig, CodaOutput, CodaPersist, DUMMY_VIEW, InRange, Step};
+use monad_pq_coda::{Coda, CodaConfig, CodaOutput, CodaPersist, InRange};
 
 use super::{halting::HaltingGadget, message::WindowMessage, persist::WindowPersist};
 
@@ -30,8 +30,6 @@ pub enum WindowOutput {
     PersistChanged,
     // to every validator of the window; the own message is counted already
     Broadcast(WindowMessage),
-    // the window may open; a recovered instance that had halted repeats it
-    Halted,
 }
 
 pub struct WindowAgreement {
@@ -77,7 +75,6 @@ impl WindowAgreement {
                 let sent = coda.sent.iter().cloned().map(WindowMessage::Coda);
                 let messages = sent.chain([WindowMessage::Finalized(deadline)]);
                 outputs.extend(messages.map(WindowOutput::Broadcast));
-                outputs.push_back(WindowOutput::Halted);
                 State::Halted { deadline, coda }
             }
             WindowPersist { deadline, coda, .. } => {
@@ -114,8 +111,7 @@ impl WindowAgreement {
 
     // read from the record, so a restart never gives a second input
     pub fn has_input(&self) -> bool {
-        let mut sent = self.coda_record().sent.iter();
-        sent.any(|message| message.step == Step::Vote1 && message.view == DUMMY_VIEW)
+        self.coda_record().started
     }
 
     pub fn record(&self, window: u64) -> WindowPersist {
@@ -188,7 +184,6 @@ impl WindowAgreement {
             let coda = running.coda.persistent().clone();
             self.state = State::Halted { deadline, coda };
             self.outputs.push_back(WindowOutput::PersistChanged);
-            self.outputs.push_back(WindowOutput::Halted);
         }
     }
 }
@@ -241,7 +236,7 @@ mod tests {
     use std::iter;
 
     use monad_pq_api::{Slot, TimestampDelta};
-    use monad_pq_coda::{CodaMessage, Quorums};
+    use monad_pq_coda::{CodaMessage, DUMMY_VIEW, Quorums, Step};
     use monad_pq_test_util::epoch_of;
 
     use super::*;
@@ -288,6 +283,7 @@ mod tests {
         // the own message, looped back, counts for nobody
         deliver(&mut agreement, 0, finalized(DEADLINE));
         assert!(drain(&mut agreement).is_empty());
+        assert!(!agreement.is_halted());
 
         // the second match finalizes; with the own one that is a quorum
         deliver(&mut agreement, 2, finalized(DEADLINE));
@@ -295,9 +291,9 @@ mod tests {
             WindowOutput::PersistChanged,
             WindowOutput::Broadcast(finalized(DEADLINE)),
             WindowOutput::PersistChanged,
-            WindowOutput::Halted,
         ];
         assert_eq!(drain(&mut agreement), expected);
+        assert!(agreement.is_halted());
         assert_eq!(agreement.deadline(), Some(DEADLINE));
 
         deliver(&mut agreement, 3, finalized(DEADLINE));
@@ -329,7 +325,7 @@ mod tests {
         let outputs = drain(&mut recovered);
         assert_eq!(outputs.iter().filter(|out| **out == announced).count(), 1);
         assert!(outputs.contains(&vote(DEADLINE)));
-        assert!(!outputs.contains(&WindowOutput::Halted));
+        assert!(!recovered.is_halted());
         assert_eq!(recovered.record(1), record);
 
         deliver(&mut recovered, 1, finalized(DEADLINE));
@@ -362,13 +358,8 @@ mod tests {
             let message = CodaMessage { step, view, value };
             deliver(&mut agreement, from, WindowMessage::Coda(message));
         }
-        // validator 0 leads view 1; its proposal and vote stop that timer
-        let (step, view, value) = (Step::Safe, 2, DEADLINE);
-        for from in [1, 2] {
-            let message = CodaMessage { step, view, value };
-            deliver(&mut agreement, from, WindowMessage::Coda(message));
-        }
-        assert!(agreement.next_due().is_some());
+        // validator 0 leads view 1, and its vote leaves the 5 Delta running
+        assert_eq!(agreement.next_due(), Some(at(1 + 5 * 50)));
         for from in [1, 2] {
             deliver(&mut agreement, from, finalized(DEADLINE));
         }
@@ -386,6 +377,6 @@ mod tests {
             assert!(outputs.contains(&WindowOutput::Broadcast(WindowMessage::Coda(message))));
         }
         assert!(outputs.contains(&WindowOutput::Broadcast(finalized(DEADLINE))));
-        assert!(outputs.contains(&WindowOutput::Halted));
+        assert!(recovered.is_halted());
     }
 }
