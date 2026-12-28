@@ -34,6 +34,7 @@ mod rules;
 mod skew;
 mod spoofing;
 mod statesync;
+mod timing_attacks;
 mod txs;
 mod udp;
 mod wan;

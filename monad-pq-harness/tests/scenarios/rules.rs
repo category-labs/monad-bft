@@ -47,6 +47,19 @@ pub(crate) fn median_lag_ms(run: &RunView<'_>, node: u64, slots: std::ops::Range
     lags[lags.len() / 2]
 }
 
+pub(crate) fn path_mix(run: &RunView<'_>, node: u64, slots: std::ops::Range<u64>) -> PathMix {
+    PathMix::of(
+        run.commit_paths(node)
+            .filter(|(slot, _)| slots.contains(&slot.0))
+            .map(|(_, path)| path),
+    )
+}
+
+pub(crate) fn all_fast(run: &RunView<'_>, node: u64, slots: std::ops::Range<u64>) -> bool {
+    let mix = path_mix(run, node, slots.clone());
+    mix.fast == mix.total() && mix.fast as usize == slots.count()
+}
+
 fn late_votes() -> Scenario {
     base()
         .late_votes(WINDOW, 2, LATE_BY)

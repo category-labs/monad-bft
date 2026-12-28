@@ -30,7 +30,7 @@ use crate::{
     partition::{
         SLOTS, SPLIT, commits_within, nothing_commits_in_the_window, split, split_offsets,
     },
-    rules::{lag_ms, median_lag_ms},
+    rules::{all_fast, lag_ms, median_lag_ms},
 };
 
 const WINDOW: Range<Slot> = Slot(SPLIT.0)..Slot(SPLIT.1);
@@ -286,15 +286,6 @@ fn quiet_votes() -> Scenario {
 
 fn added_lag_ms(run: &RunView<'_>, node: u64, slots: Range<u64>) -> i128 {
     median_lag_ms(run, node, slots) - median_lag_ms(run, node, BEFORE)
-}
-
-fn all_fast(run: &RunView<'_>, node: u64, slots: Range<u64>) -> bool {
-    let mix = PathMix::of(
-        run.commit_paths(node)
-            .filter(|(slot, _)| slots.contains(&slot.0))
-            .map(|(_, path)| path),
-    );
-    mix.fast == mix.total() && mix.fast as usize == slots.count()
 }
 
 fn slowed_slots(run: &RunView<'_>, node: u64, by: i128) -> usize {

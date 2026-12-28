@@ -382,7 +382,17 @@ mempools(4, SLOTS)
 | `.jitter(max: Duration)` | the base network becomes 10 ms plus up to `max` hashed per link and send time; a precondition, scopes nothing |
 | `.clock_offset(node: u64, offset: Offset)` | the node's clock runs ahead (negative: behind); scopes nothing; if a quorum's clocks are behind, the run is extended by the lag + 3Δ |
 
-Prefer `.link` (every backend) to `.link_latency` and `.jitter`.
+Prefer `.link` (every backend) to `.link_latency` and `.jitter`. The default sim network
+is `sim::LATENCY` (10 ms) on every link, lossless: a message arrives that long after it
+leaves its sender's wire rules, so a rule delay of `d` lands it `d + LATENCY` after the send.
+
+**Slot timers.** A node votes on slot s at `deadline(s)` (D), or earlier once every
+occupied lane is positive at it; it path-votes at D+Δ once a quorum has voted, or as
+soon as every lane has a matching quorum of votes; it adopts and starts Coda at D+2Δ.
+Under `Sim`, D+Δ falls half a slot interval past a slot boundary. A path vote at D+Δ is
+fast on a lane only if the votes it holds by then match on it, so delaying votes that
+all match only postpones the fast path; it is lost when votes cast at D disagree without
+the late one (`timing_attacks.rs` forces votes at D with a header that lands after it).
 
 ## 5. Sim hatches
 
@@ -396,7 +406,7 @@ unless noted. Use one only where no typed op says it.
 | `.sim_network(network: Fn(&Config) -> Network<NodeId, SimMessage>)` | the whole network; at most once; **scopes every node for the whole run** |
 | `.sim_drop(nodes: [u64], rule: Fn(&Config) -> DropRule)` | a drop rule applied only to messages from or to the listed nodes; scopes only them; counted, vacuous at zero |
 | `.sim_drop_during(from: Slot, to: Slot, nodes: [u64], rule: ..)` | the same within a window |
-| `.sim_delay(nodes: [u64], delay: Fn(&Config) -> DelayRule)` | the listed nodes delay a send by the `Some(d)` the rule returns; counted, vacuous at zero |
+| `.sim_delay(nodes: [u64], delay: Fn(&Config) -> DelayRule)` | the listed nodes delay a send by the `Some(d)` the rule returns, given the send time (`Time.0`, sim nanoseconds); counted, vacuous at zero |
 | `.sim_delay_during(from: Slot, to: Slot, nodes: [u64], delay: ..)` | the same within a window |
 | `.sim_at(at: Slot, act: Fn(&mut Swarm<SimNode>, &Needs))` | change the swarm at a deadline; **scopes every node from `at`** |
 | `.sim_probe(at: Slot, probe: FnOnce(&Swarm<SimNode>, &Needs))` | read-only at a deadline, sequential run only; scopes nothing |
@@ -497,7 +507,7 @@ captured by both closures.
 | `blocks_on(path)`, `committed_on(path)` | `Vec<Slot>` |
 | `block_time(slot)`, `commit_time(slot)`, `first_sent_at(kind, slot)` | `Option<Time>` (sim time) |
 | `decided()`, `last_committed_by(time)` | `Vec<(Slot, Time, CommitPath)>`, `Option<Slot>` |
-| `sends()`, `traffic()` | `&[Sent]` (`Sent { at, kind, message, to: [(node, time)], dropped }`: `to` were handed to the network, `dropped` were dropped by wire rules; link loss and `.sim_network` act later), per-kind traffic |
+| `sends()`, `traffic()` | `&[Sent]` (`Sent { at, kind, message, to: [(node, time)], dropped }`: `to` were handed to the network at that time, after any wire-rule or `.sim_delay` delay, `dropped` were dropped by wire rules; link loss and `.sim_network` act later), per-kind traffic |
 | `sent(kind)`, `delivered(kind)`, `empty_blocks()`, `excluded_in_blocks()`, `excluded_in_votes()` | `u64` |
 | `sent_votes()`, `own_votes()`, `equivocations()` | `Vec<SentVote>`, own votes by `VoteKey`, `Vec<VoteKey>` |
 | `acted_by_rule()` | `Vec<u64>`: per wire rule, what it acted on at this sender |
@@ -671,6 +681,12 @@ sim: the cheapest backend for a protocol question on which every op runs
 | `.sim_at(s, ..)` | **every node, s .. end** |
 | `.sim_network(..)` | **every node, whole run** |
 | `.sim_observe`, `.sim_probe`, `.jitter`, `.clock_offset`, `.double_vote`, `.node_config`, `.txs`, checks | nothing |
+
+A windowed op (a typed wire op, a `_during` hatch, `.inject`, `.inject_fragment`,
+`.link_latency`) whose last slot (a hold: its release) plus the 10-slot recovery allowance
+reaches `slots` is refused under every outcome, naming the `.slots(..)` that works; a
+restart is checked the same way plus K (10 slots) under `Assert` only, a short join plus K
+under every outcome.
 
 A wire op's nodes: every node for `.partition` and `.mtu`; the node for `.isolate`,
 `.late_votes`, `.drop_last_fragment`, `.delay_past_ttl`; senders and recipients for
