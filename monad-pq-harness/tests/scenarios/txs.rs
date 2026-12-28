@@ -72,6 +72,21 @@ fn rpc_like_and_random() -> Scenario {
         .check(every_tx_commits_once_on_every_node)
 }
 
+fn forwarded_twice() -> Scenario {
+    let duplicate = Rule {
+        name: "every forwarded tx twice".to_owned(),
+        window: Slot(16)..Slot(44),
+        matcher: Match::any().kinds(["tx"]),
+        action: Action::Duplicate {
+            per_million: 1_000_000,
+        },
+    };
+    client_txs().rule(duplicate).check(|run, _| {
+        let copies: u64 = (0..run.nodes()).map(|node| run.copies(node)).sum();
+        assert!(run.acted(0) > 0 && copies > 0, "{copies}");
+    })
+}
+
 const ISOLATED: u64 = 0;
 const ISOLATION: (u64, u64) = (40, 75);
 
@@ -141,6 +156,18 @@ scenario! {
 
     fn txs_to_an_isolated_node_miss_the_commit_window_when_judged() {
         isolated_target(Outcome::ExpectViolation(Some(Safety::TxCommitted)))
+    }
+
+    fn every_forwarded_tx_delivered_twice_still_commits_once() {
+        forwarded_twice()
+    }
+
+    fn every_forwarded_tx_delivered_twice_still_commits_once_in_process() {
+        forwarded_twice().pin(Backend::InProcess)
+    }
+
+    fn every_forwarded_tx_delivered_twice_still_commits_once_on_udp() {
+        forwarded_twice().pin(Backend::Udp)
     }
 
     fn a_tx_sent_to_two_lane_holders_commits_twice() {

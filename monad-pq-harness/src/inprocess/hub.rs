@@ -39,7 +39,7 @@ use crate::{
     lock,
     mover::{Datagram, Mover},
     offset::{Offset, WallClock},
-    rules::{Armed, Count, Engine, Fate, Held, LiveBoard, Trigger, View, framing},
+    rules::{Armed, Count, Decision, Engine, Fate, Held, LiveBoard, Trigger, View, framing},
     run_record::{HubCounts, InjectCounters},
     scenario::FragmentAttack,
     sim::{cadence_slot_of, wire_kind},
@@ -129,6 +129,7 @@ struct Inbound {
     to_down_before_end: AtomicU64,
     to_down_after_end: AtomicU64,
     unaddressed: AtomicU64,
+    copies: AtomicU64,
     scheduled_down: AtomicBool,
     to_scheduled_down: AtomicU64,
     poisons: Mutex<VecDeque<(Instant, Poison)>>,
@@ -143,7 +144,7 @@ pub(crate) struct Hub {
     end: Instant,
     clock: WallClock,
     board: Arc<LiveBoard>,
-    held: Mutex<Held<(u64, Datagram)>>,
+    held: Mutex<Held<(u64, Datagram, bool)>>,
     held_changed: Notify,
 }
 
@@ -171,6 +172,7 @@ impl Hub {
                     to_down_before_end: AtomicU64::new(0),
                     to_down_after_end: AtomicU64::new(0),
                     unaddressed: AtomicU64::new(0),
+                    copies: AtomicU64::new(0),
                     scheduled_down: AtomicBool::new(false),
                     to_scheduled_down: AtomicU64::new(0),
                     poisons: Mutex::new(VecDeque::new()),
@@ -294,10 +296,19 @@ impl Hub {
             to_down_after_end: inbound.to_down_after_end.load(Ordering::Relaxed),
             to_scheduled_down: inbound.to_scheduled_down.load(Ordering::Relaxed),
             unaddressed: inbound.unaddressed.load(Ordering::Relaxed),
+            copies: inbound.copies.load(Ordering::Relaxed),
         }
     }
 
-    fn deliver(&self, from: u64, datagram: Datagram) {
+    fn deliver_item(&self, (from, datagram, duplicated): (u64, Datagram, bool)) {
+        let copy = duplicated.then(|| datagram.clone());
+        self.deliver(from, datagram, false);
+        if let Some(copy) = copy {
+            self.deliver(from, copy, true);
+        }
+    }
+
+    fn deliver(&self, from: u64, datagram: Datagram, copy: bool) {
         let Some(&node) = self.book.get(&datagram.to) else {
             self.inbound(from)
                 .unaddressed
@@ -310,8 +321,10 @@ impl Hub {
             None => Err(TrySendError::Closed(datagram)),
         };
         let count = match sent {
+            Ok(()) if copy => &inbound.copies,
             Ok(()) => return,
             Err(TrySendError::Full(_)) => &inbound.queue_full,
+            Err(TrySendError::Closed(_)) if copy => return,
             Err(TrySendError::Closed(_)) if inbound.scheduled_down.load(Ordering::Relaxed) => {
                 &inbound.to_scheduled_down
             }
@@ -337,13 +350,13 @@ impl Hub {
     ) {
         let Some((kind, slot)) = kind else {
             for datagram in datagrams {
-                self.deliver(from, datagram);
+                self.deliver(from, datagram, false);
             }
             return;
         };
         for datagram in datagrams {
             let Some(&dst) = self.book.get(&datagram.to) else {
-                self.deliver(from, datagram);
+                self.deliver(from, datagram, false);
                 continue;
             };
             let view = View {
@@ -357,23 +370,23 @@ impl Hub {
                 framing: framing(&datagram.bytes),
                 slot,
             };
-            match wire.decide(&view) {
+            let Decision { fate, copy } = wire.decision(&view);
+            let item = (from, datagram, copy);
+            match fate {
                 Fate::Drop => {}
-                Fate::After(Duration::ZERO) => self.deliver(from, datagram),
+                Fate::After(Duration::ZERO) => self.deliver_item(item),
                 Fate::After(by) => {
-                    lock(&self.held)
-                        .due
-                        .push(Instant::now() + by, (None, (from, datagram)));
+                    lock(&self.held).due.push(Instant::now() + by, (None, item));
                     self.held_changed.notify_one();
                 }
                 Fate::Until(at, then) => {
                     let fresh = self.clock.now();
-                    lock(&self.held).until(at, then, (from, datagram), fresh);
+                    lock(&self.held).until(at, then, item, fresh);
                     self.held_changed.notify_one();
                 }
                 Fate::Wait(wait) => {
                     let fresh = self.clock.now();
-                    lock(&self.held).wait(&*self.board, wait, (from, datagram), fresh);
+                    lock(&self.held).wait(&*self.board, wait, item, fresh);
                     self.held_changed.notify_one();
                 }
             }
@@ -388,7 +401,7 @@ impl Hub {
         runtime.block_on(release_until(self, &self.held_changed, self.end))
     }
 
-    fn settled(&self) -> MutexGuard<'_, Held<(u64, Datagram)>> {
+    fn settled(&self) -> MutexGuard<'_, Held<(u64, Datagram, bool)>> {
         let mut held = lock(&self.held);
         held.settle(&*self.board, self.clock.now());
         held
@@ -404,7 +417,7 @@ impl Hub {
 }
 
 impl Releaser for Hub {
-    type Item = (u64, Datagram);
+    type Item = (u64, Datagram, bool);
 
     fn next_wake(&self) -> Option<Instant> {
         self.settled().next_wake()
@@ -414,8 +427,8 @@ impl Releaser for Hub {
         self.settled().due.due(by)
     }
 
-    fn release(&self, (from, datagram): Self::Item) -> bool {
-        self.deliver(from, datagram);
+    fn release(&self, item: Self::Item) -> bool {
+        self.deliver_item(item);
         true
     }
 }
@@ -646,7 +659,7 @@ mod tests {
 
         fn deliver(&self, mover: &mut Mover, from: u64, to: u64) {
             for datagram in mover.send(from, to_wire(to, cadence())) {
-                self.hub.deliver(from, datagram);
+                self.hub.deliver(from, datagram, false);
             }
         }
     }
@@ -753,7 +766,7 @@ mod tests {
             bytes: Bytes::new(),
             origin: Origin::Forged,
         };
-        net.hub.deliver(0, stray);
+        net.hub.deliver(0, stray, false);
         assert_eq!(net.hub.counts(0).unaddressed, 1);
     }
 
@@ -1001,6 +1014,55 @@ mod tests {
         assert_eq!(releases.single.len(), 0);
         assert_eq!(releases.bursts.len(), 1);
         assert_eq!(releases.bursts[0].items, routed);
+    }
+
+    #[test]
+    fn a_duplicated_datagram_reaches_the_queue_twice_at_once_or_when_due() {
+        let clock = first().clock;
+        let net = Net::new(4, Instant::now() + Duration::from_millis(100));
+        let rule = |matcher, action| {
+            Armed::typed(&Rule {
+                name: "duplicate".to_owned(),
+                window: Slot(0)..Slot(100_000),
+                matcher,
+                action,
+            })
+        };
+        let always = Action::Duplicate {
+            per_million: 1_000_000,
+        };
+        let delay = Action::Delay(Duration::from_millis(20));
+        let rules = vec![
+            rule(Match::any(), always),
+            rule(Match::any().to([2]), delay),
+        ];
+        let mut wire = Engine::new(rules.into());
+        let (_one, mut one) = net.port(1);
+        let (_two, mut two) = net.port(2);
+        let hub = Arc::clone(&net.hub);
+        let release = thread::spawn(move || hub.release());
+        let mut sender = net.mover(0);
+        for to in [1, 2] {
+            let datagrams = sender.send(0, to_wire(to, cadence()));
+            net.hub.route(
+                (0, 0),
+                &mut wire,
+                Some((wire_kind(&cadence()), None)),
+                datagrams,
+                clock.now(),
+            );
+        }
+        release
+            .join()
+            .expect("the release thread ends at the run's end");
+        for port in [&mut one, &mut two] {
+            let first = port.receiver.try_recv().expect("the original");
+            let copy = port.receiver.try_recv().expect("the copy");
+            assert_eq!(first.bytes, copy.bytes);
+            assert!(port.receiver.try_recv().is_err());
+        }
+        assert_eq!(acted(wire.counts()), [2, 1]);
+        assert_eq!((net.hub.counts(1).copies, net.hub.counts(2).copies), (1, 1));
     }
 
     #[test]

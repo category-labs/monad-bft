@@ -602,6 +602,8 @@ fn run_with(
                 report.record_votes(node, &mut state.recorder);
                 let mut record = state.recorder.run_record();
                 record.unseen_votes = state.unseen_votes.clone();
+                let incarnations = report.counts.range((node, 0)..=(node, u32::MAX));
+                record.copies = incarnations.map(|(_, counts)| counts.copies_sent).sum();
                 record
             })
             .collect(),

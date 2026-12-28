@@ -328,6 +328,7 @@ impl Recorder {
             restarts: self.restarts,
             failures: self.failures.clone(),
             hub: None,
+            copies: 0,
             unseen_votes: None,
         }
     }

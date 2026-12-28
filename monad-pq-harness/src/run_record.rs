@@ -327,6 +327,7 @@ pub(crate) struct HubCounts {
     pub to_down_after_end: u64,
     pub to_scheduled_down: u64,
     pub unaddressed: u64,
+    pub copies: u64,
 }
 
 impl fmt::Display for HubCounts {
@@ -362,6 +363,7 @@ pub(crate) struct RunRecord {
     pub restarts: u32,
     pub failures: Vec<NodeFailure>,
     pub hub: Option<HubCounts>,
+    pub copies: u64,
     pub unseen_votes: Option<String>,
 }
 
@@ -429,6 +431,14 @@ impl<'a> RunView<'a> {
     pub fn commit_paths(&self, node: u64) -> impl Iterator<Item = (Slot, CommitPath)> + 'a {
         let decided = self.records.node(node).decided.iter();
         decided.map(|(slot, _, path)| (*slot, *path))
+    }
+
+    pub fn acted(&self, op: usize) -> u64 {
+        self.records.wire_counts[op].acted
+    }
+
+    pub fn copies(&self, node: u64) -> u64 {
+        self.records.node(node).copies
     }
 
     pub fn booted(&self, node: u64, incarnation: u32) -> Option<Offset> {

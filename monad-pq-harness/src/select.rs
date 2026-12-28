@@ -346,7 +346,9 @@ impl Backend {
                      arrive on UDP as fragments the mux sees only by family",
                 )
             }
-            (Self::InProcess, _) | (Self::Udp, WireAction::Drop) => Label::Native,
+            (Self::InProcess, _) | (Self::Udp, WireAction::Drop | WireAction::Duplicate) => {
+                Label::Native
+            }
             (Self::Udp, _) if sub_timer => Label::Unsupported(
                 "a delay under the mux's timer resolution cannot be released on time",
             ),
@@ -414,7 +416,7 @@ impl Backend {
                          then sends it on a {TIMER_RESOLUTION:?} timer, outside the mux's lock, \
                          and a recipient down (or restarting in that microsecond) loses it"
                     ),
-                    WireAction::Drop => String::new(),
+                    WireAction::Drop | WireAction::Duplicate => String::new(),
                 }
             ),
             (Self::Sim, WireAction::Hold) => format!(
@@ -632,7 +634,7 @@ impl Backend {
         for scope in needs.wire_rules.iter().filter(|scope| !scope.hatch) {
             let kind = match scope.action {
                 WireAction::Hold => OpKind::Hold,
-                WireAction::Drop | WireAction::Delay => OpKind::Delay,
+                WireAction::Drop | WireAction::Delay | WireAction::Duplicate => OpKind::Delay,
             };
             if let Label::Emulated(why) = self.wire_label(scope)
                 && !needs.allow_emulated.contains(&kind)
@@ -3160,10 +3162,34 @@ mod tests {
         assert_eq!(
             refused(link(LinkFault::default())),
             [
-                ".link(Slot(10)..Slot(20), [0], [1], LinkFault { delay: 0ns, jitter: 0ns, loss: 0.0 }): \
-              a link with no delay, jitter or loss changes nothing"
+                ".link(Slot(10)..Slot(20), [0], [1], LinkFault { delay: 0ns, jitter: 0ns, loss: 0.0, \
+                 duplicate: 0.0 }): a link with no delay, jitter, loss or duplicate changes nothing"
             ]
         );
+        assert!(
+            refused(link(LinkFault {
+                duplicate: 1.5,
+                ..LinkFault::default()
+            }))[0]
+                .ends_with("a duplicate is a chance between 0 and 1")
+        );
+        let duplicate = LinkFault {
+            duplicate: 0.5,
+            ..LinkFault::default()
+        };
+        let twice = link(duplicate).link(window.clone(), [0, 2], [1], duplicate);
+        assert!(refused(twice)[0].ends_with(
+            "both duplicates may match one message; give them disjoint windows, senders, \
+                 recipients, kinds or slots"
+        ));
+        let networked = |scenario: Scenario| scenario.sim_network(|_| crate::sim::reliable());
+        plan(&networked(link(duplicate)), Env::default())
+            .expect("a duplicate without the sim transport keeps its network");
+        let framed = networked(link(duplicate).drop_last_fragment(window.clone(), 2));
+        assert!(refused(framed).iter().any(|why| why.ends_with(
+            "a duplicate on the sim transport with a .sim_network(..), which may lose the \
+             original, can't tell a copy from a delivery; drop one"
+        )));
         assert!(
             refused(link(LinkFault {
                 loss: 1.5,

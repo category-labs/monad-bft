@@ -97,7 +97,7 @@ fn slow_links() -> Scenario {
     let link = LinkFault {
         delay: DELAY,
         jitter: JITTER,
-        loss: 0.0,
+        ..LinkFault::default()
     };
     base(Scheme::D33LeanSig)
         .link(WINDOW, [2, 3], ALL, link)
@@ -114,6 +114,39 @@ fn slow_links() -> Scenario {
                 );
                 assert!(after < least / 2, "node {node}: {after} ms after");
             }
+        })
+}
+
+fn duplicated() -> Scenario {
+    let link = LinkFault {
+        duplicate: 1.0,
+        ..LinkFault::default()
+    };
+    base(Scheme::D33LeanSig)
+        .link(WINDOW, [1], [0, 2, 3], link)
+        .check(every_node_commits_every_slot)
+        .check(|run, _| {
+            let copies: Vec<u64> = (0..run.nodes()).map(|node| run.copies(node)).collect();
+            assert_eq!(copies.iter().sum::<u64>(), run.acted(0), "{copies:?}");
+            assert_eq!(copies[1], 0);
+        })
+}
+
+fn framed_and_duplicated() -> Scenario {
+    let every_frame = Rule {
+        name: "every frame twice".to_owned(),
+        window: WINDOW,
+        matcher: Match::any().frame(FrameMatch::LongerThan(0)),
+        action: Action::Duplicate {
+            per_million: 1_000_000,
+        },
+    };
+    base(Scheme::D33LeanSig)
+        .rule(every_frame)
+        .check(every_node_commits_every_slot)
+        .check(|run, _| {
+            let copies: u64 = (0..run.nodes()).map(|node| run.copies(node)).sum();
+            assert!(run.acted(0) > 0 && copies > 0, "{copies}");
         })
 }
 
@@ -181,6 +214,37 @@ scenario! {
 
     fn thirty_percent_link_loss_still_commits_every_slot_on_udp() {
         lossy().pin(Backend::Udp)
+    }
+
+    fn every_message_from_a_node_delivered_twice_still_commits_every_slot() {
+        duplicated()
+    }
+
+    fn every_message_from_a_node_delivered_twice_still_commits_every_slot_in_process() {
+        duplicated().pin(Backend::InProcess)
+    }
+
+    fn every_message_from_a_node_delivered_twice_still_commits_every_slot_on_udp() {
+        duplicated().pin(Backend::Udp)
+    }
+
+    fn a_copied_fragment_of_a_completed_message_is_not_counted_lost() {
+        framed_and_duplicated().sim_check(|swarm, _| {
+            for id in swarm.node_ids() {
+                swarm.with_node(&id, |node| {
+                    let lost: u64 = node
+                        .traffic()
+                        .values()
+                        .map(|traffic| traffic.dropped_by_receiving_transport.messages)
+                        .sum();
+                    assert_eq!(lost, 0, "{id:?}");
+                    for sender in swarm.node_ids() {
+                        let (arrived, reassembled) = node.arrivals_from(sender);
+                        assert_eq!(arrived, reassembled, "{id:?} from {sender:?}");
+                    }
+                });
+            }
+        })
     }
 
     fn losing_a_nodes_outbound_holds_its_txs_until_the_window_closes() {

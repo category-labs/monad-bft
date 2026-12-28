@@ -274,7 +274,10 @@ impl SimNode {
     }
 
     pub(crate) fn run_record(&self) -> RunRecord {
-        self.recorder.run_record()
+        RunRecord {
+            copies: self.copies,
+            ..self.recorder.run_record()
+        }
     }
 
     pub fn persist_era(&self) -> u32 {

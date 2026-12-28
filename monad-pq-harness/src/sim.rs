@@ -83,7 +83,7 @@ use crate::{
     mover::{Counters, Datagram, Mover, SentFragment},
     offset::Offset,
     recorder::{Recorder, vote_key},
-    rules::{Armed, Board, Count, Engine, Fate, Framing, View, framing},
+    rules::{Armed, Board, Count, Decision, Engine, Fate, Framing, View, framing},
     run_record::InjectCounters,
     scenario::{InjectFragment, PersistLog},
 };
@@ -380,6 +380,7 @@ pub struct SimNode {
     // Cadence messages sent again to the same recipient (the repeater)
     sent_cadence: BTreeSet<u64>,
     resent: u64,
+    copies: u64,
     // crash right after sending a matching message, restart after a delay
     crash_on: Option<CrashTrigger>,
     crash_now: Option<Duration>,
@@ -433,6 +434,7 @@ impl SimNode {
             anchors_taken: 0,
             sent_cadence: BTreeSet::new(),
             resent: 0,
+            copies: 0,
             crash_on: None,
             crash_now: None,
             tap: None,
@@ -865,7 +867,10 @@ impl SimNode {
         {
             let to = batches
                 .iter()
-                .flat_map(|(held, batch)| batch.iter().map(move |(to, _)| (*to, now + *held)))
+                .flat_map(|(held, batch)| {
+                    let originals = batch.iter().filter(|(_, message)| !message.copy);
+                    originals.map(move |(to, _)| (*to, now + *held))
+                })
                 .collect();
             sends.push(Sent {
                 at: now,
@@ -905,21 +910,36 @@ impl SimNode {
                 framing,
                 slot: slot.flatten(),
             };
-            match wire.decide(&view) {
-                Fate::Drop => None,
-                Fate::After(held) => Some(held),
-                Fate::Until(at, then) => Some(at.since(now) + then),
+            let Decision { fate, copy } = wire.decision(&view);
+            let held = match fate {
+                Fate::Drop => return None,
+                Fate::After(held) => held,
+                Fate::Until(at, then) => at.since(now) + then,
                 Fate::Wait(wait) => unreachable!("the sim knows when {:?} fires", wait.hold.until),
-            }
+            };
+            Some((held, copy))
+        };
+        let copied = |frames| SimMessage {
+            frames,
+            last_part: false,
+            copy: true,
+            ..copy.clone()
         };
         if copy.frames.is_empty() {
-            let held = decide(copy.message.payload(), Framing::Whole);
-            return held.map(|held| (held, copy)).into_iter().collect();
+            let Some((held, duplicated)) = decide(copy.message.payload(), Framing::Whole) else {
+                return Vec::new();
+            };
+            let copied = duplicated.then(|| (held, copied(Vec::new())));
+            return [(held, copy)].into_iter().chain(copied).collect();
         }
         let mut parts: BTreeMap<Duration, Vec<Datagram>> = BTreeMap::new();
+        let mut copies: BTreeMap<Duration, Vec<Datagram>> = BTreeMap::new();
         for datagram in &copy.frames {
-            if let Some(held) = decide(&datagram.bytes, framing(&datagram.bytes)) {
+            if let Some((held, duplicated)) = decide(&datagram.bytes, framing(&datagram.bytes)) {
                 parts.entry(held).or_default().push(datagram.clone());
+                if duplicated {
+                    copies.entry(held).or_default().push(datagram.clone());
+                }
             }
         }
         let last = parts.keys().next_back().copied();
@@ -931,7 +951,10 @@ impl SimNode {
             };
             (held, part)
         };
-        parts.into_iter().map(split).collect()
+        let copies = copies
+            .into_iter()
+            .map(|(held, frames)| (held, copied(frames)));
+        parts.into_iter().map(split).chain(copies).collect()
     }
 
     // one step at next_due; a due already passed fires now
@@ -1001,8 +1024,10 @@ impl SimNode {
     fn deliver(&mut self, sender: NodeId, message: SimMessage, ctx: &mut Ctx) -> u64 {
         let _span = self.span().entered();
         if self.down {
-            let traffic = self.traffic.entry(message.kind).or_default();
-            traffic.discarded.add(&message.message);
+            if !message.copy {
+                let traffic = self.traffic.entry(message.kind).or_default();
+                traffic.discarded.add(&message.message);
+            }
             return 0;
         }
         let now = self.local_now(ctx);
@@ -1012,8 +1037,12 @@ impl SimNode {
             resend,
             frames,
             last_part,
+            copy,
             ..
         } = message;
+        if copy {
+            self.copies += frames.len().max(1) as u64;
+        }
         let inbound = match &mut self.mover {
             None => Some(WireInbound { sender, message }),
             Some(mover) => {
@@ -1042,7 +1071,7 @@ impl SimNode {
         let Some(inbound) = inbound else {
             return 0;
         };
-        self.hand(inbound, kind, resend, ctx)
+        self.hand(inbound, kind, resend, copy, ctx)
     }
 
     fn hand(
@@ -1050,11 +1079,14 @@ impl SimNode {
         inbound: WireInbound<WireMessage>,
         kind: &'static str,
         resend: bool,
+        copy: bool,
         ctx: &mut Ctx,
     ) -> u64 {
         let now = self.local_now(ctx);
-        let traffic = self.traffic.entry(kind).or_default();
-        traffic.delivered.add(&inbound.message);
+        if !copy {
+            let traffic = self.traffic.entry(kind).or_default();
+            traffic.delivered.add(&inbound.message);
+        }
         self.record_delivery(ctx.now(), inbound.sender, &inbound.message);
         self.record_received(inbound.sender, &inbound.message, resend);
         self.node_mut().handle(now, inbound);
@@ -1080,7 +1112,7 @@ impl SimNode {
         let completed = self.victim.poison(mover, self.incarnation, now, poison);
         for inbound in completed {
             let kind = wire_kind(&inbound.message);
-            self.hand(inbound, kind, false, ctx);
+            self.hand(inbound, kind, false, false, ctx);
         }
     }
 

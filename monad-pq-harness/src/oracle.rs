@@ -2199,6 +2199,16 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
     );
     vacuous.extend(restart_hazards(needs, &ops));
     vacuous.extend(open_revotes(needs, &ops));
+    let copies: u64 = records.nodes.iter().map(|node| node.copies).sum();
+    let duplicating = wire_rules
+        .iter()
+        .filter(|rule| rule.action == WireAction::Duplicate && rule.count > 0);
+    for rule in duplicating.filter(|_| copies == 0) {
+        vacuous.push(format!(
+            "{} duplicated {} times but no copy reached a node",
+            rule.rule, rule.count
+        ));
+    }
     let delivered: u64 = txs.iter().map(|txs| txs.delivered).sum();
     if judges(needs, Safety::TxCommitted) && delivered > 0 && txs.iter().all(|txs| txs.judged == 0)
     {
@@ -2374,7 +2384,7 @@ mod tests {
         run_record::Equivocated,
         runner::{SimRun, sequential_run, verdict_of},
         scenario::{
-            Injection, Loses, Persist, PersistLog, Question, Scenario, Source, Storage,
+            Injection, LinkFault, Loses, Persist, PersistLog, Question, Scenario, Source, Storage,
             TimingPreset,
         },
         select::{Env, Refusal, select},
@@ -2699,6 +2709,26 @@ mod tests {
             causes(&verdict),
             ["node 1 failed: panicked on thread node-1: boom"],
             "{verdict}"
+        );
+    }
+
+    #[test]
+    fn duplicates_whose_copies_reached_no_node_are_vacuous() {
+        let link = LinkFault {
+            duplicate: 1.0,
+            ..LinkFault::default()
+        };
+        let mut duplicated = plain().link(Slot(10)..Slot(20), [1], [0, 2], link);
+        let (mut run, selection) = sequential_run(&mut duplicated);
+        assert_eq!(judge(&run.records, &selection).result, Final::Pass);
+        for node in &mut run.records.nodes {
+            node.copies = 0;
+        }
+        let reasons = vacuous(&judge(&run.records, &selection));
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert!(
+            reasons[0].ends_with("but no copy reached a node"),
+            "{reasons:?}"
         );
     }
 

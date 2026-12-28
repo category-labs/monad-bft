@@ -187,6 +187,7 @@ impl Scenario {
                 let whose = match scope.action {
                     WireAction::Drop => "whose messages it may drop",
                     WireAction::Delay | WireAction::Hold => "whose sends it may delay",
+                    WireAction::Duplicate => "whose sends it may duplicate",
                 };
                 reasons.push(format!("{scope}: name the nodes {whose}"));
             }
@@ -254,6 +255,7 @@ impl Scenario {
         );
         let clock_tail = self.clock_tail(&schedule, &byzantine);
         reasons.extend(self.hold_errors(&schedule, clock_tail.as_ref()));
+        reasons.extend(self.duplicate_errors(sim_transport.is_some()));
         reasons.extend(self.open_revote_errors(&behaved));
         match (self.scheme, sync) {
             (Some(scheme), Some(sync)) if reasons.is_empty() => Ok(Needs::planned(Needs {
@@ -423,18 +425,25 @@ impl Scenario {
                 }
             }
         }
-        for (index, (first, one)) in holds.iter().enumerate() {
-            for (second, other) in &holds[index + 1..] {
-                if one.window.start < other.window.end
-                    && other.window.start < one.window.end
-                    && one.matcher.overlaps(&other.matcher)
-                {
-                    errors.push(format!(
-                        "{first} and {second}: both holds may match one message; give them \
-                         disjoint windows, senders, recipients, kinds or slots"
-                    ));
-                }
-            }
+        errors.extend(overlapping(&holds, "holds"));
+        errors
+    }
+
+    fn duplicate_errors(&self, sim_transport: bool) -> Vec<String> {
+        let duplicates: Vec<(&WireScope, &Rule)> = self
+            .wire
+            .iter()
+            .flat_map(|op| op.rules.iter().map(move |rule| (&op.scope, rule)))
+            .filter(|(_, rule)| matches!(rule.action, Action::Duplicate { .. }))
+            .collect();
+        let mut errors = overlapping(&duplicates, "duplicates");
+        if sim_transport && self.sim.network.is_some() {
+            errors.extend(duplicates.iter().map(|(scope, _)| {
+                format!(
+                    "{scope}: a duplicate on the sim transport with a .sim_network(..), which may \
+                     lose the original, can't tell a copy from a delivery; drop one"
+                )
+            }));
         }
         errors
     }
@@ -1053,6 +1062,7 @@ impl Scenario {
                 WireAction::Drop => "its messages may be dropped",
                 WireAction::Delay => "its sends may be delayed",
                 WireAction::Hold => "its sends may be held",
+                WireAction::Duplicate => "its sends may be duplicated",
             };
             let (from, end, why) = match scope.window {
                 None => (0, Until::End, what.to_owned()),
@@ -1412,6 +1422,24 @@ fn sync_labels(schedule: &[Step], profile: SyncProfile) -> Vec<String> {
     labels
 }
 
+fn overlapping(rules: &[(&WireScope, &Rule)], what: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (index, (first, one)) in rules.iter().enumerate() {
+        for (second, other) in &rules[index + 1..] {
+            if one.window.start < other.window.end
+                && other.window.start < one.window.end
+                && one.matcher.overlaps(&other.matcher)
+            {
+                errors.push(format!(
+                    "{first} and {second}: both {what} may match one message; give them \
+                     disjoint windows, senders, recipients, kinds or slots"
+                ));
+            }
+        }
+    }
+    errors
+}
+
 fn transport_need<'a>(
     injects: impl Iterator<Item = &'a Inject>,
     fragments: &[InjectFragment],
@@ -1486,7 +1514,7 @@ impl Needs {
     pub(crate) fn delaying(&self) -> bool {
         self.wire_rules
             .iter()
-            .any(|scope| scope.action != WireAction::Drop)
+            .any(|scope| matches!(scope.action, WireAction::Delay | WireAction::Hold))
     }
 
     pub(crate) fn config_gen(&self) -> ConfigGen {

@@ -365,6 +365,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
         hub_failures(&mut recorder, counts, down);
         let mut record = recorder.run_record();
         record.hub = Some(counts);
+        record.copies = counts.copies;
         nodes.push(record);
         settled.push((recorder, end));
     }
@@ -537,8 +538,13 @@ fn settle(
 
 fn hub_failures(recorder: &mut Recorder, counts: HubCounts, down: bool) {
     if counts.queue_full > 0 && !down {
+        let copies = match counts.copies {
+            0 => String::new(),
+            copies => format!(" (a wire rule duplicated {copies} datagrams it took)"),
+        };
         recorder.failed(NodeFailure::Host(format!(
-            "its inbound hub queue was full for {} datagrams, a loss the scenario did not ask for",
+            "its inbound hub queue was full for {} datagrams, a loss the scenario did not ask \
+             for{copies}",
             counts.queue_full
         )));
     }

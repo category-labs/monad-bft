@@ -171,6 +171,7 @@ pub struct SimMessage {
     pub resend: bool,
     pub(crate) frames: Vec<Datagram>,
     pub(crate) last_part: bool,
+    pub(crate) copy: bool,
 }
 
 impl SimMessage {
@@ -184,6 +185,7 @@ impl SimMessage {
             resend: false,
             frames: Vec::new(),
             last_part: true,
+            copy: false,
         }
     }
 }

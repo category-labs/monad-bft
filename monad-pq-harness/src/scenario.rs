@@ -441,6 +441,7 @@ pub struct LinkFault {
     pub delay: Duration,
     pub jitter: Duration,
     pub loss: f64,
+    pub duplicate: f64,
 }
 
 const OPAQUE: &str = "a sim-only closure, not minimizable; activation not checked by the harness";
@@ -513,6 +514,7 @@ pub(crate) enum WireAction {
     Drop,
     Delay,
     Hold,
+    Duplicate,
 }
 
 impl WireAction {
@@ -521,6 +523,7 @@ impl WireAction {
             Self::Drop => "dropped",
             Self::Delay => "delayed",
             Self::Hold => "held",
+            Self::Duplicate => "duplicated",
         }
     }
 }
@@ -596,7 +599,7 @@ impl WireScope {
                 ),
                 scoped.clone(),
             ),
-            WireAction::Delay | WireAction::Hold => {
+            WireAction::Delay | WireAction::Hold | WireAction::Duplicate => {
                 let sends = match scoped.len() {
                     1 => "sends",
                     _ => "send",
@@ -1452,19 +1455,27 @@ impl Scenario {
             delay,
             jitter,
             loss,
+            duplicate,
         } = link;
-        let per_million = (loss.clamp(0.0, 1.0) * 1_000_000.0).round() as u32;
         let mut refusals = Vec::new();
-        if !(0.0..=1.0).contains(&loss) {
-            refusals.push(format!("{name}: a loss is a chance between 0 and 1"));
-        } else if loss > 0.0 && per_million == 0 {
+        let mut per_million = |what: &str, chance: f64| {
+            let per_million = (chance.clamp(0.0, 1.0) * 1_000_000.0).round() as u32;
+            if !(0.0..=1.0).contains(&chance) {
+                refusals.push(format!("{name}: a {what} is a chance between 0 and 1"));
+            } else if chance > 0.0 && per_million == 0 {
+                refusals.push(format!(
+                    "{name}: a {what} under one in a million rounds to none"
+                ));
+            }
+            per_million
+        };
+        let (lost, duplicated) = (
+            per_million("loss", loss),
+            per_million("duplicate", duplicate),
+        );
+        if delay.is_zero() && jitter.is_zero() && loss == 0.0 && duplicate == 0.0 {
             refusals.push(format!(
-                "{name}: a loss under one in a million rounds to none"
-            ));
-        }
-        if delay.is_zero() && jitter.is_zero() && loss == 0.0 {
-            refusals.push(format!(
-                "{name}: a link with no delay, jitter or loss changes nothing"
+                "{name}: a link with no delay, jitter, loss or duplicate changes nothing"
             ));
         }
         let (from_nodes, to_nodes) = (nodes(&from), nodes(&to));
@@ -1486,8 +1497,29 @@ impl Scenario {
                 WireScope::typed(name.clone(), role, WireAction::Delay, &window, from.clone());
             ops.push((scope, slowed));
         }
-        if per_million > 0 {
-            let full = per_million == 1_000_000;
+        if duplicated > 0 {
+            let role = format!(
+                "duplicates each message from {from_nodes} to {to_nodes} with chance {duplicate}, \
+                 drawn per transmission from the seed (a resend draws again, every fragment of one \
+                 transmission shares its draw); the copy goes out with the original, after any \
+                 delay or hold; scopes the senders, not counted toward f"
+            );
+            let scope = WireScope::typed(
+                name.clone(),
+                role,
+                WireAction::Duplicate,
+                &window,
+                from.clone(),
+            );
+            ops.push((
+                scope,
+                Action::Duplicate {
+                    per_million: duplicated,
+                },
+            ));
+        }
+        if lost > 0 {
+            let full = lost == 1_000_000;
             let counted = match full {
                 true => "counts the senders toward f",
                 false => "counts none toward f",
@@ -1502,7 +1534,7 @@ impl Scenario {
             if full {
                 scope.withholds = from;
             }
-            ops.push((scope, Action::Loss { per_million }));
+            ops.push((scope, Action::Loss { per_million: lost }));
         }
         if ops.is_empty() {
             let role = "changes nothing".to_owned();
@@ -1651,6 +1683,11 @@ impl Scenario {
                 "holds what it matches until its trigger fires or its cap; scopes its senders and \
                  recipients, not counted toward f",
             ),
+            Action::Duplicate { .. } => (
+                WireAction::Duplicate,
+                "duplicates what it matches by a per-transmission draw from the seed; scopes its \
+                 senders and recipients, not counted toward f",
+            ),
         };
         let scoped = from.union(&to).copied().collect();
         let mut scope = WireScope::typed(name, role.to_owned(), action, &rule.window, scoped);
@@ -1674,24 +1711,36 @@ impl Scenario {
             .iter()
             .filter_map(|rule| match rule.action {
                 Action::Delay(by) | Action::Jitter { delay: by, .. } => Some(by),
-                Action::Drop | Action::Hold(_) | Action::Loss { .. } => None,
+                Action::Drop | Action::Hold(_) | Action::Loss { .. } | Action::Duplicate { .. } => {
+                    None
+                }
             })
             .min();
         scope.jitter = rules.iter().find_map(|rule| match rule.action {
             Action::Jitter { max, .. } => Some(max),
-            Action::Drop | Action::Delay(_) | Action::Hold(_) | Action::Loss { .. } => None,
+            Action::Drop
+            | Action::Delay(_)
+            | Action::Hold(_)
+            | Action::Loss { .. }
+            | Action::Duplicate { .. } => None,
         });
         scope.loss_per_million = rules.iter().find_map(|rule| match rule.action {
             Action::Loss { per_million } => Some(per_million),
-            Action::Drop | Action::Delay(_) | Action::Hold(_) | Action::Jitter { .. } => None,
+            Action::Drop
+            | Action::Delay(_)
+            | Action::Hold(_)
+            | Action::Jitter { .. }
+            | Action::Duplicate { .. } => None,
         });
         scope.held_to = rules
             .iter()
             .filter_map(|rule| match rule.action {
                 Action::Hold(Hold { cap, .. }) => Some(cap.slot() + 1),
-                Action::Drop | Action::Delay(_) | Action::Loss { .. } | Action::Jitter { .. } => {
-                    None
-                }
+                Action::Drop
+                | Action::Delay(_)
+                | Action::Loss { .. }
+                | Action::Jitter { .. }
+                | Action::Duplicate { .. } => None,
             })
             .max();
         scope.frames = rules.iter().find_map(|rule| rule.matcher.frame);
@@ -1786,11 +1835,16 @@ impl Scenario {
         if let Some(FrameMatch::LastFragment { every: 0 }) = rule.matcher.frame {
             refusals.push(format!("{scope}: a last-fragment matcher takes every >= 1"));
         }
-        if let Action::Loss { per_million } = rule.action
+        let chance = match rule.action {
+            Action::Loss { per_million } => Some(("loss", per_million)),
+            Action::Duplicate { per_million } => Some(("duplicate", per_million)),
+            Action::Drop | Action::Delay(_) | Action::Hold(_) | Action::Jitter { .. } => None,
+        };
+        if let Some((what, per_million)) = chance
             && !(1..=1_000_000).contains(&per_million)
         {
             refusals.push(format!(
-                "{scope}: a loss is between 1 and 1000000 per million, not {per_million}"
+                "{scope}: a {what} is between 1 and 1000000 per million, not {per_million}"
             ));
         }
         if let Action::Hold(Hold { cap, .. }) = rule.action

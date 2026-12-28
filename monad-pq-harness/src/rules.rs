@@ -81,11 +81,15 @@ pub enum Action {
     Hold(Hold),
     Loss { per_million: u32 },
     Jitter { delay: Duration, max: Duration },
+    Duplicate { per_million: u32 },
 }
 
 impl Action {
     fn rolls(self) -> bool {
-        matches!(self, Self::Loss { .. } | Self::Jitter { .. })
+        matches!(
+            self,
+            Self::Loss { .. } | Self::Jitter { .. } | Self::Duplicate { .. }
+        )
     }
 }
 
@@ -331,6 +335,12 @@ pub(crate) enum Fate {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Decision {
+    pub fate: Fate,
+    pub copy: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Wait {
     pub rule: usize,
     pub hold: Hold,
@@ -482,12 +492,20 @@ impl<M> Engine<M> {
                     let by = delay + Duration::from_micros(micros);
                     (!by.is_zero()).then_some((index, Action::Delay(by)))
                 }
+                Action::Duplicate { per_million } => {
+                    (roll(index, 2) % 1_000_000 < u64::from(per_million)).then_some((index, action))
+                }
                 Action::Drop | Action::Delay(_) | Action::Hold(_) => Some((index, action)),
             })
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn decide(&mut self, view: &View<'_, M>) -> Fate {
+        self.decision(view).fate
+    }
+
+    pub(crate) fn decision(&mut self, view: &View<'_, M>) -> Decision {
         let acted: Vec<(usize, Action)> = self
             .rules
             .iter()
@@ -501,10 +519,27 @@ impl<M> Engine<M> {
                     self.counts[*index].acted += 1;
                 }
             }
-            return Fate::Drop;
+            return Decision {
+                fate: Fate::Drop,
+                copy: false,
+            };
         }
-        let mut delay = Duration::ZERO;
+        let mut copy = false;
         for (index, action) in &acted {
+            if let Action::Duplicate { .. } = action {
+                self.counts[*index].acted += 1;
+                copy = true;
+            }
+        }
+        Decision {
+            fate: self.fate(view, &acted),
+            copy,
+        }
+    }
+
+    fn fate(&mut self, view: &View<'_, M>, acted: &[(usize, Action)]) -> Fate {
+        let mut delay = Duration::ZERO;
+        for (index, action) in acted {
             if let Action::Delay(by) = action {
                 self.counts[*index].acted += 1;
                 delay += *by;
@@ -981,6 +1016,77 @@ mod tests {
         let delayed = draws.filter(|fate| *fate == Fate::After(max)).count() as u64;
         assert!(delayed < 32);
         assert_eq!(acted(tiny.counts()), [delayed]);
+    }
+
+    #[test]
+    fn a_duplicate_draws_per_transmission_and_every_fragment_shares_it() {
+        let duplicating = || {
+            let duplicate = Action::Duplicate {
+                per_million: 500_000,
+            };
+            let rules = vec![rule(0..10, Match::any(), duplicate)];
+            Engine::watching(rules.into(), Arc::new(Boots::default()), 7)
+        };
+        let now = Offset::deadline(1);
+        let resends: Vec<View<'_, ()>> = (0..64)
+            .map(|_| View {
+                bytes: b"same",
+                ..view(1, 2, VOTE, now)
+            })
+            .collect();
+        let mut engine = duplicating();
+        let first: Vec<bool> = resends
+            .iter()
+            .map(|view| engine.decision(view).copy)
+            .collect();
+        let mut again = duplicating();
+        let second: Vec<bool> = resends
+            .iter()
+            .map(|view| again.decision(view).copy)
+            .collect();
+        assert_eq!(first, second);
+        assert!(first.contains(&true) && first.contains(&false));
+        let copied = first.iter().filter(|copied| **copied).count() as u64;
+        assert_eq!(acted(engine.counts()), [copied]);
+        for msg_id in 0..32 {
+            let copies: Vec<bool> = (0..3)
+                .map(|index| {
+                    let view = View {
+                        framing: fragment(msg_id, index, 3),
+                        ..view(1, 2, VOTE, now)
+                    };
+                    engine.decision(&view).copy
+                })
+                .collect();
+            assert!(copies.iter().all(|copy| *copy == copies[0]), "{copies:?}");
+        }
+    }
+
+    #[test]
+    fn a_drop_beats_a_duplicate_and_a_copy_shares_the_hold_and_delays() {
+        let always = Action::Duplicate {
+            per_million: 1_000_000,
+        };
+        let mut engine = held(
+            booted_at(100),
+            vec![
+                (Match::any(), always),
+                (Match::any(), hold(50, 400)),
+                (Match::any(), Action::Delay(Duration::from_millis(5))),
+                (Match::any().to([3]), Action::Drop),
+            ],
+        );
+        let held = Decision {
+            fate: Fate::Until(ms(150), Duration::from_millis(5)),
+            copy: true,
+        };
+        assert_eq!(engine.decision(&view(1, 2, VOTE, ms(20))), held);
+        let dropped = Decision {
+            fate: Fate::Drop,
+            copy: false,
+        };
+        assert_eq!(engine.decision(&view(1, 3, VOTE, ms(20))), dropped);
+        assert_eq!(acted(engine.counts()), [1, 1, 1, 1]);
     }
 
     #[test]

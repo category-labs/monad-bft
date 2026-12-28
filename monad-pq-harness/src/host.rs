@@ -168,7 +168,11 @@ pub(crate) fn print_fires(scenario: &Scenario, board: &LiveBoard, source: &str, 
         .flat_map(|op| &op.rules)
         .filter_map(|rule| match rule.action {
             Action::Hold(hold) => Some(hold.until),
-            Action::Drop | Action::Delay(_) | Action::Loss { .. } | Action::Jitter { .. } => None,
+            Action::Drop
+            | Action::Delay(_)
+            | Action::Loss { .. }
+            | Action::Jitter { .. }
+            | Action::Duplicate { .. } => None,
         })
         .collect();
     let fires = board.fires().into_iter();

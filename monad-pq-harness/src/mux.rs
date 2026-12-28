@@ -41,7 +41,8 @@ use crate::{
     offset::Offset,
     recorder::{Recorder, VoteKey, cadence_vote_key},
     rules::{
-        Armed, Board, Count, Engine, Fate, FragmentHeader, Framing, Held, LiveBoard, Trigger, View,
+        Armed, Board, Count, Decision, Engine, Fate, FragmentHeader, Framing, Held, LiveBoard,
+        Trigger, View,
     },
     sim::{cadence_kind, cadence_slot, wire_kind},
 };
@@ -94,6 +95,7 @@ pub struct Counts {
     pub cadence_undecoded: u64,
     pub cadence_fragments: u64,
     pub held_until_up: u64,
+    pub copies_sent: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -206,15 +208,17 @@ struct Delayed {
     origin: (u64, u32),
     to: u64,
     datagram: Vec<u8>,
+    duplicated: bool,
     pushed: Instant,
 }
 
 impl Delayed {
-    fn new(origin: (u64, u32), to: u64, datagram: &[u8]) -> Self {
+    fn new(origin: (u64, u32), to: u64, datagram: &[u8], duplicated: bool) -> Self {
         Self {
             origin,
             to,
             datagram: datagram.to_vec(),
+            duplicated,
             pushed: Instant::now(),
         }
     }
@@ -406,22 +410,27 @@ impl State {
     fn route(&mut self, origin: (u64, u32), to: u64, datagram: &[u8], received: Instant) -> bool {
         let at = self.arrived(received);
         let seen = self.observe(origin, datagram, at);
-        match self.fate(origin, to, datagram, seen, at) {
+        let Decision { fate, copy } = self.fate(origin, to, datagram, seen, at);
+        match fate {
             Fate::Drop => false,
-            Fate::After(Duration::ZERO) => self.forward(origin, to, datagram),
+            Fate::After(Duration::ZERO) => self.forward(origin, to, datagram, copy),
             Fate::After(by) => {
-                self.delay(received + by, origin, to, datagram);
+                let delayed = Delayed::new(origin, to, datagram, copy);
+                crate::lock(&self.queued)
+                    .due
+                    .push(received + by, (None, delayed));
+                self.changed.notify_one();
                 false
             }
             Fate::Until(release, then) => {
-                let delayed = Delayed::new(origin, to, datagram);
+                let delayed = Delayed::new(origin, to, datagram, copy);
                 let now = (self.now)();
                 crate::lock(&self.queued).until(release, then, delayed, now);
                 self.changed.notify_one();
                 false
             }
             Fate::Wait(wait) => {
-                let delayed = Delayed::new(origin, to, datagram);
+                let delayed = Delayed::new(origin, to, datagram, copy);
                 let now = (self.now)();
                 crate::lock(&self.queued).wait(&*self.board, wait, delayed, now);
                 self.changed.notify_one();
@@ -437,9 +446,12 @@ impl State {
         datagram: &[u8],
         seen: Option<Seen>,
         at: Offset,
-    ) -> Fate {
+    ) -> Decision {
         if self.wire.is_empty() {
-            return Fate::After(Duration::ZERO);
+            return Decision {
+                fate: Fate::After(Duration::ZERO),
+                copy: false,
+            };
         }
         let (kind, now, family, framing, slot) = match seen {
             Some(Seen {
@@ -488,13 +500,7 @@ impl State {
                 self.possibly_missed[rule] += 1;
             }
         }
-        self.wire.decide(&view)
-    }
-
-    fn delay(&mut self, at: Instant, origin: (u64, u32), to: u64, datagram: &[u8]) {
-        let delayed = Delayed::new(origin, to, datagram);
-        crate::lock(&self.queued).due.push(at, (None, delayed));
-        self.changed.notify_one();
+        self.wire.decision(&view)
     }
 
     fn releasing(&mut self, delayed: &Delayed) -> Target {
@@ -520,14 +526,19 @@ impl State {
         &mut self,
         (origin, incarnation): (u64, u32),
         (to, to_incarnation): (u64, u32),
-        ok: bool,
+        (ok, copied): (bool, Option<bool>),
     ) {
-        if !ok {
-            self.counts(origin, incarnation).send_failed += 1;
-            return;
+        let copied = copied.map(|ok| (ok, true));
+        for (ok, copy) in std::iter::once((ok, false)).chain(copied) {
+            if !ok {
+                self.counts(origin, incarnation).send_failed += 1;
+                continue;
+            }
+            self.counts(origin, incarnation).forwarded += 1;
+            let counts = self.counts(to, to_incarnation);
+            counts.delivered += 1;
+            counts.copies_sent += u64::from(copy);
         }
-        self.counts(origin, incarnation).forwarded += 1;
-        self.counts(to, to_incarnation).delivered += 1;
     }
 
     fn bound_to(&mut self, to: u64) -> Option<(u32, SocketAddr)> {
@@ -545,15 +556,13 @@ impl State {
         bound
     }
 
-    fn forward(&mut self, origin: (u64, u32), to: u64, datagram: &[u8]) -> bool {
+    fn forward(&mut self, origin: (u64, u32), to: u64, datagram: &[u8], copy: bool) -> bool {
         let Some((to_incarnation, address)) = self.bound_to(to) else {
             return false;
         };
-        let ok = self.senders[origin.0 as usize]
-            .send_to(datagram, address)
-            .is_ok();
-        self.sent(origin, (to, to_incarnation), ok);
-        ok
+        let sends = send(&self.senders[origin.0 as usize], datagram, address, copy);
+        self.sent(origin, (to, to_incarnation), sends);
+        sends.0
     }
 
     fn observe(
@@ -611,6 +620,16 @@ impl State {
     }
 }
 
+fn send(
+    socket: &StdUdpSocket,
+    datagram: &[u8],
+    address: SocketAddr,
+    copy: bool,
+) -> (bool, Option<bool>) {
+    let send = || socket.send_to(datagram, address).is_ok();
+    (send(), copy.then(send))
+}
+
 struct Releasing {
     state: Arc<Mutex<State>>,
     queued: Arc<Mutex<Held<Delayed>>>,
@@ -648,11 +667,10 @@ impl Releaser for Releasing {
             Target::Unbound => return true,
             Target::To(incarnation, address) => (incarnation, address),
         };
-        let ok = self.senders[delayed.origin.0 as usize]
-            .send_to(&delayed.datagram, address)
-            .is_ok();
+        let sender = &self.senders[delayed.origin.0 as usize];
+        let sends = send(sender, &delayed.datagram, address, delayed.duplicated);
         self.state()
-            .sent(delayed.origin, (delayed.to, to_incarnation), ok);
+            .sent(delayed.origin, (delayed.to, to_incarnation), sends);
         true
     }
 }
@@ -1670,6 +1688,46 @@ mod tests {
         let report = mux.stop();
         assert_eq!(report.possibly_missed, [fragments.len() as u64]);
         assert_eq!(acted(&report.wire), [1]);
+    }
+
+    #[test]
+    fn a_duplicated_datagram_is_forwarded_twice_and_its_vote_recorded_once() {
+        let always = Action::Duplicate {
+            per_million: 1_000_000,
+        };
+        let delay = Action::Delay(Duration::from_millis(20));
+        let rules = vec![
+            rule(0..10, Match::any(), always),
+            rule(0..10, Match::any().to([2]), delay),
+        ];
+        let (mux, clock) = ruled(3, Instant::now() + LATER, rules);
+        set(&clock, Offset::deadline(1));
+        let (sender, near, far) = (socket(), socket(), socket());
+        mux.up(0, 0, address(&sender));
+        mux.up(1, 0, address(&near));
+        mux.up(2, 0, address(&far));
+        let sent = [
+            (1, frame(0, &vote(1))),
+            (1, frame(0, &tx(b"1"))),
+            (2, frame(0, &tx(b"2"))),
+        ];
+        for (to, datagram) in &sent {
+            sender
+                .send_to(datagram, mux.addresses()[*to])
+                .expect("sends");
+        }
+        for (to, datagram) in &sent {
+            let socket = [&near, &far][*to - 1];
+            assert_eq!(received(socket).as_ref(), Some(datagram));
+            assert_eq!(received(socket).as_ref(), Some(datagram));
+        }
+        let report = mux.stop();
+        assert_eq!(acted(&report.wire), [3, 1]);
+        let datagrams = sent.len() as u64;
+        let copies = report.counts[&(1, 0)].copies_sent + report.counts[&(2, 0)].copies_sent;
+        assert_eq!(copies, datagrams);
+        assert_eq!(report.counts[&(0, 0)].forwarded, datagrams + copies);
+        assert_eq!(report.votes[&0].len(), 1);
     }
 
     #[test]
