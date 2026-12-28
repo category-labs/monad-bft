@@ -21,22 +21,24 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use monad_mcp_node::config::{ProposalConfig, SourceKind};
+use monad_mcp_node::config::ProposalConfig;
 use monad_pq_api::{ChorusDAEvent, Entry, Lane, ProposalDAEvent, da::DAOutput};
 use monad_pq_cadence::PathEntry;
-use monad_pq_harness::{
-    prelude::*,
-    sim::{LATENCY, time_at},
+use monad_pq_harness::{prelude::*, sim::time_at};
+
+use crate::{
+    da::{Attacked, committed, epoch, large, pulls, voted},
+    rules::{
+        delta, epoch_of, ids, lag_ms, lane_of, ms_after, offset_of, plus_ms, wait_until, with_node,
+    },
 };
 
-use crate::rules::{delta, ids, lag_ms, lane_of};
-
-const SEED: u64 = 0xD15A;
-const SCHEME: Scheme = Scheme::D33LeanSig;
-const SLOTS: u64 = 60;
-const ATTACKED: Range<u64> = 26..40;
-const HATCH: Range<Slot> = Slot(ATTACKED.start - 6)..Slot(ATTACKED.end + 2);
 const PROPOSER: u64 = 0;
+const ATTACKED: Attacked = Attacked {
+    proposer: PROPOSER,
+    slots: 26..40,
+};
+const HATCH: Range<Slot> = ATTACKED.hatch();
 const HOLDER: u64 = 1;
 const STARVED: [u64; 2] = [2, 3];
 const LATE: u64 = 3;
@@ -57,55 +59,10 @@ struct Seen {
 type DaLog = Arc<Mutex<BTreeMap<(Slot, Lane), Seen>>>;
 type Heard = Arc<Mutex<BTreeMap<Slot, Vec<Offset>>>>;
 
-fn base() -> Scenario {
-    Scenario::new(Question::Protocol, 4)
-        .seed(SEED)
-        .slots(SLOTS)
-        .scheme(SCHEME)
-}
-
-// at 4 KiB one owner's chunks decode the proposal, so no relay is ever critical
-fn large() -> Scenario {
-    base().node_config(PROPOSER, |config| {
-        config.node.proposal.source = SourceKind::Fixed;
-        config.node.proposal.max_payload_bytes = Some(64 << 10);
-    })
-}
-
 fn propose_before_deadline() -> Duration {
     ProposalConfig::default()
         .propose_before_deadline
         .as_duration()
-}
-
-fn epoch() -> EpochHandle {
-    crate::rules::epoch(4, SEED, SCHEME)
-}
-
-fn epoch_of(config: &Config) -> EpochHandle {
-    config.node.epoch_manager().expect("schedules").genesis()
-}
-
-fn attacked_lanes() -> Vec<(Slot, Lane)> {
-    let epoch = epoch();
-    let lanes: Vec<(Slot, Lane)> = ATTACKED
-        .map(Slot)
-        .filter_map(|slot| Some((slot, lane_of(&epoch, slot, PROPOSER)?)))
-        .collect();
-    assert!(lanes.len() >= 5, "{lanes:?}");
-    lanes
-}
-
-fn offset_of(now: Timestamp) -> Offset {
-    Offset::from_nanos(i128::try_from(now.as_nanos()).expect("fits"))
-}
-
-fn plus_ms(at: Offset, ms: i128) -> Offset {
-    Offset::from_nanos(at.as_nanos() + ms * 1_000_000)
-}
-
-fn ms_after(at: Offset, from: Offset) -> i128 {
-    (at.as_nanos() - from.as_nanos()) / 1_000_000
 }
 
 fn data_deadline(slot: Slot) -> Offset {
@@ -114,21 +71,6 @@ fn data_deadline(slot: Slot) -> Offset {
 
 fn adoption_gate(slot: Slot) -> Offset {
     Offset::deadline(slot.0) + delta() * 2
-}
-
-fn attacked_lane_chunk(epoch: &EpochHandle, message: &WireMessage) -> Option<Slot> {
-    let WireMessage::Chunk(_) = message else {
-        return None;
-    };
-    let scope = da_scope(message)?;
-    let own = lane_of(epoch, scope.slot, PROPOSER) == Some(scope.lane);
-    (own && ATTACKED.contains(&scope.slot.0)).then_some(scope.slot)
-}
-
-fn wait_until(now: Time, arrival: Offset) -> Option<Duration> {
-    let latency = i128::try_from(LATENCY.as_nanos()).expect("fits");
-    let wait = u64::try_from(time_at(arrival).0 - latency - now.0).ok()?;
-    (wait > 0).then(|| Duration::from_nanos(wait))
 }
 
 fn hold_chunks(
@@ -141,7 +83,7 @@ fn hold_chunks(
     scenario.sim_delay_during(HATCH.start, HATCH.end, [sender], move |config| {
         let (epoch, victims, arrive_at) = (epoch_of(config), victims.clone(), arrive_at.clone());
         Box::new(move |now, message, to| {
-            let slot = attacked_lane_chunk(&epoch, message)?;
+            let slot = ATTACKED.chunk(&epoch, message)?;
             if !victims.contains(&to) {
                 return None;
             }
@@ -166,7 +108,7 @@ fn drop_chunks(scenario: Scenario, sender: u64, victims: &[u64]) -> Scenario {
         Box::new(move |link, message| {
             link.from == NodeId::dummy(sender)
                 && victims.contains(&link.to)
-                && attacked_lane_chunk(&epoch, &message.message).is_some()
+                && ATTACKED.chunk(&epoch, &message.message).is_some()
         })
     })
 }
@@ -177,7 +119,8 @@ fn path_votes_reach_late(scenario: Scenario, after_gate_ms: i128) -> Scenario {
         let epoch = epoch_of(config);
         Box::new(move |now, message, to| {
             let slot = message_slot(message)?;
-            let attacked = ATTACKED.contains(&slot.0) && lane_of(&epoch, slot, PROPOSER).is_some();
+            let attacked =
+                ATTACKED.slots.contains(&slot.0) && lane_of(&epoch, slot, PROPOSER).is_some();
             if !attacked || to != NodeId::dummy(LATE) || wire_kind(message) != "path-vote" {
                 return None;
             }
@@ -234,23 +177,6 @@ fn path_votes_heard(scenario: Scenario, node: u64) -> (Scenario, Heard) {
     (scenario, heard)
 }
 
-fn with_node<T>(swarm: &Swarm<SimNode>, node: u64, read: impl FnOnce(&SimNode) -> T) -> T {
-    swarm.with_node(&NodeId::dummy(node), read)
-}
-
-fn voted(node: &SimNode, slot: Slot, lane: Lane) -> Option<Entry> {
-    node.sent_votes()
-        .into_iter()
-        .find_map(|sent| match sent.message {
-            CadenceWireMsg::Vote {
-                slot: voted,
-                entries,
-                ..
-            } if voted == slot => Some(entries[lane]),
-            _ => None,
-        })
-}
-
 fn path_voted(node: &SimNode, slot: Slot, lane: Lane) -> Option<PathEntry> {
     node.sent_votes()
         .into_iter()
@@ -273,37 +199,15 @@ fn sent_at(node: &SimNode, slot: Slot, kind: &str, view: u64) -> Option<Offset> 
         .copied()
 }
 
-fn committed(node: &SimNode, slot: Slot, lane: Lane) -> (Entry, CommitPath, Offset) {
-    let (metablock, path, at) = node.commits().get(&slot).expect("committed");
-    (metablock[lane], *path, *at)
-}
-
 fn included_on(node: &SimNode, slot: Slot, lane: Lane, on: CommitPath) -> bool {
     let (entry, path, _) = committed(node, slot, lane);
     entry.pid().is_some() && path == on
 }
 
-fn direct_chunks_handed(node: &SimNode, epoch: &EpochHandle, to: u64, slot: Slot) -> Vec<Time> {
-    node.sends()
-        .iter()
-        .filter(|sent| attacked_lane_chunk(epoch, &sent.message) == Some(slot))
-        .flat_map(|sent| sent.to.iter())
-        .filter(|(recipient, _)| *recipient == NodeId::dummy(to))
-        .map(|(_, at)| *at)
-        .collect()
-}
-
-fn pulls(node: &SimNode) -> usize {
-    node.sends()
-        .iter()
-        .filter(|sent| sent.kind == "da-pull")
-        .count()
-}
-
 fn full_dispersal() -> Scenario {
-    let (scenario, logs) = da_logs(large(), &[1, 2, 3]);
+    let (scenario, logs) = da_logs(large(PROPOSER), &[1, 2, 3]);
     scenario.sim_check(move |swarm, _| {
-        for (slot, lane) in attacked_lanes() {
+        for (slot, lane) in ATTACKED.lanes() {
             let votes: Vec<Offset> = (0..4)
                 .map(|node| {
                     with_node(swarm, node, |sim| {
@@ -325,12 +229,12 @@ fn full_dispersal() -> Scenario {
 }
 
 fn early_votes_for_a_subset() -> Scenario {
-    let held = hold_chunks(large(), PROPOSER, &STARVED, |slot| {
+    let held = hold_chunks(large(PROPOSER), PROPOSER, &STARVED, |slot| {
         Offset::deadline(slot.0) - propose_before_deadline() + EARLY_LEAD
     });
     let (scenario, logs) = da_logs(held.outcome(Outcome::Characterize), &STARVED);
     scenario.sim_check(move |swarm, _| {
-        for (slot, lane) in attacked_lanes() {
+        for (slot, lane) in ATTACKED.lanes() {
             let vote_at = |node| {
                 with_node(swarm, node, |sim| {
                     assert!(voted(sim, slot, lane).is_some_and(|e| e.pid().is_some()));
@@ -350,10 +254,10 @@ fn early_votes_for_a_subset() -> Scenario {
 }
 
 fn minimal_dispersal() -> Scenario {
-    let withheld = drop_chunks(large(), PROPOSER, &STARVED);
+    let withheld = drop_chunks(large(PROPOSER), PROPOSER, &STARVED);
     let (scenario, logs) = da_logs(withheld.outcome(Outcome::Characterize), &STARVED);
     scenario.sim_check(move |swarm, _| {
-        for (slot, lane) in attacked_lanes() {
+        for (slot, lane) in ATTACKED.lanes() {
             let deadline = Offset::deadline(slot.0);
             for node in STARVED {
                 let seen = seen(&logs, node, slot, lane);
@@ -382,15 +286,15 @@ fn relays_critical(scenario: Scenario) -> Scenario {
 }
 
 fn relays_decode_without_the_proposer() -> Scenario {
-    let (scenario, logs) = da_logs(relays_critical(large()), &[LATE]);
+    let (scenario, logs) = da_logs(relays_critical(large(PROPOSER)), &[LATE]);
     scenario.sim_check(move |swarm, _| {
         assert_eq!(with_node(swarm, LATE, pulls), 0);
         let epoch = epoch();
-        for (slot, lane) in attacked_lanes() {
+        for (slot, lane) in ATTACKED.lanes() {
             let decoded = seen(&logs, LATE, slot, lane).decoded.expect("decoded");
             assert!(decoded < Offset::deadline(slot.0), "{slot:?}: {decoded:?}");
             let direct = with_node(swarm, PROPOSER, |sim| {
-                direct_chunks_handed(sim, &epoch, LATE, slot)
+                ATTACKED.chunks_handed(sim, &epoch, LATE, slot)
             });
             assert!(
                 !direct.is_empty(),
@@ -412,12 +316,12 @@ fn relays_decode_without_the_proposer() -> Scenario {
 }
 
 fn relay_withheld() -> Scenario {
-    let attacked = drop_chunks(relays_critical(large()), RELAY_WITHHOLDER, &[LATE]);
+    let attacked = drop_chunks(relays_critical(large(PROPOSER)), RELAY_WITHHOLDER, &[LATE]);
     let (scenario, logs) = da_logs(attacked.outcome(Outcome::Characterize), &[LATE]);
     scenario.sim_check(move |swarm, _| {
         assert!(with_node(swarm, LATE, pulls) > 0);
         let direct = i128::try_from(DIRECT_CHUNKS_AFTER_DEADLINE.as_millis()).expect("fits");
-        for (slot, lane) in attacked_lanes() {
+        for (slot, lane) in ATTACKED.lanes() {
             let decoded = seen(&logs, LATE, slot, lane).decoded.expect("decoded");
             let after = lag_ms(slot, decoded);
             assert!(
@@ -434,12 +338,12 @@ fn relay_withheld() -> Scenario {
 
 fn released_after_the_deadline() -> Scenario {
     let victims = [1, 2, 3];
-    let released = hold_chunks(large(), PROPOSER, &victims, |slot| {
+    let released = hold_chunks(large(PROPOSER), PROPOSER, &victims, |slot| {
         Offset::deadline(slot.0) + RELEASED_AFTER_DEADLINE
     });
     let (scenario, logs) = da_logs(released.outcome(Outcome::Characterize), &victims);
     scenario.sim_check(move |swarm, _| {
-        for (slot, lane) in attacked_lanes() {
+        for (slot, lane) in ATTACKED.lanes() {
             let deadline = Offset::deadline(slot.0);
             for node in victims {
                 let decoded = seen(&logs, node, slot, lane).decoded.expect("resolvable");
@@ -461,11 +365,11 @@ fn released_after_the_deadline() -> Scenario {
 
 fn landing_at_the_data_deadline(after_ms: i128) -> Scenario {
     let arrive_at = move |slot| plus_ms(data_deadline(slot), after_ms);
-    let held = hold_chunks(large(), PROPOSER, &STARVED, arrive_at);
+    let held = hold_chunks(large(PROPOSER), PROPOSER, &STARVED, arrive_at);
     let held = honest_but_slow_link(held, HOLDER, &STARVED, arrive_at);
     let (scenario, logs) = da_logs(held.outcome(Outcome::Characterize), &STARVED);
     scenario.sim_check(move |swarm, _| {
-        for (slot, lane) in attacked_lanes() {
+        for (slot, lane) in ATTACKED.lanes() {
             for node in STARVED {
                 let decoded = seen(&logs, node, slot, lane).decoded.expect("decoded");
                 assert_eq!(ms_after(decoded, data_deadline(slot)), after_ms, "{slot:?}");
@@ -489,11 +393,14 @@ fn landing_at_the_data_deadline(after_ms: i128) -> Scenario {
 }
 
 fn clean_set_completed(after_gate_ms: i128) -> Scenario {
-    let scenario = path_votes_reach_late(drop_chunks(large(), PROPOSER, &STARVED), after_gate_ms);
+    let scenario = path_votes_reach_late(
+        drop_chunks(large(PROPOSER), PROPOSER, &STARVED),
+        after_gate_ms,
+    );
     let (scenario, heard) = path_votes_heard(scenario.outcome(Outcome::Characterize), LATE);
     scenario.sim_check(move |swarm, _| {
         let heard = heard.lock().expect("not poisoned");
-        for (slot, lane) in attacked_lanes() {
+        for (slot, lane) in ATTACKED.lanes() {
             let gate = adoption_gate(slot);
             let mut arrivals = heard[&slot].clone();
             arrivals.sort();

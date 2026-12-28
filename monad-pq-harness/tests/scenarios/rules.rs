@@ -16,7 +16,10 @@
 //! Typed wire rules: late votes on the sim, in-process and UDP, and a vacuity control.
 
 use monad_pq_api::Lane;
-use monad_pq_harness::prelude::*;
+use monad_pq_harness::{
+    prelude::*,
+    sim::{LATENCY, time_at},
+};
 
 const SEED: u64 = 0x5717;
 const WINDOW: std::ops::Range<Slot> = Slot(20)..Slot(40);
@@ -50,6 +53,36 @@ pub(crate) fn epoch(validators: u64, seed: u64, scheme: Scheme) -> EpochHandle {
 
 pub(crate) fn lane_of(epoch: &EpochHandle, slot: Slot, node: u64) -> Option<Lane> {
     epoch.proposers_at(slot).ok()?.lane_of(&NodeId::dummy(node))
+}
+
+pub(crate) fn epoch_of(config: &Config) -> EpochHandle {
+    config.node.epoch_manager().expect("schedules").genesis()
+}
+
+pub(crate) fn with_node<T>(
+    swarm: &Swarm<SimNode>,
+    node: u64,
+    read: impl FnOnce(&SimNode) -> T,
+) -> T {
+    swarm.with_node(&NodeId::dummy(node), read)
+}
+
+pub(crate) fn offset_of(now: Timestamp) -> Offset {
+    Offset::from_nanos(i128::try_from(now.as_nanos()).expect("fits"))
+}
+
+pub(crate) fn plus_ms(at: Offset, ms: i128) -> Offset {
+    Offset::from_nanos(at.as_nanos() + ms * 1_000_000)
+}
+
+pub(crate) fn ms_after(at: Offset, from: Offset) -> i128 {
+    (at.as_nanos() - from.as_nanos()) / 1_000_000
+}
+
+pub(crate) fn wait_until(now: Time, arrival: Offset) -> Option<Duration> {
+    let latency = i128::try_from(LATENCY.as_nanos()).expect("fits");
+    let wait = u64::try_from(time_at(arrival).0 - latency - now.0).ok()?;
+    (wait > 0).then(|| Duration::from_nanos(wait))
 }
 
 pub(crate) fn lag_ms(slot: Slot, at: Offset) -> i128 {

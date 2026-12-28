@@ -15,8 +15,10 @@
 
 //! Only scenarios belong here: the describe pre-pass runs every test in this binary.
 
+mod availability_attacks;
 mod catchup;
 mod coda;
+mod da;
 mod dispersal_attacks;
 mod double_vote;
 mod equivocation;

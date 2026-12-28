@@ -102,7 +102,7 @@ in that pass. Every `PQ_*` variable but `PQ_HARNESS_*` is echoed in the header;
 | `.seed(seed: u64)` | default 0; drives the sim, the config and every per-transmission draw |
 | `.outcome(outcome: Outcome)` | `Assert` (default), `ExpectViolation(Some(Safety::X))` or `ExpectViolation(None)`, `Characterize` |
 | `.timing(timing: TimingPreset)` | `Sim` (default: Δ 150 ms, slots 100 ms apart) or `Wan { delta_ms }`; `TimingPreset::Sim.delta()` gives Δ at build time (`needs.delta()` only in checks) |
-| `.repeater(interval: Duration, backoff_limit: Duration)` | `[pq]` repeater; whole ms, limit ≥ interval; refused at a limit ≥ 5Δ wherever the floor judges a recovery |
+| `.repeater(interval: Duration, backoff_limit: Duration)` | `[pq]` repeater; whole ms, limit ≥ interval; refused at a limit ≥ 5Δ wherever the floor judges a recovery; each repeat is one more `Sent` in `sends()`, a wire-dropped one too |
 | `.source(source: Source)` | every node's proposal source: `Random` (default), `Fixed`, `Mempool` |
 | `.node_source(node: u64, source: Source)` | one node's source |
 | `.sync_profile(sync: SyncProfile)` | `Default` (State Sync past 3000 slots behind) or `Small` (300); normally derived |
@@ -180,7 +180,8 @@ victims count none. `.partition` has no direction: a one-way cut is a `.rule` wi
 so the header labels it as exceeding f.
 
 `.behavior(3, Mute::new)` mutes node 3. A router implements
-`Router<W>::route(&mut self, now, effect, sink)` and forwards to `inner.route(..)`;
+`Router<W>::route(&mut self, now, effect, sink)` (`Router<WireMessage>` to read or
+rewrite wire frames) and forwards to `inner.route(..)`;
 helpers: `inbound_cadence(&effect)` (`Option<(sender, &msg)>`),
 `outbound_cadence(&effect)`, `send_cadence(sink, to: Vec<NodeId>, msg)` (e.g.
 `(1..4).map(NodeId::dummy).collect()`). To stack behaviors on one node, wrap one router
@@ -386,6 +387,29 @@ let scenario = scenario.sim_observe(node, move |now, effect| {
 `monad_pq_api::da`. A victim may never vote at all: if the others finalize the slot
 before D, it finalizes by the halting gadget on their `Finalized` and halts the slot.
 
+**DA in a router or an injection.** A chunk carries its Merkle proof, so a chunk with
+altered bytes is dropped on arrival (bad proof) and acts as a withheld relay: it never
+makes a decode fail (`Resolved(_, Err(_))` comes only from a proposer whose chunks do
+not encode back to their root). A router sees a node's DA traffic at three points:
+the proposer's payload as `Effect::Proposing(ProposingOutput::Propose(scope, payload))`
+(`monad_pq_api::proposing`), outbound frames as
+`Effect::Network(NetworkOutput::ToWire(outbound))` (a `WireMessage::Chunk` there is one
+encoded chunk; rewrite its bytes here), and decoded inbound messages as
+`Effect::Network(NetworkOutput::Received(Inbound { sender, message: AppMessage::Pull(..) | ..}))`
+(`monad_pq_api::network`); not forwarding a received `Pull` is a node that never answers
+pulls. `.sim_observe` sees inbound raw frames as
+`Effect::Transport(TransportOutput::FromWire(..))`. A node serves each requester at most
+the header, the requester's chunks and its own per Δ per proposal, so a pull flood is bounded per
+window. To build DA messages: `monad_pq_api::da::Pull` with
+`monad_mcp_node::da::ChunksSubset`; a validly signed header and its chunks for any scope
+with `monad_mcp_node::da::FirstHopDissemination::build(scheme, scope, &payload,
+&NodeCredential::dummy(signer), &epoch.validators_at(slot)?)` (`NodeCredential` in
+`monad_mcp_node::common`), then `.signed_header_msg().write()` for a
+`WireMessage::SignedHeader` and `Chunk { header, chunk_id, data }.write()`
+(`monad_mcp_node::da::Chunk`, from `.into_disseminations(&[])`) for a `WireMessage::Chunk`.
+A mempool payload is `rlp[sealed_at_ns, txs]`: `monad_mcp_ledger::{decode_sealed_batch,
+encode_batch}`.
+
 ### Workload
 
 | method | meaning |
@@ -399,6 +423,10 @@ Every target must propose from a mempool (`.source(Source::Mempool)` or a
 `.node_source`). `TxCommitted` requires every delivered tx to commit within 16 slots of
 a delivered send; txs sent to a scoped-out target are not judged unless
 `.judge_scoped_txs()`. `needs.injected_txs()` and `needs.txs_of(op)` give the hashes.
+A node forwards a tx it has no lane for soon to an upcoming lane holder, so a tx sent to
+a correct node can land in a `.behavior` node's mempool: if that behavior drops or
+empties its proposals, `TxCommitted` fails ("forwarded some to node n"). Send the txs
+only to the behaved node when its lane should carry them.
 
 excerpt of tests/scenarios/txs.rs::client_txs
 ```rust

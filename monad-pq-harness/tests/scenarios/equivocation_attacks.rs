@@ -28,7 +28,7 @@ use monad_pq_cadence::PathEntry;
 use monad_pq_coda::{CodaMessage, CodaMetablock, CodaValue};
 use monad_pq_harness::prelude::*;
 
-use crate::rules::{delta, ids};
+use crate::rules::{delta, ids, offset_of};
 
 const SEED: u64 = 0xE9A7;
 const SLOTS: u64 = 60;
@@ -87,10 +87,6 @@ fn injection(at: Offset, to: u64, claimed: u64, message: &WireMessage) -> Inject
         claimed,
         message: message.clone(),
     }
-}
-
-fn offset_of(now: Timestamp) -> Offset {
-    Offset::from_nanos(i128::try_from(now.as_nanos()).expect("fits"))
 }
 
 fn withhold(scenario: Scenario, slots: Range<u64>, starved: &[u64]) -> Scenario {
