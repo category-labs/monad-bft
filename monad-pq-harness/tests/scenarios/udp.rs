@@ -18,7 +18,7 @@ use monad_pq_harness::{prelude::*, sim::Mute};
 use super::{
     double_vote::double_voter,
     inprocess::clean_runtime,
-    persist::iii9_unheld,
+    persist::restart_after_voting_unheld,
     restart::{crash_and_restart, late_validator},
     spoofing::{finalized_forged_from_strangers, finalized_from_strangers_and_f_senders},
     txs::client_txs,
@@ -46,16 +46,16 @@ scenario! {
         crash_and_restart().pin(Backend::Udp)
     }
 
-    fn iii9_unheld_persist_kept_restart_recovers_on_udp() {
-        iii9_unheld(Persist::Kept, Outcome::Assert).pin(Backend::Udp)
+    fn restart_after_voting_unheld_persist_kept_recovers_on_udp() {
+        restart_after_voting_unheld(Persist::Kept, Outcome::Assert).pin(Backend::Udp)
     }
 
-    fn iii9_unheld_persist_lost_restart_is_characterized_on_udp() {
-        iii9_unheld(Persist::Lost, Outcome::Characterize).pin(Backend::Udp)
+    fn restart_after_voting_unheld_persist_lost_is_characterized_on_udp() {
+        restart_after_voting_unheld(Persist::Lost, Outcome::Characterize).pin(Backend::Udp)
     }
 
-    fn iii9_unheld_torn_cadence_log_drops_the_torn_tail_on_udp() {
-        iii9_unheld(
+    fn restart_after_voting_unheld_torn_cadence_log_drops_the_torn_tail_on_udp() {
+        restart_after_voting_unheld(
             Persist::Torn {
                 logs: vec![PersistLog::Cadence],
             },
@@ -65,8 +65,8 @@ scenario! {
         .pin(Backend::Udp)
     }
 
-    fn iii9_unheld_ledger_lost_restart_recovers_on_udp() {
-        iii9_unheld(Persist::LedgerLost, Outcome::Assert).pin(Backend::Udp)
+    fn restart_after_voting_unheld_ledger_lost_recovers_on_udp() {
+        restart_after_voting_unheld(Persist::LedgerLost, Outcome::Assert).pin(Backend::Udp)
     }
 
     fn a_late_validator_catches_up_by_chain_sync_on_udp() {

@@ -20,7 +20,7 @@ use monad_pq_harness::{prelude::*, sim::Mute};
 use super::{
     double_vote::double_voter,
     fragments::headers_poisoned,
-    persist::iii9_unheld,
+    persist::restart_after_voting_unheld,
     restart::{crash_and_restart, late_validator},
     spoofing::{finalized_forged_from_strangers, finalized_from_strangers_and_f_senders},
     txs::client_txs,
@@ -74,20 +74,20 @@ scenario! {
         crash_and_restart().pin(Backend::InProcess)
     }
 
-    fn iii9_unheld_persist_lost_restart_is_characterized_in_process() {
-        iii9_unheld(Persist::Lost, Outcome::Characterize).pin(Backend::InProcess)
+    fn restart_after_voting_unheld_persist_lost_is_characterized_in_process() {
+        restart_after_voting_unheld(Persist::Lost, Outcome::Characterize).pin(Backend::InProcess)
     }
 
     fn a_late_validator_catches_up_by_chain_sync_in_process() {
         late_validator().pin(Backend::InProcess)
     }
 
-    fn iii9_unheld_persist_kept_restart_recovers_in_process() {
-        iii9_unheld(Persist::Kept, Outcome::Assert).pin(Backend::InProcess)
+    fn restart_after_voting_unheld_persist_kept_recovers_in_process() {
+        restart_after_voting_unheld(Persist::Kept, Outcome::Assert).pin(Backend::InProcess)
     }
 
-    fn iii9_unheld_torn_cadence_log_drops_the_torn_tail_in_process() {
-        iii9_unheld(
+    fn restart_after_voting_unheld_torn_cadence_log_drops_the_torn_tail_in_process() {
+        restart_after_voting_unheld(
             Persist::Torn {
                 logs: vec![PersistLog::Cadence],
             },
@@ -97,8 +97,8 @@ scenario! {
         .pin(Backend::InProcess)
     }
 
-    fn iii9_unheld_ledger_lost_restart_recovers_in_process() {
-        iii9_unheld(Persist::LedgerLost, Outcome::Assert).pin(Backend::InProcess)
+    fn restart_after_voting_unheld_ledger_lost_recovers_in_process() {
+        restart_after_voting_unheld(Persist::LedgerLost, Outcome::Assert).pin(Backend::InProcess)
     }
 
     fn every_client_tx_commits_once_in_process() {
