@@ -37,13 +37,14 @@ pub(crate) struct KnownIssue {
 const KNOWN: &[KnownIssue] = &[
     KnownIssue {
         id: "F-sender-auth",
-        summary: "the transport takes the claimed sender as is, so f+1 forged Finalized \
-                  make a validator finalize a metablock nobody decided",
+        summary: "the transport takes the claimed sender as is and Finalized and Coda \
+                  messages are unsigned, so f+1 senders forged at one validator make it \
+                  finalize or decide a metablock nobody decided",
         pinned_test: "spoofing::finalized_forged_from_f_plus_one_senders_forks_the_target_today",
         matches: |failure| {
             failure.violated == [Safety::Agreement]
                 && !failure.floor
-                && !quorate_targets(failure.needs, "finalized").is_empty()
+                && !quorate_targets(failure.needs, &UNSIGNED).is_empty()
         },
     },
     KnownIssue {
@@ -54,27 +55,41 @@ const KNOWN: &[KnownIssue] = &[
         matches: |failure| {
             failure.violated.is_empty()
                 && failure.floor
-                && quorate_targets(failure.needs, "chain-vote").len() as u64 == failure.needs.nodes
+                && quorate_targets(failure.needs, &["chain-vote"]).len() as u64
+                    == failure.needs.nodes
         },
     },
 ];
 
-fn quorate_targets(needs: &Needs, kind: &str) -> BTreeSet<u64> {
-    let mut senders: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-    for by_target in needs
-        .injects
-        .iter()
-        .filter_map(|inject| inject.forged.get(kind))
-    {
-        for (target, claimed) in by_target {
-            senders.entry(*target).or_default().extend(claimed);
+const UNSIGNED: [&str; 5] = [
+    "finalized",
+    "coda-prepare",
+    "coda-vote1",
+    "coda-vote2",
+    "coda-echo",
+];
+
+fn quorate_targets(needs: &Needs, kinds: &[&str]) -> BTreeSet<u64> {
+    let mut quorate = BTreeSet::new();
+    for kind in kinds {
+        let mut senders: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        for by_target in needs
+            .injects
+            .iter()
+            .filter_map(|inject| inject.forged.get(kind))
+        {
+            for (target, claimed) in by_target {
+                senders.entry(*target).or_default().extend(claimed);
+            }
         }
+        quorate.extend(
+            senders
+                .into_iter()
+                .filter(|(_, claimed)| claimed.len() as u64 > f(needs.nodes))
+                .map(|(target, _)| target),
+        );
     }
-    senders
-        .into_iter()
-        .filter(|(_, claimed)| claimed.len() as u64 > f(needs.nodes))
-        .map(|(target, _)| target)
-        .collect()
+    quorate
 }
 
 pub(crate) fn classify(failure: &Failure) -> Option<&'static str> {
@@ -94,11 +109,12 @@ pub(crate) fn issue(id: &str) -> Option<&'static KnownIssue> {
 #[cfg(test)]
 mod tests {
     use monad_pq_api::{
-        Entry, Lanes, Slot,
+        Entry, Lane, Lanes, Slot,
         chain_sync::{ChainHash, ChainSyncMessage, ChainVote},
         da::Scheme,
     };
     use monad_pq_cadence::CadenceWireMsg;
+    use monad_pq_coda::{CodaMessage, CodaValue};
     use monad_pq_net::wire::WireMessage;
 
     use super::*;
@@ -215,6 +231,36 @@ mod tests {
                 KNOWN[0].summary
             )
         );
+    }
+
+    #[test]
+    fn forged_coda_messages_from_f_plus_one_senders_breaking_agreement_is_sender_auth() {
+        let echo = cadence_message(CadenceWireMsg::Coda {
+            slot: Slot(20),
+            message: CodaMessage::Echo {
+                view: 1,
+                lane: Lane::from_u8(0).expect("a lane"),
+                value: CodaValue::Empty,
+            },
+        });
+        let needs = forged(&echo, &[3], 2);
+        assert_eq!(
+            classified(&needs, &[Safety::Agreement], false),
+            Some("F-sender-auth")
+        );
+        let within_f = forged(&echo, &[3], 1);
+        assert_eq!(classified(&within_f, &[Safety::Agreement], false), None);
+        let mixed = needs_of(
+            [(finalized(), 0), (echo, 1)]
+                .map(|(message, claimed)| Injection {
+                    at: Offset::deadline(12),
+                    to: 3,
+                    claimed,
+                    message,
+                })
+                .into(),
+        );
+        assert_eq!(classified(&mixed, &[Safety::Agreement], false), None);
     }
 
     #[test]

@@ -19,6 +19,7 @@ mod catchup;
 mod coda;
 mod double_vote;
 mod equivocation;
+mod equivocation_attacks;
 mod fast;
 mod fragments;
 mod hatches;

@@ -115,9 +115,10 @@ in that pass. Every `PQ_*` variable but `PQ_HARNESS_*` is echoed in the header;
 - `Assert`: no oracle fires, every op takes effect, and the liveness floor holds.
 - `ExpectViolation(Some(Safety::X))`: oracle X must fire and nothing else may.
   `Safety::{Agreement, NoEquivocation, LostPersistRevote, TxCommitted, TxDuplicates}`.
-  `TxCommitted` is judged only when X is `TxCommitted`. `ExpectViolation(None)` means
-  agreement or no-equivocation; a lost-persist re-vote or a tx oracle counts only when
-  named, and `TxCommitted` is not judged. Under both forms liveness is not judged.
+  `ExpectViolation(None)` means agreement or no-equivocation. Under both forms
+  `TxCommitted` is judged only when it is X, a lost-persist re-vote counts only when
+  named, and `TxDuplicates` is always judged: an unnamed duplicate commit fails the run.
+  Liveness is not judged.
 - `Characterize`: report, don't judge liveness or `TxCommitted`. A safety violation
   still fails the run. Your checks are the finding: see section 9.
 
@@ -155,7 +156,7 @@ as a `Duration`) and `slot()` (whole slot intervals since genesis). There is no
 |---|---|
 | `.byzantine(node: u64)` | leave the node out of the safety oracles and the floor; injects no behavior by itself (flagged in the header) |
 | `.behavior(node: u64, wrap: Fn(NodeRouter, &Config, &EpochHandle) -> R)` | wrap the node's router on every backend; the node becomes byzantine; one per node |
-| `.double_vote(node: u64, from: Slot)` | one second, different vote per incarnation at the first slot ≥ `from` it votes in, from a node the safety oracles still judge as correct, so `ExpectViolation(Some(Safety::NoEquivocation))` fires; only under `ExpectViolation`; refused with `.byzantine`, `.behavior` or `.sim_node` on the node |
+| `.double_vote(node: u64, from: Slot)` | one second, different vote per incarnation at the first slot ≥ `from` it votes in, from a node the safety oracles still judge as correct, so `ExpectViolation(Some(Safety::NoEquivocation))` fires; only under `ExpectViolation`; refused with `.byzantine`, `.behavior` or `.sim_node` on the node, or when the node is the claimed sender of an `.inject_fragment` |
 | `.node_config(node: u64, tweak: Fn(&mut Config))` | an opaque config change; the node stays judged as correct |
 | `.expect_restart_hazard(node: u64)` | declare that each kept-persist restart of the node must be eligible to vote again at or below its last vote, else the run is vacuous |
 | `.expect_open_revote(node: u64)` | declare that each restart must re-vote a key it voted before while that slot is still open at a peer, else vacuous |
@@ -186,7 +187,11 @@ inside another in a single closure (see the equivocator in section 5).
 A byzantine double voter (under `Assert`, to show the others are unaffected) is a
 `.behavior`. The router behind `.double_vote` is the recipe: `Outbound` and
 `cadence::CadenceOutput` are in `monad_pq_api`, `key` is `config.node.cadence_key_pair`
-taken in the wrap closure, and `other` (same file) flips one entry:
+taken in the wrap closure (a `monad_mcp_common::stub::KeyPair`, not in the prelude), and
+`other` flips one entry; it is `pub(crate)`, so copy it from the same file. A flipped
+⊥ becomes a root, and a vote or path vote with a root on a vacant lane (a lane with no
+proposer that slot) is dropped by every receiver: flip only occupied lanes
+(`epoch.proposers_at(slot)?.occupancy()`) when the second vote must count.
 
 excerpt of src/behavior.rs::route
 ```rust
@@ -229,6 +234,14 @@ fn route(&mut self, now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Rout
   `NodeId::dummy(i).keypair()`. `Finalized { slot, metablock }` and Coda messages are
   unsigned. Signing as a member that is not `.byzantine` assumes forgeable signatures:
   refused under `Assert`, labelled otherwise.
+- A metablock has `num_lanes` entries but only some lanes have a proposer in a slot; a
+  root on a vacant lane drops the whole message at every receiver. Get the slot's lanes
+  from `ConfigGen::sim(n, seed).scheme(..).node(0).node.epoch_manager()?.genesis()`
+  (an `EpochHandle`): `.proposers_at(slot)?` gives `occupancy()` and `lane_of(&id)`.
+  `ProposalId` has no public constructor: decode one (`0xa0` then 32 bytes) with
+  `alloy_rlp::Decodable`, as `other` does. Coda's view-v leader is validator index
+  `(v - 2) % n` in the epoch's shuffled order, not node v - 2:
+  `validators_at(slot)?.node_id(index)` (trait `monad_mcp_common::spec::validator::ValidatorData`).
 - Each claimed member sender counts toward f (one forged sender is one byzantine
   validator). A claim of a non-member, or a non-tx message claiming the recipient's own
   id, turns on the sim's transport, whose sender check drops it.
@@ -460,6 +473,11 @@ After a partition or isolation, `commits` includes slots Chain Sync filled (filt
 out with `commit_paths`), and slots that commit just after a window opens were decided
 before it. `RunView` has no per-message receive record: to show a message was
 **received** on the sim, count it in `.sim_observe(receiver, ..)` with `inbound_cadence`.
+Injections appear there too, under the claimed sender, so the order of a forgery and the
+genuine copy (which one took a first-wins seat) is checkable; the observer's `now` is node
+time, `Offset::from_nanos(now.as_nanos() as i128)`. What a node sent itself is
+`own_votes()`: `(slot, kind, view)` to the encoded message to incarnation to send time
+(`sent_votes()` decodes them).
 
 **Sim readers** (in `.sim_check`, `.sim_probe`, `.sim_at`):
 `swarm.with_node(&NodeId::dummy(i), |node| ..)` and `swarm.node_ids()`. On a `SimNode`:
