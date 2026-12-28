@@ -43,11 +43,8 @@ use crate::{
 
 const MEASURED: &str = "measured on one host, 2026-12-21: clean 30-slot runs, release build, \
                         tmpfs, sim timing preset";
-const UDP_HOLD: &str = "the mux sends a fired hold's datagrams one at a time: a 2k-datagram \
-                        release at n=16 went out up to ~10 ms past its time at p99, measured on \
-                        one host, 2026-12-22; each run gates its own release lateness; the \
-                        trigger fires when the mux binds the child, up to the supervisor's 20 ms \
-                        poll after the child is ready";
+const UDP_HOLD: &str = "the mux sends a fired hold's datagrams one at a time, so a large \
+                        release can go out late; each run gates its own release lateness";
 const PAST_WIRE_RULES: &str = "; sent by the harness past the wire rules: a partition, isolate or \
                                link rule does not act on it";
 
@@ -252,18 +249,19 @@ impl Backend {
     fn link_label(self) -> Label {
         match self {
             Self::Sim => Label::Native,
-            Self::InProcess | Self::Udp => {
-                Label::Unsupported("the link template is not lowered on this backend yet")
-            }
+            Self::InProcess | Self::Udp => Label::Unsupported(
+                "a whole-network latency or jitter is the sim's network model; a .link delay of \
+                 at least the timer resolution runs on every backend",
+            ),
         }
     }
 
     fn clock_label(self) -> Label {
         match self {
             Self::Sim => Label::Native,
-            Self::InProcess | Self::Udp => {
-                Label::Unsupported("a skewed clock needs the clock seam, a later seam (L0)")
-            }
+            Self::InProcess | Self::Udp => Label::Unsupported(
+                "a skewed clock needs a clock seam this backend does not have yet",
+            ),
         }
     }
 
@@ -592,7 +590,11 @@ impl Backend {
             unmet.push(format!("the scenario is pinned to {pin}"));
         }
         if !self.serves(needs.question) {
-            unmet.push(format!("does not serve a {} question", needs.question));
+            unmet.push(format!(
+                "does not serve {} {} question",
+                article(needs.question),
+                needs.question
+            ));
         }
         if self == Self::Udp && needs.question == Question::Operations {
             unmet.push(
@@ -1225,6 +1227,13 @@ fn quorum_lost(needs: &Needs) -> Vec<String> {
     labels
 }
 
+fn article(question: Question) -> &'static str {
+    match question {
+        Question::Operations => "an",
+        Question::Protocol | Question::Runtime => "a",
+    }
+}
+
 pub(crate) fn select(needs: Needs, env: Env) -> Result<Selection, Refusal> {
     if let Some(contradiction) = env.contradiction(&needs) {
         return Err(Refusal::Scenario(vec![contradiction]));
@@ -1257,18 +1266,18 @@ pub(crate) fn select(needs: Needs, env: Env) -> Result<Selection, Refusal> {
     };
     let hint = (!Backend::Sim.serves(needs.question) && Backend::Sim.unmet(&protocol).is_empty())
         .then(|| {
-            let article = match needs.question {
-                Question::Operations => "an",
-                Question::Protocol | Question::Runtime => "a",
-            };
             format!(
-                "refused by the question alone: no op in this scenario needs {article} {} \
-                 backend; state the attack's op, or ask a protocol question for the sim",
+                "refused by the question alone: no op in this scenario needs {} {} backend; state \
+                 the attack's op, or ask a protocol question for the sim",
+                article(needs.question),
                 needs.question
             )
         });
     Err(Refusal::NoBackend { backends, hint })
 }
+
+#[cfg(test)]
+mod catalog;
 
 #[cfg(test)]
 mod tests {
@@ -1298,7 +1307,7 @@ mod tests {
         select(scenario.needs()?, env)
     }
 
-    fn plain(nodes: u64) -> Scenario {
+    pub(super) fn plain(nodes: u64) -> Scenario {
         Scenario::new(Question::Protocol, nodes)
             .seed(1)
             .slots(100)
@@ -2429,7 +2438,8 @@ mod tests {
         assert!(
             unmet(&refusal, Backend::InProcess)
                 .iter()
-                .any(|why| why.contains("the link template is not lowered on this backend yet")),
+                .any(|why| why
+                    .contains("a whole-network latency or jitter is the sim's network model")),
             "{refusal}"
         );
         let reasons = refused(
@@ -2893,9 +2903,10 @@ mod tests {
             plan(&plain(4).jitter(jitter).pin(Backend::Udp), Env::default()).expect_err("refused");
         assert!(
             unmet(&refusal, Backend::Udp).contains(
-                &".jitter(1ms) is unsupported: the link template is not lowered on this backend \
-                  yet"
-                .to_owned()
+                &".jitter(1ms) is unsupported: a whole-network latency or jitter is the sim's \
+                  network model; a .link delay of at least the timer resolution runs on every \
+                  backend"
+                    .to_owned()
             ),
             "{refusal}"
         );
@@ -3001,8 +3012,8 @@ mod tests {
         let refusal = plan(&runtime, Env::default()).expect_err("no runtime clock seam");
         assert!(
             unmet(&refusal, Backend::InProcess).contains(
-                &".clock_offset(0, 150ms) is unsupported: a skewed clock needs the clock seam, a \
-                  later seam (L0)"
+                &".clock_offset(0, 150ms) is unsupported: a skewed clock needs a clock seam this \
+                  backend does not have yet"
                     .to_owned()
             ),
             "{refusal}"
@@ -3033,7 +3044,7 @@ mod tests {
         );
     }
 
-    fn injection(at: Offset, to: u64, claimed: u64) -> Injection {
+    pub(super) fn injection(at: Offset, to: u64, claimed: u64) -> Injection {
         let message = CadenceWireMsg::Finalized {
             slot: Slot(20),
             metablock: Lanes::new(4, |_| Entry::Excluded),
