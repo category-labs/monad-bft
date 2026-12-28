@@ -363,11 +363,17 @@ impl Hub {
                 Fate::After(by) => {
                     lock(&self.held)
                         .due
-                        .push(Instant::now() + by, (from, datagram));
+                        .push(Instant::now() + by, (None, (from, datagram)));
+                    self.held_changed.notify_one();
+                }
+                Fate::Until(at, then) => {
+                    let fresh = self.clock.now();
+                    lock(&self.held).until(at, then, (from, datagram), fresh);
                     self.held_changed.notify_one();
                 }
                 Fate::Wait(wait) => {
-                    lock(&self.held).wait(&*self.board, wait, (from, datagram), now);
+                    let fresh = self.clock.now();
+                    lock(&self.held).wait(&*self.board, wait, (from, datagram), fresh);
                     self.held_changed.notify_one();
                 }
             }
@@ -404,7 +410,7 @@ impl Releaser for Hub {
         self.settled().next_wake()
     }
 
-    fn due(&self, by: Instant) -> Vec<(Instant, Self::Item)> {
+    fn due(&self, by: Instant) -> Vec<(Instant, (Option<Offset>, Self::Item))> {
         self.settled().due.due(by)
     }
 
@@ -919,6 +925,82 @@ mod tests {
         assert_eq!(net.hub.released(2), [by_trigger, by_cap]);
         assert_eq!(releases.lag.len(), 2);
         assert_eq!(net.hub.unreleased(), Unreleased::default());
+    }
+
+    fn held_burst(jitter: Option<Action>) -> (Releases, u64) {
+        let clock = first().clock;
+        let net = Net::new(4, Instant::now() + Duration::from_millis(300));
+        let booted = Trigger::Booted {
+            node: 2,
+            incarnation: 1,
+        };
+        let rule = |action| {
+            Armed::typed(&Rule {
+                name: "held".to_owned(),
+                window: Slot(0)..Slot(100_000),
+                matcher: Match::any().to([1]),
+                action,
+            })
+        };
+        let hold = Action::Hold(Hold {
+            until: booted,
+            after: Duration::from_millis(100),
+            cap: clock.now() + Duration::from_secs(10),
+        });
+        let rules: Vec<_> = [Some(hold), jitter]
+            .into_iter()
+            .flatten()
+            .map(rule)
+            .collect();
+        let mut wire = Engine::watching(rules.into(), net.hub.board(), 0);
+        let (_one, mut one) = net.port(1);
+        let hub = Arc::clone(&net.hub);
+        let release = thread::spawn(move || hub.release());
+        let mut sender = net.mover(0);
+        let mut routed = 0;
+        let mut route = |wire: &mut Engine<()>| {
+            let datagrams = sender.send(0, to_wire(1, cadence()));
+            routed += datagrams.len() as u64;
+            net.hub.route(
+                (0, 0),
+                wire,
+                Some((wire_kind(&cadence()), None)),
+                datagrams,
+                clock.now(),
+            );
+        };
+        for _ in 0..3 {
+            route(&mut wire);
+        }
+        net.hub.fire(booted, clock.now());
+        for _ in 0..2 {
+            route(&mut wire);
+        }
+        let releases = release
+            .join()
+            .expect("the release thread ends at the run's end");
+        assert!(one.receiver.try_recv().is_ok());
+        (releases, routed)
+    }
+
+    #[test]
+    fn matches_after_the_fire_join_the_held_burst_s_release_group() {
+        let (releases, routed) = held_burst(None);
+        assert_eq!(releases.single.len(), 0);
+        assert_eq!(releases.bursts.len(), 1);
+        assert_eq!(releases.bursts[0].items, routed);
+    }
+
+    #[test]
+    fn jitter_on_a_held_link_keeps_the_burst_one_group() {
+        let jitter = Action::Jitter {
+            delay: Duration::ZERO,
+            max: Duration::from_millis(5),
+        };
+        let (releases, routed) = held_burst(Some(jitter));
+        assert_eq!(releases.single.len(), 0);
+        assert_eq!(releases.bursts.len(), 1);
+        assert_eq!(releases.bursts[0].items, routed);
     }
 
     #[test]

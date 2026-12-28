@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     convert::identity,
     future::pending,
     path::Path,
@@ -47,7 +47,15 @@ const IDLE_PROBE: Duration = Duration::from_millis(10);
 
 pub(crate) struct Releases {
     pub lag: Histogram<u64>,
+    pub single: Histogram<u64>,
+    pub bursts: Vec<Burst>,
     pub idle: Histogram<u64>,
+}
+
+pub(crate) struct Burst {
+    pub wake: Duration,
+    pub last: Duration,
+    pub items: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,7 +82,7 @@ pub(crate) trait Releaser {
 
     fn next_wake(&self) -> Option<Instant>;
 
-    fn due(&self, by: Instant) -> Vec<(Instant, Self::Item)>;
+    fn due(&self, by: Instant) -> Vec<(Instant, (Option<Offset>, Self::Item))>;
 
     fn release(&self, item: Self::Item) -> bool;
 }
@@ -99,10 +107,8 @@ pub(crate) async fn release_until(
     changed: &Notify,
     end: Instant,
 ) -> Releases {
-    let mut releases = Releases {
-        lag: hold_histogram(),
-        idle: hold_histogram(),
-    };
+    let (mut lag, mut single, mut idle) = (hold_histogram(), hold_histogram(), hold_histogram());
+    let mut bursts = BTreeMap::<Offset, (Burst, Instant)>::new();
     let mut probe = Instant::now() + IDLE_PROBE;
     loop {
         let woken = changed.notified();
@@ -111,20 +117,47 @@ pub(crate) async fn release_until(
             () = until(next) => false,
             () = woken => false,
             () = tokio::time::sleep_until(probe.into()) => {
-                releases.idle.saturating_record(nanos(probe.elapsed()));
+                idle.saturating_record(nanos(probe.elapsed()));
                 probe = Instant::now() + IDLE_PROBE;
                 false
             }
             () = tokio::time::sleep_until(end.into()) => true,
         };
-        for (at, item) in releaser.due(if ended { end } else { Instant::now() }) {
-            if releaser.release(item) {
-                releases.lag.saturating_record(nanos(at.elapsed()));
+        for (due, (group, item)) in releaser.due(if ended { end } else { Instant::now() }) {
+            if !releaser.release(item) {
+                continue;
             }
+            let sent = Instant::now();
+            let late = sent.saturating_duration_since(due);
+            lag.saturating_record(nanos(late));
+            let Some(group) = group else {
+                single.saturating_record(nanos(late));
+                continue;
+            };
+            let (burst, previous) = bursts.entry(group).or_insert((
+                Burst {
+                    wake: Duration::ZERO,
+                    last: Duration::ZERO,
+                    items: 0,
+                },
+                due,
+            ));
+            burst.wake = burst
+                .wake
+                .max(sent.saturating_duration_since(due.max(*previous)));
+            burst.last = burst.last.max(late);
+            burst.items += 1;
+            *previous = sent;
         }
         if ended {
-            return releases;
+            break;
         }
+    }
+    Releases {
+        lag,
+        single,
+        bursts: bursts.into_values().map(|(burst, _)| burst).collect(),
+        idle,
     }
 }
 
@@ -362,11 +395,128 @@ pub(crate) fn first_block_delay(recorder: &Recorder, booted: Offset) -> Option<O
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
-    use crate::configgen::LATE_TOLERANCE;
+    use crate::{configgen::LATE_TOLERANCE, lock, rules::Pending, run_record::ReleaseLag};
 
     fn ms(millis: i64) -> Offset {
         Offset::from_millis(millis)
+    }
+
+    struct Sleepy(Mutex<Pending<(Option<Offset>, Duration)>>);
+
+    impl Releaser for Sleepy {
+        type Item = Duration;
+
+        fn next_wake(&self) -> Option<Instant> {
+            lock(&self.0).next_wake()
+        }
+
+        fn due(&self, by: Instant) -> Vec<(Instant, (Option<Offset>, Duration))> {
+            lock(&self.0).due(by)
+        }
+
+        fn release(&self, sleep: Duration) -> bool {
+            std::thread::sleep(sleep);
+            true
+        }
+    }
+
+    fn released(items: Vec<(Duration, Option<Offset>, Duration)>) -> Releases {
+        let due = Instant::now() + Duration::from_millis(20);
+        let mut pending = Pending::default();
+        for (after, group, sleep) in items {
+            pending.push(due + after, (group, sleep));
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        let sleepy = Sleepy(Mutex::new(pending));
+        let end = due + Duration::from_millis(100);
+        let mut releases = runtime.block_on(release_until(&sleepy, &Notify::new(), end));
+        releases.idle = hold_histogram();
+        releases
+    }
+
+    fn burst_released(sleeps: impl IntoIterator<Item = Duration>) -> Vec<String> {
+        let burst = sleeps
+            .into_iter()
+            .map(|sleep| (Duration::ZERO, Some(Offset::ZERO), sleep));
+        let releases = released(burst.collect());
+        assert_eq!(releases.bursts.len(), 1);
+        ReleaseLag::of(&releases, Unreleased::default()).unmeasured(Duration::from_secs(1))
+    }
+
+    #[test]
+    fn a_burst_that_drains_on_time_is_measured() {
+        assert!(burst_released(vec![Duration::ZERO; 50]).is_empty());
+    }
+
+    #[test]
+    fn a_burst_whose_first_send_is_late_is_unmeasured() {
+        let reasons = burst_released([Duration::from_millis(100), Duration::ZERO]);
+        assert!(
+            reasons.iter().any(|reason| reason.contains("next in line")),
+            "{reasons:?}"
+        );
+        assert!(
+            !reasons
+                .iter()
+                .any(|reason| reason.contains("sent its last")),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn a_burst_whose_drain_tail_runs_past_a_quarter_delta_is_unmeasured() {
+        let tail = std::iter::once(Duration::ZERO).chain(vec![Duration::from_millis(10); 30]);
+        let reasons = burst_released(tail);
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("sent its last")),
+            "{reasons:?}"
+        );
+        assert!(
+            !reasons.iter().any(|reason| reason.contains("next in line")),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn a_jittered_burst_item_released_late_after_an_on_time_first_is_unmeasured() {
+        let group = Some(Offset::ZERO);
+        let jittered = Duration::from_millis(10);
+        let releases = released(vec![
+            (Duration::ZERO, group, Duration::ZERO),
+            (jittered, None, Duration::from_millis(100)),
+            (jittered, group, Duration::ZERO),
+        ]);
+        assert_eq!(releases.bursts.len(), 1);
+        let lag = ReleaseLag::of(&releases, Unreleased::default());
+        let reasons = lag.unmeasured(Duration::from_secs(1));
+        assert!(
+            reasons.iter().any(|reason| reason.contains("next in line")),
+            "{reasons:?}"
+        );
+        assert!(
+            !reasons
+                .iter()
+                .any(|reason| reason.contains("sent its last")),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn delays_are_singles_even_when_due_together_and_a_lone_held_item_is_a_burst() {
+        let delay = |after| (Duration::from_millis(after), None, Duration::ZERO);
+        let held = (Duration::ZERO, Some(Offset::ZERO), Duration::ZERO);
+        let releases = released(vec![delay(0), delay(0), delay(5), held]);
+        assert_eq!(releases.single.len(), 3);
+        assert_eq!(releases.bursts.len(), 1);
+        assert_eq!(releases.bursts[0].items, 1);
     }
 
     fn cursor() -> ChangeCursor {

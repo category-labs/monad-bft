@@ -326,6 +326,7 @@ impl<M> Armed<M> {
 pub(crate) enum Fate {
     Drop,
     After(Duration),
+    Until(Offset, Duration),
     Wait(Wait),
 }
 
@@ -531,7 +532,7 @@ impl<M> Engine<M> {
                 let count = &mut self.counts[wait.rule];
                 count.acted += 1;
                 count.released(release);
-                Fate::After(at.since(now) + delay)
+                Fate::Until(at, delay)
             }
             None => {
                 self.counts[wait.rule].acted += 1;
@@ -630,7 +631,7 @@ fn instant_at(at: Offset, now: Offset, instant: Instant) -> Instant {
 }
 
 pub(crate) struct Held<T> {
-    pub due: Pending<T>,
+    pub due: Pending<(Option<Offset>, T)>,
     waiting: Pending<(Wait, T)>,
     fired: bool,
     released: BTreeMap<usize, Count>,
@@ -655,6 +656,11 @@ impl<T> Held<T> {
         self.fired |= matches!(board.known(wait.hold.until), Known::Fired(_));
     }
 
+    pub(crate) fn until(&mut self, at: Offset, then: Duration, item: T, now: Offset) {
+        let due = instant_at(at, now, Instant::now()) + then;
+        self.due.push(due, (Some(at), item));
+    }
+
     pub(crate) fn fired(&mut self) {
         self.fired = true;
     }
@@ -674,8 +680,8 @@ impl<T> Held<T> {
                 .entry(wait.rule)
                 .or_default()
                 .released(release);
-            self.due
-                .push(instant_at(at, now, instant) + wait.then, item);
+            let due = instant_at(at, now, instant) + wait.then;
+            self.due.push(due, (Some(at), item));
         }
     }
 
@@ -699,7 +705,7 @@ impl<T> Held<T> {
             .waiting
             .unreleased()
             .map(|(cap, (_, item))| (cap, item));
-        let due = waiting.chain(self.due.unreleased());
+        let due = waiting.chain(self.due.unreleased().map(|(at, (_, item))| (at, item)));
         Unreleased::of(due.map(|(when, item)| at(when, &item)), end)
     }
 
@@ -1071,11 +1077,11 @@ mod tests {
         );
         assert_eq!(
             engine.decide(&view(1, 2, VOTE, ms(20))),
-            Fate::After(Duration::from_millis(135))
+            Fate::Until(ms(150), Duration::from_millis(5))
         );
         assert_eq!(
             engine.decide(&view(0, 2, VOTE, ms(140))),
-            Fate::After(Duration::from_millis(10))
+            Fate::Until(ms(150), Duration::ZERO)
         );
         assert_eq!(
             engine.decide(&view(0, 2, VOTE, ms(150))),
@@ -1100,7 +1106,7 @@ mod tests {
             let mut engine = held(board, vec![(Match::any(), hold(50, 300))]);
             assert_eq!(
                 engine.decide(&view(1, 2, VOTE, ms(100))),
-                Fate::After(Duration::from_millis(200))
+                Fate::Until(ms(300), Duration::ZERO)
             );
             assert_eq!(
                 engine.decide(&view(1, 2, VOTE, ms(300))),
@@ -1205,10 +1211,10 @@ mod tests {
     fn matches_only_after_the_trigger_fired_release_nothing_by_it() {
         let mut engine = held(booted_at(100), vec![(Match::any(), hold(50, 400))]);
         for at in [100, 120, 140] {
-            assert!(matches!(
+            assert_eq!(
                 engine.decide(&view(1, 2, VOTE, ms(at))),
-                Fate::After(by) if by > Duration::ZERO
-            ));
+                Fate::Until(ms(150), Duration::ZERO)
+            );
         }
         let after = Count {
             acted: 3,

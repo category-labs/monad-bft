@@ -209,6 +209,17 @@ struct Delayed {
     pushed: Instant,
 }
 
+impl Delayed {
+    fn new(origin: (u64, u32), to: u64, datagram: &[u8]) -> Self {
+        Self {
+            origin,
+            to,
+            datagram: datagram.to_vec(),
+            pushed: Instant::now(),
+        }
+    }
+}
+
 enum Target {
     Frozen,
     Unbound,
@@ -402,13 +413,15 @@ impl State {
                 self.delay(received + by, origin, to, datagram);
                 false
             }
+            Fate::Until(release, then) => {
+                let delayed = Delayed::new(origin, to, datagram);
+                let now = (self.now)();
+                crate::lock(&self.queued).until(release, then, delayed, now);
+                self.changed.notify_one();
+                false
+            }
             Fate::Wait(wait) => {
-                let delayed = Delayed {
-                    origin,
-                    to,
-                    datagram: datagram.to_vec(),
-                    pushed: Instant::now(),
-                };
+                let delayed = Delayed::new(origin, to, datagram);
                 let now = (self.now)();
                 crate::lock(&self.queued).wait(&*self.board, wait, delayed, now);
                 self.changed.notify_one();
@@ -479,13 +492,8 @@ impl State {
     }
 
     fn delay(&mut self, at: Instant, origin: (u64, u32), to: u64, datagram: &[u8]) {
-        let delayed = Delayed {
-            origin,
-            to,
-            datagram: datagram.to_vec(),
-            pushed: Instant::now(),
-        };
-        crate::lock(&self.queued).due.push(at, delayed);
+        let delayed = Delayed::new(origin, to, datagram);
+        crate::lock(&self.queued).due.push(at, (None, delayed));
         self.changed.notify_one();
     }
 
@@ -630,7 +638,7 @@ impl Releaser for Releasing {
         self.settled().next_wake()
     }
 
-    fn due(&self, by: Instant) -> Vec<(Instant, Delayed)> {
+    fn due(&self, by: Instant) -> Vec<(Instant, (Option<Offset>, Delayed))> {
         self.settled().due.due(by)
     }
 
@@ -1787,6 +1795,53 @@ mod tests {
     }
 
     #[test]
+    fn a_datagram_matched_after_the_boot_fires_joins_the_held_burst() {
+        let booted = Trigger::Booted {
+            node: 2,
+            incarnation: 1,
+        };
+        let after = Duration::from_millis(100);
+        let hold = Action::Hold(Hold {
+            until: booted,
+            after,
+            cap: Offset::deadline(1) + Duration::from_secs(5),
+        });
+        let jitter = Action::Jitter {
+            delay: Duration::ZERO,
+            max: Duration::from_millis(5),
+        };
+        let rules = vec![
+            rule(0..10, Match::any().from([0]).to([1]), hold),
+            rule(0..10, Match::any().from([0]).to([1]), jitter),
+        ];
+        let end = Instant::now() + Duration::from_millis(400);
+        let (mux, clock) = ruled(3, end, rules);
+        set(&clock, Offset::deadline(1));
+        let (sender, held, restarted) = (socket(), socket(), socket());
+        mux.up(0, 0, address(&sender));
+        mux.up(1, 0, address(&held));
+        mux.up(2, 0, address(&restarted));
+        let send = || {
+            sender
+                .send_to(&frame(0, &tx(b"h")), mux.addresses()[1])
+                .expect("sends");
+        };
+        send();
+        settle(&mux, |state| crate::lock(&state.queued).waiting() == 1);
+        mux.down(2);
+        mux.up(2, 1, address(&restarted));
+        send();
+        settle(&mux, |state| state.wire.counts()[0].acted == 2);
+        assert_eq!(received(&held), Some(frame(0, &tx(b"h"))));
+        assert_eq!(received(&held), Some(frame(0, &tx(b"h"))));
+        std::thread::sleep(end.saturating_duration_since(Instant::now()) + after);
+        let releases = mux.stop().releases.expect("spawned").expect("finished");
+        assert_eq!(releases.single.len(), 0);
+        assert_eq!(releases.bursts.len(), 1);
+        assert_eq!(releases.bursts[0].items, 2);
+    }
+
+    #[test]
     #[should_panic(expected = "node 2 is not one of the 2 validators")]
     fn only_validators_come_up() {
         start(2).up(2, 0, address(&socket()));
@@ -1936,16 +1991,12 @@ mod tests {
         if let Some(Ok(releases)) = &report.releases {
             let lag = crate::run_record::ReleaseLag::of(releases, report.unreleased);
             println!(
-                "  release lag raw: {}; idle {}; excess over baseline {:?}: p50={:?} p99={:?} \
-                 max={:?}; unreleased {:?}",
+                "  release lag raw: {}; idle {}; unreleased {:?}",
                 quantiles(&releases.lag),
                 quantiles(&releases.idle),
-                lag.baseline,
-                lag.p50,
-                lag.p99,
-                lag.max,
                 report.unreleased,
             );
+            lag.print("mux");
         }
         if let Some(fire) = fired.get() {
             println!(

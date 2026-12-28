@@ -34,7 +34,7 @@ use crate::{
     configgen::LATE_TOLERANCE,
     files::Tear,
     fragment_attack::{AttackTicks, Poisoned},
-    host::{Releases, Unreleased},
+    host::{Burst, Releases, Unreleased},
     offset::Offset,
     recorder::VoteKey,
     rules::{Count, TIMER_RESOLUTION},
@@ -156,6 +156,11 @@ pub(crate) struct ReleaseLag {
     pub p50: Duration,
     pub p99: Duration,
     pub max: Duration,
+    pub per_item_p99: Duration,
+    pub bursts: u64,
+    pub burst_items: u64,
+    pub wake_max: Duration,
+    pub last_send_max: Duration,
     pub released: u64,
     pub due_before_end: u64,
     pub not_due_by_end: u64,
@@ -168,12 +173,20 @@ impl ReleaseLag {
         };
         let baseline = at(&releases.idle, 0.99).max(TIMER_RESOLUTION);
         let excess = |raw: Duration| raw.saturating_sub(baseline);
+        let worst = |of: fn(&Burst) -> Duration| {
+            excess(releases.bursts.iter().map(of).max().unwrap_or_default())
+        };
         Self {
             baseline,
             probes: releases.idle.len(),
-            p50: excess(at(&releases.lag, 0.5)),
-            p99: excess(at(&releases.lag, 0.99)),
-            max: excess(Duration::from_nanos(releases.lag.max())),
+            p50: excess(at(&releases.single, 0.5)),
+            p99: excess(at(&releases.single, 0.99)),
+            max: excess(Duration::from_nanos(releases.single.max())),
+            per_item_p99: excess(at(&releases.lag, 0.99)),
+            bursts: releases.bursts.len() as u64,
+            burst_items: releases.bursts.iter().map(|burst| burst.items).sum(),
+            wake_max: worst(|burst| burst.wake),
+            last_send_max: worst(|burst| burst.last),
             released: releases.lag.len(),
             due_before_end: unreleased.due_before_end,
             not_due_by_end: unreleased.not_due_by_end,
@@ -182,13 +195,19 @@ impl ReleaseLag {
 
     pub(crate) fn print(&self, host: &str) {
         println!(
-            "  {host} release lag over idle baseline {:?} ({} probes) p50 {:?} p99 {:?} max {:?}, \
+            "  {host} release lag over idle baseline {:?} ({} probes): single p50 {:?} p99 {:?} max \
+             {:?}; {} bursts ({} items) wake-late max {:?} last-send max {:?}; per-item p99 {:?}; \
              released {}, held at end {} ({} due before it)",
             self.baseline,
             self.probes,
             self.p50,
             self.p99,
             self.max,
+            self.bursts,
+            self.burst_items,
+            self.wake_max,
+            self.last_send_max,
+            self.per_item_p99,
             self.released,
             self.due_before_end + self.not_due_by_end,
             self.due_before_end
@@ -210,6 +229,22 @@ impl ReleaseLag {
                 "delayed datagrams were released {:?} past their time over the idle timer \
                  baseline of {:?} at p99, past the {bound:?} bound (max({:?}, Δ/20))",
                 self.p99, self.baseline, TIMER_RESOLUTION
+            ));
+        }
+        if self.wake_max > bound {
+            reasons.push(format!(
+                "a burst of held datagrams sent one {:?} after it was both due and next in line, over \
+                 the idle timer baseline of {:?}, past the {bound:?} bound (max({:?}, Δ/20))",
+                self.wake_max, self.baseline, TIMER_RESOLUTION
+            ));
+        }
+        if self.last_send_max > delta / 4 {
+            reasons.push(format!(
+                "a burst of held datagrams sent its last {:?} past its time over the idle timer \
+                 baseline of {:?}, past the {:?} bound (Δ/4)",
+                self.last_send_max,
+                self.baseline,
+                delta / 4
             ));
         }
         if self.due_before_end > 0 {
@@ -434,5 +469,37 @@ pub(crate) struct FragmentCount {
 impl RunRecords {
     pub(crate) fn node(&self, node: u64) -> &RunRecord {
         &self.nodes[usize::try_from(node).expect("a node index")]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::hold_histogram;
+
+    #[test]
+    fn one_late_burst_among_many_on_time_delays_is_unmeasured() {
+        let (mut lag, mut single) = (hold_histogram(), hold_histogram());
+        let on_time = Duration::from_micros(100).as_nanos() as u64;
+        lag.record_n(on_time, 10_000).expect("in bounds");
+        single.record_n(on_time, 10_000).expect("in bounds");
+        let late = Duration::from_millis(20);
+        lag.record_n(late.as_nanos() as u64, 50).expect("in bounds");
+        let releases = Releases {
+            lag,
+            single,
+            bursts: vec![Burst {
+                wake: late,
+                last: late + Duration::from_millis(1),
+                items: 50,
+            }],
+            idle: hold_histogram(),
+        };
+        let delta = Duration::from_millis(100);
+        let lag = ReleaseLag::of(&releases, Unreleased::default());
+        assert!(lag.per_item_p99 <= delta / 20);
+        let reasons = lag.unmeasured(delta);
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert!(reasons[0].contains("next in line"), "{reasons:?}");
     }
 }

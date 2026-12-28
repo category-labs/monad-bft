@@ -908,6 +908,7 @@ impl SimNode {
             match wire.decide(&view) {
                 Fate::Drop => None,
                 Fate::After(held) => Some(held),
+                Fate::Until(at, then) => Some(at.since(now) + then),
                 Fate::Wait(wait) => unreachable!("the sim knows when {:?} fires", wait.hold.until),
             }
         };
