@@ -20,6 +20,8 @@ mod child;
 pub mod configgen;
 mod files;
 mod fragment_attack;
+#[cfg(test)]
+mod guide;
 mod host;
 mod inprocess;
 mod known;
@@ -61,7 +63,7 @@ pub mod prelude {
     pub use monad_sim_swarm::{Network, Swarm};
 
     pub use crate::{
-        configgen::SyncProfile,
+        configgen::{ConfigGen, SyncProfile},
         offset::Offset,
         oracle::Safety,
         rules::{Action, FrameMatch, Hold, Match, Rule, Trigger},
@@ -74,11 +76,11 @@ pub mod prelude {
         },
         select::Backend,
         sim::{
-            ConfigSource, DelayRule, DropRule, Factory, NodeSpec, Sent, SentVote, SimMessage,
+            ConfigSource, DelayRule, DropRule, Factory, Mute, NodeSpec, Sent, SentVote, SimMessage,
             SimNode, Validator, VoteKey, assert_blocks_agree, assert_blocks_agree_from,
             assert_commits_agree, assert_committed_on, assert_emitted_blocks_agree,
-            assert_no_equivocation, at_deadline, cadence_of, cadence_slot, coda_of, da_scope,
-            drop_any, end_of,
+            assert_no_equivocation, at_deadline, cadence_message, cadence_of, cadence_slot,
+            chain_sync_message, coda_of, da_scope, drop_any, end_of,
             equivocator::{Equivocation, Equivocations, Equivocator, equivocator},
             factory, inbound_cadence, lane_slots, message_slot, mute, outbound_cadence,
             relayed_chunks, reliable, send_cadence, silent_proposers, sim_wire_size, summarize,
