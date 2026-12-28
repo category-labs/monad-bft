@@ -247,12 +247,6 @@ impl ChangeCursor {
             .pop_front_if(|(at, _)| *at <= now && *at < run_end)
     }
 
-    pub(crate) fn next_before_end(&mut self, now: Offset) -> Option<(Offset, Change)> {
-        let run_end = self.run_end;
-        self.pending
-            .pop_front_if(|(at, _)| (*at).max(now) < run_end)
-    }
-
     pub(crate) fn ran(&mut self, at: Offset, change: &Change, now: Offset) -> Option<NodeFailure> {
         let late = now.since(at);
         self.late.push(late);
@@ -550,21 +544,21 @@ mod tests {
         changes.due(ms(500));
         assert_eq!(changes.next_at(), None);
         assert_eq!(changes.due(ms(5_000)), None);
-        assert_eq!(changes.next_before_end(ms(500)), None);
     }
 
     #[test]
-    fn the_next_change_is_taken_ahead_of_time_only_while_the_run_has_not_ended() {
+    fn a_change_stays_pending_until_now_reaches_it_and_unrun_reports_the_rest_before_the_end() {
         let mut changes = cursor();
+        assert_eq!(changes.due(ms(99)), None);
+        assert_eq!(changes.next_at(), Some(ms(100)));
+        assert_eq!(changes.due(ms(100)), Some((ms(100), Change::Crash)));
+        assert_eq!(changes.due(ms(299)), None);
+        assert_eq!(changes.next_at(), Some(ms(300)));
         assert_eq!(
-            changes.next_before_end(ms(0)),
-            Some((ms(100), Change::Crash))
+            changes.unrun(),
+            [never_ran(&Change::Restart(Persist::Kept), ms(300))]
         );
-        assert_eq!(changes.next_before_end(ms(1_000)), None);
-        assert_eq!(
-            changes.next_before_end(ms(999)),
-            Some((ms(300), Change::Restart(Persist::Kept)))
-        );
+        assert_eq!(changes.due(ms(5_000)), None);
     }
 
     #[test]

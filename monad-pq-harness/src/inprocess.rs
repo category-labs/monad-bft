@@ -49,7 +49,7 @@ use crate::{
     rules::{Armed, Count, Trigger, arm_ops, summed},
     run_record::{
         FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, ReleaseLag, RunRecords,
-        delivered_flags, late_unmeasured,
+        delivered_flags, late_unmeasured, never_ran,
     },
     runner::judge_and_check,
     scenario::{Change, Lifecycle, Needs, Scenario},
@@ -596,6 +596,22 @@ impl NodeRun {
         self.clock.instant_of(at).unwrap_or_else(Instant::now)
     }
 
+    async fn due_change(&self, changes: &mut host::ChangeCursor) -> Option<(Offset, Change)> {
+        loop {
+            let now = self.clock.now();
+            if now >= self.end_at {
+                return None;
+            }
+            if let Some(due) = changes.due(now) {
+                return Some(due);
+            }
+            let wake = changes
+                .next_at()
+                .map_or(self.end, |at| self.instant(at).min(self.end));
+            tokio::time::sleep_until(wake.into()).await;
+        }
+    }
+
     fn recorder(&self) -> MutexGuard<'_, Recorder> {
         lock(&self.recorder)
     }
@@ -681,13 +697,19 @@ async fn live(mut run: NodeRun, end: &mut NodeEnd) {
     let mut down_since = down.then(Instant::now);
     loop {
         if down {
-            let Some((at, Change::Restart(persist))) = end.changes.next_before_end(run.clock.now())
-            else {
+            let Some(restart) = end.changes.next_at().map(|at| run.instant(at)) else {
                 end.unrun();
                 break;
             };
-            let restart = run.instant(at);
-            tokio::time::sleep_until(restart.into()).await;
+            let (at, persist) = match run.due_change(&mut end.changes).await {
+                Some((at, Change::Restart(persist))) => (at, persist),
+                popped => {
+                    let never_ran = popped.map(|(at, change)| never_ran(&change, at));
+                    end.failures.extend(never_ran);
+                    end.unrun();
+                    break;
+                }
+            };
             end.ran(at, &Change::Restart(persist.clone()), run.clock.now());
             let missed = {
                 let mut injections = lock(&run.injections);
@@ -717,23 +739,17 @@ async fn live(mut run: NodeRun, end: &mut NodeEnd) {
             port,
             ..
         } = up;
-        let crash = end
-            .changes
-            .next_before_end(run.clock.now())
-            .map(|(at, change)| {
-                assert_eq!(change, Change::Crash, "node {node} restarted while up");
-                (at, run.instant(at))
-            });
-        let stop = crash.map_or(run.end, |(_, stop)| stop);
-        let ended_early = tokio::select! {
-            () = &mut future => true,
-            () = tokio::time::sleep_until(stop.into()) => false,
+        let stop = end.changes.next_at().map(|at| run.instant(at));
+        let (ended_early, crash) = tokio::select! {
+            () = &mut future => (true, None),
+            due = run.due_change(&mut end.changes) => (false, due),
         };
-        if let Some((at, _)) = crash.filter(|_| !ended_early) {
-            end.ran(at, &Change::Crash, run.clock.now());
+        if let Some((at, change)) = &crash {
+            assert_eq!(*change, Change::Crash, "node {node} restarted while up");
+            end.ran(*at, change, run.clock.now());
             run.hub.down(node);
             writer_crash.crash();
-            down_since = Some(stop);
+            down_since = stop;
         }
         drop(future);
         let port = port.await;
@@ -841,7 +857,6 @@ mod tests {
     use crate::{
         oracle::Final,
         rules::{Hold, Match},
-        run_record::never_ran,
         scenario::{Loses, Persist, Question, Stores},
         select::{Env, select},
     };
