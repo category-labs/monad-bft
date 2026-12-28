@@ -2348,6 +2348,7 @@ fn scope_mix(records: &RunRecords, needs: &Needs, resolved: &[Resolved]) -> Vec<
 #[cfg(test)]
 mod tests {
     use std::{
+        ops::Range,
         sync::{Arc, Mutex},
         time::Duration,
     };
@@ -2369,7 +2370,7 @@ mod tests {
         behavior::{DoubleVote, other},
         configgen::SyncProfile,
         observe::{Observed, Panicked, RunLog, observed_on},
-        rules::{Hold, Trigger},
+        rules::{Hold, Match, Trigger},
         run_record::Equivocated,
         runner::{SimRun, sequential_run, verdict_of},
         scenario::{
@@ -3274,7 +3275,11 @@ mod tests {
             };
             let after = Duration::from_millis(10);
             let hold = Hold { until, after, cap };
-            scenario.hold_until(Slot(10)..Slot(30), [2], [0], ["vote"], hold)
+            scenario.hold_until(
+                Slot(10)..Slot(30),
+                Match::any().from([2]).to([0]).kinds(["vote"]),
+                hold,
+            )
         };
         let name = |incarnation, cap: Offset| {
             format!(
@@ -3330,26 +3335,33 @@ mod tests {
             refused(twice),
             [format!(
                 "{} and {}: both holds may match one message; give them disjoint windows, \
-                 senders, recipients or kinds",
+                 senders, recipients, kinds or slots",
                 name(1, cap),
                 name(1, cap)
             )]
         );
-        let elsewhere = hold(lost(), 1, cap).hold_until(
-            Slot(10)..Slot(30),
-            [3],
-            [0],
-            ["vote"],
-            Hold {
-                until: Trigger::Booted {
-                    node: 2,
-                    incarnation: 1,
-                },
-                after: Duration::from_millis(10),
-                cap,
+        let held = Hold {
+            until: Trigger::Booted {
+                node: 2,
+                incarnation: 1,
             },
-        );
+            after: Duration::from_millis(10),
+            cap,
+        };
+        let votes = |from: u64| Match::any().from([from]).to([0]).kinds(["vote"]);
+        let elsewhere = hold(lost(), 1, cap).hold_until(Slot(10)..Slot(30), votes(3), held);
         assert!(elsewhere.needs().is_ok());
+        let about = |scenario: Scenario, slots: Range<u64>| {
+            let slots = Slot(slots.start)..Slot(slots.end);
+            scenario.hold_until(Slot(10)..Slot(30), votes(2).about(slots), held)
+        };
+        assert!(about(about(lost(), 12..14), 14..16).needs().is_ok());
+        let overlapping = refused(about(about(lost(), 12..15), 14..16));
+        assert_eq!(overlapping.len(), 1, "{overlapping:?}");
+        assert!(
+            overlapping[0].ends_with("kinds or slots"),
+            "{overlapping:?}"
+        );
         assert!(hold(lost(), 1, cap).needs().is_ok());
     }
 
@@ -3870,7 +3882,7 @@ mod tests {
     }
 
     #[test]
-    fn a_send_dropped_at_the_sender_is_counted_and_not_logged_as_sent() {
+    fn a_send_dropped_at_the_sender_is_counted_and_logged_with_no_recipient() {
         let mut scenario = plain().sim_drop([1], own_votes);
         let (run, selection) = sequential_run(&mut scenario);
         let verdict = judge(&run.records, &selection);
@@ -3878,7 +3890,10 @@ mod tests {
             assert!(sim.sent("vote") > 0);
             assert_eq!(verdict.wire_rules[0].count, sim.sent("vote"), "{verdict}");
             assert_eq!(sim.first_sent_at("vote", Slot(5)), None);
-            assert!(sim.sends().iter().all(|sent| sent.kind != "vote"));
+            let votes = sim.sends().iter().filter(|sent| sent.kind == "vote");
+            assert!(votes.clone().all(|sent| sent.to.is_empty()));
+            let dropped: usize = votes.map(|sent| sent.dropped.len()).sum();
+            assert_eq!(dropped as u64, sim.sent("vote"));
             assert!(sim.first_sent_at("path-vote", Slot(5)).is_some());
         });
     }

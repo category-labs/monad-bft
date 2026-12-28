@@ -45,7 +45,10 @@ use crate::{
     rules::{Action, FrameMatch, Hold, Match, Rule, Trigger},
     run_record::RunView,
     select::Backend,
-    sim::{DelayRule, DropRule, NodeSpec, SimMessage, SimNode, WIRE_KINDS, cadence_of, wire_kind},
+    sim::{
+        DelayRule, DropRule, NodeSpec, SLOTTED_KINDS, SimMessage, SimNode, WIRE_KINDS, cadence_of,
+        wire_kind,
+    },
     text::{list, nodes},
 };
 pub use crate::{
@@ -1573,25 +1576,24 @@ impl Scenario {
         self.single(scope, window, matcher, Action::Drop, refusals)
     }
 
-    pub fn hold_until(
-        self,
-        window: Range<Slot>,
-        from: impl IntoIterator<Item = u64>,
-        to: impl IntoIterator<Item = u64>,
-        kinds: impl IntoIterator<Item = &'static str>,
-        hold: Hold,
-    ) -> Self {
+    pub fn hold_until(self, window: Range<Slot>, matcher: Match, hold: Hold) -> Self {
         let Hold { until, after, cap } = hold;
-        let matcher = Match::any().from(from).to(to).kinds(kinds);
         let (from, to, kinds) = named(&matcher);
+        let (about, slots) = match &matcher.about {
+            Some(about) => {
+                let slots = format!("{}..{}", about.start.0, about.end.0);
+                (format!(".about({slots})"), format!(" about slots {slots}"))
+            }
+            None => (String::new(), String::new()),
+        };
         let name = format!(
-            ".hold_until({window:?}, [{}], [{}], {kinds:?}, {until:?}, {after:?}, {cap:?})",
+            ".hold_until({window:?}, [{}], [{}], {kinds:?}{about}, {until:?}, {after:?}, {cap:?})",
             list(&from),
             list(&to)
         );
         let role = format!(
-            "holds {} messages from {} to {} until {after:?} after {until:?}, or its cap {cap:?}; \
-             scopes the senders, not counted toward f",
+            "holds {} messages{slots} from {} to {} until {after:?} after {until:?}, or its cap \
+             {cap:?}; scopes the senders, not counted toward f",
             list(&kinds),
             nodes(&from),
             nodes(&to)
@@ -1715,9 +1717,24 @@ impl Scenario {
 
     fn rule_refusals(&self, scope: &WireScope, rule: &Rule) -> Vec<String> {
         let Match {
-            from, to, kinds, ..
+            from,
+            to,
+            kinds,
+            about,
+            ..
         } = &rule.matcher;
         let mut refusals = Vec::new();
+        if let Action::Hold(_) = rule.action {
+            let unnamed = [(from, "senders"), (to, "recipients")]
+                .into_iter()
+                .filter(|(nodes, _)| nodes.is_none())
+                .map(|(_, what)| what)
+                .chain(kinds.is_none().then_some("kinds"));
+            refusals.extend(unnamed.map(|what| format!("{scope}: name its {what}")));
+            if rule.matcher.frame.is_some() {
+                refusals.push(format!("{scope}: a hold takes no frame matcher"));
+            }
+        }
         for (nodes, what) in [(from, "senders"), (to, "recipients")] {
             let Some(nodes) = nodes else {
                 continue;
@@ -1741,6 +1758,19 @@ impl Scenario {
                     "{scope}: {kind:?} is not a wire kind, which are {}",
                     list(WIRE_KINDS)
                 ));
+            }
+        }
+        if let Some(about) = about {
+            if kinds
+                .as_ref()
+                .is_none_or(|kinds| !kinds.iter().all(|kind| SLOTTED_KINDS.contains(kind)))
+            {
+                refusals.push(format!(
+                    "{scope}: a slot matcher on kinds that carry no slot; name Cadence kinds"
+                ));
+            }
+            if about.is_empty() {
+                refusals.push(format!("{scope}: an empty slot range matches nothing"));
             }
         }
         if matches!(

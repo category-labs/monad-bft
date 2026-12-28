@@ -1270,7 +1270,7 @@ pub(crate) fn select(needs: Needs, env: Env) -> Result<Selection, Refusal> {
 
 #[cfg(test)]
 mod tests {
-    use std::{os::unix::ffi::OsStringExt as _, time::Duration};
+    use std::{ops::Range, os::unix::ffi::OsStringExt as _, time::Duration};
 
     use monad_mcp_node::config::SourceKind;
     use monad_pq_api::{Entry, Lanes, NodeId, Slot};
@@ -2628,7 +2628,11 @@ mod tests {
             plain(4)
                 .crash(Slot(11), 2, Loses::Memory)
                 .restart(Slot(12), 2, Persist::Kept)
-                .hold_until(window.clone(), [0], [1], ["vote"], held)
+                .hold_until(
+                    window.clone(),
+                    Match::any().from([0]).to([1]).kinds(["vote"]),
+                    held,
+                )
                 .pin(Backend::Udp)
         };
         let refusal = plan(&holding(), Env::default()).expect_err("refused");
@@ -2744,6 +2748,74 @@ mod tests {
                 ".rule(\"zero\"): a zero delay changes nothing".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn a_slot_matcher_needs_named_cadence_kinds_and_a_slot() {
+        let about = |name: &str, matcher: Match, slots: Range<u64>| Rule {
+            name: name.to_owned(),
+            window: Slot(10)..Slot(20),
+            matcher: matcher.about(Slot(slots.start)..Slot(slots.end)),
+            action: Action::Drop,
+        };
+        let reasons = refused(
+            plain(4)
+                .rule(about("unnamed", Match::any(), 12..13))
+                .rule(about("tx", Match::any().kinds(["vote", "tx"]), 12..13))
+                .rule(about(
+                    "malformed",
+                    Match::any().kinds(["cadence-malformed"]),
+                    12..13,
+                ))
+                .rule(about("empty", Match::any().kinds(["vote"]), 12..12))
+                .rule(about(
+                    "votes",
+                    Match::any().kinds(["vote", "coda-vote1"]),
+                    12..13,
+                )),
+        );
+        let no_slot = "a slot matcher on kinds that carry no slot; name Cadence kinds";
+        assert_eq!(
+            reasons,
+            [
+                format!(".rule(\"unnamed\"): {no_slot}"),
+                format!(".rule(\"tx\"): {no_slot}"),
+                format!(".rule(\"malformed\"): {no_slot}"),
+                ".rule(\"empty\"): an empty slot range matches nothing".to_owned(),
+            ]
+        );
+        let hold = Hold {
+            until: Trigger::Booted {
+                node: 2,
+                incarnation: 1,
+            },
+            after: Duration::from_millis(10),
+            cap: Offset::deadline(19),
+        };
+        let unnamed = refused(plain(4).hold_until(Slot(10)..Slot(20), Match::any(), hold));
+        for what in ["senders", "recipients", "kinds"] {
+            let named = format!(": name its {what}");
+            assert!(
+                unnamed.iter().any(|reason| reason.ends_with(&named)),
+                "{unnamed:?}"
+            );
+        }
+        let framed = Rule {
+            name: "framed".to_owned(),
+            window: Slot(10)..Slot(20),
+            matcher: Match::any().frame(FrameMatch::LongerThan(100)),
+            action: Action::Hold(hold),
+        };
+        let reasons = refused(plain(4).rule(framed));
+        for reason in [
+            "name its senders",
+            "name its recipients",
+            "name its kinds",
+            "a hold takes no frame matcher",
+        ] {
+            let reason = format!(".rule(\"framed\"): {reason}");
+            assert!(reasons.contains(&reason), "{reasons:?}");
+        }
     }
 
     #[test]

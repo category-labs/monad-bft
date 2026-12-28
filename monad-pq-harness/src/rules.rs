@@ -39,6 +39,7 @@ pub(crate) struct View<'a, M> {
     pub now: Offset,
     pub bytes: &'a [u8],
     pub framing: Framing,
+    pub slot: Option<Slot>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +177,7 @@ pub struct Match {
     pub to: Option<BTreeSet<u64>>,
     pub kinds: Option<BTreeSet<&'static str>>,
     pub frame: Option<FrameMatch>,
+    pub about: Option<Range<Slot>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -210,6 +212,11 @@ impl Match {
         self
     }
 
+    pub fn about(mut self, slots: Range<Slot>) -> Self {
+        self.about = Some(slots);
+        self
+    }
+
     pub(crate) fn overlaps(&self, other: &Self) -> bool {
         fn meet<T: Ord>(one: &Option<BTreeSet<T>>, other: &Option<BTreeSet<T>>) -> bool {
             match (one, other) {
@@ -217,9 +224,14 @@ impl Match {
                 _ => true,
             }
         }
+        let about = match (&self.about, &other.about) {
+            (Some(one), Some(other)) => one.start < other.end && other.start < one.end,
+            _ => true,
+        };
         meet(&self.from, &other.from)
             && meet(&self.to, &other.to)
             && meet(&self.kinds, &other.kinds)
+            && about
     }
 
     fn reaches<M>(&self, view: &View<'_, M>) -> bool {
@@ -245,6 +257,10 @@ impl Match {
                     view.bytes.len() > limit
                 }
             })
+            && self
+                .about
+                .as_ref()
+                .is_none_or(|about| view.slot.is_some_and(|slot| about.contains(&slot)))
     }
 
     fn names_any(&self, family: &[&str]) -> bool {
@@ -384,6 +400,7 @@ pub(crate) struct Engine<M> {
     seed: u64,
     sent: HashMap<(u64, u64, u64), (u64, Offset)>,
     swept: Offset,
+    reads_slot: bool,
 }
 
 impl<M> Engine<M> {
@@ -393,6 +410,10 @@ impl<M> Engine<M> {
 
     pub(crate) fn watching(rules: Arc<[Armed<M>]>, board: Arc<dyn Board>, seed: u64) -> Self {
         let counts = vec![Count::default(); rules.len()];
+        let reads_slot = rules.iter().any(|rule| {
+            let matcher = rule.matcher.as_ref();
+            matcher.is_some_and(|matcher| matcher.about.is_some())
+        });
         Self {
             rules,
             board,
@@ -400,11 +421,16 @@ impl<M> Engine<M> {
             seed,
             sent: HashMap::new(),
             swept: Offset::ZERO,
+            reads_slot,
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    pub(crate) fn reads_slot(&self) -> bool {
+        self.reads_slot
     }
 
     fn transmission(&mut self, view: &View<'_, M>) -> u64 {
@@ -711,6 +737,7 @@ mod tests {
             now,
             bytes: &[],
             framing: Framing::Whole,
+            slot: None,
         }
     }
 
@@ -749,6 +776,43 @@ mod tests {
             assert_eq!(engine.decide(&miss), Fate::After(Duration::ZERO));
         }
         assert_eq!(acted(engine.counts()), [2]);
+    }
+
+    #[test]
+    fn a_slot_matcher_matches_the_slot_a_message_is_about_not_its_send_time() {
+        let about = |slots: Range<u64>| {
+            let matcher = Match::any()
+                .kinds([VOTE])
+                .about(Slot(slots.start)..Slot(slots.end));
+            rule(20..40, matcher, Action::Drop)
+        };
+        let mut engine = engine(vec![about(30..31), about(31..32)]);
+        assert!(engine.reads_slot());
+        let sent = Offset::deadline(26);
+        let about_slot = |slot| View {
+            slot,
+            ..view(1, 2, VOTE, sent)
+        };
+        assert_eq!(engine.decide(&about_slot(Some(Slot(30)))), Fate::Drop);
+        for kept in [Some(Slot(29)), Some(Slot(32)), None] {
+            assert_eq!(
+                engine.decide(&about_slot(kept)),
+                Fate::After(Duration::ZERO)
+            );
+        }
+        assert_eq!(acted(engine.counts()), [1, 0]);
+        let unslotted = self::engine(vec![rule(20..40, Match::any(), Action::Drop)]);
+        assert!(!unslotted.reads_slot());
+    }
+
+    #[test]
+    fn matchers_about_disjoint_slots_do_not_overlap() {
+        let votes = Match::any().kinds([VOTE]);
+        let about = |slots: Range<u64>| votes.clone().about(Slot(slots.start)..Slot(slots.end));
+        assert!(!about(30..31).overlaps(&about(31..32)));
+        assert!(about(30..32).overlaps(&about(31..33)));
+        assert!(about(30..31).overlaps(&votes));
+        assert!(votes.overlaps(&about(30..31)));
     }
 
     #[test]

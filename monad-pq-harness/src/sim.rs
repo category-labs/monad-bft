@@ -73,7 +73,7 @@ pub use self::{
 };
 pub(crate) use self::{
     network::jittered_over,
-    wire::{WIRE_KINDS, cadence_kind},
+    wire::{SLOTTED_KINDS, WIRE_KINDS, cadence_kind, cadence_slot_of},
 };
 pub use crate::recorder::{VoteKey, cadence_of};
 use crate::{
@@ -501,6 +501,10 @@ impl SimNode {
         self.wire.counts()
     }
 
+    pub fn acted(&self) -> Vec<u64> {
+        self.wire.counts().iter().map(|count| count.acted).collect()
+    }
+
     fn specified_by(mut self, spec: NodeSpec) -> Self {
         self.spec = Some(spec);
         self
@@ -846,13 +850,18 @@ impl SimNode {
         }
         let now = ctx.now();
         let mut batches: BTreeMap<Duration, Vec<(NodeId, SimMessage)>> = BTreeMap::new();
+        let mut dropped = Vec::new();
         for (to, copy) in deliveries {
-            for (held, copy) in self.fates(to, copy, offset_of(now)) {
+            let fates = self.fates(to, copy, offset_of(now));
+            if fates.is_empty() {
+                dropped.push(to);
+            }
+            for (held, copy) in fates {
                 batches.entry(held).or_default().push((to, copy));
             }
         }
         if let Some(sends) = &mut self.sends
-            && !batches.is_empty()
+            && !(batches.is_empty() && dropped.is_empty())
         {
             let to = batches
                 .iter()
@@ -863,6 +872,7 @@ impl SimNode {
                 kind: message.kind,
                 message: message.message,
                 to,
+                dropped,
             });
         }
         for (held, deliveries) in batches {
@@ -882,6 +892,7 @@ impl SimNode {
     fn fates(&mut self, to: NodeId, copy: SimMessage, now: Offset) -> Vec<(Duration, SimMessage)> {
         let (origin, dst, incarnation) = (u64::from(self.id), u64::from(to), self.incarnation);
         let wire = &mut self.wire;
+        let slot = wire.reads_slot().then(|| cadence_slot_of(&copy.message));
         let mut decide = |bytes: &[u8], framing| {
             let view = View {
                 origin,
@@ -892,6 +903,7 @@ impl SimNode {
                 now,
                 bytes,
                 framing,
+                slot: slot.flatten(),
             };
             match wire.decide(&view) {
                 Fate::Drop => None,
@@ -954,7 +966,7 @@ impl SimNode {
                 let mut key = u64::from(from).to_le_bytes().to_vec();
                 key.extend_from_slice(bytes);
                 let first = self.received_cadence.insert(rapidhash_v3(&key));
-                let Some(slot) = cadence_of(message).map(|m| cadence_slot(&m)) else {
+                let Some(slot) = cadence_slot_of(message) else {
                     return;
                 };
                 if first && resend && !self.recorder.commits().contains_key(&slot) {

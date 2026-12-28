@@ -25,7 +25,7 @@ use std::{
 use alloy_rlp::Decodable as _;
 use bytes::Bytes;
 use hdrhistogram::Histogram;
-use monad_pq_api::NodeId;
+use monad_pq_api::{NodeId, Slot};
 use monad_pq_cadence::CadenceWireMsg;
 use monad_pq_net::wire::{
     CADENCE, CHAIN_SYNC, CHUNK, Frame, MAX_FRAME_LEN, PULL, SIGNED_HEADER, STATE_SYNC, TX,
@@ -43,7 +43,7 @@ use crate::{
     rules::{
         Armed, Board, Count, Engine, Fate, FragmentHeader, Framing, Held, LiveBoard, Trigger, View,
     },
-    sim::{cadence_kind, wire_kind},
+    sim::{cadence_kind, cadence_slot, wire_kind},
 };
 
 const MAX_PER_WAKE: u64 = 64;
@@ -218,6 +218,7 @@ enum Target {
 struct Seen {
     frame: Frame,
     cadence: Option<&'static str>,
+    slot: Option<Slot>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -427,13 +428,14 @@ impl State {
         if self.wire.is_empty() {
             return Fate::After(Duration::ZERO);
         }
-        let (kind, now, family, framing) = match seen {
+        let (kind, now, family, framing, slot) = match seen {
             Some(Seen {
                 frame: Frame::Message(message),
                 cadence,
+                slot,
             }) => {
                 let kind = cadence.unwrap_or_else(|| wire_kind(&message));
-                (kind, at, &[][..], Framing::Frame)
+                (kind, at, &[][..], Framing::Frame, slot)
             }
             Some(Seen {
                 frame: Frame::Fragment(fragment),
@@ -453,9 +455,9 @@ impl State {
                     count: fragment.count,
                 };
                 let family = fragment_family(fragment.inner_kind);
-                (kind, first, family, Framing::Fragment(header))
+                (kind, first, family, Framing::Fragment(header), None)
             }
-            None => ("undecodable", at, &[][..], Framing::Frame),
+            None => ("undecodable", at, &[][..], Framing::Frame, None),
         };
         let view = View {
             origin,
@@ -466,6 +468,7 @@ impl State {
             now,
             bytes: datagram,
             framing,
+            slot,
         };
         if !family.is_empty() {
             for rule in self.wire.blind_to(&view, family) {
@@ -569,17 +572,20 @@ impl State {
                 return Some(Seen {
                     frame,
                     cadence: None,
+                    slot: None,
                 });
             }
             Frame::Message(_) | Frame::Fragment(_) => {
                 return Some(Seen {
                     frame,
                     cadence: None,
+                    slot: None,
                 });
             }
         };
         let decoded = CadenceWireMsg::decode(&mut &bytes[..]).ok();
         let cadence = Some(cadence_kind(decoded.as_ref()));
+        let slot = decoded.as_ref().map(cadence_slot);
         match decoded {
             None => counts.cadence_undecoded += 1,
             Some(message) => {
@@ -589,7 +595,11 @@ impl State {
                 }
             }
         }
-        Some(Seen { frame, cadence })
+        Some(Seen {
+            frame,
+            cadence,
+            slot,
+        })
     }
 }
 
@@ -1614,6 +1624,44 @@ mod tests {
         kinds.retain(|kind| !["da-signed-header", "da-chunk", "da-pull", "tx"].contains(kind));
         assert_eq!(named, kinds);
         assert!(FRAGMENTED_KINDS.iter().all(|kind| named.contains(kind)));
+        let unslotted: Vec<&str> = CADENCE_KINDS
+            .into_iter()
+            .filter(|kind| !crate::sim::SLOTTED_KINDS.contains(kind))
+            .collect();
+        assert_eq!(unslotted, ["cadence-malformed"]);
+        let slotted = crate::sim::SLOTTED_KINDS;
+        assert!(slotted.iter().all(|kind| CADENCE_KINDS.contains(kind)));
+    }
+
+    #[test]
+    fn a_cadence_fragment_a_slot_matcher_would_have_judged_is_counted_possibly_missed() {
+        let about = Match::any()
+            .from([0])
+            .to([1])
+            .kinds(["vote"])
+            .about(Slot(20)..Slot(21));
+        let (mux, clock) = ruled(
+            2,
+            Instant::now() + LATER,
+            vec![rule(0..10, about, Action::Drop)],
+        );
+        set(&clock, Offset::deadline(1));
+        let (sender, peer) = (socket(), socket());
+        mux.up(0, 0, address(&sender));
+        mux.up(1, 0, address(&peer));
+        let large = WireMessage::Cadence(Bytes::from(vec![9; 5_000]));
+        let fragments = frames_of(NodeId::dummy(0), 3, &large).expect("fits");
+        for fragment in &fragments {
+            sender.send_to(fragment, mux.addresses()[1]).expect("sends");
+            assert_eq!(received(&peer).as_ref(), Some(fragment));
+        }
+        sender
+            .send_to(&frame(0, &vote(1)), mux.addresses()[1])
+            .expect("sends");
+        settle(&mux, |state| state.wire.counts()[0].acted == 1);
+        let report = mux.stop();
+        assert_eq!(report.possibly_missed, [fragments.len() as u64]);
+        assert_eq!(acted(&report.wire), [1]);
     }
 
     #[test]

@@ -28,14 +28,20 @@ const REBOOTED: Trigger = Trigger::Booted {
     incarnation: 1,
 };
 
-fn hold_votes(scenario: Scenario, window: Range<Slot>, cap: Offset) -> Scenario {
-    let after = TimingPreset::Sim.delta() * 2;
-    let hold = Hold {
+fn hold(cap: Offset) -> Hold {
+    Hold {
         until: REBOOTED,
-        after,
+        after: TimingPreset::Sim.delta() * 2,
         cap,
-    };
-    scenario.hold_until(window, [2, 3], [0, 1, 2, 3], ["vote"], hold)
+    }
+}
+
+fn wide() -> Match {
+    Match::any().from([2, 3]).to([0, 1, 2, 3]).kinds(["vote"])
+}
+
+fn narrowed() -> Match {
+    wide().about(VOTED..RESTART)
 }
 
 fn restart_cap() -> Offset {
@@ -52,23 +58,42 @@ pub(crate) fn iii9_unheld(persist: Persist, outcome: Outcome) -> Scenario {
         .restart(RESTART, 2, persist)
 }
 
-fn iii9_capped(persist: Persist, outcome: Outcome, cap: Offset) -> Scenario {
-    hold_votes(iii9_unheld(persist, outcome), HELD, cap)
+fn iii9_capped(matcher: Match, persist: Persist, outcome: Outcome, cap: Offset) -> Scenario {
+    iii9_unheld(persist, outcome).hold_until(HELD, matcher, hold(cap))
 }
 
 fn iii9(persist: Persist, outcome: Outcome) -> Scenario {
-    iii9_capped(persist, outcome, restart_cap())
+    iii9_capped(wide(), persist, outcome, restart_cap())
 }
 
-fn iii9_held(persist: Persist, outcome: Outcome) -> Scenario {
-    iii9(persist, outcome).expect_open_revote(2)
+fn iii9_held(matcher: Match, persist: Persist, outcome: Outcome) -> Scenario {
+    iii9_capped(matcher, persist, outcome, restart_cap()).expect_open_revote(2)
 }
 
-fn iii9_held_on_udp(persist: Persist, outcome: Outcome) -> Scenario {
-    iii9_capped(persist, outcome, restart_cap() + UDP_BOOT_MARGIN)
+fn iii9_held_on_udp(matcher: Match, persist: Persist, outcome: Outcome) -> Scenario {
+    iii9_capped(matcher, persist, outcome, restart_cap() + UDP_BOOT_MARGIN)
         .expect_open_revote(2)
         .allow_emulated(OpKind::Hold)
         .pin(Backend::Udp)
+}
+
+fn revoted() -> Outcome {
+    Outcome::ExpectViolation(Some(Safety::LostPersistRevote))
+}
+
+fn final_before_the_open_slots(scenario: Scenario) -> Scenario {
+    let before = Slot(VOTED.0 - 1);
+    scenario.sim_probe(RESTART, move |swarm, _| {
+        for id in [0, 1] {
+            let committed = swarm.with_node(&NodeId::dummy(id), |node| {
+                node.commits().contains_key(&before)
+            });
+            assert!(
+                committed,
+                "{before:?} is not final at node {id} before the restart"
+            );
+        }
+    })
 }
 
 fn open_at_restart(scenario: Scenario) -> Scenario {
@@ -94,7 +119,7 @@ scenario! {
     }
 
     fn iii9_negative_control_persist_kept_never_revotes() {
-        iii9_held(Persist::Kept, Outcome::Assert)
+        iii9_held(wide(), Persist::Kept, Outcome::Assert)
             .expect_restart_hazard(2)
             .sim_check(|swarm, needs| {
                 let last = swarm.with_node(&NodeId::dummy(2), |node| {
@@ -105,69 +130,79 @@ scenario! {
     }
 
     fn iii9_positive_control_persist_lost_revotes_the_open_slot() {
-        open_at_restart(iii9_held(
-            Persist::Lost,
-            Outcome::ExpectViolation(Some(Safety::LostPersistRevote)),
-        ))
-        .sim_check(|swarm, _| assert!(revoted_at(swarm, VOTED)))
+        open_at_restart(iii9_held(wide(), Persist::Lost, revoted()))
+            .sim_check(|swarm, _| assert!(revoted_at(swarm, VOTED)))
     }
 
     fn iii9_negative_control_persist_kept_on_file_stores_never_revotes() {
-        iii9_held(Persist::Kept, Outcome::Assert)
+        iii9_held(wide(), Persist::Kept, Outcome::Assert)
             .expect_restart_hazard(2)
             .storage(Storage::File)
     }
 
     fn iii9_positive_control_persist_lost_on_file_stores_revotes_the_open_slot() {
-        open_at_restart(iii9_held(
-            Persist::Lost,
-            Outcome::ExpectViolation(Some(Safety::LostPersistRevote)),
-        ))
-        .storage(Storage::File)
-        .sim_check(|swarm, _| assert!(revoted_at(swarm, VOTED)))
+        open_at_restart(iii9_held(wide(), Persist::Lost, revoted()))
+            .storage(Storage::File)
+            .sim_check(|swarm, _| assert!(revoted_at(swarm, VOTED)))
     }
 
     fn iii9_held_persist_kept_never_revotes_in_process() {
-        iii9_held(Persist::Kept, Outcome::Assert)
+        iii9_held(wide(), Persist::Kept, Outcome::Assert)
             .expect_restart_hazard(2)
             .pin(Backend::InProcess)
     }
 
     fn iii9_held_persist_lost_revotes_the_open_slot_in_process() {
-        iii9_held(
-            Persist::Lost,
-            Outcome::ExpectViolation(Some(Safety::LostPersistRevote)),
-        )
-        .pin(Backend::InProcess)
+        iii9_held(wide(), Persist::Lost, revoted()).pin(Backend::InProcess)
     }
 
     fn iii9_held_persist_kept_never_revotes_on_udp() {
-        iii9_held_on_udp(Persist::Kept, Outcome::Assert).expect_restart_hazard(2)
+        iii9_held_on_udp(wide(), Persist::Kept, Outcome::Assert).expect_restart_hazard(2)
     }
 
     fn iii9_held_persist_lost_revotes_the_open_slot_on_udp() {
-        iii9_held_on_udp(
-            Persist::Lost,
-            Outcome::ExpectViolation(Some(Safety::LostPersistRevote)),
-        )
+        iii9_held_on_udp(wide(), Persist::Lost, revoted())
+    }
+
+    fn iii9_narrowed_persist_kept_never_revotes() {
+        final_before_the_open_slots(iii9_held(narrowed(), Persist::Kept, Outcome::Assert))
+            .expect_restart_hazard(2)
+    }
+
+    fn iii9_narrowed_persist_lost_revotes_the_open_slot() {
+        let held = iii9_held(narrowed(), Persist::Lost, revoted());
+        final_before_the_open_slots(open_at_restart(held))
+            .sim_check(|swarm, _| assert!(revoted_at(swarm, VOTED)))
+    }
+
+    fn iii9_narrowed_persist_kept_never_revotes_in_process() {
+        iii9_held(narrowed(), Persist::Kept, Outcome::Assert)
+            .expect_restart_hazard(2)
+            .pin(Backend::InProcess)
+    }
+
+    fn iii9_narrowed_persist_lost_revotes_the_open_slot_in_process() {
+        iii9_held(narrowed(), Persist::Lost, revoted()).pin(Backend::InProcess)
+    }
+
+    fn iii9_narrowed_persist_kept_never_revotes_on_udp() {
+        iii9_held_on_udp(narrowed(), Persist::Kept, Outcome::Assert).expect_restart_hazard(2)
+    }
+
+    fn iii9_narrowed_persist_lost_revotes_the_open_slot_on_udp() {
+        iii9_held_on_udp(narrowed(), Persist::Lost, revoted())
     }
 
     #[should_panic(expected = "is not before its cap")]
     fn a_hold_capped_before_its_trigger_fires_is_refused() {
-        hold_votes(
-            iii9_unheld(Persist::Kept, Outcome::Assert),
-            HELD,
-            Offset::deadline(RESTART.0 - 1),
-        )
+        let cap = Offset::deadline(RESTART.0 - 1);
+        iii9_unheld(Persist::Kept, Outcome::Assert).hold_until(HELD, wide(), hold(cap))
     }
 
     #[should_panic(expected = "released nothing by its trigger: 6 held, 6 matched after it fired")]
     fn a_hold_that_only_matches_after_its_trigger_fired_is_vacuous() {
-        hold_votes(
-            iii9_unheld(Persist::Kept, Outcome::Assert),
-            RESTART..Slot(37),
-            restart_cap(),
-        )
+        let late = RESTART..Slot(37);
+        iii9_unheld(Persist::Kept, Outcome::Assert).hold_until(late, wide(), hold(restart_cap()))
     }
 
     fn iii9_torn_cadence_log_drops_the_torn_tail_and_keeps_safety() {

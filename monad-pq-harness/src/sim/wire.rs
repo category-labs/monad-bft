@@ -39,11 +39,22 @@ pub fn cadence_slot(message: &CadenceWireMsg) -> Slot {
     }
 }
 
+pub(crate) const SLOTTED_KINDS: [&str; 7] = [
+    "vote",
+    "path-vote",
+    "finalized",
+    "coda-prepare",
+    "coda-vote1",
+    "coda-vote2",
+    "coda-echo",
+];
+
+pub(crate) fn cadence_slot_of(message: &WireMessage) -> Option<Slot> {
+    cadence_of(message).map(|cadence| cadence_slot(&cadence))
+}
+
 pub fn message_slot(message: &WireMessage) -> Option<Slot> {
-    match cadence_of(message) {
-        Some(cadence) => Some(cadence_slot(&cadence)),
-        None => da_scope(message).map(|scope| scope.slot),
-    }
+    cadence_slot_of(message).or_else(|| da_scope(message).map(|scope| scope.slot))
 }
 
 pub fn send_cadence<W>(sink: &mut impl Sink<Routed<W>>, to: Vec<NodeId>, message: CadenceWireMsg) {

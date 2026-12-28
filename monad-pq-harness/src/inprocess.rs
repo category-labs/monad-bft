@@ -840,7 +840,7 @@ mod tests {
     use super::*;
     use crate::{
         oracle::Final,
-        rules::Hold,
+        rules::{Hold, Match},
         run_record::never_ran,
         scenario::{Loses, Persist, Question, Stores},
         select::{Env, select},
@@ -914,7 +914,11 @@ mod tests {
             .slots(36)
             .crash(Slot(10), 1, Loses::Memory)
             .restart(Slot(14), 1, Persist::Kept)
-            .hold_until(Slot(8)..Slot(16), [2], [0, 1, 3], ["vote"], hold);
+            .hold_until(
+                Slot(8)..Slot(16),
+                Match::any().from([2]).to([0, 1, 3]).kinds(["vote"]),
+                hold,
+            );
         let verdict = faulted_run(
             &mut scenario,
             &Faults {

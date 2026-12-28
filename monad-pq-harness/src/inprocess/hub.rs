@@ -24,7 +24,7 @@ use std::{
 };
 
 use monad_pq_api::{
-    NodeId, Timestamp,
+    NodeId, Slot, Timestamp,
     transport::{TransportInput, TransportOutput},
 };
 use monad_pq_net::{transport::NodeLink, wire::WireMessage};
@@ -42,7 +42,7 @@ use crate::{
     rules::{Armed, Count, Engine, Fate, Held, LiveBoard, Trigger, View, framing},
     run_record::{HubCounts, InjectCounters},
     scenario::FragmentAttack,
-    sim::wire_kind,
+    sim::{cadence_slot_of, wire_kind},
 };
 
 pub(crate) struct Due {
@@ -331,11 +331,11 @@ impl Hub {
         &self,
         (from, incarnation): (u64, u32),
         wire: &mut Engine<()>,
-        kind: Option<&'static str>,
+        kind: Option<(&'static str, Option<Slot>)>,
         datagrams: Vec<Datagram>,
         now: Offset,
     ) {
-        let Some(kind) = kind else {
+        let Some((kind, slot)) = kind else {
             for datagram in datagrams {
                 self.deliver(from, datagram);
             }
@@ -355,6 +355,7 @@ impl Hub {
                 now,
                 bytes: &datagram.bytes,
                 framing: framing(&datagram.bytes),
+                slot,
             };
             match wire.decide(&view) {
                 Fate::Drop => {}
@@ -518,7 +519,8 @@ impl Port {
                     let Carried { mover, attacker, wire, .. } = &mut self.carried;
                     let kind = match &input {
                         TransportInput::ToWire(outbound) if !wire.is_empty() => {
-                            Some(wire_kind(&outbound.message))
+                            let slot = wire.reads_slot().then(|| cadence_slot_of(&outbound.message));
+                            Some((wire_kind(&outbound.message), slot.flatten()))
                         }
                         _ => None,
                     };
@@ -835,7 +837,7 @@ mod tests {
             net.hub.route(
                 (0, 0),
                 &mut wire,
-                Some(wire_kind(&cadence())),
+                Some((wire_kind(&cadence()), None)),
                 datagrams,
                 clock.now(),
             );
@@ -890,7 +892,7 @@ mod tests {
             net.hub.route(
                 (0, 0),
                 &mut wire,
-                Some(wire_kind(&cadence())),
+                Some((wire_kind(&cadence()), None)),
                 datagrams,
                 clock.now(),
             );
@@ -942,7 +944,7 @@ mod tests {
         net.hub.route(
             (0, 0),
             &mut wire,
-            Some(wire_kind(&cadence())),
+            Some((wire_kind(&cadence()), None)),
             datagrams,
             clock.now(),
         );

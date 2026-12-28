@@ -431,7 +431,7 @@ impl Scenario {
                 {
                     errors.push(format!(
                         "{first} and {second}: both holds may match one message; give them \
-                         disjoint windows, senders, recipients or kinds"
+                         disjoint windows, senders, recipients, kinds or slots"
                     ));
                 }
             }

@@ -73,6 +73,23 @@ fn about_the_delay() -> Scenario {
     })
 }
 
+const ABOUT: Slot = Slot(30);
+const DROPPED_TO: [u64; 2] = [0, 2];
+
+fn drop_votes_about_one_slot() -> Scenario {
+    let matcher = Match::any()
+        .from([1])
+        .to(DROPPED_TO)
+        .kinds(["vote"])
+        .about(ABOUT..Slot(ABOUT.0 + 1));
+    base().rule(Rule {
+        name: format!("drop node 1's votes about {ABOUT:?} to nodes 0, 2"),
+        window: Slot(ABOUT.0 - 5)..Slot(ABOUT.0 + 5),
+        matcher,
+        action: Action::Drop,
+    })
+}
+
 scenario! {
     fn late_votes_from_two_nodes_delay_commits_by_the_delay() {
         late_votes()
@@ -102,6 +119,43 @@ scenario! {
     )]
     fn a_drop_kind_that_never_flows_is_vacuous() {
         base().drop_kind(WINDOW, [1], [0, 2, 3], ["tx"])
+    }
+
+    fn a_slot_matcher_drops_only_the_votes_about_its_slot() {
+        drop_votes_about_one_slot().sim_check(|swarm, _| {
+            swarm.with_node(&NodeId::dummy(1), |node| {
+                let votes_about = |slot| {
+                    let sends = node.sends().iter();
+                    sends.filter(move |sent| {
+                        sent.kind == "vote" && message_slot(&sent.message) == Some(slot)
+                    })
+                };
+                let dropped_about = |slot| {
+                    let dropped = votes_about(slot).flat_map(|sent| sent.dropped.iter());
+                    dropped.map(|to| u64::from(*to)).collect::<Vec<u64>>()
+                };
+                let dropped = dropped_about(ABOUT);
+                assert!(!dropped.is_empty());
+                assert!(dropped.iter().all(|to| DROPPED_TO.contains(to)), "{dropped:?}");
+                let reached = |sent: &Sent| {
+                    sent.to.iter().any(|(to, _)| DROPPED_TO.contains(&u64::from(*to)))
+                };
+                assert!(!votes_about(ABOUT).any(reached));
+                assert_eq!(node.acted(), [dropped.len() as u64]);
+                for slot in [Slot(ABOUT.0 - 1), Slot(ABOUT.0 + 1)] {
+                    assert!(votes_about(slot).count() > 0, "no vote about {slot:?}");
+                    assert!(dropped_about(slot).is_empty(), "a vote about {slot:?} was dropped");
+                }
+            })
+        })
+    }
+
+    fn a_slot_matcher_drops_the_votes_about_its_slot_in_process() {
+        drop_votes_about_one_slot().pin(Backend::InProcess)
+    }
+
+    fn a_slot_matcher_drops_the_votes_about_its_slot_on_udp() {
+        drop_votes_about_one_slot().pin(Backend::Udp)
     }
 
     fn late_votes_from_two_nodes_delay_commits_by_about_the_delay_in_process() {
