@@ -175,7 +175,9 @@ which is labelled, never refused: more than f of them is outside the fault model
 | senders of a withholding drop: `.drop_kind`, `.rule` with `Action::Drop` or `Loss { per_million: 1_000_000 }`, a `.link` with loss 1, the nodes of `.sim_drop` | yes |
 
 Partitions, isolation, `.mtu`, delays, holds, duplicates, partial loss and fragment
-victims count none.
+victims count none. `.partition` has no direction: a one-way cut is a `.rule` with
+`Action::Drop` (e.g. `Match::any().to([1, 2, 3])`), and every sender it matches counts,
+so the header labels it as exceeding f.
 
 `.behavior(3, Mute::new)` mutes node 3. A router implements
 `Router<W>::route(&mut self, now, effect, sink)` and forwards to `inner.route(..)`;
@@ -464,7 +466,7 @@ hatches have no number; `.workload`/`.txs` calls number `txs_of(op)`. `acted` an
 
 excerpt of tests/scenarios/rules.rs::lag_ms
 ```rust
-fn lag_ms(slot: Slot, at: Offset) -> i128 {
+pub(crate) fn lag_ms(slot: Slot, at: Offset) -> i128 {
     (at.as_nanos() - Offset::deadline(slot.0).as_nanos()) / 1_000_000
 }
 ```
@@ -479,6 +481,13 @@ time, `Offset::from_nanos(now.as_nanos() as i128)`. What a node sent itself is
 `own_votes()`: `(slot, kind, view)` to the encoded message to incarnation to send time
 (`sent_votes()` decodes them).
 
+To compare an op's acted count with the `Sent` records it dropped, assert in
+`.sim_check` against the sending node's `acted_by_rule()`: one count per rule, in rule
+order, of what the rule did at that node (wire rules act at the sender on the sim), not
+one per op (a `.partition` is one rule per side). `.check`s run before `.sim_check`s, so
+only a count no reader can reach (a `.sim_observe` counter) needs an `Arc<AtomicU64>`
+captured by both closures.
+
 **Sim readers** (in `.sim_check`, `.sim_probe`, `.sim_at`):
 `swarm.with_node(&NodeId::dummy(i), |node| ..)` and `swarm.node_ids()`. On a `SimNode`:
 
@@ -488,15 +497,17 @@ time, `Offset::from_nanos(now.as_nanos() as i128)`. What a node sent itself is
 | `blocks_on(path)`, `committed_on(path)` | `Vec<Slot>` |
 | `block_time(slot)`, `commit_time(slot)`, `first_sent_at(kind, slot)` | `Option<Time>` (sim time) |
 | `decided()`, `last_committed_by(time)` | `Vec<(Slot, Time, CommitPath)>`, `Option<Slot>` |
-| `sends()`, `traffic()` | `&[Sent]` (`Sent { at, kind, message, to: [(node, time)], dropped }`), per-kind traffic |
+| `sends()`, `traffic()` | `&[Sent]` (`Sent { at, kind, message, to: [(node, time)], dropped }`: `to` were handed to the network, `dropped` were dropped by wire rules; link loss and `.sim_network` act later), per-kind traffic |
 | `sent(kind)`, `delivered(kind)`, `empty_blocks()`, `excluded_in_blocks()`, `excluded_in_votes()` | `u64` |
 | `sent_votes()`, `own_votes()`, `equivocations()` | `Vec<SentVote>`, own votes by `VoteKey`, `Vec<VoteKey>` |
+| `acted_by_rule()` | `Vec<u64>`: per wire rule, what it acted on at this sender |
+| `max_coda_view()` | `Option<u64>`: the highest Coda view it sent a message of |
 | `incarnation()`, `persist_era()`, `is_down()`, `anchors()`, `agreed_cap()` | `u32`, `u32`, `bool`, `&[(u32, Slot)]`, `Slot` |
 | `arrivals_from(sender)`, `partials_lost_from(sender)` | `(u64, u64)` |
 
-Asserts: `assert_blocks_agree(swarm, horizon)` (every node has
-every slot below horizon), `assert_blocks_agree_from`, `assert_emitted_blocks_agree`,
-`assert_commits_agree`, `assert_committed_on`, `assert_no_equivocation`;
+Asserts: `assert_blocks_agree(swarm, horizon)` (every node has every slot below
+horizon; returns the agreed blocks, so end a closure's call with `;`),
+`assert_blocks_agree_from`, `assert_emitted_blocks_agree`, `assert_commits_agree`, `assert_committed_on`, `assert_no_equivocation`;
 `summarize(name, swarm)` returns a per-node summary for assert messages (printed with `PQ_SIM_VERBOSE`). Time: `at_deadline(slot)`, `end_of(slots)`.
 
 ## 7. Capability catalog and backend caveats
@@ -784,8 +795,10 @@ fn finalized_forged_from_f_plus_one_senders_forks_the_target_today() {
 - `swarm.set_network(..)` replaces the whole network including `.sim_network` drop
   rules; `drop_any` takes the network's one drop slot. Never set a mid-run network
   faster than 10 ms links: the parallel rerun's lookahead asserts on it.
-- Slots commit a little before their deadlines, and the run goes on 10 slots past
-  `slots`, so nodes record more than `slots` blocks.
+- Slots commit before their deadlines (under the `Sim` preset about 470 ms, nearly five
+  slot intervals), and the run goes on 10 slots past `slots`, so nodes record more than
+  `slots` blocks. A fault window `a..b` therefore first stalls about slot `a + 5`; slots
+  `a..a+5` were decided before it opened.
 - `Time - Time` gives a `ClockDiff`, so compare sim times with `abs_diff`; `RunView`
   times are `Offset`. `CommitPath::ChainSync` marks a block filled by Chain Sync
   without its own consensus.

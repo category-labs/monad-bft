@@ -29,7 +29,7 @@ fn base() -> Scenario {
 
 const LATE_BY: Duration = Duration::from_millis(200);
 
-fn lag_ms(slot: Slot, at: Offset) -> i128 {
+pub(crate) fn lag_ms(slot: Slot, at: Offset) -> i128 {
     (at.as_nanos() - Offset::deadline(slot.0).as_nanos()) / 1_000_000
 }
 

@@ -22,17 +22,17 @@
 use monad_pq_harness::prelude::*;
 
 const SEED: u64 = 0x5717;
-const SLOTS: u64 = 80;
-const SPLIT: (u64, u64) = (15, 35);
+pub(crate) const SLOTS: u64 = 80;
+pub(crate) const SPLIT: (u64, u64) = (15, 35);
 
-fn split(validators: u64) -> Scenario {
+pub(crate) fn split(validators: u64) -> Scenario {
     Scenario::new(Question::Protocol, validators)
         .seed(SEED)
         .slots(SLOTS)
         .scheme(Scheme::D33LeanSig)
 }
 
-fn commits_within(run: &RunView<'_>, node: u64, from: Offset, to: Offset) -> usize {
+pub(crate) fn commits_within(run: &RunView<'_>, node: u64, from: Offset, to: Offset) -> usize {
     run.commits(node)
         .filter(|(_, at)| (from..to).contains(at))
         .count()
@@ -41,11 +41,20 @@ fn commits_within(run: &RunView<'_>, node: u64, from: Offset, to: Offset) -> usi
 // a margin for the slots already decided when the split starts
 const SETTLE: Duration = Duration::from_millis(500);
 
-fn split_offsets() -> (Offset, Offset) {
+pub(crate) fn split_offsets() -> (Offset, Offset) {
     (
         Offset::deadline(SPLIT.0) + SETTLE,
         Offset::deadline(SPLIT.1),
     )
+}
+
+pub(crate) fn nothing_commits_in_the_window(run: &RunView<'_>) {
+    let (settled, healed) = split_offsets();
+    for node in 0..run.nodes() {
+        assert_eq!(commits_within(run, node, settled, healed), 0, "node {node}");
+        let after = commits_within(run, node, healed, Offset::end_of(SLOTS));
+        assert!(after > 0, "node {node} did not resume");
+    }
 }
 
 fn halves<G: IntoIterator<Item = u64>>(
@@ -54,14 +63,7 @@ fn halves<G: IntoIterator<Item = u64>>(
 ) -> Scenario {
     split(validators)
         .partition(Slot(SPLIT.0)..Slot(SPLIT.1), groups)
-        .check(|run, _| {
-            let (settled, healed) = split_offsets();
-            for node in 0..run.nodes() {
-                assert_eq!(commits_within(run, node, settled, healed), 0, "node {node}");
-                let after = commits_within(run, node, healed, Offset::end_of(SLOTS));
-                assert!(after > 0, "node {node} did not resume");
-            }
-        })
+        .check(|run, _| nothing_commits_in_the_window(run))
 }
 
 fn minority() -> Scenario {

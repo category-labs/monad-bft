@@ -27,6 +27,7 @@ mod inprocess;
 mod links;
 mod loss;
 mod partition;
+mod partition_attacks;
 mod persist;
 mod restart;
 mod rules;
