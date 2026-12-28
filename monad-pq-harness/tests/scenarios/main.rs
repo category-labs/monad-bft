@@ -17,6 +17,7 @@
 
 mod catchup;
 mod coda;
+mod dispersal_attacks;
 mod double_vote;
 mod equivocation;
 mod equivocation_attacks;

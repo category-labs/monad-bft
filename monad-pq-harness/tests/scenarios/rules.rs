@@ -15,6 +15,7 @@
 
 //! Typed wire rules: late votes on the sim, in-process and UDP, and a vacuity control.
 
+use monad_pq_api::Lane;
 use monad_pq_harness::prelude::*;
 
 const SEED: u64 = 0x5717;
@@ -28,6 +29,28 @@ fn base() -> Scenario {
 }
 
 const LATE_BY: Duration = Duration::from_millis(200);
+
+pub(crate) fn delta() -> Duration {
+    TimingPreset::Sim.delta()
+}
+
+pub(crate) fn ids(nodes: impl IntoIterator<Item = u64>) -> Vec<NodeId> {
+    nodes.into_iter().map(NodeId::dummy).collect()
+}
+
+pub(crate) fn epoch(validators: u64, seed: u64, scheme: Scheme) -> EpochHandle {
+    ConfigGen::sim(validators, seed)
+        .scheme(scheme)
+        .node(0)
+        .node
+        .epoch_manager()
+        .expect("schedules")
+        .genesis()
+}
+
+pub(crate) fn lane_of(epoch: &EpochHandle, slot: Slot, node: u64) -> Option<Lane> {
+    epoch.proposers_at(slot).ok()?.lane_of(&NodeId::dummy(node))
+}
 
 pub(crate) fn lag_ms(slot: Slot, at: Offset) -> i128 {
     (at.as_nanos() - Offset::deadline(slot.0).as_nanos()) / 1_000_000

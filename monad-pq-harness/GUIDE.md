@@ -346,7 +346,45 @@ every other lane p relays, while the victim still gets p's lane relayed by the o
 owners. No matcher selects a lane; to starve one lane, use a sim hatch keyed on
 `da_scope(&msg)` and the lane's proposer (`silent_proposers`, `relayed_chunks`) and
 check that the attack happened. Pull answers are `da-signed-header` and `da-chunk`
-messages too, so a kind-based DA drop also kills recovery by pull.
+messages too, so a kind-based DA drop also kills recovery by pull. A node holding
+chunks without their header pulls it, once the chunks' senders hold more than a third
+of the stake, from those senders only: delaying only `da-signed-header` from p costs a
+victim one pull round trip while other owners hold the header and relay to it.
+
+At the sim's default 4 KiB proposals one owner's chunks decode the proposal, so a
+withheld relay changes nothing. To make relays matter, give the proposer large fixed
+proposals: `.node_config(p, |c| { c.node.proposal.source = SourceKind::Fixed;
+c.node.proposal.max_payload_bytes = Some(64 << 10); })` (`SourceKind` is
+`monad_mcp_node::config::SourceKind`; with `.node_source(p, ..)` as well it is refused).
+A `DelayRule` gets the recipient, not the sender, so a per-sender lane rule is one
+`.sim_delay` per sender. A hold on an honest node's link (say, the other holder's link
+to the victims) is an honest but slow link, a delay that counts toward no f, not a
+second byzantine node. Prove the starvation at the victim, not just that a rule acted:
+`.sim_observe(victim, ..)` sees DA's per-lane events, when the header arrived
+(`HeaderReceived`), when its own chunks did or it decoded (`ObligationFulfilled`) and
+when it decoded (`Resolved(_, Ok(_))`). That the proposer's direct chunks were late is
+in the proposer's `sends()`, as `direct_chunks_handed` reads them.
+
+excerpt of tests/scenarios/dispersal_attacks.rs::da_log
+```rust
+let scenario = scenario.sim_observe(node, move |now, effect| {
+    let Effect::Da(DAOutput::Consensus(slot, ChorusDAEvent { j, event })) = effect else {
+        return;
+    };
+    // ...
+    let first = match event {
+        ProposalDAEvent::HeaderReceived(_) => &mut seen.header,
+        ProposalDAEvent::ObligationFulfilled(_) => &mut seen.own_chunks,
+        ProposalDAEvent::Resolved(_, Ok(_)) => &mut seen.decoded,
+        ProposalDAEvent::Resolved(_, Err(_)) => return,
+    };
+    first.get_or_insert(at);
+});
+```
+
+`ChorusDAEvent` and `ProposalDAEvent` are in `monad_pq_api`, `DAOutput` in
+`monad_pq_api::da`. A victim may never vote at all: if the others finalize the slot
+before D, it finalizes by the halting gadget on their `Finalized` and halts the slot.
 
 ### Workload
 
@@ -386,13 +424,22 @@ Prefer `.link` (every backend) to `.link_latency` and `.jitter`. The default sim
 is `sim::LATENCY` (10 ms) on every link, lossless: a message arrives that long after it
 leaves its sender's wire rules, so a rule delay of `d` lands it `d + LATENCY` after the send.
 
-**Slot timers.** A node votes on slot s at `deadline(s)` (D), or earlier once every
-occupied lane is positive at it; it path-votes at D+Δ once a quorum has voted, or as
-soon as every lane has a matching quorum of votes; it adopts and starts Coda at D+2Δ.
-Under `Sim`, D+Δ falls half a slot interval past a slot boundary. A path vote at D+Δ is
-fast on a lane only if the votes it holds by then match on it, so delaying votes that
-all match only postpones the fast path; it is lost when votes cast at D disagree without
-the late one (`timing_attacks.rs` forces votes at D with a header that lands after it).
+**Slot timers.** Under `Sim` a proposer disperses slot s 500 ms (the `ProposalConfig`
+default) before `deadline(s)` (D). A node votes on slot s at D, or earlier once every
+occupied lane is positive at it: it holds the lane's header and its own chunks of it (or
+has decoded it); a lane not positive by D gets a ⊥ vote. It path-votes at D+Δ once a
+quorum has voted, or as soon as every lane has a matching quorum of votes, except that a
+lane whose root has f+1 positive votes but is not decoded here waits for DA until the
+data deadline D+3Δ, then takes `Fallback(⊥)` if f+1 voted against the root, otherwise it
+keeps waiting. DA pulls a pinned root's missing parts from D+Δ. A node adopts and starts
+Coda at D+2Δ, or when its last clean set completes if later. Coda drops a message that
+lands before its own start (only a repeat counts), so a node that adopts after the
+others' view-1 VOTE-2s landed misses view 1 and finalizes by the halting gadget
+(`dispersal_attacks.rs`). Under `Sim`, D+Δ falls half a slot interval past a slot
+boundary. A path vote at D+Δ is fast on a lane only if the votes it holds by then match
+on it, so delaying votes that all match only postpones the fast path; it is lost when
+votes cast at D disagree without the late one (`timing_attacks.rs` forces votes at D
+with a header that lands after it).
 
 ## 5. Sim hatches
 
@@ -416,13 +463,14 @@ unless noted. Use one only where no typed op says it.
 
 `DropRule` is `Box<dyn Fn(&Link<NodeId>, &SimMessage) -> bool>` (`link.from`, `link.to`,
 `link.now`, `msg.kind`, `msg.message`); `DelayRule` is `Box<dyn Fn(Time, &WireMessage,
-NodeId) -> Option<Duration>>`. Ready-made rules: `silent_proposers(cfg, set)` (a
-proposer's own headers and chunks never leave it), `relayed_chunks(cfg, set)` (drop the
-chunks `set` relays for other lanes). Network pieces: `reliable()` (10 ms links),
-`drop_any(network, rules)`. Message helpers: `da_scope`, `message_slot`, `cadence_of`,
-`coda_of`, `sim_wire_size`, `lane_slots(cfg, who, from, to, every)`. An equivocating
-proposer: `let split = Equivocation::new(half_b, |slot| .., Equivocations::default())`,
-then `split.wrap(inner, cfg, epoch)` inside a router (below).
+NodeId) -> Option<Duration>>` (send time, message, recipient). Ready-made rules:
+`silent_proposers(cfg, set)` (a proposer's own headers and chunks never leave it),
+`relayed_chunks(cfg, set)` (drop the chunks `set` relays for other lanes). Network
+pieces: `reliable()` (10 ms links), `drop_any(network, rules)`. Message helpers:
+`da_scope`, `message_slot`, `cadence_of`, `coda_of`, `sim_wire_size`, `lane_slots(cfg,
+who, from, to, every)`. An equivocating proposer: `let split = Equivocation::new(half_b,
+|slot| .., Equivocations::default())`, then `split.wrap(inner, cfg, epoch)` inside a
+router (below).
 
 The router below wraps an equivocating proposer in one node's `.behavior` as
 `Relay { inner: split.wrap(inner, config, epoch), .. }`:

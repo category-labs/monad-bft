@@ -28,31 +28,24 @@ use monad_pq_cadence::PathEntry;
 use monad_pq_coda::{CodaMessage, CodaMetablock, CodaValue};
 use monad_pq_harness::prelude::*;
 
+use crate::rules::{delta, ids};
+
 const SEED: u64 = 0xE9A7;
 const SLOTS: u64 = 60;
 const SLOT: Slot = Slot(20);
 const SPLIT: Range<u64> = 20..24;
 const LEAD: Duration = Duration::from_millis(800);
-
-fn delta() -> Duration {
-    TimingPreset::Sim.delta()
-}
+const SCHEME: Scheme = Scheme::D33LeanSig;
 
 fn base(validators: u64) -> Scenario {
     Scenario::new(Question::Protocol, validators)
         .seed(SEED)
         .slots(SLOTS)
-        .scheme(Scheme::D33LeanSig)
+        .scheme(SCHEME)
 }
 
 fn epoch(validators: u64) -> EpochHandle {
-    ConfigGen::sim(validators, SEED)
-        .scheme(Scheme::D33LeanSig)
-        .node(0)
-        .node
-        .epoch_manager()
-        .expect("schedules")
-        .genesis()
+    crate::rules::epoch(validators, SEED, SCHEME)
 }
 
 fn occupied(validators: u64, slot: Slot) -> Lanes<bool> {
@@ -63,11 +56,7 @@ fn occupied(validators: u64, slot: Slot) -> Lanes<bool> {
 }
 
 fn lane_of(validators: u64, slot: Slot, proposer: u64) -> Lane {
-    epoch(validators)
-        .proposers_at(slot)
-        .expect("in the epoch")
-        .lane_of(&NodeId::dummy(proposer))
-        .expect("a proposer of the slot")
+    crate::rules::lane_of(&epoch(validators), slot, proposer).expect("a proposer of the slot")
 }
 
 fn bottom(validators: u64) -> Metablock {
@@ -78,10 +67,6 @@ fn fabricated(byte: u8) -> ProposalId {
     let mut rlp = vec![0xa0];
     rlp.extend([byte; 32]);
     ProposalId::decode(&mut &rlp[..]).expect("a pid")
-}
-
-fn ids(nodes: impl IntoIterator<Item = u64>) -> Vec<NodeId> {
-    nodes.into_iter().map(NodeId::dummy).collect()
 }
 
 fn coda_wire(slot: Slot, message: &CodaMessage) -> WireMessage {
