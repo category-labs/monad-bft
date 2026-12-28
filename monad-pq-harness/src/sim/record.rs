@@ -54,8 +54,7 @@ pub struct KindTraffic {
     pub dropped_by_receiving_transport: Traffic,
 }
 
-// `to`: handed to the network, empty if wire rules dropped every copy; `dropped`: the
-// recipients wire rules dropped; `.sim_network` drop rules and link loss act after
+// `to`: handed to the network; `dropped`: dropped by wire rules; .sim_network and link loss act later
 #[derive(Clone, Debug)]
 pub struct Sent {
     pub at: Time,

@@ -69,7 +69,8 @@ pub mod prelude {
         scenario,
         scenario::{
             FragmentAttack, Injection, LinkFault, Loses, Needs, OpKind, Outcome, Persist,
-            PersistLog, Question, Scenario, Source, Storage, Stores, Target, TimingPreset, Txs, f,
+            PersistLog, Question, Scenario, Source, Storage, Stores, Target, TimingPreset, Txs,
+            WireAction, f,
         },
         select::Backend,
         sim::{

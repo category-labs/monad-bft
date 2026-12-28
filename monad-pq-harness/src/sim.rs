@@ -494,8 +494,9 @@ impl SimNode {
         rules: Arc<[Armed<SimMessage>]>,
         board: Arc<dyn Board>,
         seed: u64,
+        gate: Duration,
     ) -> Self {
-        self.wire = Engine::watching(rules, board, seed);
+        self.wire = Engine::watching(rules, board, seed, gate);
         self
     }
 
@@ -503,7 +504,7 @@ impl SimNode {
         self.wire.counts()
     }
 
-    pub fn acted(&self) -> Vec<u64> {
+    pub fn acted_by_rule(&self) -> Vec<u64> {
         self.wire.counts().iter().map(|count| count.acted).collect()
     }
 
@@ -894,17 +895,22 @@ impl SimNode {
         }
     }
 
-    fn fates(&mut self, to: NodeId, copy: SimMessage, now: Offset) -> Vec<(Duration, SimMessage)> {
+    fn fates(
+        &mut self,
+        to: NodeId,
+        message: SimMessage,
+        now: Offset,
+    ) -> Vec<(Duration, SimMessage)> {
         let (origin, dst, incarnation) = (u64::from(self.id), u64::from(to), self.incarnation);
         let wire = &mut self.wire;
-        let slot = wire.reads_slot().then(|| cadence_slot_of(&copy.message));
+        let slot = wire.reads_slot().then(|| cadence_slot_of(&message.message));
         let mut decide = |bytes: &[u8], framing| {
             let view = View {
                 origin,
                 incarnation,
                 dst,
-                kind: copy.kind,
-                message: &copy,
+                kind: message.kind,
+                message: &message,
                 now,
                 bytes,
                 framing,
@@ -923,21 +929,21 @@ impl SimNode {
             frames,
             last_part: false,
             copy: true,
-            ..copy.clone()
+            ..message.clone()
         };
-        if copy.frames.is_empty() {
-            let Some((held, duplicated)) = decide(copy.message.payload(), Framing::Whole) else {
+        if message.frames.is_empty() {
+            let Some((held, copy)) = decide(message.message.payload(), Framing::Whole) else {
                 return Vec::new();
             };
-            let copied = duplicated.then(|| (held, copied(Vec::new())));
-            return [(held, copy)].into_iter().chain(copied).collect();
+            let copy = copy.then(|| (held, copied(Vec::new())));
+            return [(held, message)].into_iter().chain(copy).collect();
         }
         let mut parts: BTreeMap<Duration, Vec<Datagram>> = BTreeMap::new();
         let mut copies: BTreeMap<Duration, Vec<Datagram>> = BTreeMap::new();
-        for datagram in &copy.frames {
-            if let Some((held, duplicated)) = decide(&datagram.bytes, framing(&datagram.bytes)) {
+        for datagram in &message.frames {
+            if let Some((held, copy)) = decide(&datagram.bytes, framing(&datagram.bytes)) {
                 parts.entry(held).or_default().push(datagram.clone());
-                if duplicated {
+                if copy {
                     copies.entry(held).or_default().push(datagram.clone());
                 }
             }
@@ -947,7 +953,7 @@ impl SimNode {
             let part = SimMessage {
                 frames,
                 last_part: Some(held) == last,
-                ..copy.clone()
+                ..message.clone()
             };
             (held, part)
         };

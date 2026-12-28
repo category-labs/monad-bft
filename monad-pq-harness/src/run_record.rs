@@ -37,8 +37,8 @@ use crate::{
     host::{Burst, Releases, Unreleased},
     offset::Offset,
     recorder::VoteKey,
-    rules::{Count, TIMER_RESOLUTION},
-    scenario::{Change, PersistLog},
+    rules::{Count, TIMER_RESOLUTION, release_gate},
+    scenario::{Change, PersistLog, WireAction, WireScope},
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -215,7 +215,7 @@ impl ReleaseLag {
     }
 
     pub(crate) fn unmeasured(&self, delta: Duration) -> Vec<String> {
-        let bound = (delta / 20).max(TIMER_RESOLUTION);
+        let bound = release_gate(delta);
         let mut reasons = Vec::new();
         if self.baseline > bound {
             reasons.push(format!(
@@ -400,11 +400,15 @@ pub(crate) struct RunRecords {
 
 pub struct RunView<'a> {
     records: &'a RunRecords,
+    wire_rules: &'a [WireScope],
 }
 
 impl<'a> RunView<'a> {
-    pub(crate) fn new(records: &'a RunRecords) -> Self {
-        Self { records }
+    pub(crate) fn new(records: &'a RunRecords, wire_rules: &'a [WireScope]) -> Self {
+        Self {
+            records,
+            wire_rules,
+        }
     }
 
     pub fn nodes(&self) -> u64 {
@@ -433,8 +437,35 @@ impl<'a> RunView<'a> {
         decided.map(|(slot, _, path)| (*slot, *path))
     }
 
-    pub fn acted(&self, op: usize) -> u64 {
-        self.records.wire_counts[op].acted
+    pub fn acted(&self, op: usize, action: WireAction) -> u64 {
+        self.wire_count(op, action).acted
+    }
+
+    pub fn overtakes(&self, op: usize) -> u64 {
+        self.wire_count(op, WireAction::Delay).overtakes
+    }
+
+    fn wire_count(&self, op: usize, action: WireAction) -> &'a Count {
+        let written = self
+            .wire_rules
+            .iter()
+            .zip(&self.records.wire_counts)
+            .filter(|(scope, _)| !scope.hatch);
+        let ops = written.clone().map(|(scope, _)| scope.op + 1).max();
+        let actions: Vec<(WireAction, &'a Count)> = written
+            .filter(|(scope, _)| scope.op == op)
+            .map(|(scope, count)| (scope.action, count))
+            .collect();
+        if actions.is_empty() {
+            panic!("no wire op {op}; the scenario wrote {}", ops.unwrap_or(0));
+        }
+        match actions.iter().find(|(acted, _)| *acted == action) {
+            Some((_, count)) => count,
+            None => panic!(
+                "wire op {op} has no {action:?} rule; its rules are {:?}",
+                actions.iter().map(|(action, _)| action).collect::<Vec<_>>()
+            ),
+        }
     }
 
     pub fn copies(&self, node: u64) -> u64 {

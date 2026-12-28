@@ -83,7 +83,10 @@ fn forwarded_twice() -> Scenario {
     };
     client_txs().rule(duplicate).check(|run, _| {
         let copies: u64 = (0..run.nodes()).map(|node| run.copies(node)).sum();
-        assert!(run.acted(0) > 0 && copies > 0, "{copies}");
+        assert!(
+            run.acted(0, WireAction::Duplicate) > 0 && copies > 0,
+            "{copies}"
+        );
     })
 }
 

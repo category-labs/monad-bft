@@ -510,7 +510,7 @@ impl fmt::Display for Hatch {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum WireAction {
+pub enum WireAction {
     Drop,
     Delay,
     Hold,
@@ -557,6 +557,8 @@ pub(crate) struct WireScope {
     )]
     pub jitter: Option<Duration>,
     pub hatch: bool,
+    #[serde(skip)]
+    pub op: usize,
 }
 
 impl WireScope {
@@ -586,6 +588,7 @@ impl WireScope {
             loss_per_million: None,
             jitter: None,
             hatch: false,
+            op: 0,
         }
     }
 
@@ -635,6 +638,7 @@ impl WireScope {
             loss_per_million: None,
             jitter: None,
             hatch: true,
+            op: 0,
         }
     }
 }
@@ -1541,10 +1545,16 @@ impl Scenario {
             let scope = WireScope::typed(name, role, WireAction::Delay, &window, BTreeSet::new());
             return self.wire_op(scope, Vec::new(), refusals);
         }
-        ops.into_iter().fold(self, |scenario, (scope, action)| {
+        let first = self.wire.len();
+        let mut scenario = ops.into_iter().fold(self, |scenario, (scope, action)| {
             let refusals = std::mem::take(&mut refusals);
             scenario.single(scope, window.clone(), matcher.clone(), action, refusals)
-        })
+        });
+        let op = scenario.wire[first].scope.op;
+        for wire in &mut scenario.wire[first..] {
+            wire.scope.op = op;
+        }
+        scenario
     }
 
     pub fn drop_last_fragment(self, window: Range<Slot>, victim: u64) -> Self {
@@ -1756,6 +1766,7 @@ impl Scenario {
                 }
             }
         }
+        scope.op = self.wire.last().map_or(0, |wire| wire.scope.op + 1);
         self.wire.push(WireOp {
             scope,
             rules,

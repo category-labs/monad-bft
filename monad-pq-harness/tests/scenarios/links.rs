@@ -114,6 +114,23 @@ fn slow_links() -> Scenario {
                 );
                 assert!(after < least / 2, "node {node}: {after} ms after");
             }
+            assert!(run.overtakes(0) > 0);
+        })
+}
+
+fn jitter_under_the_release_gate() -> Scenario {
+    let link = LinkFault {
+        delay: Duration::from_millis(20),
+        jitter: Duration::from_millis(2),
+        ..LinkFault::default()
+    };
+    base(Scheme::D33LeanSig)
+        .link(WINDOW, [2, 3], ALL, link)
+        .check(every_node_commits_every_slot)
+        .check(move |run, needs| {
+            assert!(link.jitter < needs.delta() / 20);
+            assert!(run.acted(0, WireAction::Delay) > 0);
+            assert_eq!(run.overtakes(0), 0);
         })
 }
 
@@ -127,7 +144,8 @@ fn duplicated() -> Scenario {
         .check(every_node_commits_every_slot)
         .check(|run, _| {
             let copies: Vec<u64> = (0..run.nodes()).map(|node| run.copies(node)).collect();
-            assert_eq!(copies.iter().sum::<u64>(), run.acted(0), "{copies:?}");
+            let acted = run.acted(0, WireAction::Duplicate);
+            assert_eq!(copies.iter().sum::<u64>(), acted, "{copies:?}");
             assert_eq!(copies[1], 0);
         })
 }
@@ -146,7 +164,10 @@ fn framed_and_duplicated() -> Scenario {
         .check(every_node_commits_every_slot)
         .check(|run, _| {
             let copies: u64 = (0..run.nodes()).map(|node| run.copies(node)).sum();
-            assert!(run.acted(0) > 0 && copies > 0, "{copies}");
+            assert!(
+                run.acted(0, WireAction::Duplicate) > 0 && copies > 0,
+                "{copies}"
+            );
         })
 }
 
@@ -261,6 +282,22 @@ scenario! {
 
     fn slow_links_from_two_nodes_delay_commits_by_about_the_delay_in_process() {
         slow_links().pin(Backend::InProcess)
+    }
+
+    fn slow_links_from_two_nodes_delay_commits_by_about_the_delay_on_udp() {
+        slow_links().pin(Backend::Udp)
+    }
+
+    fn a_jitter_under_the_release_gate_plans_no_overtake() {
+        jitter_under_the_release_gate()
+    }
+
+    fn a_jitter_under_the_release_gate_plans_no_overtake_in_process() {
+        jitter_under_the_release_gate().pin(Backend::InProcess)
+    }
+
+    fn a_jitter_under_the_release_gate_plans_no_overtake_on_udp() {
+        jitter_under_the_release_gate().pin(Backend::Udp)
     }
 
     fn a_dropped_last_fragment_sends_the_victim_through_the_gadget() {

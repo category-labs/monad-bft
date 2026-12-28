@@ -95,7 +95,7 @@ pub struct Counts {
     pub cadence_undecoded: u64,
     pub cadence_fragments: u64,
     pub held_until_up: u64,
-    pub copies_sent: u64,
+    pub copies: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -208,17 +208,17 @@ struct Delayed {
     origin: (u64, u32),
     to: u64,
     datagram: Vec<u8>,
-    duplicated: bool,
+    copy: bool,
     pushed: Instant,
 }
 
 impl Delayed {
-    fn new(origin: (u64, u32), to: u64, datagram: &[u8], duplicated: bool) -> Self {
+    fn new(origin: (u64, u32), to: u64, datagram: &[u8], copy: bool) -> Self {
         Self {
             origin,
             to,
             datagram: datagram.to_vec(),
-            duplicated,
+            copy,
             pushed: Instant::now(),
         }
     }
@@ -526,19 +526,17 @@ impl State {
         &mut self,
         (origin, incarnation): (u64, u32),
         (to, to_incarnation): (u64, u32),
-        (ok, copied): (bool, Option<bool>),
+        ok: bool,
+        copy: bool,
     ) {
-        let copied = copied.map(|ok| (ok, true));
-        for (ok, copy) in std::iter::once((ok, false)).chain(copied) {
-            if !ok {
-                self.counts(origin, incarnation).send_failed += 1;
-                continue;
-            }
-            self.counts(origin, incarnation).forwarded += 1;
-            let counts = self.counts(to, to_incarnation);
-            counts.delivered += 1;
-            counts.copies_sent += u64::from(copy);
+        if !ok {
+            self.counts(origin, incarnation).send_failed += 1;
+            return;
         }
+        self.counts(origin, incarnation).forwarded += 1;
+        let counts = self.counts(to, to_incarnation);
+        counts.delivered += 1;
+        counts.copies += u64::from(copy);
     }
 
     fn bound_to(&mut self, to: u64) -> Option<(u32, SocketAddr)> {
@@ -560,9 +558,12 @@ impl State {
         let Some((to_incarnation, address)) = self.bound_to(to) else {
             return false;
         };
-        let sends = send(&self.senders[origin.0 as usize], datagram, address, copy);
-        self.sent(origin, (to, to_incarnation), sends);
-        sends.0
+        let (ok, copied) = send(&self.senders[origin.0 as usize], datagram, address, copy);
+        self.sent(origin, (to, to_incarnation), ok, false);
+        if let Some(copied) = copied {
+            self.sent(origin, (to, to_incarnation), copied, true);
+        }
+        ok
     }
 
     fn observe(
@@ -668,9 +669,12 @@ impl Releaser for Releasing {
             Target::To(incarnation, address) => (incarnation, address),
         };
         let sender = &self.senders[delayed.origin.0 as usize];
-        let sends = send(sender, &delayed.datagram, address, delayed.duplicated);
-        self.state()
-            .sent(delayed.origin, (delayed.to, to_incarnation), sends);
+        let (ok, copied) = send(sender, &delayed.datagram, address, delayed.copy);
+        let mut state = self.state();
+        state.sent(delayed.origin, (delayed.to, to_incarnation), ok, false);
+        if let Some(copied) = copied {
+            state.sent(delayed.origin, (delayed.to, to_incarnation), copied, true);
+        }
         true
     }
 }
@@ -717,6 +721,7 @@ impl Mux {
         rules: MuxRules,
         delaying: bool,
         seed: u64,
+        gate: Duration,
     ) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -766,7 +771,7 @@ impl Mux {
             hold: hold_histogram(),
             votes: BTreeMap::new(),
             possibly_missed: vec![0; rules.len()],
-            wire: Engine::watching(rules, Arc::clone(&board) as Arc<dyn Board>, seed),
+            wire: Engine::watching(rules, Arc::clone(&board) as Arc<dyn Board>, seed, gate),
             fragments: FirstFragments::default(),
             queued: Arc::clone(&queued),
             board: Arc::clone(&board),
@@ -1068,7 +1073,7 @@ mod tests {
     use super::*;
     use crate::{
         configgen::ConfigGen,
-        rules::{Action, Hold, Match, Rule, acted},
+        rules::{Action, Hold, Match, Rule, TIMER_RESOLUTION, acted},
         sim::cadence_message,
     };
 
@@ -1087,6 +1092,7 @@ mod tests {
             Arc::new([]),
             false,
             0,
+            TIMER_RESOLUTION,
         )
         .expect("binds")
     }
@@ -1407,8 +1413,16 @@ mod tests {
             BTreeMap::from([(1, before_end), (3, scheduled), (4, before_end)])
         );
 
-        let ended =
-            Mux::start(2, Instant::now(), || Offset::ZERO, Arc::new([]), false, 0).expect("binds");
+        let ended = Mux::start(
+            2,
+            Instant::now(),
+            || Offset::ZERO,
+            Arc::new([]),
+            false,
+            0,
+            TIMER_RESOLUTION,
+        )
+        .expect("binds");
         ended.up(0, 0, address(&sender));
         sender
             .send_to(&frame(0, &tx(b"t")), ended.addresses()[1])
@@ -1512,7 +1526,8 @@ mod tests {
         };
         let delaying = rules.iter().any(|rule| rule.action != Action::Drop);
         let rules: MuxRules = rules.iter().map(Armed::typed).collect();
-        let mux = Mux::start(validators, end, now, rules, delaying, 0).expect("binds");
+        let mux =
+            Mux::start(validators, end, now, rules, delaying, 0, TIMER_RESOLUTION).expect("binds");
         (mux, clock)
     }
 
@@ -1724,7 +1739,7 @@ mod tests {
         let report = mux.stop();
         assert_eq!(acted(&report.wire), [3, 1]);
         let datagrams = sent.len() as u64;
-        let copies = report.counts[&(1, 0)].copies_sent + report.counts[&(2, 0)].copies_sent;
+        let copies = report.counts[&(1, 0)].copies + report.counts[&(2, 0)].copies;
         assert_eq!(copies, datagrams);
         assert_eq!(report.counts[&(0, 0)].forwarded, datagrams + copies);
         assert_eq!(report.votes[&0].len(), 1);
@@ -1845,6 +1860,7 @@ mod tests {
             by_trigger,
             by_after: 0,
             by_cap,
+            overtakes: 0,
         };
         assert_eq!(report.wire, [count(1, 0), count(0, 1)]);
         let releases = report.releases.expect("spawned").expect("finished");

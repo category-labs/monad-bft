@@ -34,7 +34,7 @@ use crate::{
     offset::{Offset, WallClock},
     oracle::Verdict,
     recorder::Recorder,
-    rules::{arm_ops, summed},
+    rules::{arm_ops, release_gate, summed},
     run_record::{InjectCount, NodeFailure, ReleaseLag, RunRecords, late_unmeasured},
     runner::judge_and_check,
     scenario::{Change, Injection, Lifecycle, Needs, Persist, Scenario},
@@ -480,6 +480,7 @@ fn run_with(
         armed.into(),
         delaying,
         needs.seed,
+        release_gate(needs.delta()),
     )
     .unwrap_or_else(|error| panic!("the mux: {error}"));
     let board = mux.board();
@@ -603,7 +604,7 @@ fn run_with(
                 let mut record = state.recorder.run_record();
                 record.unseen_votes = state.unseen_votes.clone();
                 let incarnations = report.counts.range((node, 0)..=(node, u32::MAX));
-                record.copies = incarnations.map(|(_, counts)| counts.copies_sent).sum();
+                record.copies = incarnations.map(|(_, counts)| counts.copies).sum();
                 record
             })
             .collect(),

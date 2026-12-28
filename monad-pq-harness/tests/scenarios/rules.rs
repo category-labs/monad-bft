@@ -141,7 +141,7 @@ scenario! {
                     sent.to.iter().any(|(to, _)| DROPPED_TO.contains(&u64::from(*to)))
                 };
                 assert!(!votes_about(ABOUT).any(reached));
-                assert_eq!(node.acted(), [dropped.len() as u64]);
+                assert_eq!(node.acted_by_rule(), [dropped.len() as u64]);
                 for slot in [Slot(ABOUT.0 - 1), Slot(ABOUT.0 + 1)] {
                     assert!(votes_about(slot).count() > 0, "no vote about {slot:?}");
                     assert!(dropped_about(slot).is_empty(), "a vote about {slot:?} was dropped");

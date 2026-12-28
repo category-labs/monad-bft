@@ -30,6 +30,10 @@ use crate::{host::Unreleased, lock, offset::Offset, scenario::WireOp};
 pub(crate) const TIMER_RESOLUTION: Duration = Duration::from_millis(1);
 const SENT_HORIZON: Duration = Duration::from_secs(10);
 
+pub(crate) fn release_gate(delta: Duration) -> Duration {
+    (delta / 20).max(TIMER_RESOLUTION)
+}
+
 pub(crate) struct View<'a, M> {
     pub origin: u64,
     pub incarnation: u32,
@@ -379,6 +383,7 @@ pub(crate) struct Count {
     pub by_trigger: u64,
     pub by_after: u64,
     pub by_cap: u64,
+    pub overtakes: u64,
 }
 
 impl Count {
@@ -400,6 +405,7 @@ impl Add for Count {
             by_trigger: self.by_trigger + other.by_trigger,
             by_after: self.by_after + other.by_after,
             by_cap: self.by_cap + other.by_cap,
+            overtakes: self.overtakes + other.overtakes,
         }
     }
 }
@@ -409,17 +415,24 @@ pub(crate) struct Engine<M> {
     board: Arc<dyn Board>,
     counts: Vec<Count>,
     seed: u64,
+    gate: Duration,
     sent: HashMap<(u64, u64, u64), (u64, Offset)>,
     swept: Offset,
+    planned: HashMap<(usize, u64, u32, u64), Offset>,
     reads_slot: bool,
 }
 
 impl<M> Engine<M> {
     pub(crate) fn new(rules: Arc<[Armed<M>]>) -> Self {
-        Self::watching(rules, Arc::new(Boots::default()), 0)
+        Self::watching(rules, Arc::new(Boots::default()), 0, TIMER_RESOLUTION)
     }
 
-    pub(crate) fn watching(rules: Arc<[Armed<M>]>, board: Arc<dyn Board>, seed: u64) -> Self {
+    pub(crate) fn watching(
+        rules: Arc<[Armed<M>]>,
+        board: Arc<dyn Board>,
+        seed: u64,
+        gate: Duration,
+    ) -> Self {
         let counts = vec![Count::default(); rules.len()];
         let reads_slot = rules.iter().any(|rule| {
             let matcher = rule.matcher.as_ref();
@@ -430,8 +443,10 @@ impl<M> Engine<M> {
             board,
             counts,
             seed,
+            gate,
             sent: HashMap::new(),
             swept: Offset::ZERO,
+            planned: HashMap::new(),
             reads_slot,
         }
     }
@@ -512,6 +527,10 @@ impl<M> Engine<M> {
             .enumerate()
             .filter_map(|(index, rule)| Some((index, rule.act(view)?)))
             .collect();
+        let jittered: Vec<usize> = acted
+            .iter()
+            .filter_map(|(index, action)| matches!(action, Action::Jitter { .. }).then_some(*index))
+            .collect();
         let acted = self.rolled(view, acted);
         if acted.iter().any(|(_, action)| *action == Action::Drop) {
             for (index, action) in &acted {
@@ -531,9 +550,24 @@ impl<M> Engine<M> {
                 copy = true;
             }
         }
-        Decision {
-            fate: self.fate(view, &acted),
-            copy,
+        let fate = self.fate(view, &acted);
+        if let Fate::After(delay) = fate {
+            self.overtook(view, &jittered, view.now + delay);
+        }
+        Decision { fate, copy }
+    }
+
+    fn overtook(&mut self, view: &View<'_, M>, jittered: &[usize], release: Offset) {
+        let first = !matches!(view.framing, Framing::Fragment(fragment) if fragment.index > 0);
+        for rule in jittered {
+            let latest = self
+                .planned
+                .entry((*rule, view.origin, view.incarnation, view.dst))
+                .or_insert(release);
+            if first && latest.since(release) >= self.gate {
+                self.counts[*rule].overtakes += 1;
+            }
+            *latest = (*latest).max(release);
         }
     }
 
@@ -658,7 +692,7 @@ impl<T> Pending<T> {
     }
 }
 
-fn instant_at(at: Offset, now: Offset, instant: Instant) -> Instant {
+pub(crate) fn instant_at(at: Offset, now: Offset, instant: Instant) -> Instant {
     match at >= now {
         true => instant + at.since(now),
         false => instant.checked_sub(now.since(at)).unwrap_or(instant),
@@ -953,7 +987,12 @@ mod tests {
                 per_million: 500_000,
             };
             let rules = vec![rule(0..10, Match::any(), loss)];
-            Engine::watching(rules.into(), Arc::new(Boots::default()), 7)
+            Engine::watching(
+                rules.into(),
+                Arc::new(Boots::default()),
+                7,
+                TIMER_RESOLUTION,
+            )
         };
         let now = Offset::deadline(1);
         let resends: Vec<View<'_, ()>> = (0..64)
@@ -1018,6 +1057,102 @@ mod tests {
         assert_eq!(acted(tiny.counts()), [delayed]);
     }
 
+    fn overtakes(engine: &Engine<()>) -> Vec<u64> {
+        engine
+            .counts()
+            .iter()
+            .map(|count| count.overtakes)
+            .collect()
+    }
+
+    #[test]
+    fn a_jitter_counts_an_overtake_only_past_the_gate_and_its_max_must_reach_it() {
+        let gate = Duration::from_millis(1);
+        let jittered = |max| {
+            let jitter = Action::Jitter {
+                delay: Duration::from_millis(5),
+                max,
+            };
+            let rules = vec![rule(0..10, Match::any(), jitter)];
+            let mut engine = Engine::watching(rules.into(), Arc::new(Boots::default()), 3, gate);
+            for _ in 0..64 {
+                engine.decide(&view(1, 2, VOTE, Offset::deadline(1)));
+            }
+            overtakes(&engine)[0]
+        };
+        assert_eq!(jittered(gate - Duration::from_micros(1)), 0);
+        assert!(jittered(Duration::from_millis(100)) > 0);
+    }
+
+    static PAD: [u8; 64] = [0; 64];
+
+    fn delayed_by_length(also: Vec<(Match, Action)>, board: Arc<dyn Board>) -> Engine<()> {
+        let by_length: Decide<()> = Box::new(|view| {
+            Some(Action::Jitter {
+                delay: Duration::from_millis(view.bytes.len() as u64),
+                max: Duration::ZERO,
+            })
+        });
+        let mut rules = vec![Armed::opaque(None, by_length)];
+        rules.extend(also.into_iter().map(|(matcher, action)| {
+            Armed::opaque(
+                None,
+                Box::new(move |view| matcher.matches(view).then_some(action)),
+            )
+        }));
+        Engine::watching(rules.into(), board, 0, Duration::from_millis(5))
+    }
+
+    fn sent(at: i64, dst: u64, kind: &'static str, delay: usize) -> View<'static, ()> {
+        View {
+            bytes: &PAD[..delay],
+            ..view(1, dst, kind, ms(at))
+        }
+    }
+
+    #[test]
+    fn an_overtake_is_a_later_message_planned_to_release_the_gate_before_an_earlier_one() {
+        let mut engine = delayed_by_length(Vec::new(), Arc::new(Boots::default()));
+        for (at, dst, delay) in [(0, 2, 20), (1, 2, 15), (2, 2, 13), (3, 2, 30), (4, 3, 1)] {
+            engine.decide(&sent(at, dst, VOTE, delay));
+        }
+        assert_eq!(overtakes(&engine), [1]);
+    }
+
+    #[test]
+    fn dropped_and_waiting_messages_neither_overtake_nor_are_overtaken() {
+        let mut engine = delayed_by_length(
+            vec![
+                (Match::any().kinds(["drop"]), Action::Drop),
+                (Match::any().kinds(["hold"]), hold(50, 400)),
+            ],
+            Arc::new(LiveBoard::default()),
+        );
+        assert_eq!(engine.decide(&sent(0, 2, "drop", 50)), Fate::Drop);
+        assert!(matches!(
+            engine.decide(&sent(1, 2, "hold", 40)),
+            Fate::Wait(_)
+        ));
+        engine.decide(&sent(2, 2, VOTE, 10));
+        assert_eq!(overtakes(&engine), [0, 0, 0]);
+        engine.decide(&sent(3, 2, "hold", 0));
+        engine.decide(&sent(4, 2, VOTE, 1));
+        assert_eq!(overtakes(&engine), [1, 0, 0]);
+    }
+
+    #[test]
+    fn the_fragments_of_one_message_overtake_once() {
+        let mut engine = delayed_by_length(Vec::new(), Arc::new(Boots::default()));
+        engine.decide(&sent(0, 2, VOTE, 20));
+        for index in 0..3 {
+            engine.decide(&View {
+                framing: fragment(7, index, 3),
+                ..sent(1, 2, VOTE, 2)
+            });
+        }
+        assert_eq!(overtakes(&engine), [1]);
+    }
+
     #[test]
     fn a_duplicate_draws_per_transmission_and_every_fragment_shares_it() {
         let duplicating = || {
@@ -1025,7 +1160,12 @@ mod tests {
                 per_million: 500_000,
             };
             let rules = vec![rule(0..10, Match::any(), duplicate)];
-            Engine::watching(rules.into(), Arc::new(Boots::default()), 7)
+            Engine::watching(
+                rules.into(),
+                Arc::new(Boots::default()),
+                7,
+                TIMER_RESOLUTION,
+            )
         };
         let now = Offset::deadline(1);
         let resends: Vec<View<'_, ()>> = (0..64)
@@ -1161,7 +1301,7 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        Engine::watching(armed.into(), board, 0)
+        Engine::watching(armed.into(), board, 0, TIMER_RESOLUTION)
     }
 
     fn booted_at(at: i64) -> Arc<dyn Board> {
@@ -1200,7 +1340,8 @@ mod tests {
                 acted: 2,
                 by_trigger: 1,
                 by_after: 1,
-                by_cap: 0
+                by_cap: 0,
+                overtakes: 0,
             }
         );
         assert_eq!(counts[2], Count::default());
@@ -1309,6 +1450,7 @@ mod tests {
             by_trigger: 1,
             by_after: 2,
             by_cap: 0,
+            overtakes: 0,
         };
         assert_eq!(engine.counts(), [count]);
     }

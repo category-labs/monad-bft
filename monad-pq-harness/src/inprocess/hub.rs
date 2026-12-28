@@ -39,7 +39,9 @@ use crate::{
     lock,
     mover::{Datagram, Mover},
     offset::{Offset, WallClock},
-    rules::{Armed, Count, Decision, Engine, Fate, Held, LiveBoard, Trigger, View, framing},
+    rules::{
+        Armed, Count, Decision, Engine, Fate, Held, LiveBoard, Trigger, View, framing, instant_at,
+    },
     run_record::{HubCounts, InjectCounters},
     scenario::FragmentAttack,
     sim::{cadence_slot_of, wire_kind},
@@ -105,12 +107,13 @@ impl Carried {
         rules: Arc<[Armed<()>]>,
         board: Arc<LiveBoard>,
         seed: u64,
+        gate: Duration,
     ) -> Self {
         Self {
             mover: Mover::default(),
             attacker: Attacker::default(),
             victim: Victim::new(node),
-            wire: Engine::watching(rules, board, seed),
+            wire: Engine::watching(rules, board, seed, gate),
         }
     }
 }
@@ -136,6 +139,12 @@ struct Inbound {
     poisoned: Notify,
 }
 
+pub(crate) struct Outgoing {
+    from: u64,
+    datagram: Datagram,
+    copy: bool,
+}
+
 pub(crate) struct Hub {
     book: BTreeMap<SocketAddr, u64>,
     inbound: Vec<Inbound>,
@@ -144,7 +153,7 @@ pub(crate) struct Hub {
     end: Instant,
     clock: WallClock,
     board: Arc<LiveBoard>,
-    held: Mutex<Held<(u64, Datagram, bool)>>,
+    held: Mutex<Held<Outgoing>>,
     held_changed: Notify,
 }
 
@@ -300,8 +309,15 @@ impl Hub {
         }
     }
 
-    fn deliver_item(&self, (from, datagram, duplicated): (u64, Datagram, bool)) {
-        let copy = duplicated.then(|| datagram.clone());
+    fn deliver_item(
+        &self,
+        Outgoing {
+            from,
+            datagram,
+            copy,
+        }: Outgoing,
+    ) {
+        let copy = copy.then(|| datagram.clone());
         self.deliver(from, datagram, false);
         if let Some(copy) = copy {
             self.deliver(from, copy, true);
@@ -371,12 +387,17 @@ impl Hub {
                 slot,
             };
             let Decision { fate, copy } = wire.decision(&view);
-            let item = (from, datagram, copy);
+            let item = Outgoing {
+                from,
+                datagram,
+                copy,
+            };
             match fate {
                 Fate::Drop => {}
                 Fate::After(Duration::ZERO) => self.deliver_item(item),
                 Fate::After(by) => {
-                    lock(&self.held).due.push(Instant::now() + by, (None, item));
+                    let due = instant_at(now + by, self.clock.now(), Instant::now());
+                    lock(&self.held).due.push(due, (None, item));
                     self.held_changed.notify_one();
                 }
                 Fate::Until(at, then) => {
@@ -401,7 +422,7 @@ impl Hub {
         runtime.block_on(release_until(self, &self.held_changed, self.end))
     }
 
-    fn settled(&self) -> MutexGuard<'_, Held<(u64, Datagram, bool)>> {
+    fn settled(&self) -> MutexGuard<'_, Held<Outgoing>> {
         let mut held = lock(&self.held);
         held.settle(&*self.board, self.clock.now());
         held
@@ -417,7 +438,7 @@ impl Hub {
 }
 
 impl Releaser for Hub {
-    type Item = (u64, Datagram, bool);
+    type Item = Outgoing;
 
     fn next_wake(&self) -> Option<Instant> {
         self.settled().next_wake()
@@ -599,7 +620,7 @@ mod tests {
     use crate::{
         configgen::{ConfigGen, synthetic_address},
         mover::Origin,
-        rules::{Action, Hold, Match, Rule, acted},
+        rules::{Action, Hold, Match, Rule, TIMER_RESOLUTION, acted},
     };
 
     const NODES: u64 = 4;
@@ -645,7 +666,7 @@ mod tests {
         fn carried(&self, node: u64) -> Carried {
             Carried {
                 mover: self.mover(node),
-                ..Carried::new(node, Arc::new([]), Arc::default(), 0)
+                ..Carried::new(node, Arc::new([]), Arc::default(), 0, TIMER_RESOLUTION)
             }
         }
 
@@ -900,7 +921,7 @@ mod tests {
             })
         };
         let rules = vec![hold(1, 2), hold(2, 3)];
-        let mut wire = Engine::watching(rules.into(), net.hub.board(), 0);
+        let mut wire = Engine::watching(rules.into(), net.hub.board(), 0, TIMER_RESOLUTION);
         let (_one, mut one) = net.port(1);
         let (_two, mut two) = net.port(2);
         let hub = Arc::clone(&net.hub);
@@ -965,7 +986,7 @@ mod tests {
             .flatten()
             .map(rule)
             .collect();
-        let mut wire = Engine::watching(rules.into(), net.hub.board(), 0);
+        let mut wire = Engine::watching(rules.into(), net.hub.board(), 0, TIMER_RESOLUTION);
         let (_one, mut one) = net.port(1);
         let hub = Arc::clone(&net.hub);
         let release = thread::spawn(move || hub.release());

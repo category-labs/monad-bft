@@ -46,7 +46,7 @@ use crate::{
     offset::{Offset, WallClock},
     oracle::Verdict,
     recorder::Recorder,
-    rules::{Armed, Count, Trigger, arm_ops, summed},
+    rules::{Armed, Count, Trigger, arm_ops, release_gate, summed},
     run_record::{
         FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, ReleaseLag, RunRecords,
         delivered_flags, late_unmeasured, never_ran,
@@ -147,6 +147,7 @@ struct NodeRun {
     injections: Arc<Mutex<Injections>>,
     rules: Arc<[Armed<()>]>,
     seed: u64,
+    gate: Duration,
 }
 
 struct Up {
@@ -302,6 +303,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
                 injections: Arc::clone(injections),
                 rules: Arc::clone(&rules),
                 seed: needs.seed,
+                gate: release_gate(needs.delta()),
             };
             thread::Builder::new()
                 .name(format!("node-{node}"))
@@ -697,7 +699,13 @@ impl NodeRun {
 async fn live(mut run: NodeRun, end: &mut NodeEnd) {
     let node = run.node;
     end.changes = host::ChangeCursor::new(std::mem::take(&mut run.life.changes), run.end_at);
-    let mut carried = Carried::new(node, Arc::clone(&run.rules), run.hub.board(), run.seed);
+    let mut carried = Carried::new(
+        node,
+        Arc::clone(&run.rules),
+        run.hub.board(),
+        run.seed,
+        run.gate,
+    );
     let mut incarnation = 0;
     let mut down = run.life.unborn;
     let mut down_since = down.then(Instant::now);

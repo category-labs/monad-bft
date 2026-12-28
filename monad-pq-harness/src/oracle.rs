@@ -30,7 +30,7 @@ use crate::{
     needs::{CatchUp, outages},
     offset::Offset,
     recorder::{VoteKey, era_of},
-    rules::FrameMatch,
+    rules::{FrameMatch, TIMER_RESOLUTION, release_gate},
     run_record::{
         FragmentCount, HubCounts, NodeFailure, OwnVote, PathMix, RunRecord, RunRecords,
         all_excluded,
@@ -734,6 +734,8 @@ pub(crate) struct WireRule {
     pub count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub released: Option<Released>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overtakes: Option<u64>,
     #[serde(skip)]
     pub frames: Option<FrameMatch>,
 }
@@ -1152,7 +1154,14 @@ impl fmt::Display for Judged<'_> {
             let past = rule.action.past();
             let state = match (rule.count, rule.released) {
                 (0, _) => format!("{past} NOTHING"),
-                (count, None) => format!("{past} {count} {counted}"),
+                (count, None) => match rule.overtakes {
+                    Some(overtakes) => format!(
+                        "{past} {count} {counted}: {overtakes} planned to overtake an earlier one \
+                         on their link by at least {:?} (max({TIMER_RESOLUTION:?}, Δ/20))",
+                        release_gate(verdict.selection.needs.delta())
+                    ),
+                    None => format!("{past} {count} {counted}"),
+                },
                 (count, Some(released)) => format!(
                     "{past} {count} {counted}: {} across its trigger, {} matched after it fired, \
                      {} released at its cap",
@@ -2129,6 +2138,7 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
                 by_after: count.by_after,
                 by_cap: count.by_cap,
             }),
+            overtakes: scope.jitter.map(|_| count.overtakes),
             frames: scope.frames,
         })
         .collect();
@@ -3111,6 +3121,29 @@ mod tests {
             text.contains(
                 "  unmeasured: a drop count unread\n  unmeasured: no-equivocation unjudged for \
                  node 1: votes unseen\n  oracle verdict: expected-violation-observed"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_jitter_rule_prints_its_planned_overtakes_and_the_bound() {
+        let link = LinkFault {
+            delay: Duration::from_millis(20),
+            jitter: Duration::from_millis(30),
+            ..LinkFault::default()
+        };
+        let mut scenario = plain()
+            .slots(30)
+            .link(Slot(5)..Slot(15), [1], [0, 2, 3], link);
+        let (mut run, selection) = sequential_run(&mut scenario);
+        run.records.wire_counts[0].acted = 9;
+        run.records.wire_counts[0].overtakes = 4;
+        let text = judge(&run.records, &selection).to_string();
+        assert!(
+            text.contains(
+                "delayed 9 messages: 4 planned to overtake an earlier one on their link by at \
+                 least 7.5ms (max(1ms, Δ/20))\n"
             ),
             "{text}"
         );

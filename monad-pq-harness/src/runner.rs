@@ -38,7 +38,7 @@ use crate::{
     inprocess,
     offset::Offset,
     oracle::{Verdict, judge},
-    rules::{Action, Armed, Board, Boots, Count, View, arm_ops, summed},
+    rules::{Action, Armed, Board, Boots, Count, View, arm_ops, release_gate, summed},
     run_record::{
         FragmentCount, InjectCount, InjectCounters, RunRecords, RunView, delivered_flags,
     },
@@ -117,7 +117,7 @@ pub(crate) fn judge_and_check(
 }
 
 fn run_checks(checks: Vec<Check>, records: &RunRecords, needs: &Needs) {
-    let view = RunView::new(records);
+    let view = RunView::new(records, &needs.wire_rules);
     for check in checks {
         check(&view, needs);
     }
@@ -360,7 +360,12 @@ fn run_swarm(
                 (None, None) => spec.validator(),
             };
             let node = node
-                .with_wire_rules(Arc::clone(&rules), Arc::clone(&board), needs.seed)
+                .with_wire_rules(
+                    Arc::clone(&rules),
+                    Arc::clone(&board),
+                    needs.seed,
+                    release_gate(needs.delta()),
+                )
                 .log_sends();
             let node = match &needs.sim_transport {
                 Some(_) => {
