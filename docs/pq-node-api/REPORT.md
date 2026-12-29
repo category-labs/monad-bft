@@ -335,7 +335,7 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
   - Abandon by Coda view: Coda emits `Abandon{below_view}`, and Cadence drops it (F-coda-abandon, F-cadence-abandon).
   - A keep-alive for the latest vote (F-cs-repeat).
   - Ending at ExecAgreed (F-ss-repeat).
-- The interval must be well below Coda's 5Δ (F-coda-repeat-interval). The PQ default is 2Δ; the mcp `[repeater]` table is unused (F-config-unused).
+- The interval must be well below Coda's view timeout of 4Δ (F-coda-repeat-interval). The PQ default is 2Δ; the mcp `[repeater]` table is unused (F-config-unused).
 
 ### 5.11 The DA wait problem
 - **Problem:** votes carry no chunks (P-no-chunks), so decodes become waits for DA `Resolved` (F-da-wait).
@@ -756,7 +756,7 @@ Added after the table above; the counts above do not include them. Each asserts 
 | F-coda-persist | one whole `CodaPersist` per slot | 5.14 |
 | F-coda-pid-ord | `ProposalId` has no `Ord` | 4 Coda |
 | F-coda-recover | recovery takes the whole persist at once | 5.14 |
-| F-coda-repeat-interval | repeat interval must be ≪ 5Δ | 5.10 |
+| F-coda-repeat-interval | repeat interval must be ≪ 4Δ | 5.10 |
 | F-coda-stake | Coda thresholds (R: stake-weighted; count form is the equal-stake case) | 5.8 |
 | F-coda-timer | one deadline per view | 4 Coda |
 | F-coda-view-hidden | Commit does not say which Coda view decided | 4 Cadence, 6 |

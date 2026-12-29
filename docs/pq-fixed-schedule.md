@@ -423,17 +423,17 @@ The `[pq]` table of the node configuration; τ, Δ and the seal lead `L`
 | `concurrency` | `⌈(lead + Λ)/τ⌉` | the gate width `B` |
 | `book_window` | `max(2B, 1024)` | `W`: the book decides nothing at or beyond `cap + W` |
 
-`Λ = 11Δ + ((T_c + 4)·k + 5)Δ` bounds the time from a deadline to the halt after GST (derived
-below). `T_c = 5`
-bounds Coda's view timeout in Δ (the timeout is 4Δ, fixed and not backed off), and `k` is the largest number of
-consecutive Coda views without a correct leader, plus one
-(`CadenceConfig::views_to_a_correct_leader`). Coda's leader rotates round-robin over validator
-indices, so as many consecutive views can have a faulty leader as there can be faulty
-validators. The faulty validators hold so little stake that the others are a quorum, that is at
-most ⌊(T − 1)/3⌋. `k` is therefore one plus the largest number of validators whose stake
-together is at most ⌊(T − 1)/3⌋, which is the length of the longest such prefix of the stakes
-in ascending order. With equal stake this is `f + 1` with `f = ⌊(n − 1)/3⌋`; with unequal stake
-it can be larger: one validator with 70 % of the stake and nine with the rest give `k = 10`
+`Λ = 11Δ + ((T_c + 5)·k + 5)Δ` bounds the time from a deadline to the halt after GST (derived
+below; `CadenceConfig::halt_bound_deltas`). `T_c = 4` is Coda's view timeout in Δ (fixed and not
+backed off), so `Λ = (16 + 9k)Δ`. `k` is the largest number of consecutive Coda views without a
+correct leader, plus one (`CadenceConfig::views_to_a_correct_leader`). The leader of view
+`v ≥ 1` is the validator with index `(v − 1) mod n`, the same in every lane and every slot; the
+dummy view 0 has no leader. So as many consecutive views can have a faulty leader as there can
+be faulty validators. The faulty validators hold so little stake that the others are a quorum,
+that is at most ⌊(T − 1)/3⌋. `k` is therefore one plus the largest number of validators whose
+stake together is at most ⌊(T − 1)/3⌋, which is the length of the longest such prefix of the
+stakes in ascending order. With equal stake this is `f + 1` with `f = ⌊(n − 1)/3⌋`; with unequal
+stake it can be larger: one validator with 70 % of the stake and nine with the rest give `k = 10`
 (PF-3; `cadence::tests::equal_stakes_give_f_plus_one_views`,
 `cadence::tests::a_heavy_validator_leaves_more_faulty_leaders_than_the_count`). The node
 computes the default from the stakes of its validator set.
@@ -447,33 +447,82 @@ Examples, computed from the formulas above and not measured (equal stake, Δ = 2
 | 32 | 10 | 11 | 23.0 s | 236 | 1 024 |
 | 190 | 63 | 64 | 118.4 s | 1 190 | 2 380 |
 
-The derivation of Λ. The specification has `Λ = 2Δ + d_tot + ℓ_Q` with `d_tot = 3Δ`, the
-halting latency `ℓ_Q = 4Δ + ℓ_fb` of a slot once every correct validator takes part, and Coda's
-latency `ℓ_fb = ((T_c + 4)·k + 5)Δ`, which gives `9Δ + ℓ_fb`. Its votes carry chunks, so a path
-vote is sent `Δ` after all take part. Here votes carry none and Step 3 waits for DA, so `ℓ_Q` is
-`6Δ + ℓ_fb`. Let every correct validator take part by `t` and `P = max(t, GST, D_s)`:
+**The derivation of Λ.** The specification has `Λ = 2Δ + d_tot + ℓ_Q` with `d_tot = 3Δ` and
+`ℓ_Q` the halting latency of a slot once every correct validator takes part. If no correct
+validator takes part before `max(GST, D_s) + 2Δ`, the slot ends empty within `3Δ` (the declined
+mode waits for no data); otherwise all take part within `d_tot` of the first. This part is the
+specification's and does not depend on Coda or on Step 3. Here `ℓ_Q = 3Δ + ℓ_fb + 2Δ` is
+derived from the slot consensus and from Coda as they are implemented, with
+`ℓ_fb = ((T_c + 5)·k + 5)Δ = (9k + 5)Δ` Coda's latency. That gives `Λ = (15 + 9k)Δ`; the
+configuration uses `(16 + 9k)Δ`, one Δ more.
+
+Before Coda. Let every correct validator take part by `t` and `P = max(t, GST, D_s)`:
 
 | By | What holds at every correct validator |
 |---|---|
 | `P` | it has cast its vote: at `D_s`, when it declined, or at once when it opened the slot late |
-| `P + Δ` | it holds every correct vote. A root that correct validators with a small quorum of the stake voted for is a candidate and is pinned with all of them. Any other root with a small quorum of votes has a small quorum of votes against it: the correct validators are a quorum, and less than a small quorum of them voted for it |
-| `P + 3Δ` | the data deadline `D_s + 2Δ` has passed, so no lane waits: the path vote is sent, by `P + 2Δ` already. DA has decoded each candidate of the first kind, by one pull and its answer |
-| `P + 4Δ` | it holds every correct path vote and accepts their entries (the root of a correct fast entry is a candidate of the first kind), has its clean sets, adopts and gives Coda its input |
-| `P + 4Δ + ℓ_fb` | Coda has decided; it finalizes and sends `Finalized` |
-| `P + 6Δ + ℓ_fb` | it has halted: `Δ` later if nobody halted before, `2Δ` after the first halt otherwise |
+| `P + Δ` | it holds every correct vote. A root that correct validators with a small quorum of the stake voted for is a candidate and is pinned with all of them |
+| `P + 2Δ` | it has sent its path vote: the round is over at `D_s + Δ` with the votes of a quorum, and a lane that still waits for DA gets the fallback entry ⊥ at the data deadline `D_s + 2Δ ≤ P + 2Δ` |
+| `P + 3Δ` | it holds every correct path vote and accepts their entries, has a clean set on every lane, adopts and gives Coda its input. For the root of a correct fast entry this needs DA: the root has a quorum of votes, so it is a candidate at every correct validator by `P + Δ`, and DA decodes it by one pull and its answer |
 
-The rest of the specification's argument is unchanged: if no correct validator takes part
-before `max(GST, D_s) + 2Δ`, the slot ends empty within `3Δ` (the declined mode waits for no
-data); otherwise all take part within `d_tot` of the first. So `Λ = 2Δ + 3Δ + 6Δ + ℓ_fb =
-(16 + 9k)Δ`, 2Δ above the specification's constant. Two premises are the base's and are not
-checked here: DA answers a pull within one round trip after GST, and a small quorum (by stake)
-of correct holders is enough to decode. The bound is not tight for this stack, in two places.
-It was derived for a Step 3 that waited until `D_s + 3Δ` and for more votes; the slot consensus
-now gives up on an unresolved root at `D_s + 2Δ`, so the path votes are out by `P + 2Δ` and one
-`Δ` of the table is slack. And Coda's view timeout is `4Δ`, where `T_c = 5`; `ℓ_fb` was not
-derived again for the one-shot Coda per lane, so the constant of the earlier Coda is kept as a
-bound that is assumed, not proven, to cover it. Coda still starts at adoption, no earlier than
-`D_s + 2Δ`, and its latency counts from the time by which all have started.
+Two premises are the base's and are not checked here: DA answers a pull within one round trip
+after GST, and a small quorum (by stake) of correct holders is enough to decode.
+
+Coda. One instance runs per lane; the instances are independent, share the leader of a view
+number and send their messages of one step in one message. Let `T0 ≤ P + 3Δ` be the time from
+which every correct validator takes part and has given its input, and `W` the highest view of a
+lane that a correct validator entered by `T0` (0: none). The rules are those of
+`monad-pq-coda`: a validator sends SAFE for a value on a quorum of CANDIDATE or a small quorum
+of SAFE, and enters a view on a quorum of SAFE; it casts VOTE-1 for the leader's proposal, or
+for the value it entered with `T_c·Δ` after its entry, or `2Δ` after it if it has not heard the
+leader in the view; it sends CANDIDATE for the next view for each value the first votes support
+with a small quorum.
+
+| By | What holds |
+|---|---|
+| `T0 + 2Δ` | every correct validator entered `W`: a small quorum of correct SAFE existed at the first entry, all send SAFE within Δ of receiving them, all hold a quorum Δ later. The same holds 2Δ after the first entry of every later view |
+| `T0 + 6Δ` | every correct validator cast VOTE-1 in `W`, at the timeout of its entry at the latest |
+| `T0 + 7Δ` | every correct validator holds all correct first votes of `W` and sent CANDIDATE for one common value: a value that a small quorum of the correct votes names, or EMPTY if there is none. A correct validator whose VOTE-2 rules a candidate out exists only if that value is the only one |
+| `T0 + 8Δ` | every correct validator sent SAFE for it |
+| `T0 + 9Δ` | every correct validator entered `W + 1` |
+
+So `(T_c + 5)Δ = 9Δ` after `T0`, and after the first entry of any view, a higher view is
+entered. With `W = 0` the first step is shorter: the dummy view has no timer, and view 1 is
+entered by `T0 + 3Δ`. A view above `W` whose leader is correct cannot be passed over: a first
+vote in it needs its proposal or an entry. In such a view the leader enters within 2Δ of the
+first entry and proposes; every correct validator has heard the leader by then, so its timer
+runs `4Δ` from its own entry, and the proposal comes within 3Δ of the first entry. All cast
+VOTE-1 for the proposal, no other value becomes a candidate, all cast VOTE-2 within 4Δ and
+decide within 5Δ. Among the views `W + 1, …, W + k` one has a correct leader; it is entered by
+`T0 + 9kΔ`. Hence `ℓ_fb = (9k + 5)Δ`. The state at `T0` may be any: views entered before GST,
+or after it by a part of the validators with the help of the faulty ones. A validator that is
+behind does not need the views it missed: it keeps the messages of the four highest views of
+each sender.
+
+After Coda. A validator that decided every lane finalizes and sends `Finalized`. If no correct
+validator halted before all decided, all halt Δ later. If one halted earlier, a small quorum of
+correct `Finalized` was sent before, all finalize within Δ and halt within 2Δ of that halt. So
+the last halt is at most 2Δ after the time by which Coda decides.
+
+Sum: `2Δ + 3Δ + 3Δ + (9k + 5)Δ + 2Δ = (15 + 9k)Δ`. The constant of the configuration,
+`(16 + 9k)Δ`, was set for a Step 3 that waited until `D_s + 3Δ` and for the earlier Coda, whose
+view timeout was 5Δ and whose view cost `(5 + 4)Δ`. The view of this Coda costs the same 9Δ
+(`(4 + 5)Δ`: its entry takes a round more), so the term of Coda is unchanged and has no slack,
+and the one Δ of Step 3 is kept as slack. It is not removed, because the bound rests on a
+premise the node does not meet exactly: a message is delivered within Δ after GST, also to a
+validator that opens the slot late. A slot in declined mode drops votes with roots, path votes
+and Coda messages, and gets them again with the sender's next repeat, which comes up to the
+repeater's back-off limit later (4Δ by default, 2Δ while the slot makes progress; §7). The time
+by which all hold a message sent before `P` is then `P` plus that gap plus Δ, and Λ grows by
+the gap. The slack does not cover it (§13.3).
+
+Not derived here: the boundary cases in which a message arrives exactly when a timer of Coda
+expires, and that `2Δ + d_tot` of the specification holds with chain certs as a second source
+of the cap. Test: `tests::coda_with_every_view_before_the_first_correct_leader_lost_halts_within_the_bound`
+(seven validators, `k = 3`, the leaders of views 1 and 2 Byzantine and heard, so both views run
+into the full timeout; every correct validator halts within Λ of the deadline and declines no
+slot with the default `B`). The run takes 20Δ of the 43Δ; the worst case of the bound needs an
+adversary that also delays every entry by 2Δ, which the test does not have.
 
 Validation (a node refuses to start otherwise):
 
@@ -492,7 +541,8 @@ nothing is wrong.
 
 Three points where the node differs from the configuration of the formal model:
 
-- The model's votes carry chunks; here Step 3 waits for DA, and Λ is 2Δ larger (above).
+- The model's votes carry chunks; here Step 3 waits for DA until the data deadline, which costs
+  Δ, and one more Δ is kept as slack (above).
 - The model has `lead = Δ`. The default lead is larger (`L + 2Δ` at the usual values). The
   timed claims are stated for the model's configuration; for the default they are argued with
   `lead` in place of Δ in the gate premise, which is what the formula for `B` does.
@@ -654,13 +704,14 @@ T for named tests and C for "holds by construction":
 | 26, 27 | every slot logged by `max(GST, D_s) + Λ`; slots starting after `GST + Λ` opened on time | sweep, with weaker margins than Λ |
 | 28, 29 | censorship resistance after the heal; empty termination of a slot all declined | T; the 2Δ and 3Δ bounds are not checked |
 | 30, 31 | slot and halting totality, bounded halting | the bounds are not checked; agreement and the sweep's liveness only |
-| 32, 33 | one clock for deadlines and declines; Coda view timers and round-robin leaders | C, M, T; the timer lengths are Coda's and not checked here |
+| 32, 33 | one clock for deadlines and declines; Coda view timers and round-robin leaders | C, M, T; the timer lengths are Coda's, and Λ follows them (§11; `tests::coda_with_every_view_before_the_first_correct_leader_lost_halts_within_the_bound`) |
 | 34 | persistence, no second vote after a crash | M (store holds every sent message and range slot), T, torn writes in the sweep |
 | 35 | a message is handled before the rules due at the same instant | C, T |
 
 Outside the checklist: the timed premises hold with weaker margins than the model assumes, since
-the repeater's back-off limit is 4Δ and re-delivery after a heal can take that long; Λ and `B`
-are not changed for it. Epochs are not in the specification (§3.2 is the hook). Chain certs are
+the repeater's back-off limit is 4Δ and re-delivery after a heal, or to a validator that opens
+a slot late, can take that long; Λ and `B` are not changed for it, and Λ has one Δ of slack
+(§11). Epochs are not in the specification (§3.2 is the hook). Chain certs are
 not in the model (§8).
 
 ## 14. Evaluation

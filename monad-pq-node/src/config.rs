@@ -162,19 +162,21 @@ impl Config {
                  into a state sync"
             );
         }
-        let view_timeout = self.node.cadence.delta.checked_mul(5).expect("in range");
+        // TIMEOUT of monad-pq-coda
+        let view_timeout = self.node.cadence.delta.checked_mul(4).expect("in range");
         if repeater.interval > view_timeout {
             tracing::warn!(
                 interval_ms = repeater.interval.as_millis(),
-                "[pq].repeater_interval_ms exceeds Coda's 5 delta view timeout"
+                "[pq].repeater_interval_ms exceeds Coda's 4 delta view timeout"
             );
         }
-        // deviation(F-repeat-backoff): a backed-off message of a stalled
-        // slot has to reach a peer within its view
-        if repeater.backoff_limit >= view_timeout {
+        // deviation(F-repeat-backoff): what a slot dropped while it was
+        // declined, or lost, comes again within the limit. The default is
+        // the view timeout itself.
+        if repeater.backoff_limit > view_timeout {
             tracing::warn!(
                 limit_ms = repeater.backoff_limit.as_millis(),
-                "[pq].repeater_backoff_limit_ms is not below Coda's 5 delta view timeout"
+                "[pq].repeater_backoff_limit_ms exceeds Coda's 4 delta view timeout"
             );
         }
         Ok(())
@@ -276,7 +278,7 @@ impl Config {
     }
 
     // deviation(F-coda-repeat-interval): the repeater is always on, and its
-    // interval must stay well below Coda's 5 delta view timeout; the mcp
+    // interval must stay well below Coda's 4 delta view timeout; the mcp
     // [repeater] default (5 s) is far above it, so it is not the fallback
     pub fn repeater(&self) -> RepeaterConfig {
         let interval = match self.pq.repeater_interval_ms {
@@ -284,8 +286,10 @@ impl Config {
             None => self.node.cadence.delta.checked_mul(2).expect("in range"),
         };
         // deviation(F-repeat-backoff): the longest gap of a slot without
-        // progress; twice the interval (4 delta by default) is the largest
-        // doubling below the view timeout
+        // progress; twice the interval, 4 delta by default, is the view
+        // timeout. The gap grows only after four repeats without a new
+        // message of the slot, which a view of a running Coda does not
+        // reach, so the limit bounds the redelivery into a stalled slot.
         let backoff_limit = match self.pq.repeater_backoff_limit_ms {
             Some(ms) => TimestampDelta::from_millis(ms),
             None => RepeaterConfig::new(interval).backoff_limit,

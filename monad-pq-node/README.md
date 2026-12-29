@@ -26,7 +26,7 @@ by the mcp parser and unused here. Slot `s` has the deadline `genesis_deadline +
 |---|---|---|
 | `clock_skew_ms` | 2 Δ | the bound on how far two correct clocks are apart |
 | `lead_ms` | max(Δ, `propose_before_deadline` + clock skew) | a slot opens this long before its deadline |
-| `concurrency` | ⌈(lead + Λ) / τ⌉, Λ = (16 + 9 (f + 1)) Δ | the gate width B: slot `s` opens only once the node halted in every slot up to `s − B`; at its deadline a slot that is not open is declined (the all-⊥ vote, sent in a range) |
+| `concurrency` | ⌈(lead + Λ) / τ⌉, Λ = (16 + 9 k) Δ, k = f + 1 at equal stake | the gate width B: slot `s` opens only once the node halted in every slot up to `s − B`; at its deadline a slot that is not open is declined (the all-⊥ vote, sent in a range) |
 | `book_window` | max(2 B, 1024) | the decline book decides nothing beyond the agreed cap plus this |
 
 The node refuses to start if `B · τ` is below the lead plus Δ, if the book window is below

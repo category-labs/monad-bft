@@ -48,8 +48,10 @@
 //!
 //! A later message of a known peer is not progress, or the repeats of the
 //! peers on the same side of a cut would keep each other at the interval.
-//! Without progress two repeats are at most `backoff_limit` apart, which
-//! therefore stays below Coda's view timeout.
+//! Without progress two repeats are at most `backoff_limit` apart. The node
+//! sets it to Coda's view timeout by default: a validator inside a view
+//! sends a new message of the slot before its repeats back off, so the
+//! limit is what a slot that stalled waits for a message again.
 //!
 //! deviation(F-repeat-supersede): a message may carry a repeat key. It then
 //! replaces the recorded message with the same key and recipients, in

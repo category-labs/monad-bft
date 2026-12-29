@@ -79,12 +79,21 @@ impl std::fmt::Display for InvalidCadenceConfig {
 
 impl std::error::Error for InvalidCadenceConfig {}
 
-// A bound on Coda's view timeout in Δ: a view of monad-pq-coda times out
-// after 4Δ, so the gate is wider than it has to be.
-const CODA_VIEW_TIMEOUT_DELTAS: u64 = 5;
+// TIMEOUT of monad-pq-coda in Δ: a validator that entered a view and heard
+// its leader casts its first vote this long after its entry at the latest.
+const CODA_VIEW_TIMEOUT_DELTAS: u64 = 4;
+// From the first entry into a view to the first entry into a higher one, in
+// Δ: 2 until every correct validator entered, the timeout, and one each for
+// VOTE-1, CANDIDATE and SAFE.
+const CODA_FAILED_VIEW_DELTAS: u64 = CODA_VIEW_TIMEOUT_DELTAS + 5;
+// From the first entry into a view with a correct leader to the decision,
+// in Δ: 2 until the leader entered, and one each for PROPOSAL, VOTE-1 and
+// VOTE-2.
+const CODA_DECIDING_VIEW_DELTAS: u64 = 5;
 // Λ − ℓ_fb in Δ: 2 until a first correct validator takes part, 3 until all
-// do, 3 until every path vote is sent (the data deadline of Step 3), 1 until
-// Coda has its input, 2 from its decision to the last halt.
+// do, 3 until Coda has its input (1 for the votes, 1 for the path votes
+// and the data deadline, 1 for the clean sets), 2 from its decision to the
+// last halt, and 1 that the derivation does not need.
 const HALT_BEFORE_CODA_DELTAS: u64 = 11;
 
 impl CadenceConfig {
@@ -98,25 +107,60 @@ impl CadenceConfig {
         delta.max(seal_lead + clock_skew)
     }
 
-    /// The gate width that never blocks a slot after GST: `⌈(lead + Λ)/τ⌉`
-    /// with `Λ = 11Δ + ((T + 4)k + 5)Δ` the bound on the time from a
-    /// deadline to the halt, `T` a bound on Coda's view timeout in Δ, and `k` the views
-    /// until a correct leader ([`Self::views_to_a_correct_leader`]).
+    /// `Λ` in Δ, the bound on the time from `max(GST, D)` to the halt of a
+    /// slot at every correct validator: `11 + ℓ_fb`, with Coda's latency
+    /// `ℓ_fb = (T + 5)k + 5`, `T = 4` its view timeout in Δ and `k` the
+    /// views until a correct leader
+    /// ([`Self::views_to_a_correct_leader`]). That is `16 + 9k`.
     ///
-    /// `Λ = 2Δ + d + ℓ_Q`, counted from `T = max(GST, D)`. If no correct
-    /// validator takes part before `T + 2Δ`, the slot ends empty by
-    /// `T + 3Δ`. Otherwise all of them take part within `d = 3Δ` of the
-    /// first one, and from the time `P` at which all take part they halt
-    /// within `ℓ_Q = 6Δ + ℓ_fb`, `ℓ_fb = ((T + 4)k + 5)Δ` Coda's latency.
+    /// `Λ = 2Δ + d + ℓ_Q`. If no correct validator takes part before
+    /// `max(GST, D) + 2Δ`, the slot ends empty within `3Δ`. Otherwise all
+    /// of them take part within `d = 3Δ` of the first one, and from the
+    /// time `P` at which all take part they halt within
+    /// `ℓ_Q = 3Δ + ℓ_fb + 2Δ`, and 1Δ is added to that.
     ///
-    /// The formal model has `ℓ_Q = 4Δ + ℓ_fb`: its votes carry chunks, so
-    /// Step 3 ends at `P + Δ`. Here Step 3 waits for DA. Every correct vote
-    /// is held by `P + Δ`, and a lane whose root DA has not resolved gets
-    /// the fallback entry ⊥ at the data deadline `D + 2Δ`, which is at most
-    /// `P + 2Δ`. The bound allows `P + 3Δ` for the path votes, `P + 4Δ` for
-    /// Coda's input and `P + 4Δ + ℓ_fb` for its decision; the last halt
-    /// follows within 2Δ. It has slack: one Δ in Step 3 and one Δ per view,
-    /// and `ℓ_fb` is the latency of the earlier Coda, taken as a bound.
+    /// Before Coda. By `P + Δ` every correct validator holds every correct
+    /// vote. By `P + 2Δ` it has sent its path vote: a lane whose root DA has
+    /// not resolved gets the fallback entry ⊥ at the data deadline
+    /// `D + 2Δ`, which is at most `P + 2Δ`. By `P + 3Δ` it holds every
+    /// correct path vote, has a clean set on every lane and gives Coda its
+    /// input, if DA resolved the root of every correct fast entry by then
+    /// (one pull and its answer from `P + Δ`: the base's premise).
+    ///
+    /// Coda, one instance per lane, from the time `T0` at which every
+    /// correct validator takes part and has given its input. Let `W` be the
+    /// highest view a correct validator entered by `T0`. A validator enters
+    /// a view on 2f+1 SAFE and sends SAFE on f+1, so 2Δ after the first
+    /// entry, or after `T0`, every correct validator entered the view. Each
+    /// casts VOTE-1 within the timeout of its entry; Δ later each holds
+    /// these votes and sends CANDIDATE for a value they all name, Δ later
+    /// SAFE, Δ later it enters the next view: `(T + 5)Δ` for a view, also
+    /// for `W`, whatever state it is in. Without an entered view the dummy
+    /// view takes 3Δ of them. A view above `W` whose leader is correct
+    /// decides within 5Δ of its first entry: the leader proposes within
+    /// 2Δ, every correct validator hears it within the quick timeout and
+    /// votes for its value. The leader rotates over the validators, so one
+    /// of the views `W + 1 ..= W + k` has a correct leader, and it is
+    /// entered by `T0 + (T + 5)kΔ`.
+    ///
+    /// After Coda. A correct validator that decided sends `Finalized`; a
+    /// quorum of them halts a slot. If none halted before all decided, all
+    /// halt Δ later; otherwise all halt within 2Δ of the first halt.
+    ///
+    /// The bound assumes that a message is delivered within Δ after GST,
+    /// also to a validator that opens the slot late. Here what a declined
+    /// slot dropped comes again with the sender's next repeat, so the
+    /// repeater's longest gap adds to the bound; the 1Δ of slack does not
+    /// cover it.
+    pub fn halt_bound_deltas(views_to_a_correct_leader: u64) -> u64 {
+        CODA_FAILED_VIEW_DELTAS
+            .saturating_mul(views_to_a_correct_leader)
+            .saturating_add(CODA_DECIDING_VIEW_DELTAS)
+            .saturating_add(HALT_BEFORE_CODA_DELTAS)
+    }
+
+    /// The gate width that never blocks a slot after GST: `⌈(lead + Λ)/τ⌉`,
+    /// `Λ` as in [`Self::halt_bound_deltas`] for the stakes.
     ///
     /// The formal model opens a slot at `D − Δ`; a lead above Δ lies outside
     /// its configuration, so the slot holds its seat for `lead + Λ` and the
@@ -126,11 +170,7 @@ impl CadenceConfig {
         delta: TimestampDelta,
         stakes: &[u64],
     ) -> NonZeroU64 {
-        let k = Self::views_to_a_correct_leader(stakes);
-        let lambda = (CODA_VIEW_TIMEOUT_DELTAS + 4)
-            .saturating_mul(k)
-            .saturating_add(5)
-            .saturating_add(HALT_BEFORE_CODA_DELTAS);
+        let lambda = Self::halt_bound_deltas(Self::views_to_a_correct_leader(stakes));
         let span = u128::from(schedule.lead.as_nanos())
             + u128::from(delta.as_nanos()) * u128::from(lambda);
         let tau = u128::from(schedule.slot_interval.as_nanos()).max(1);
@@ -139,7 +179,8 @@ impl CadenceConfig {
     }
 
     /// `k`: the views of Coda until one has a correct leader, after GST.
-    /// The leader rotates round-robin over the validators, so as many
+    /// The leader of view `v ≥ 1` is the validator `(v − 1) mod n`, in every
+    /// lane of every slot; the dummy view 0 has none. So as many
     /// consecutive views as there can be faulty validators may have a
     /// faulty leader. The faulty validators hold so little stake that the
     /// others are a quorum (more than ⌊2T/3⌋ of the total `T`): at most
@@ -424,6 +465,15 @@ mod tests {
         let delta = 50u64;
         let span = 100 + delta * (11 + 9 * k + 5);
         NonZeroU64::new(span.div_ceil(100)).unwrap()
+    }
+
+    // the constants against the ones of monad-pq-coda: T = 4
+    #[test]
+    fn the_halt_bound_is_sixteen_and_nine_per_view() {
+        for k in [1u64, 2, 11, 64] {
+            assert_eq!(CadenceConfig::halt_bound_deltas(k), 16 + 9 * k);
+        }
+        assert_eq!(CadenceConfig::halt_bound_deltas(u64::MAX), u64::MAX);
     }
 
     #[test]

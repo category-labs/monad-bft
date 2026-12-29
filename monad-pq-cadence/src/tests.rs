@@ -2459,6 +2459,108 @@ fn coda_decides_in_view_one_with_its_leader_offline() {
     }
 }
 
+// Seven validators, k = 3: validators 0 and 1 lead views 1 and 2 of Coda and
+// are Byzantine, validator 2 leads view 3. Their votes and path votes let
+// nodes 5 and 6 adopt the root of lane 0 and nodes 2, 3 and 4 adopt ⊥. In
+// the dummy view and in views 1 and 2 they vote for the root, which gives
+// every value the support of a candidate and none a quorum, and their SAFE
+// lets the two groups enter the next view with different values. Each of
+// the two views runs into its full timeout: its leader was heard. View 3
+// decides. The slot halts within Λ of its deadline, and with the default B
+// no validator declines a slot.
+#[test]
+fn coda_with_every_view_before_the_first_correct_leader_lost_halts_within_the_bound() {
+    const BYZANTINE: [u64; 2] = [0, 1];
+    const CORRECT: [u64; 5] = [2, 3, 4, 5, 6];
+    let mut sim = Sim::new(7, 1);
+    for id in 0..3 {
+        assert_eq!(sim.index(id), ValidatorIndex::new_unchecked(id as usize));
+    }
+    let k = CadenceConfig::views_to_a_correct_leader(&sim.stake_of);
+    assert_eq!(k, 3);
+    sim.drop = Box::new(|from, _, _| BYZANTINE.contains(&from));
+    sim.plan(0, 0, vec![partial(0, 0, &[0, 1, 5, 6])]);
+    for id in [2, 3, 4] {
+        sim.undecodable.push((id, header(0, 0, 0).pid()));
+    }
+    let d = deadline(0);
+    let kept = Choice::Value(root(0, 0));
+    let dropped = Choice::Value(Entry::Excluded);
+    // Every message takes most of Δ, but a SAFE for the value of the
+    // receiver's group: the network is the adversary's within Δ.
+    sim.delay = Box::new(move |_, to, message, _| {
+        let own = if to >= 5 { kept } else { dropped };
+        let is_own_safe = |m: &LaneMessage| (m.message.step, m.message.value) == (Step::Safe, own);
+        match message {
+            CadenceWireMsg::Coda { messages, .. } if messages.iter().any(is_own_safe) => ms(5),
+            _ => ms(45),
+        }
+    });
+    let coda = |step, view, value| CadenceWireMsg::Coda {
+        slot: Slot(0),
+        messages: vec![LaneMessage {
+            lane: Lane::new_unchecked(0),
+            message: CodaMessage { step, view, value },
+        }],
+    };
+    for from in BYZANTINE {
+        sim.inject_vote(d, from, &CORRECT, &[root(0, 0)]);
+        sim.inject_path(
+            d + LATENCY,
+            from,
+            &[5, 6],
+            &[PathEntry::Fallback(root(0, 0))],
+        );
+        let early = d + DELTA;
+        for view in DUMMY_VIEW..k {
+            sim.inject_at(early, from, &CORRECT, coda(Step::Vote1, view, kept));
+            sim.inject_at(early, from, &[5, 6], coda(Step::Safe, view + 1, kept));
+            sim.inject_at(early, from, &[2, 3, 4], coda(Step::Safe, view + 1, dropped));
+        }
+    }
+    sim.start();
+    sim.run_until(deadline(30));
+    sim.check_invariants();
+
+    let lambda = DELTA * CadenceConfig::halt_bound_deltas(k) as usize;
+    for id in CORRECT {
+        let input = if id >= 5 { root(0, 0) } else { Entry::Excluded };
+        assert_eq!(sim.adopted(id, 0, 0), Some(input), "node {id}");
+        let sent = coda_sent(sim.trace(id), 0, 0);
+        let first = |step, view| {
+            let mut sent = sent.iter();
+            sent.find(|(_, m)| (m.step, m.view) == (step, view))
+                .map(|(time, m)| (*time, m.value))
+        };
+        // the views of the Byzantine leaders: the timeout, with the value
+        // of the entry
+        for view in 1..k {
+            let (entered, _) = first(Step::Safe, view).expect("SAFE");
+            let (voted, value) = first(Step::Vote1, view).expect("VOTE-1");
+            assert_eq!(value, Choice::Value(input), "node {id}, view {view}");
+            assert!(voted >= entered + DELTA * 4, "node {id}, view {view}");
+            assert!(first(Step::Vote2, view).is_none(), "node {id}, view {view}");
+        }
+        // the view of the correct leader: its proposal
+        let (_, value) = first(Step::Vote1, k).expect("VOTE-1");
+        assert_eq!(value, dropped, "node {id}");
+        assert_eq!(first(Step::Proposal, k).is_some(), id == 2, "node {id}");
+        let (_, _, metablock, path) = sim.commit(id, 0).expect("committed");
+        assert_eq!(*metablock, empty_metablock(1), "node {id}");
+        assert_eq!(*path, CommitPath::Coda, "node {id}");
+
+        let completed = SlotLifecycle::Completed { slot: Slot(0) };
+        let mut lifecycle = sim.trace(id).lifecycle.iter();
+        let (halted, _) = lifecycle
+            .find(|(_, event)| *event == completed)
+            .expect("halted");
+        assert!(*halted <= d + lambda, "node {id}: halted at {halted:?}");
+        // the gate held no slot back while the fallback ran
+        assert!(sim.probe(id).declined.is_empty(), "node {id}");
+        assert!(sim.commit(id, 25).is_some(), "node {id} kept going");
+    }
+}
+
 // Node 2 crashes at every stage of that fallback. check_invariants compares
 // what it sent in its two lives.
 #[test]
