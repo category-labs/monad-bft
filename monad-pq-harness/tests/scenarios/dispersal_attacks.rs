@@ -22,12 +22,15 @@ use std::{
 };
 
 use monad_mcp_node::config::ProposalConfig;
-use monad_pq_api::{ChorusDAEvent, Entry, Lane, ProposalDAEvent, da::DAOutput};
+use monad_pq_api::{Entry, Lane};
 use monad_pq_cadence::PathEntry;
 use monad_pq_harness::{prelude::*, sim::time_at};
 
 use crate::{
-    da::{Attacked, committed, epoch, large, pulls, voted},
+    da::{
+        Attacked, DaEvents, committed, da_logs, decoded_at, epoch, header_at, large, own_chunks_at,
+        pulls, voted,
+    },
     rules::{
         delta, epoch_of, ids, lag_ms, lane_of, ms_after, offset_of, plus_ms, wait_until, with_node,
     },
@@ -49,14 +52,13 @@ const DIRECT_CHUNKS_AFTER_DEADLINE: Duration = Duration::from_millis(500);
 const JUST_MS: i128 = 5;
 const AFTER_VIEW_ONE_DECIDES_MS: i128 = 25;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct Seen {
     header: Option<Offset>,
     own_chunks: Option<Offset>,
     decoded: Option<Offset>,
 }
 
-type DaLog = Arc<Mutex<BTreeMap<(Slot, Lane), Seen>>>;
 type Heard = Arc<Mutex<BTreeMap<Slot, Vec<Offset>>>>;
 
 fn propose_before_deadline() -> Duration {
@@ -129,40 +131,13 @@ fn path_votes_reach_late(scenario: Scenario, after_gate_ms: i128) -> Scenario {
     })
 }
 
-fn da_log(scenario: Scenario, node: u64) -> (Scenario, DaLog) {
-    let log = DaLog::default();
-    let record = Arc::clone(&log);
-    let scenario = scenario.sim_observe(node, move |now, effect| {
-        let Effect::Da(DAOutput::Consensus(slot, ChorusDAEvent { j, event })) = effect else {
-            return;
-        };
-        let at = offset_of(now);
-        let mut log = record.lock().expect("not poisoned");
-        let seen = log.entry((*slot, *j)).or_default();
-        let first = match event {
-            ProposalDAEvent::HeaderReceived(_) => &mut seen.header,
-            ProposalDAEvent::ObligationFulfilled(_) => &mut seen.own_chunks,
-            ProposalDAEvent::Resolved(_, Ok(_)) => &mut seen.decoded,
-            ProposalDAEvent::Resolved(_, Err(_)) => return,
-        };
-        first.get_or_insert(at);
-    });
-    (scenario, log)
-}
-
-fn da_logs(mut scenario: Scenario, nodes: &[u64]) -> (Scenario, BTreeMap<u64, DaLog>) {
-    let mut logs = BTreeMap::new();
-    for node in nodes {
-        let (next, log) = da_log(scenario, *node);
-        scenario = next;
-        logs.insert(*node, log);
+fn seen(logs: &BTreeMap<u64, DaEvents>, node: u64, slot: Slot, lane: Lane) -> Seen {
+    let events = &logs[&node];
+    Seen {
+        header: header_at(events, slot, lane),
+        own_chunks: own_chunks_at(events, slot, lane),
+        decoded: decoded_at(events, slot, lane),
     }
-    (scenario, logs)
-}
-
-fn seen(logs: &BTreeMap<u64, DaLog>, node: u64, slot: Slot, lane: Lane) -> Seen {
-    let log = logs[&node].lock().expect("not poisoned");
-    log.get(&(slot, lane)).copied().unwrap_or_default()
 }
 
 fn path_votes_heard(scenario: Scenario, node: u64) -> (Scenario, Heard) {

@@ -29,6 +29,7 @@ mod hatches;
 mod inprocess;
 mod links;
 mod loss;
+mod network_da_attacks;
 mod partition;
 mod partition_attacks;
 mod persist;

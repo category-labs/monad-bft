@@ -15,13 +15,17 @@
 
 //! The validator set, attacked lanes and lane readers the data-availability scenarios share.
 
-use std::ops::Range;
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 
 use monad_mcp_node::config::SourceKind;
-use monad_pq_api::{Entry, Lane, ProposalScope};
+use monad_pq_api::{ChorusDAEvent, Entry, Lane, ProposalDAEvent, ProposalScope, da::DAOutput};
 use monad_pq_harness::prelude::*;
 
-use crate::rules::lane_of;
+use crate::rules::{lane_of, offset_of};
 
 pub(crate) const SEED: u64 = 0xD15A;
 pub(crate) const SCHEME: Scheme = Scheme::D33LeanSig;
@@ -121,4 +125,68 @@ pub(crate) fn pulls(node: &SimNode) -> usize {
         .iter()
         .filter(|sent| sent.kind == "da-pull")
         .count()
+}
+
+pub(crate) type DaEvents = Arc<Mutex<Vec<(Offset, Slot, Lane, ProposalDAEvent)>>>;
+
+pub(crate) fn da_events(scenario: Scenario, node: u64) -> (Scenario, DaEvents) {
+    let events = DaEvents::default();
+    let record = Arc::clone(&events);
+    let scenario = scenario.sim_observe(node, move |now, effect| {
+        if let Effect::Da(DAOutput::Consensus(slot, ChorusDAEvent { j, event })) = effect {
+            let mut events = record.lock().expect("not poisoned");
+            events.push((offset_of(now), *slot, *j, event.clone()));
+        }
+    });
+    (scenario, events)
+}
+
+fn first_at(
+    events: &DaEvents,
+    slot: Slot,
+    lane: Lane,
+    of: impl Fn(&ProposalDAEvent) -> bool,
+) -> Option<Offset> {
+    let events = events.lock().expect("not poisoned");
+    events
+        .iter()
+        .find_map(|(at, s, j, event)| (*s == slot && *j == lane && of(event)).then_some(*at))
+}
+
+pub(crate) fn header_at(events: &DaEvents, slot: Slot, lane: Lane) -> Option<Offset> {
+    first_at(events, slot, lane, |event| {
+        matches!(event, ProposalDAEvent::HeaderReceived(_))
+    })
+}
+
+pub(crate) fn own_chunks_at(events: &DaEvents, slot: Slot, lane: Lane) -> Option<Offset> {
+    first_at(events, slot, lane, |event| {
+        matches!(event, ProposalDAEvent::ObligationFulfilled(_))
+    })
+}
+
+pub(crate) fn decoded_at(events: &DaEvents, slot: Slot, lane: Lane) -> Option<Offset> {
+    first_at(events, slot, lane, |event| {
+        matches!(event, ProposalDAEvent::Resolved(_, Ok(_)))
+    })
+}
+
+pub(crate) fn failed_to_decode(events: &DaEvents, slot: Slot, lane: Lane) -> bool {
+    first_at(events, slot, lane, |event| {
+        matches!(event, ProposalDAEvent::Resolved(_, Err(_)))
+    })
+    .is_some()
+}
+
+pub(crate) fn da_logs(
+    mut scenario: Scenario,
+    nodes: &[u64],
+) -> (Scenario, BTreeMap<u64, DaEvents>) {
+    let mut logs = BTreeMap::new();
+    for node in nodes {
+        let (next, events) = da_events(scenario, *node);
+        scenario = next;
+        logs.insert(*node, events);
+    }
+    (scenario, logs)
 }

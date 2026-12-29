@@ -177,7 +177,8 @@ which is labelled, never refused: more than f of them is outside the fault model
 Partitions, isolation, `.mtu`, delays, holds, duplicates, partial loss and fragment
 victims count none. `.partition` has no direction: a one-way cut is a `.rule` with
 `Action::Drop` (e.g. `Match::any().to([1, 2, 3])`), and every sender it matches counts,
-so the header labels it as exceeding f.
+so the header labels it as exceeding f. A `.sim_drop` that models lost links rather than a
+withholding sender is labelled the same way; the label is no refusal.
 
 `.behavior(3, Mute::new)` mutes node 3. A router implements
 `Router<W>::route(&mut self, now, effect, sink)` (`Router<WireMessage>` to read or
@@ -357,35 +358,35 @@ withheld relay changes nothing. To make relays matter, give the proposer large f
 proposals: `.node_config(p, |c| { c.node.proposal.source = SourceKind::Fixed;
 c.node.proposal.max_payload_bytes = Some(64 << 10); })` (`SourceKind` is
 `monad_mcp_node::config::SourceKind`; with `.node_source(p, ..)` as well it is refused).
-A `DelayRule` gets the recipient, not the sender, so a per-sender lane rule is one
-`.sim_delay` per sender. A hold on an honest node's link (say, the other holder's link
-to the victims) is an honest but slow link, a delay that counts toward no f, not a
-second byzantine node. Prove the starvation at the victim, not just that a rule acted:
-`.sim_observe(victim, ..)` sees DA's per-lane events, when the header arrived
-(`HeaderReceived`), when its own chunks did or it decoded (`ObligationFulfilled`) and
-when it decoded (`Resolved(_, Ok(_))`). That the proposer's direct chunks were late is
-in the proposer's `sends()`, as `direct_chunks_handed` reads them.
+Under `large`, a proposal is 180 chunks, any 54 decode, and each validator owns 45; the
+share's chunk ids change from slot to slot, so pick a chunk by its link, not by its id.
+A decode rebuilds the node's own chunks and fulfils its obligation, so denying a
+validator its own chunks, or the proposer's direct chunks altogether, changes nothing
+while relays still bring 54, and never causes a pull. A `DelayRule` gets the recipient,
+not the sender, so a per-sender lane rule is one `.sim_delay` per sender. A hold on an
+honest node's link (say, the other holder's link to the victims) is an honest but slow
+link, a delay that counts toward no f, not a second byzantine node. Prove the starvation
+at the victim, not just that a rule acted: `.sim_observe(victim, ..)` sees DA's per-lane
+events, when the header arrived (`HeaderReceived`), when its own chunks did or it
+decoded (`ObligationFulfilled`) and when it decoded (`Resolved(_, Ok(_))`). That the
+proposer's direct chunks were late is in the proposer's `sends()`, as
+`direct_chunks_handed` reads them.
 
-excerpt of tests/scenarios/dispersal_attacks.rs::da_log
+excerpt of tests/scenarios/da.rs::da_events
 ```rust
 let scenario = scenario.sim_observe(node, move |now, effect| {
-    let Effect::Da(DAOutput::Consensus(slot, ChorusDAEvent { j, event })) = effect else {
-        return;
-    };
-    // ...
-    let first = match event {
-        ProposalDAEvent::HeaderReceived(_) => &mut seen.header,
-        ProposalDAEvent::ObligationFulfilled(_) => &mut seen.own_chunks,
-        ProposalDAEvent::Resolved(_, Ok(_)) => &mut seen.decoded,
-        ProposalDAEvent::Resolved(_, Err(_)) => return,
-    };
-    first.get_or_insert(at);
+    if let Effect::Da(DAOutput::Consensus(slot, ChorusDAEvent { j, event })) = effect {
+        let mut events = record.lock().expect("not poisoned");
+        events.push((offset_of(now), *slot, *j, event.clone()));
+    }
 });
 ```
 
 `ChorusDAEvent` and `ProposalDAEvent` are in `monad_pq_api`, `DAOutput` in
-`monad_pq_api::da`. A victim may never vote at all: if the others finalize the slot
-before D, it finalizes by the halting gadget on their `Finalized` and halts the slot.
+`monad_pq_api::da`. `da.rs` keeps them per node (`da_logs`) and reads them with
+`header_at`, `own_chunks_at`, `decoded_at` and `failed_to_decode`. A victim may never
+vote at all: if the others finalize the slot before D, it finalizes by the halting
+gadget on their `Finalized` and halts the slot.
 
 **DA in a router or an injection.** A chunk carries its Merkle proof, so a chunk with
 altered bytes is dropped on arrival (bad proof) and acts as a withheld relay: it never
@@ -397,7 +398,7 @@ the proposer's payload as `Effect::Proposing(ProposingOutput::Propose(scope, pay
 encoded chunk; rewrite its bytes here), and decoded inbound messages as
 `Effect::Network(NetworkOutput::Received(Inbound { sender, message: AppMessage::Pull(..) | ..}))`
 (`monad_pq_api::network`); not forwarding a received `Pull` is a node that never answers
-pulls. `.sim_observe` sees inbound raw frames as
+pulls; `.drop_kind(.., [victim], .., ["da-pull"])` is a network that loses its pulls. `.sim_observe` sees inbound raw frames as
 `Effect::Transport(TransportOutput::FromWire(..))`. A node serves each requester at most
 the header, the requester's chunks and its own per Δ per proposal, so a pull flood is bounded per
 window. To build DA messages: `monad_pq_api::da::Pull` with
@@ -409,6 +410,18 @@ with `monad_mcp_node::da::FirstHopDissemination::build(scheme, scope, &payload,
 (`monad_mcp_node::da::Chunk`, from `.into_disseminations(&[])`) for a `WireMessage::Chunk`.
 A mempool payload is `rlp[sealed_at_ns, txs]`: `monad_mcp_ledger::{decode_sealed_batch,
 encode_batch}`.
+
+A chunk that passes its proof but whose proposal decodes to another root (`Resolved(_,
+Err(InvalidEncoding))`) needs a byzantine proposer, and only a hollow scheme can build
+one: under `.scheme(Scheme::D33HollowLeanSig)` (this crate's tests enable `hollow`), the
+proposer's router reads its outbound `WireMessage::SignedHeader` with
+`monad_mcp_node::da::SignedHeaderMsg::read` and calls
+`monad_mcp_node::da::taint(&msg.signed_header.header)` before any chunk lands
+(`network_da_attacks.rs`). A taint marks every live copy of that message in the process,
+so a control running beside it in one `cargo test` process must use another seed, and give
+the tainted proposer large fixed payloads. A correct node can vote such a root (its own
+chunks fulfil the obligation in the instant the decode fails) yet still commits the lane
+as ⊥.
 
 ### Workload
 
@@ -489,7 +502,12 @@ unless noted. Use one only where no typed op says it.
 | `.sim_check(check: FnOnce(&Swarm<SimNode>, &Needs))` | asserts on the swarm after the run |
 | `.sim_sequential()` | skip the parallel determinism rerun; say why |
 
-`DropRule` is `Box<dyn Fn(&Link<NodeId>, &SimMessage) -> bool>` (`link.from`, `link.to`,
+`.sim_drop` and `.sim_delay` act as wire rules at the sender: the closure is built once per
+run and shared by every sender, from many threads in the parallel rerun, so key any state
+it builds by `link.from`. A drop's `nodes` match the sender or the recipient, a delay's the
+sender only. A drop lands in the sender's `Sent.dropped`, not its `to`, and a delay in its
+`to` times. `DropRule` is
+`Box<dyn Fn(&Link<NodeId>, &SimMessage) -> bool>` (`link.from`, `link.to`,
 `link.now`, `msg.kind`, `msg.message`); `DelayRule` is `Box<dyn Fn(Time, &WireMessage,
 NodeId) -> Option<Duration>>` (send time, message, recipient). Ready-made rules:
 `silent_proposers(cfg, set)` (a proposer's own headers and chunks never leave it),

@@ -33,9 +33,9 @@ use monad_mcp_node::{
     da::{Chunk, ChunksSubset, FirstHopDissemination},
 };
 use monad_pq_api::{
-    ChorusDAEvent, Entry, Inbound, Lane, Metablock, Outbound, ProposalDAEvent, ProposalId,
-    ProposalScope, Qos, Recipients, WirePriority,
-    da::{DAOutput, Pull},
+    Entry, Inbound, Lane, Metablock, Outbound, ProposalDAEvent, ProposalId, ProposalScope, Qos,
+    Recipients, WirePriority,
+    da::Pull,
     network::{AppMessage, NetworkInput, NetworkOutput, WireOutbound},
     proposing::ProposingOutput,
     transport::TransportOutput,
@@ -46,7 +46,10 @@ use monad_pq_harness::{
 };
 
 use crate::{
-    da::{Attacked, SCHEME, SLOTS, base, committed, epoch, large, pulls, voted},
+    da::{
+        Attacked, DaEvents, SCHEME, SLOTS, base, committed, da_events, decoded_at, epoch, large,
+        pulls, voted,
+    },
     rules::{delta, epoch_of, ms_after, offset_of, wait_until, with_node},
 };
 
@@ -78,7 +81,6 @@ const FORGED_VICTIMS: [u64; 2] = [2, 3];
 
 type Frames = Arc<Mutex<BTreeSet<Bytes>>>;
 type PerSlot = Arc<Mutex<BTreeMap<Slot, u64>>>;
-type DaEvents = Arc<Mutex<Vec<(Offset, Slot, Lane, ProposalDAEvent)>>>;
 
 fn direct_chunks_late(scenario: Scenario, senders: &[u64]) -> Scenario {
     let victim = NodeId::dummy(VICTIM);
@@ -91,26 +93,6 @@ fn direct_chunks_late(scenario: Scenario, senders: &[u64]) -> Scenario {
             }
             wait_until(now, Offset::deadline(slot.0) + DIRECT_CHUNKS_AFTER_DEADLINE)
         })
-    })
-}
-
-fn da_events(scenario: Scenario, node: u64) -> (Scenario, DaEvents) {
-    let events = DaEvents::default();
-    let record = Arc::clone(&events);
-    let scenario = scenario.sim_observe(node, move |now, effect| {
-        if let Effect::Da(DAOutput::Consensus(slot, ChorusDAEvent { j, event })) = effect {
-            let mut events = record.lock().expect("not poisoned");
-            events.push((offset_of(now), *slot, *j, event.clone()));
-        }
-    });
-    (scenario, events)
-}
-
-fn decoded_at(events: &DaEvents, slot: Slot, lane: Lane) -> Option<Offset> {
-    let events = events.lock().expect("not poisoned");
-    events.iter().find_map(|(at, s, j, event)| {
-        let decoded = matches!(event, ProposalDAEvent::Resolved(_, Ok(_)));
-        (*s == slot && *j == lane && decoded).then_some(*at)
     })
 }
 
