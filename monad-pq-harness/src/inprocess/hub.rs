@@ -18,7 +18,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -131,6 +131,7 @@ struct Inbound {
     queue_full: AtomicU64,
     to_down_before_end: AtomicU64,
     to_down_after_end: AtomicU64,
+    after_quiesce: AtomicU64,
     unaddressed: AtomicU64,
     copies: AtomicU64,
     scheduled_down: AtomicBool,
@@ -155,6 +156,8 @@ pub(crate) struct Hub {
     board: Arc<LiveBoard>,
     held: Mutex<Held<Outgoing>>,
     held_changed: Notify,
+    frozen: AtomicBool,
+    at_end: AtomicUsize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -180,6 +183,7 @@ impl Hub {
                     queue_full: AtomicU64::new(0),
                     to_down_before_end: AtomicU64::new(0),
                     to_down_after_end: AtomicU64::new(0),
+                    after_quiesce: AtomicU64::new(0),
                     unaddressed: AtomicU64::new(0),
                     copies: AtomicU64::new(0),
                     scheduled_down: AtomicBool::new(false),
@@ -199,6 +203,8 @@ impl Hub {
             board: Arc::default(),
             held: Mutex::default(),
             held_changed: Notify::new(),
+            frozen: AtomicBool::new(false),
+            at_end: AtomicUsize::new(0),
         })
     }
 
@@ -289,6 +295,17 @@ impl Hub {
         *lock(&inbound.unattached) = None;
     }
 
+    pub(crate) fn quiesce(&self) {
+        self.frozen.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn reached_end(&self) {
+        let at_end = self.at_end.fetch_add(1, Ordering::Relaxed) + 1;
+        if at_end == self.inbound.len() {
+            self.quiesce();
+        }
+    }
+
     pub(crate) fn up(&self, node: u64) {
         let inbound = self.inbound(node);
         let (queue, receiver) = mpsc::channel(self.capacity);
@@ -303,6 +320,7 @@ impl Hub {
             queue_full: inbound.queue_full.load(Ordering::Relaxed),
             to_down_before_end: inbound.to_down_before_end.load(Ordering::Relaxed),
             to_down_after_end: inbound.to_down_after_end.load(Ordering::Relaxed),
+            after_quiesce: inbound.after_quiesce.load(Ordering::Relaxed),
             to_scheduled_down: inbound.to_scheduled_down.load(Ordering::Relaxed),
             unaddressed: inbound.unaddressed.load(Ordering::Relaxed),
             copies: inbound.copies.load(Ordering::Relaxed),
@@ -332,6 +350,10 @@ impl Hub {
             return;
         };
         let inbound = self.inbound(node);
+        if self.frozen.load(Ordering::Relaxed) {
+            inbound.after_quiesce.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let sent = match &*lock(&inbound.queue) {
             Some(queue) => queue.try_send(datagram),
             None => Err(TrySendError::Closed(datagram)),
@@ -802,6 +824,36 @@ mod tests {
             ..HubCounts::default()
         };
         assert_eq!(net.hub.counts(2), after);
+    }
+
+    #[test]
+    fn a_datagram_routed_after_the_quiesce_is_counted_apart_and_never_delivered() {
+        let net = Net::later(2);
+        let mut sender = net.mover(0);
+        let (_handle, mut port) = net.port(1);
+        net.hub.quiesce();
+        net.deliver(&mut sender, 0, 1);
+        let frozen = HubCounts {
+            after_quiesce: 1,
+            ..HubCounts::default()
+        };
+        assert_eq!(net.hub.counts(1), frozen);
+        assert!(port.receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_hub_freezes_only_once_every_node_reached_the_run_end() {
+        let net = Net::later(4);
+        let mut sender = net.mover(0);
+        let (_handle, mut port) = net.port(1);
+        for _ in 1..NODES {
+            net.hub.reached_end();
+        }
+        net.deliver(&mut sender, 0, 1);
+        assert!(port.receiver.try_recv().is_ok());
+        net.hub.reached_end();
+        net.deliver(&mut sender, 0, 1);
+        assert_eq!(net.hub.counts(1).after_quiesce, 1);
     }
 
     #[test]

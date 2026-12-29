@@ -15,6 +15,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     net::SocketAddr,
     ops::Range,
     thread,
@@ -29,8 +30,8 @@ use crate::{
     child::{self, ChildFaults, Event, Exit, Hosted, Ready, Spec},
     configgen::SLOT_INTERVAL,
     files::RunDir,
-    host::{self, BindMargin, SendOp},
-    mux::{Forger, Mux, MuxReport, Reused, udp_drops},
+    host::{self, BindMargin, Phases, SendOp},
+    mux::{Forger, Mux, MuxFaults, MuxReport, Reused, udp_drops},
     observe,
     offset::{Offset, WallClock},
     recorder::Recorder,
@@ -47,10 +48,14 @@ pub(crate) const POLL: Duration = Duration::from_millis(20);
 const READY_GRACE: Duration = Duration::from_secs(5);
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const FLUSH_GRACE: Duration = Duration::from_millis(250);
+const QUIESCE_GRACE: Duration = Duration::from_secs(2);
+const SETTLE_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct Faults {
     children: BTreeMap<u64, ChildFaults>,
+    mux: MuxFaults,
+    unsettled: bool,
 }
 
 #[derive(Default)]
@@ -67,6 +72,8 @@ struct Node {
     panicked: bool,
     ended: bool,
     tap_votes: BTreeMap<String, Offset>,
+    tap_vote_events: u64,
+    quiesced: bool,
     ends: Vec<Offset>,
     double_votes: bool,
     unflushed: bool,
@@ -109,7 +116,19 @@ impl Node {
                     Ok(())
                 }
                 Event::Vote { payload, at_ns } => {
+                    self.tap_vote_events += 1;
                     self.tap_votes.entry(payload).or_insert(offset(at_ns));
+                    Ok(())
+                }
+                Event::Quiesced { votes } => {
+                    self.quiesced = true;
+                    if votes != self.tap_vote_events {
+                        self.failed(NodeFailure::Host(format!(
+                            "its tap streamed {votes} votes by the quiesce point, but the harness \
+                             received {}",
+                            self.tap_vote_events
+                        )));
+                    }
                     Ok(())
                 }
                 Event::DoubleVoted { op, count } => {
@@ -175,7 +194,12 @@ impl Node {
             }
         }
         self.gone |= !matches!(exit, Exit::Stopped | Exit::Killed);
-        self.lossy |= exit != Exit::Stopped;
+        let flushed = match exit {
+            Exit::Stopped => true,
+            Exit::Killed => self.quiesced,
+            Exit::StoppedBadly(_) | Exit::Unresponsive | Exit::Early(_) => false,
+        };
+        self.lossy |= !flushed;
         self.exit = Some(exit);
     }
 
@@ -235,6 +259,8 @@ impl Spawner<'_> {
         );
         spec.faults = self.faults.get(&node).cloned().unwrap_or_default();
         state.ready = None;
+        state.tap_vote_events = 0;
+        state.quiesced = false;
         match Hosted::spawn(&spec) {
             Ok(child) => {
                 state.child = Some(child);
@@ -495,8 +521,38 @@ fn run_with(
     faults: &Faults,
     attempt: u32,
 ) -> Attempted {
+    let (attempted, teardown) = run_counted(scenario, selection, test, faults, attempt);
+    if let Attempted::Judged(_) = attempted {
+        println!("{teardown}");
+    }
+    attempted
+}
+
+struct Teardown {
+    phases: Phases,
+    after_quiesce: u64,
+}
+
+impl fmt::Display for Teardown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}; datagrams after the quiesce: {}, observed, not delivered",
+            self.phases, self.after_quiesce
+        )
+    }
+}
+
+fn run_counted(
+    scenario: &mut Scenario,
+    selection: &Selection,
+    test: &str,
+    faults: &Faults,
+    attempt: u32,
+) -> (Attempted, Teardown) {
     let needs = &selection.needs;
     let started = Instant::now();
+    let mut phases = Phases::start();
     let dir = RunDir::new();
     let bound = Mux::bind(needs.nodes).unwrap_or_else(|error| panic!("the mux: {error}"));
     let spawner = Spawner {
@@ -522,10 +578,12 @@ fn run_with(
             state
         })
         .collect();
+    phases.end("spawn");
     let prepare_by = Instant::now() + READY_GRACE;
     for state in &mut nodes {
         Spawner::prepare(state, prepare_by);
     }
+    phases.end("prepared");
     let host::Genesis {
         proposing,
         proposals_open,
@@ -539,6 +597,7 @@ fn run_with(
     for state in &mut nodes {
         Spawner::genesis(state, &clock, ready_by);
     }
+    phases.end_at("lead", Instant::now() + proposals_open.since(clock.now()));
     let mut armed = Vec::new();
     let spans = arm_ops(&mut armed, scenario.wire_ops());
     let delaying = needs.delaying();
@@ -552,6 +611,7 @@ fn run_with(
             release_gate(needs.delta()),
         )
         .unwrap_or_else(|error| panic!("the mux: {error}"));
+    mux.fault(faults.mux);
     let board = mux.board();
     let forger = mux
         .forger()
@@ -578,8 +638,12 @@ fn run_with(
                 child.kill();
             }
         }
-        mux.stop();
-        return Attempted::MarginMissed(by);
+        let after_quiesce = mux.stop().after_quiesce;
+        let teardown = Teardown {
+            phases,
+            after_quiesce,
+        };
+        return (Attempted::MarginMissed(by), teardown);
     }
     let selection = &margin.judged(selection);
     print!("{selection}");
@@ -621,22 +685,23 @@ fn run_with(
     for state in &mut nodes {
         state.unrun();
     }
-    for (node, state) in (0..).zip(&mut nodes) {
-        state.measure();
-        if let Some(child) = &mut state.child {
-            mux.close(node);
-            state.ends.push(clock.now());
-            child.request_stop();
-        }
-    }
-    let stop_by = Instant::now() + STOP_GRACE;
+    phases.end_at("run", end);
+    phases.end("post-run");
+    let ended = clock.now();
     for state in &mut nodes {
-        if let Some(child) = state.child.take() {
-            state.settle(child.stop(stop_by));
+        if state.child.is_some() {
+            state.ends.push(ended);
         }
     }
+    if !faults.unsettled {
+        settle(&mux, &mut nodes);
+    }
+    phases.end("settle");
+    let unflushed = quiesce(&mux, &mut nodes);
     let report = mux.stop();
+    phases.end("teardown");
     let mut unmeasured = mux_failures(&mut nodes, &report);
+    unmeasured.extend(unflushed);
     unmeasured.extend(foreign(&mut nodes, &report));
     unmeasured.extend(late_unmeasured(sent.late));
     unmeasured.extend(sent.failures);
@@ -708,7 +773,92 @@ fn run_with(
     if injecting {
         println!("  injections and txs ran late by at most {:?}", sent.late);
     }
-    verdict.into()
+    let teardown = Teardown {
+        phases,
+        after_quiesce: report.after_quiesce,
+    };
+    (verdict.into(), teardown)
+}
+
+fn unacknowledged(
+    nodes: &mut [Node],
+    by: Instant,
+    ask: fn(&mut Hosted) -> bool,
+    acked: fn(&mut Hosted, Instant) -> bool,
+) -> Vec<u64> {
+    let asked: Vec<bool> = (nodes.iter_mut())
+        .map(|state| state.child.as_mut().is_some_and(ask))
+        .collect();
+    let mut silent = Vec::new();
+    for ((node, state), asked) in (0..).zip(nodes.iter_mut()).zip(asked) {
+        if let Some(child) = &mut state.child
+            && !(asked && acked(child, by))
+            && child.exited().is_none()
+        {
+            silent.push(node);
+        }
+    }
+    silent
+}
+
+fn settle(mux: &Mux, nodes: &mut [Node]) {
+    let by = Instant::now() + SETTLE_GRACE;
+    let _silent = unacknowledged(nodes, by, Hosted::request_flush, Hosted::flushed);
+    let mut live = Vec::new();
+    for (node, state) in (0..).zip(nodes.iter_mut()) {
+        let Some(child) = &mut state.child else {
+            continue;
+        };
+        let (events, exited) = (child.take(), child.exited().is_some());
+        state.fold(events);
+        if !exited {
+            live.push(node);
+        }
+    }
+    loop {
+        let waiting = live.iter().any(|&node| {
+            let seen = mux.seen_votes(node).iter().map(vote_hex).collect();
+            awaiting(&nodes[node as usize], &seen)
+        });
+        let left = by.saturating_duration_since(Instant::now());
+        if !waiting || left.is_zero() {
+            return;
+        }
+        thread::sleep(POLL.min(left));
+    }
+}
+
+fn awaiting(state: &Node, seen: &BTreeSet<String>) -> bool {
+    let since = state.ends.iter().rev().nth(1);
+    (state.tap_votes.iter())
+        .filter(|(_, at)| since.is_none_or(|since| *at >= since))
+        .any(|(vote, at)| judged_at(state, *at) && !seen.contains(vote))
+}
+
+fn quiesce(mux: &Mux, nodes: &mut [Node]) -> Vec<String> {
+    mux.quiesce();
+    let by = Instant::now() + QUIESCE_GRACE;
+    let silent = unacknowledged(nodes, by, Hosted::quiesce, Hosted::quiesced);
+    let mut unflushed = Vec::new();
+    for node in silent {
+        nodes[node as usize].unflushed = true;
+        unflushed.push(format!(
+            "node {node}: its hosted child did not acknowledge the quiesce within \
+             {QUIESCE_GRACE:?}, so its last tap events and counts are unflushed"
+        ));
+    }
+    for state in nodes.iter_mut() {
+        state.measure();
+    }
+    for child in nodes.iter_mut().filter_map(|state| state.child.as_mut()) {
+        child.signal_kill();
+    }
+    for state in nodes.iter_mut() {
+        if let Some(child) = state.child.take() {
+            state.settle(child.kill());
+        }
+    }
+    unflushed
 }
 
 fn possibly_missed(scenario: &Scenario, spans: &[Range<usize>], missed: &[u64]) -> Vec<String> {
@@ -833,27 +983,37 @@ fn reused_addresses(nodes: &mut [Node], reused: &[Reused], hazards: &BTreeSet<u6
     }
 }
 
+fn vote_hex(bytes: &Bytes) -> String {
+    hex::encode(bytes)
+}
+
 fn mux_votes(report: &MuxReport, node: u64) -> BTreeSet<String> {
     let votes = report.votes.get(&node).into_iter().flatten();
-    votes.map(|vote| hex::encode(&vote.bytes)).collect()
+    votes.map(|vote| vote_hex(&vote.bytes)).collect()
+}
+
+fn judged_at(state: &Node, at: Offset) -> bool {
+    let by = at + SLOT_INTERVAL.as_duration();
+    let before_last = state.ends.last().is_none_or(|last| at < *last);
+    before_last && !state.ends.iter().any(|end| (at..by).contains(end))
+}
+
+fn unseen_votes<'a>(
+    state: &'a Node,
+    seen: &'a BTreeSet<String>,
+) -> impl Iterator<Item = &'a String> + 'a {
+    (state.tap_votes.iter())
+        .filter(move |(vote, at)| judged_at(state, **at) && !seen.contains(*vote))
+        .map(|(vote, _)| vote)
 }
 
 fn tap_only(nodes: &mut [Node], report: &MuxReport) {
     for (node, state) in (0..).zip(nodes) {
         let mux_votes = mux_votes(report, node);
-        let settled = |at: Offset| {
-            let by = at + SLOT_INTERVAL.as_duration();
-            let before_last = state.ends.last().is_none_or(|last| at < *last);
-            before_last && !state.ends.iter().any(|end| (at..by).contains(end))
-        };
-        let unseen = state
-            .tap_votes
-            .iter()
-            .filter(|(vote, at)| settled(**at) && !mux_votes.contains(*vote))
-            .count();
+        let unseen = unseen_votes(state, &mux_votes).count();
         if unseen > 0 {
             state.unseen(format!(
-                "{unseen} votes its tap recorded a slot or more before it was stopped or killed \
+                "{unseen} votes its tap recorded a slot or more before the run's end or its crash \
                  never reached the mux, so the mux may have missed votes"
             ));
         }
@@ -864,7 +1024,7 @@ fn print_host(nodes: &[Node], report: &MuxReport, proposing: Duration, wall: Dur
     let hold = |quantile: f64| Duration::from_nanos(report.hold.value_at_quantile(quantile));
     println!(
         "  udp host: wall {wall:?}, {}; mux release lag p50 {:?} p99 {:?} max {:?}, held until \
-         up {} (max {:?}), foreign {}, after quiesce {}, receive errors {}, max per wake {}",
+         up {} (max {:?}), foreign {}, receive errors {}, max per wake {}",
         finality(nodes.iter().map(|state| &state.recorder), proposing),
         hold(0.5),
         hold(0.99),
@@ -872,7 +1032,6 @@ fn print_host(nodes: &[Node], report: &MuxReport, proposing: Duration, wall: Dur
         report.held.len(),
         Duration::from_nanos(report.held.max()),
         report.foreign,
-        report.after_quiesce,
         report.recv_errors,
         report.max_per_wake
     );
@@ -1064,6 +1223,7 @@ mod tests {
     fn child(node: u64, faults: ChildFaults) -> Faults {
         Faults {
             children: BTreeMap::from([(node, faults)]),
+            ..Faults::default()
         }
     }
 
@@ -1266,14 +1426,196 @@ mod tests {
         }
     }
 
+    fn torn_down() -> Node {
+        Node {
+            quiesced: true,
+            ..up(Exit::Killed)
+        }
+    }
+
     fn failures(node: &Node) -> Vec<String> {
         let record = node.recorder.run_record();
         record.failures.iter().map(ToString::to_string).collect()
     }
 
+    fn vote(at_ns: i64) -> Event {
+        Event::Vote {
+            payload: format!("{at_ns:02x}"),
+            at_ns,
+        }
+    }
+
+    #[test]
+    fn a_harness_kill_after_the_quiesce_ack_is_neither_a_failure_nor_lossy() {
+        let mut quiesced = up(Exit::Killed);
+        quiesced.settle((
+            Exit::Killed,
+            vec![vote(1), vote(2), Event::Quiesced { votes: 2 }, vote(3)],
+        ));
+        assert!(failures(&quiesced).is_empty(), "{:?}", failures(&quiesced));
+        assert!(!quiesced.lossy && !quiesced.gone);
+        let mut unacked = up(Exit::Killed);
+        unacked.settle((Exit::Killed, vec![vote(1)]));
+        assert!(failures(&unacked).is_empty());
+        assert!(unacked.lossy && !unacked.gone);
+    }
+
+    #[test]
+    fn a_quiesce_ack_whose_vote_count_the_harness_did_not_receive_is_a_host_failure() {
+        let mut node = up(Exit::Killed);
+        node.settle((Exit::Killed, vec![vote(1), Event::Quiesced { votes: 2 }]));
+        assert_eq!(
+            failures(&node),
+            ["host: its tap streamed 2 votes by the quiesce point, but the harness received 1"]
+        );
+    }
+
+    fn millis(delay: Duration) -> Option<u64> {
+        Some(u64::try_from(delay.as_millis()).expect("a delay"))
+    }
+
+    fn judged(faults: &Faults) -> (Verdict, Teardown) {
+        let mut scenario = hosted_scenario();
+        let selection = select(scenario.needs().expect("needs"), Env::default()).expect("udp");
+        for attempt in 1..=host::GENESIS_RESTARTS + 1 {
+            if let (Attempted::Judged(verdict), teardown) =
+                run_counted(&mut scenario, &selection, HOSTED, faults, attempt)
+            {
+                return (verdict, teardown);
+            }
+        }
+        panic!("every attempt missed the genesis bind margin")
+    }
+
+    fn quiesced_late(delay: Duration) -> (Verdict, Teardown) {
+        judged(&child(
+            2,
+            ChildFaults {
+                quiesce_delay_ms: millis(delay),
+                ..ChildFaults::default()
+            },
+        ))
+    }
+
+    const OBSERVE_DELAY: Duration = Duration::from_millis(300);
+    const UNSETTLED_OBSERVE_DELAY: Duration = Duration::from_millis(600);
+
+    fn late_to_the_mux(node: u64, delay: Duration, unsettled: bool) -> Faults {
+        Faults {
+            mux: MuxFaults {
+                observe_delay: Some((node, delay)),
+            },
+            unsettled,
+            ..Faults::default()
+        }
+    }
+
+    fn unseen_by_the_mux(verdict: &Verdict, node: u64) -> bool {
+        matches!(verdict.result, Final::Inconclusive { .. })
+            && verdict.unmeasured.iter().any(|why| {
+                why.starts_with(&format!("no-equivocation unjudged for node {node}: "))
+                    && why.contains("never reached the mux")
+            })
+    }
+
+    #[test]
+    fn without_the_settle_barrier_votes_late_to_the_mux_are_unseen() {
+        let (verdict, _) = judged(&late_to_the_mux(2, UNSETTLED_OBSERVE_DELAY, true));
+        assert!(unseen_by_the_mux(&verdict, 2), "{verdict}");
+    }
+
+    #[test]
+    fn the_settle_barrier_waits_for_votes_late_to_the_mux() {
+        let (verdict, teardown) = judged(&late_to_the_mux(2, OBSERVE_DELAY, false));
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        let settle = teardown.phases.of("settle").expect("a settle phase");
+        assert!(
+            (OBSERVE_DELAY / 4..SETTLE_GRACE).contains(&settle),
+            "{teardown}"
+        );
+    }
+
+    #[test]
+    fn the_settle_barrier_flushes_a_late_tap_stream_before_it_waits() {
+        let stall = Duration::from_millis(200);
+        let needs = hosted_scenario().needs().expect("needs");
+        let from = needs.run_end() - stall;
+        let mut faults = late_to_the_mux(2, OBSERVE_DELAY, false);
+        faults.children.insert(
+            2,
+            ChildFaults {
+                tap_stall_at_ns: Some(i64::try_from(from.as_nanos()).expect("an offset")),
+                tap_stall_ms: millis(stall),
+                ..ChildFaults::default()
+            },
+        );
+        let (verdict, teardown) = judged(&faults);
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert!(verdict.unmeasured.is_empty(), "{verdict}");
+        let settle = teardown.phases.of("settle").expect("a settle phase");
+        assert!(settle < SETTLE_GRACE, "{teardown}");
+    }
+
+    #[test]
+    fn a_vote_the_mux_never_sees_is_unseen_after_the_whole_settle_grace() {
+        let (verdict, teardown) = judged(&late_to_the_mux(1, SETTLE_GRACE * 3, false));
+        assert!(unseen_by_the_mux(&verdict, 1), "{verdict}");
+        let settle = teardown.phases.of("settle").expect("a settle phase");
+        assert!(settle >= SETTLE_GRACE, "{teardown}");
+    }
+
+    #[test]
+    fn the_settle_barrier_awaits_only_judged_votes_since_the_previous_end() {
+        let mut node = up(Exit::Killed);
+        node.incarnation = 1;
+        node.boots = vec![(0, ms(0)), (1, ms(300))];
+        node.ends = vec![ms(250), ms(1_000)];
+        node.tap_votes.insert("aa".to_owned(), ms(100));
+        node.tap_votes.insert("bb".to_owned(), ms(950));
+        let none = BTreeSet::new();
+        assert!(!awaiting(&node, &none));
+        node.tap_votes.insert("cc".to_owned(), ms(280));
+        assert!(awaiting(&node, &none));
+        assert!(!awaiting(&node, &BTreeSet::from(["cc".to_owned()])));
+        node.ends.insert(1, ms(500));
+        assert!(!awaiting(&node, &none));
+    }
+
+    #[test]
+    fn datagrams_after_the_quiesce_are_counted_apart_never_as_loss() {
+        let (verdict, teardown) = quiesced_late(Duration::from_millis(300));
+        assert_eq!(verdict.result, Final::Pass, "{verdict}");
+        assert!(verdict.unmeasured.is_empty(), "{verdict}");
+        assert!(teardown.after_quiesce > 0, "{teardown}");
+        let took = teardown.phases.of("teardown").expect("a teardown phase");
+        assert!(
+            (Duration::from_millis(300)..QUIESCE_GRACE).contains(&took),
+            "{teardown}"
+        );
+    }
+
+    #[test]
+    fn a_child_that_never_acknowledges_the_quiesce_is_killed_and_inconclusive() {
+        let (verdict, teardown) = quiesced_late(QUIESCE_GRACE + Duration::from_secs(1));
+        assert!(
+            matches!(verdict.result, Final::Inconclusive { .. }),
+            "{verdict}"
+        );
+        assert_eq!(
+            verdict.unmeasured,
+            [format!(
+                "node 2: its hosted child did not acknowledge the quiesce within \
+                 {QUIESCE_GRACE:?}, so its last tap events and counts are unflushed"
+            )],
+            "{verdict}"
+        );
+        let took = teardown.phases.of("teardown").expect("a teardown phase");
+        assert!(took < QUIESCE_GRACE + Duration::from_secs(1), "{teardown}");
+    }
+
     #[test]
     fn an_ended_node_future_is_one_ended_early_cause() {
-        let mut node = up(Exit::Stopped);
+        let mut node = torn_down();
         node.exit = None;
         node.settle((Exit::Early("exit status: 0".to_owned()), vec![Event::Ended]));
         assert_eq!(
@@ -1329,7 +1671,7 @@ mod tests {
 
     #[test]
     fn a_reused_address_is_inconclusive_across_a_lost_persist_a_hazard_or_another_node() {
-        let mut nodes: Vec<Node> = (0..4).map(|_| up(Exit::Stopped)).collect();
+        let mut nodes: Vec<Node> = (0..4).map(|_| torn_down()).collect();
         nodes[0].recorder.persist_lost(2);
         nodes[1].recorder.persist_lost(1);
         let reused = |node, incarnation, owner| Reused {
@@ -1365,7 +1707,7 @@ mod tests {
 
     #[test]
     fn foreign_datagrams_mark_their_later_owner_or_leave_the_run_unmeasured() {
-        let mut nodes: Vec<Node> = (0..2).map(|_| up(Exit::Stopped)).collect();
+        let mut nodes: Vec<Node> = (0..2).map(|_| torn_down()).collect();
         let mut report = report();
         report.foreign = 5;
         report.foreign_by_node = BTreeMap::from([(1, 3)]);
@@ -1389,7 +1731,7 @@ mod tests {
 
     #[test]
     fn a_vote_only_the_tap_saw_a_slot_before_its_end_leaves_equivocation_unjudged() {
-        let mut nodes: Vec<Node> = (0..2).map(|_| up(Exit::Stopped)).collect();
+        let mut nodes: Vec<Node> = (0..2).map(|_| torn_down()).collect();
         let seen = Bytes::from_static(&[0xcc]);
         nodes[0].tap_votes.insert(hex::encode(&seen), ms(1));
         nodes[0].tap_votes.insert("aa".to_owned(), ms(5));
@@ -1414,7 +1756,7 @@ mod tests {
         assert_eq!(
             nodes[0].unseen_votes.as_deref(),
             Some(
-                "1 votes its tap recorded a slot or more before it was stopped or killed never \
+                "1 votes its tap recorded a slot or more before the run's end or its crash never \
                  reached the mux, so the mux may have missed votes"
             )
         );
@@ -1434,7 +1776,7 @@ mod tests {
             .inject([injection(1, b"a")])
             .inject([injection(2, b"a")])
             .inject([injection(1, b"b")]);
-        let mut nodes: Vec<Node> = (0..4).map(|_| up(Exit::Stopped)).collect();
+        let mut nodes: Vec<Node> = (0..4).map(|_| torn_down()).collect();
         nodes[1].accepted.insert(1, 1);
         assert_eq!(
             accepted(&scenario, &nodes, &[]),
@@ -1472,10 +1814,10 @@ mod tests {
     #[test]
     fn mux_failures_judge_the_report_per_node() {
         let mut nodes = vec![
-            up(Exit::Stopped),
-            up(Exit::Stopped),
+            torn_down(),
+            torn_down(),
             up(Exit::Early("exit status: 0".to_owned())),
-            up(Exit::Stopped),
+            torn_down(),
         ];
         nodes[1].kernel_drops = vec![(0, Some(5))];
         nodes[2].kernel_drops = vec![(0, None)];

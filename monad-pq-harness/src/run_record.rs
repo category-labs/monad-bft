@@ -325,6 +325,7 @@ pub(crate) struct HubCounts {
     pub queue_full: u64,
     pub to_down_before_end: u64,
     pub to_down_after_end: u64,
+    pub after_quiesce: u64,
     pub to_scheduled_down: u64,
     pub unaddressed: u64,
     pub copies: u64,
@@ -335,12 +336,13 @@ impl fmt::Display for HubCounts {
         write!(
             f,
             "queue_full {}, to a down node {} before the run's end and {} after, {} while the \
-             schedule had it down, unaddressed {}",
+             schedule had it down, unaddressed {}, after the quiesce {}",
             self.queue_full,
             self.to_down_before_end,
             self.to_down_after_end,
             self.to_scheduled_down,
-            self.unaddressed
+            self.unaddressed,
+            self.after_quiesce
         )
     }
 }

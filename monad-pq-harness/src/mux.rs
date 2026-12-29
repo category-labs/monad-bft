@@ -294,8 +294,17 @@ fn fragment_kind(inner_kind: u8) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MuxFaults {
+    pub observe_delay: Option<(u64, Duration)>,
+}
+
+type Vote = (VoteKey, u32, Bytes);
+
 struct State {
     frozen: bool,
+    faults: MuxFaults,
+    deferred: Vec<(Instant, u64, Vote, Offset)>,
     senders: Vec<StdUdpSocket>,
     pending: VecDeque<Unbound>,
     known: BTreeMap<SocketAddr, u64>,
@@ -315,7 +324,7 @@ struct State {
     recv_errors: u64,
     max_per_wake: u64,
     hold: Histogram<u64>,
-    votes: BTreeMap<u64, BTreeMap<(VoteKey, u32, Bytes), Offset>>,
+    votes: BTreeMap<u64, BTreeMap<Vote, Offset>>,
     wire: Engine<()>,
     fragments: FirstFragments,
     possibly_missed: Vec<u64>,
@@ -326,6 +335,31 @@ struct State {
 }
 
 impl State {
+    fn record_vote(&mut self, origin: u64, vote: Vote, at: Offset) {
+        match self.faults.observe_delay {
+            Some((node, delay)) if node == origin => {
+                self.deferred
+                    .push((Instant::now() + delay, origin, vote, at));
+            }
+            _ => {
+                let sent = self.votes.entry(origin).or_default();
+                sent.entry(vote).or_insert(at);
+            }
+        }
+    }
+
+    fn surface_deferred(&mut self) {
+        let now = Instant::now();
+        let (due, later) = mem::take(&mut self.deferred)
+            .into_iter()
+            .partition(|(visible, ..)| *visible <= now);
+        self.deferred = later;
+        for (_, origin, vote, at) in due {
+            let sent: &mut BTreeMap<Vote, Offset> = self.votes.entry(origin).or_default();
+            sent.entry(vote).or_insert(at);
+        }
+    }
+
     fn counts(&mut self, node: u64, incarnation: u32) -> &mut Counts {
         self.counts.entry((node, incarnation)).or_default()
     }
@@ -354,6 +388,11 @@ impl State {
     fn relay(&mut self, to: u64, from: SocketAddr, datagram: &[u8], received: Instant) {
         if self.frozen {
             self.after_quiesce += 1;
+            let sender = self.live.get(&from).or_else(|| self.retired.get(&from));
+            if let Some(&origin) = sender {
+                let at = self.arrived(received);
+                self.observe(origin, datagram, at);
+            }
             return;
         }
         if let Some(&live) = self.live.get(&from) {
@@ -608,8 +647,7 @@ impl State {
             None => counts.cadence_undecoded += 1,
             Some(message) => {
                 if let Some(key) = cadence_vote_key(message) {
-                    let sent = self.votes.entry(origin).or_default();
-                    sent.entry((key, incarnation, bytes)).or_insert(at);
+                    self.record_vote(origin, (key, incarnation, bytes), at);
                 }
             }
         }
@@ -750,6 +788,8 @@ impl BoundMux {
         let now: Clock = Arc::new(now);
         let state = Arc::new(Mutex::new(State {
             frozen: false,
+            faults: MuxFaults::default(),
+            deferred: Vec::new(),
             senders,
             pending: VecDeque::new(),
             known: BTreeMap::new(),
@@ -915,8 +955,19 @@ impl Mux {
         state.scheduled_down.remove(&node);
     }
 
-    fn quiesce(&self) {
+    pub(crate) fn quiesce(&self) {
         self.state().frozen = true;
+    }
+
+    pub(crate) fn fault(&self, faults: MuxFaults) {
+        self.state().faults = faults;
+    }
+
+    pub(crate) fn seen_votes(&self, node: u64) -> Vec<Bytes> {
+        let mut state = self.state();
+        state.surface_deferred();
+        let votes = state.votes.get(&node).into_iter().flatten();
+        votes.map(|((_, _, bytes), _)| bytes.clone()).collect()
     }
 
     pub fn stop(mut self) -> MuxReport {
@@ -932,6 +983,7 @@ impl Mux {
         });
         let mut state = self.state();
         let end = state.end;
+        state.surface_deferred();
         state.expire(Duration::ZERO);
         let queued = mem::take(&mut *crate::lock(&state.queued));
         let mut foreign_by_node = BTreeMap::new();
@@ -1032,6 +1084,7 @@ async fn run(
         .map(|to| tokio::spawn(relay(to, sockets.clone(), state.clone())))
         .collect();
     let _ = stopped.await;
+    drain(&sockets, &state);
     let mut errors = BTreeMap::new();
     for (to, relay) in (0..).zip(relays) {
         if !relay.is_finished() {
@@ -1050,6 +1103,18 @@ async fn run(
         .map(|socket| socket.local_addr().ok().and_then(udp_drops))
         .collect();
     (errors, drops)
+}
+
+fn drain(sockets: &[Arc<UdpSocket>], state: &Mutex<State>) {
+    let mut buffer = vec![0u8; MAX_FRAME_LEN + 1];
+    for (to, socket) in (0..).zip(sockets) {
+        while let Ok((len, from)) = socket.try_recv_from(&mut buffer) {
+            let Ok(mut state) = lock(state) else {
+                return;
+            };
+            state.relay(to, from, &buffer[..len], Instant::now());
+        }
+    }
 }
 
 fn lock(state: &Mutex<State>) -> Result<MutexGuard<'_, State>, String> {
@@ -1482,6 +1547,33 @@ mod tests {
         };
         assert_eq!(report.to_down, BTreeMap::from([(1, after_end)]));
         assert_eq!(report.after_quiesce, 1);
+    }
+
+    #[test]
+    fn a_vote_after_the_quiesce_is_observed_counted_apart_and_never_delivered() {
+        let mux = Mux::start(
+            2,
+            Instant::now() + LATER,
+            || Offset::ZERO,
+            Arc::new([]),
+            false,
+            0,
+            TIMER_RESOLUTION,
+        )
+        .expect("binds");
+        let (sender, receiver) = (socket(), socket());
+        mux.up(0, 0, address(&sender));
+        mux.up(1, 0, address(&receiver));
+        mux.quiesce();
+        sender
+            .send_to(&frame(0, &vote(2)), mux.addresses()[1])
+            .expect("sends");
+        settle(&mux, |state| state.after_quiesce == 1);
+        let report = mux.stop();
+        assert_eq!(report.after_quiesce, 1);
+        assert_eq!(report.votes[&0].len(), 1);
+        assert_eq!(report.counts[&(0, 0)].forwarded, 0);
+        assert!(received(&receiver).is_none());
     }
 
     #[test]

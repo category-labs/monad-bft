@@ -24,7 +24,7 @@ use std::{
     process::{self, Child, ChildStdin, ExitStatus, Stdio},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -67,7 +67,7 @@ use crate::{
     tap::{Observer, Record},
 };
 
-const PROTO: u32 = 5;
+const PROTO: u32 = 6;
 const SPEC_VERSION: u32 = 4;
 const MARKER: &str = "@pq-child@ ";
 const TAIL: usize = 64;
@@ -86,6 +86,12 @@ pub(crate) struct ChildFaults {
     pub boot_delay_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiesce_delay_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tap_stall_at_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tap_stall_ms: Option<u64>,
 }
 
 impl ChildFaults {
@@ -285,6 +291,9 @@ pub(crate) enum Event {
         failure: String,
     },
     Flushed,
+    Quiesced {
+        votes: u64,
+    },
     Stopping,
     Ended,
     Panicked {
@@ -305,6 +314,7 @@ enum Command {
         clock: ClockSample,
     },
     Flush,
+    Quiesce,
     Stop,
 }
 
@@ -339,6 +349,7 @@ pub(crate) struct Hosted {
     early: Vec<Event>,
     spawned: Instant,
     prepared: Option<Instant>,
+    killed: bool,
 }
 
 impl Hosted {
@@ -386,6 +397,7 @@ impl Hosted {
             early: Vec::new(),
             spawned,
             prepared: None,
+            killed: false,
         })
     }
 
@@ -519,17 +531,35 @@ impl Hosted {
         stdin.flush()
     }
 
-    pub(crate) fn flush(&mut self, by: Instant) -> bool {
-        if self.command(Command::Flush).is_err() {
-            return false;
-        }
+    fn acknowledged(&mut self, by: Instant, ack: impl Fn(&Event) -> bool) -> bool {
         while let Some((event, _)) = self.next(by) {
-            if event == Event::Flushed {
+            let acked = ack(&event);
+            self.early.push(event);
+            if acked {
                 return true;
             }
-            self.early.push(event);
         }
         false
+    }
+
+    pub(crate) fn flush(&mut self, by: Instant) -> bool {
+        self.request_flush() && self.flushed(by)
+    }
+
+    pub(crate) fn request_flush(&mut self) -> bool {
+        self.command(Command::Flush).is_ok()
+    }
+
+    pub(crate) fn flushed(&mut self, by: Instant) -> bool {
+        self.acknowledged(by, |event| *event == Event::Flushed)
+    }
+
+    pub(crate) fn quiesce(&mut self) -> bool {
+        self.command(Command::Quiesce).is_ok()
+    }
+
+    pub(crate) fn quiesced(&mut self, by: Instant) -> bool {
+        self.acknowledged(by, |event| matches!(event, Event::Quiesced { .. }))
     }
 
     pub(crate) fn exited(&mut self) -> Option<ExitStatus> {
@@ -567,15 +597,17 @@ impl Hosted {
         (exit, events)
     }
 
+    pub(crate) fn signal_kill(&mut self) {
+        if !self.killed && self.exited().is_none() {
+            self.killed = self.process.kill().is_ok();
+        }
+    }
+
     pub(crate) fn kill(mut self) -> (Exit, Vec<Event>) {
-        let exit = match self.exited() {
-            Some(status) => Exit::Early(status.to_string()),
-            None => {
-                let _ = self.process.kill();
-                let _ = self.process.wait();
-                Exit::Killed
-            }
-        };
+        self.signal_kill();
+        let early = (!self.killed).then(|| self.exited()).flatten();
+        let _ = self.process.wait();
+        let exit = early.map_or(Exit::Killed, |status| Exit::Early(status.to_string()));
         (exit, self.drain())
     }
 
@@ -647,13 +679,16 @@ enum Out {
     Commit(Slot, Metablock, CommitPath, Offset),
     Vote(Vec<u8>, Offset),
     Sync(mpsc::SyncSender<()>),
+    Quiesced,
     Last,
 }
 
-fn write_out(out: mpsc::Receiver<Out>) {
+fn write_out(out: mpsc::Receiver<Out>, mut tap_stall: Option<(Offset, Duration)>) {
+    let mut votes = 0;
     for out in out {
         let event = match out {
             Out::Event(event) => event,
+            Out::Quiesced => Event::Quiesced { votes },
             Out::Block(ObservedBlock { entry, path, at }) => Event::Block {
                 block: WireBlock::of(&entry, path),
                 at_ns: nanos(at),
@@ -664,10 +699,16 @@ fn write_out(out: mpsc::Receiver<Out>) {
                 path: path_name(path).to_owned(),
                 at_ns: nanos(at),
             },
-            Out::Vote(payload, at) => Event::Vote {
-                payload: hex::encode(payload),
-                at_ns: nanos(at),
-            },
+            Out::Vote(payload, at) => {
+                if let Some((_, stall)) = tap_stall.take_if(|(from, _)| at >= *from) {
+                    thread::sleep(stall);
+                }
+                votes += 1;
+                Event::Vote {
+                    payload: hex::encode(payload),
+                    at_ns: nanos(at),
+                }
+            }
             Out::Sync(synced) => {
                 let _ = synced.try_send(());
                 continue;
@@ -686,14 +727,20 @@ struct Stream {
     writer: Mutex<Option<JoinHandle<()>>>,
     double_vote: Option<Fired>,
     double_voted: AtomicU64,
+    finished: AtomicBool,
 }
 
 impl Stream {
-    fn new(node: u64, run: Arc<RunLog>, double_vote: Option<Fired>) -> Self {
+    fn new(
+        node: u64,
+        run: Arc<RunLog>,
+        double_vote: Option<Fired>,
+        tap_stall: Option<(Offset, Duration)>,
+    ) -> Self {
         let (out, events) = mpsc::channel();
         let writer = thread::Builder::new()
             .name("pq-child-writer".to_owned())
-            .spawn(move || observe::harness_code(|| write_out(events)))
+            .spawn(move || observe::harness_code(|| write_out(events, tap_stall)))
             .unwrap_or_else(|error| refuse(format!("the event writer: {error}")));
         Self {
             node,
@@ -703,6 +750,7 @@ impl Stream {
             writer: Mutex::new(Some(writer)),
             double_vote,
             double_voted: AtomicU64::new(0),
+            finished: AtomicBool::new(false),
         }
     }
 
@@ -746,11 +794,27 @@ impl Stream {
         let _ = flushed.recv_timeout(DRAIN_GRACE);
     }
 
-    fn last(&self) -> ! {
+    fn finish(&self) {
         self.drain();
-        for failure in host::pairing_failures(&self.run, self.node) {
-            self.event(Event::Host { failure });
+        if !self.finished.swap(true, Ordering::Relaxed) {
+            for failure in host::pairing_failures(&self.run, self.node) {
+                self.event(Event::Host { failure });
+            }
         }
+    }
+
+    fn quiesce(&self) {
+        self.drain();
+        if !self.finished.swap(true, Ordering::Relaxed) {
+            for failure in host::mispairings(&self.run, self.node) {
+                self.event(Event::Host { failure });
+            }
+        }
+        self.send(Out::Quiesced);
+    }
+
+    fn last(&self) -> ! {
+        self.finish();
         self.send(Out::Last);
         let mut writer = lock(&self.writer);
         if let Some(writer) = writer.take() {
@@ -896,7 +960,7 @@ fn await_genesis(node_clock: &Clock) -> (Timestamp, Instant) {
     }
 }
 
-fn serve_commands(stream: &Stream, stop: oneshot::Sender<()>) {
+fn serve_commands(stream: &Stream, quiesce_delay: Option<Duration>, stop: oneshot::Sender<()>) {
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else {
             break;
@@ -905,6 +969,12 @@ fn serve_commands(stream: &Stream, stop: oneshot::Sender<()>) {
             Ok(Command::Flush) => {
                 stream.drain();
                 stream.event(Event::Flushed);
+            }
+            Ok(Command::Quiesce) => {
+                if let Some(delay) = quiesce_delay {
+                    thread::sleep(delay);
+                }
+                stream.quiesce();
             }
             Ok(Command::Stop) => {
                 stream.event(Event::Stopping);
@@ -970,7 +1040,15 @@ pub(crate) fn host(mut scenario: Scenario, test: &str, spec: &OsStr) -> ! {
     );
     let run = Arc::new(RunLog::register(needs.nodes));
     let (behaved, double_vote) = behavior::of_node(&scenario.behaviors, &needs, spec.node);
-    let stream = Arc::new(Stream::new(spec.node, Arc::clone(&run), double_vote));
+    let tap_stall = (spec.faults.tap_stall_at_ns)
+        .zip(spec.faults.tap_stall_ms)
+        .map(|(at, stall)| (Offset::from_nanos(at.into()), Duration::from_millis(stall)));
+    let stream = Arc::new(Stream::new(
+        spec.node,
+        Arc::clone(&run),
+        double_vote,
+        tap_stall,
+    ));
     let _ = streamed.set(Arc::clone(&stream));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(WORKERS)
@@ -1041,6 +1119,7 @@ pub(crate) fn host(mut scenario: Scenario, test: &str, spec: &OsStr) -> ! {
         .boot_delay_ms
         .filter(|_| spec.incarnation == 0)
         .map(Duration::from_millis);
+    let quiesce_delay = spec.faults.quiesce_delay_ms.map(Duration::from_millis);
     let node = async move {
         assert!(!boot_panic, "a test fault in node {id}'s boot");
         if let Some(delay) = boot_delay {
@@ -1062,7 +1141,9 @@ pub(crate) fn host(mut scenario: Scenario, test: &str, spec: &OsStr) -> ! {
             bound,
             bind_ms: genesis_received.elapsed().as_secs_f64() * 1e3,
         });
-        thread::spawn(move || observe::harness_code(|| serve_commands(&served, stop)));
+        thread::spawn(move || {
+            observe::harness_code(|| serve_commands(&served, quiesce_delay, stop));
+        });
         let _writer_crash = harnessed.writer_crash;
         tokio::select! {
             () = harnessed.node => true,
@@ -1182,6 +1263,44 @@ mod tests {
             .filter(|event| matches!(event, Event::Host { .. }))
             .collect();
         assert!(hosts.is_empty(), "{hosts:?}");
+    }
+
+    #[test]
+    fn a_quiesced_child_acks_with_the_votes_it_streamed_and_is_killed_not_stopped() {
+        let harness = harness(Duration::from_millis(300));
+        let mut child = harness.launch();
+        child.ready(deadline()).expect("ready").expect("in time");
+        thread::sleep(Duration::from_millis(1_000));
+        assert!(child.quiesce());
+        assert!(child.quiesced(deadline()));
+        assert!(child.exited().is_none());
+        let (exit, events) = child.kill();
+        assert_eq!(exit, Exit::Killed);
+        let acked = events
+            .iter()
+            .position(|event| matches!(event, Event::Quiesced { .. }))
+            .expect("a quiesce ack");
+        let streamed = events[..acked]
+            .iter()
+            .filter(|event| matches!(event, Event::Vote { .. }))
+            .count();
+        assert!(streamed > 0, "{events:?}");
+        assert_eq!(
+            events[acked],
+            Event::Quiesced {
+                votes: u64::try_from(streamed).expect("a count")
+            }
+        );
+        assert!(!events.contains(&Event::Stopping), "{events:?}");
+    }
+
+    #[test]
+    fn a_child_that_never_acks_the_quiesce_is_not_quiesced_and_is_killed() {
+        let mut child = fake("exec sleep 30");
+        assert!(child.quiesce());
+        assert!(!child.quiesced(Instant::now() + Duration::from_millis(200)));
+        let (exit, _) = child.kill();
+        assert_eq!(exit, Exit::Killed);
     }
 
     #[test]
@@ -1430,10 +1549,10 @@ mod tests {
         let lines = [
             (
                 Event::Prepared {
-                    proto: 5,
+                    proto: 6,
                     spec_version: 4,
                 },
-                "{\"event\":\"prepared\",\"proto\":5,\"spec_version\":4}",
+                "{\"event\":\"prepared\",\"proto\":6,\"spec_version\":4}",
             ),
             (
                 Event::Ready {
@@ -1456,6 +1575,10 @@ mod tests {
                 Event::DoubleVoted { op: 1, count: 2 },
                 "{\"event\":\"double_voted\",\"op\":1,\"count\":2}",
             ),
+            (
+                Event::Quiesced { votes: 3 },
+                "{\"event\":\"quiesced\",\"votes\":3}",
+            ),
             (Event::Stopping, "{\"event\":\"stopping\"}"),
             (
                 Event::Panicked {
@@ -1477,6 +1600,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Command::Flush).expect("serialized"),
             "{\"command\":\"flush\"}"
+        );
+        assert_eq!(
+            serde_json::to_string(&Command::Quiesce).expect("serialized"),
+            "{\"command\":\"quiesce\"}"
         );
         let genesis = Command::Genesis {
             deadline_ns: 7,

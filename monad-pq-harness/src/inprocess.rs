@@ -40,7 +40,7 @@ use crate::{
     configgen::{ConfigGen, SLOT_INTERVAL, synthetic_address},
     files::RunDir,
     fragment_attack::Poisoned,
-    host::{self, BindMargin, SendOp},
+    host::{self, BindMargin, Phases, SendOp},
     lock,
     mover::Counters,
     observe::{self, Panicked, RunLog, harness_code, harness_future},
@@ -197,6 +197,7 @@ fn run_with(
     let needs = &selection.needs;
     print!("{selection}");
     let started = Instant::now();
+    let mut phases = Phases::start();
     let mut dir = RunDir::new();
     let stop_grace = faults.stop_grace.unwrap_or(STOP_GRACE);
     let (prepared, preparing) = mpsc::channel();
@@ -211,6 +212,7 @@ fn run_with(
             (start, thread)
         })
         .unzip();
+    phases.end("spawn");
     drop(prepared);
     let configs = scenario
         .config_gen(needs)
@@ -237,12 +239,14 @@ fn run_with(
             break;
         }
     }
+    phases.end("prepared");
     let host::Genesis {
         proposing,
         proposals_open,
         clock,
         end,
     } = host::genesis(needs);
+    phases.end_at("lead", Instant::now() + proposals_open.since(clock.now()));
     let generator = configs.genesis_deadline(clock.genesis_deadline());
     let hub = Hub::new(&addresses, INBOUND_QUEUE, end, clock);
     let release = needs.delaying().then(|| {
@@ -363,6 +367,8 @@ fn run_with(
         })
         .collect();
     let releases = release.map(|thread| thread.join());
+    phases.end_at("run", end);
+    phases.end("teardown");
     let boots = joined.iter().filter_map(|joined| match joined {
         Joined::Ended(end) => Some(&end.boots[..]),
         Joined::Panicked | Joined::Stuck => None,
@@ -476,6 +482,7 @@ fn run_with(
     for (node, drops) in drops {
         print_drops(node, drops);
     }
+    println!("{phases}");
     verdict.into()
 }
 
@@ -623,10 +630,12 @@ fn node_thread(node: u64, prepared: mpsc::Sender<()>, start: &mpsc::Receiver<Nod
     let cancel_after = run.stop_grace / 2;
     let cancel_at = run.end + cancel_after;
     let files = run.dir.clone();
+    let hub = Arc::clone(&run.hub);
     let mut end = NodeEnd::default();
     let finished = runtime
         .block_on(async { tokio::time::timeout_at(cancel_at.into(), live(run, &mut end)).await })
         .is_ok();
+    hub.reached_end();
     runtime.shutdown_timeout(cancel_after / 2);
     let writer_leaked = end
         .writer_joined

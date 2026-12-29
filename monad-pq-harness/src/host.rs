@@ -16,6 +16,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     convert::identity,
+    fmt,
     future::pending,
     path::Path,
     time::{Duration, Instant},
@@ -273,6 +274,47 @@ impl BindMargin {
     }
 }
 
+pub(crate) struct Phases {
+    last: Instant,
+    spans: Vec<(&'static str, Duration)>,
+}
+
+impl Phases {
+    pub(crate) fn start() -> Self {
+        Self {
+            last: Instant::now(),
+            spans: Vec::new(),
+        }
+    }
+
+    pub(crate) fn end(&mut self, phase: &'static str) {
+        self.end_at(phase, Instant::now());
+    }
+
+    pub(crate) fn end_at(&mut self, phase: &'static str, at: Instant) {
+        self.spans
+            .push((phase, at.saturating_duration_since(self.last)));
+        self.last = self.last.max(at);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(&self, phase: &str) -> Option<Duration> {
+        let mut spans = self.spans.iter();
+        spans
+            .find(|(name, _)| *name == phase)
+            .map(|(_, took)| *took)
+    }
+}
+
+impl fmt::Display for Phases {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let spans: Vec<String> = (self.spans.iter())
+            .map(|(phase, took)| format!("{phase} {took:?}"))
+            .collect();
+        write!(f, "  phases: {}", spans.join(", "))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ChangeCursor {
     pending: VecDeque<(Offset, Change)>,
@@ -378,11 +420,14 @@ pub(crate) fn pairing_failures(run: &RunLog, node: u64) -> Vec<String> {
             unpaired.slot.0, unpaired.half
         )
     });
-    let mispaired = run
-        .pairing_errors(node)
-        .into_iter()
-        .map(|error| format!("block halves mispaired: {error:?}"));
-    unpaired.into_iter().chain(mispaired).collect()
+    unpaired.into_iter().chain(mispairings(run, node)).collect()
+}
+
+pub(crate) fn mispairings(run: &RunLog, node: u64) -> Vec<String> {
+    let errors = run.pairing_errors(node).into_iter();
+    errors
+        .map(|error| format!("block halves mispaired: {error:?}"))
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -446,6 +491,11 @@ pub(crate) fn first_block_delay(recorder: &Recorder, booted: Offset) -> Option<O
 mod tests {
     use std::sync::Mutex;
 
+    use monad_pq_api::{
+        Entry, Lanes, Slot,
+        chain_sync::{BlockEntry, ChainHash},
+    };
+
     use super::*;
     use crate::{configgen::LATE_TOLERANCE, lock, rules::Pending, run_record::ReleaseLag};
 
@@ -496,6 +546,30 @@ mod tests {
         let releases = released(burst.collect());
         assert_eq!(releases.bursts.len(), 1);
         ReleaseLag::of(&releases, Unreleased::default()).unmeasured(Duration::from_secs(1))
+    }
+
+    fn block_entry(slot: u64) -> BlockEntry {
+        BlockEntry {
+            slot: Slot(slot),
+            entries: Lanes::new(4, |_| Entry::Excluded),
+            proposals: Lanes::new(4, |_| None),
+            chain_hash: ChainHash([0; 32]),
+        }
+    }
+
+    #[test]
+    fn a_pending_half_is_no_failure_at_the_quiesce_but_a_mispair_is() {
+        let run = RunLog::register(2);
+        run.block_entry(0, block_entry(5), ms(5));
+        assert!(mispairings(&run, 0).is_empty());
+        assert_eq!(
+            pairing_failures(&run, 0),
+            ["slot 5 Entry never paired with its other half"]
+        );
+        run.block_entry(1, block_entry(5), ms(5));
+        run.block_entry(1, block_entry(6), ms(6));
+        assert_eq!(mispairings(&run, 1).len(), 1);
+        assert!(mispairings(&run, 1)[0].starts_with("block halves mispaired: "));
     }
 
     #[test]

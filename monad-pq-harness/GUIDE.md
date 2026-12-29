@@ -125,6 +125,21 @@ host failure (red); passing solo warns `inconclusive (bind margin)` and passes;
 inconclusive solo warns `inconclusive after a solo rerun`. Mid-run restarts take genesis
 at once and are not checked against the margin. Both margins are provisional.
 
+Teardown settles, then quiesces, then kills, with no fixed sleep. On UDP the harness
+first flushes every live child's tap stream up to the run's end, then waits, polling,
+until the mux has seen every vote a live node tapped a slot or more before the end and
+after its previous crash, for at most 1 s; a vote still unseen then makes the run
+inconclusive ("never reached the mux"). Then the wire-rule host freezes (the UDP mux; the
+in-process hub, once every node thread reached the run's end): datagrams after it are
+counted as after the quiesce, observed but never delivered, and never loss. On UDP every
+live child then gets a `quiesce` command, drains its tap and acknowledges with the number
+of votes it streamed; the harness reads the kernel drop counters and SIGKILLs every
+child. A child that does not acknowledge within 2 s is killed anyway and the run is
+inconclusive (its last tap events are unflushed). The harness kill is not a node
+failure; a child that exits on its own before it still is. The `phases:` line after the
+verdict gives the spawn, prepared, lead, run, post-run (UDP), settle (UDP) and teardown
+times.
+
 The output's admission line shows the lane, the wait and the runs beside it; the
 header's TMPDIR line marks the k, stagger and costs provisional (one host). Lib tests
 that call a backend directly bypass admission. nextest has no host-wide solo of its own:
@@ -694,9 +709,10 @@ A `.rule(Rule { .. })` is labelled by its action and matcher, as the template ro
   counters work on the sim and in-process only.
 - **`accepted(op)` is `None`** on the sim without a transport (always, unless an
   injection claims a non-member or the recipient's own id, or a frame rule or fragment
-  attack is present), and on UDP for an op whose target crashed or did not stop cleanly,
-  or for ops sharing a message (recipient, claimed sender, kind and payload) with an
-  undelivered injection. It is `Some` in-process. `delivered(op)` is always counted.
+  attack is present), and on UDP for an op whose target crashed or did not acknowledge
+  the quiesce, or for ops sharing a message (recipient, claimed sender, kind and payload)
+  with an undelivered injection. It is `Some` in-process. `delivered(op)` is always
+  counted.
 - **Timing on in-process and UDP.** The header always says "timing is faithful only
   in the timing lane: at most 2 timing runs on the host and no bulk run beside them".
   Outside the `harness` profile it adds the precondition "build: profile <p>, ..; run
