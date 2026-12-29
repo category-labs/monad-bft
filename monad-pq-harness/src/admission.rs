@@ -44,6 +44,7 @@ use crate::{
 
 pub(crate) const ADMISSION_DIR_ENV: &str = "PQ_HARNESS_ADMISSION_DIR";
 pub(crate) const SOLO_ENV: &str = "PQ_HARNESS_SOLO";
+pub(crate) const STAGGER_ENV: &str = "PQ_HARNESS_STAGGER_MS";
 macro_rules! provisional {
     () => {
         "provisional: one host, 2026-12-21; second host pending"
@@ -156,7 +157,7 @@ pub(crate) fn cost(selection: &Selection) -> u64 {
     row.map_or(1, |(_, centicores)| centicores.div_ceil(100).max(1))
 }
 
-pub(crate) fn stagger(nodes: u64) -> Duration {
+fn stagger(nodes: u64) -> Duration {
     let per_node = STAGGER_PER_NODE.saturating_mul(u32::try_from(nodes).unwrap_or(u32::MAX));
     (STAGGER_BASE + per_node).min(STAGGER_MAX)
 }
@@ -404,6 +405,7 @@ impl Table {
 pub(crate) struct Admission {
     dir: AdmissionDir,
     budget: u64,
+    stagger: Option<Duration>,
 }
 
 pub(crate) struct Lease {
@@ -418,7 +420,16 @@ impl Admission {
         Self {
             dir,
             budget: budget.max(1),
+            stagger: None,
         }
+    }
+
+    pub(crate) fn staggered(self, stagger: Option<Duration>) -> Self {
+        Self { stagger, ..self }
+    }
+
+    pub(crate) fn stagger(&self, nodes: u64) -> Duration {
+        self.stagger.unwrap_or_else(|| stagger(nodes))
     }
 
     pub(crate) fn host(dir: AdmissionDir) -> Self {
@@ -497,6 +508,7 @@ impl Admission {
     }
 
     pub(crate) fn start_gate(&self, nodes: u64) -> Duration {
+        let stagger = self.stagger(nodes);
         let asked = Instant::now();
         loop {
             let wait = self.locked(|table| {
@@ -504,9 +516,9 @@ impl Admission {
                 let next = Duration::from_nanos(table.next_start_ns);
                 // further ahead than any stagger: written before a reboot reset the monotonic clock
                 match next.checked_sub(now) {
-                    Some(wait) if !wait.is_zero() && wait <= STAGGER_MAX => Some(wait),
+                    Some(wait) if !wait.is_zero() && wait <= STAGGER_MAX.max(stagger) => Some(wait),
                     _ => {
-                        table.next_start_ns = (now + stagger(nodes)).as_nanos() as u64;
+                        table.next_start_ns = (now + stagger).as_nanos() as u64;
                         None
                     }
                 }
@@ -837,6 +849,14 @@ mod tests {
         assert!(!second.is_zero());
         assert!(begun.elapsed() >= stagger(16), "{:?}", begun.elapsed());
         assert!(stagger(16) > stagger(4) && stagger(1000) == STAGGER_MAX);
+        let other = tempfile::tempdir().expect("dir");
+        let leases = AdmissionDir::owned(other.path().join("leases"));
+        let unspaced = Admission::new(leases, 4).staggered(Some(Duration::ZERO));
+        unspaced.start_gate(16);
+        assert!(unspaced.start_gate(16) < POLL);
+        let spaced = unspaced.staggered(Some(Duration::from_millis(400)));
+        spaced.start_gate(16);
+        assert!(spaced.start_gate(16) > STAGGER_MAX);
     }
 
     #[test]

@@ -104,7 +104,8 @@ hold, a crash, restart or join, or txs, takes the timing lane: at most 2 at once
 queue order, never beside bulk, and a waiting timing run holds back new bulk ones.
 `PQ_HARNESS_SOLO=1` makes every run hold the host alone. A runtime run then waits on a
 host-wide start gate that spaces run starts (not the node spawns within a run, nor
-mid-run restarts) by a stagger growing with n. The run's deadlines start after both.
+mid-run restarts) by a stagger growing with n; `PQ_HARNESS_STAGGER_MS` overrides it for
+measurement and the header's TMPDIR line records it. The run's deadlines start after both.
 
 Genesis is a verified lead. Every node first prepares (the UDP child parses its spec and
 builds its runtime; an in-process node thread builds its runtime); only once all are

@@ -714,6 +714,7 @@ pub(crate) struct HostEnv {
     pub tmpdir_fs: String,
     pub admission_dir: AdmissionDir,
     pub solo: bool,
+    pub stagger: Option<Duration>,
 }
 
 impl Env {
@@ -724,6 +725,12 @@ impl Env {
             tmpdir,
             admission_dir: AdmissionDir::ambient(),
             solo: env::var_os(admission::SOLO_ENV).is_some_and(|solo| solo == "1"),
+            stagger: env::var(admission::STAGGER_ENV).ok().map(|ms| {
+                let ms = ms.parse().unwrap_or_else(|_| {
+                    panic!("{}={ms} is no millisecond count", admission::STAGGER_ENV)
+                });
+                Duration::from_millis(ms)
+            }),
         };
         Self {
             host: Some(host),
@@ -852,7 +859,7 @@ impl fmt::Display for Selection {
         if let Some(host) = &self.env.host {
             writeln!(
                 f,
-                "  env: TMPDIR {} on {}; leases in {}{}; admission numbers {}",
+                "  env: TMPDIR {} on {}; leases in {}{}{}; admission numbers {}",
                 host.tmpdir.display(),
                 host.tmpdir_fs,
                 host.admission_dir,
@@ -862,6 +869,14 @@ impl fmt::Display for Selection {
                         admission::SOLO_ENV
                     ),
                     false => String::new(),
+                },
+                match host.stagger {
+                    Some(stagger) => format!(
+                        "; {}={}, so run starts are {stagger:?} apart",
+                        admission::STAGGER_ENV,
+                        stagger.as_millis()
+                    ),
+                    None => String::new(),
                 },
                 admission::PROVISIONAL
             )?;

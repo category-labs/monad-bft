@@ -332,7 +332,7 @@ impl Runs<'_> {
                 let gated = self.admission.start_gate(selection.needs.nodes);
                 print!(
                     "; run start gated {gated:?} (stagger {:?})",
-                    admission::stagger(selection.needs.nodes)
+                    self.admission.stagger(selection.needs.nodes)
                 );
             }
             println!();

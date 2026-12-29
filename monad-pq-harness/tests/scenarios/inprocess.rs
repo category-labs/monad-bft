@@ -44,11 +44,15 @@ fn measured() -> Scenario {
         Ok("udp") => Backend::Udp,
         _ => Backend::InProcess,
     };
-    clean_runtime_of(nodes).pin(backend)
+    let outcome = match env::var("PQ_MEASURE_OUTCOME").as_deref() {
+        Ok("characterize") => Outcome::Characterize,
+        _ => Outcome::Assert,
+    };
+    clean_runtime_of(nodes).outcome(outcome).pin(backend)
 }
 
 scenario! {
-    #[ignore = "a capacity measurement, run alone: PQ_MEASURE_NODES and PQ_MEASURE_BACKEND (in-process or udp) pick the run"]
+    #[ignore = "a measurement: PQ_MEASURE_NODES, PQ_MEASURE_BACKEND, PQ_MEASURE_OUTCOME, PQ_HARNESS_STAGGER_MS"]
     fn a_clean_run_at_the_measured_size() {
         measured()
     }

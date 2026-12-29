@@ -112,7 +112,7 @@ pub fn run(make: impl Fn() -> Scenario) {
         .as_ref()
         .expect("a run's env is the ambient one");
     files::sweep_once(&host.admission_dir.path);
-    let admission = Admission::host(host.admission_dir.clone());
+    let admission = Admission::host(host.admission_dir.clone()).staggered(host.stagger);
     let runs = Runs {
         make: &make,
         reps: scenario.repeat,
