@@ -324,6 +324,45 @@ Runs are matched by file name (`<scenario>--n<n>-<sig>-seed<seed>.json`).
 Records are deterministic: a run with the same parameters reproduces its
 record field for field, apart from wall times, memory and `params.engine`.
 
+### Stalls on two slot numberings
+
+```sh
+python3 monad-pq-node/tests/eval/stall.py DIR              # one column per S4 / S5 record
+python3 monad-pq-node/tests/eval/stall.py DIR_A DIR_B      # matched by file name, A / B
+```
+
+`latency_ms`, `on_time_all`, `missing` and `recovery` are measured against the
+natural deadline `D_s`. Two nodes that number the slots of a stall differently
+cannot be compared by them: a node that moves the deadlines of later slots (a
+window agreement) reads as late by the move for the rest of the run, a node
+that keeps the deadlines and decides the stalled slots empty (the fixed
+schedule) does not. `stall.py` derives figures in virtual time since the heal
+from the `phases` checkpoints, which mean the same for both:
+
+- `emitted(t)`: `ledger_records / n`, the mean number of blocks a validator
+  has emitted; `behind(t)`: the slots due by `t` less `emitted(t)` (times τ:
+  how far the chain is behind the natural schedule).
+- `proposals(t)`: `da-signed-header` messages sent, divided by `n − 1`: the
+  proposals disseminated. A proxy for payload entering the chain; a
+  disseminated proposal can still lose its lane.
+- non-empty blocks: `emitted(t) − slots.empty`, exact once `emitted(t)` has
+  passed `timing.last_empty_slot` and a lower bound (`>=`) before.
+- when the first proposal after the heal is disseminated, when the last empty
+  slot is passed, and from when production is steady (in each of the next 5 s
+  at least 9.5 blocks and proposals at 90 % of the rate of the run's last 10 s).
+- traffic per interval (the stall, heal to + 1 s, to + 5 s, to + 30 s, to the
+  end) with the shares of `window-*`, `range-*` and `coda` messages.
+
+`slots.nonempty` and `lanes.committed` at the end of two runs of the same
+virtual length are comparable as they are. The records have no per-slot list
+and no seal times, so there is no latency from seal to emission.
+
+Take the records for it with `EVAL_SAMPLE_MS=100` and without
+`EVAL_CATCHUP_STEP_MS`: the catch-up probe takes no sample for the time it has
+run past, and when the backlog is not emitted within its 10 s the `heal+5s`
+checkpoint after it holds the state at heal + 10 s. Without samples only the
+rows from named checkpoints are filled.
+
 ## Signatures
 
 The node signs its votes with the stub signature type; there is no ML-DSA in
