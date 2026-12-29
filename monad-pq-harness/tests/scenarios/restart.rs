@@ -280,7 +280,7 @@ fn restart_beside_f_silent() -> Scenario {
 // and keeps it frozen until an anchor from State Sync, which never comes
 // (the Ledger has no state to report, and the validator is not far enough
 // behind to state sync), deviation(F-cs-unchained-restart).
-fn crash_before_the_first_chained_slot() -> Scenario {
+fn unchained_restart() -> Scenario {
     late_start(base(VALIDATORS, SLOTS), 15)
         .sim_drop_during(Slot(0), Slot(18), [NODE], |_| {
             Box::new(|link, message| {
@@ -289,14 +289,37 @@ fn crash_before_the_first_chained_slot() -> Scenario {
         })
         .crash(Slot(18), NODE, Loses::Memory)
         .restart(Slot(25), NODE, Persist::Kept)
+}
+
+fn crash_before_the_first_chained_slot() -> Scenario {
+    unchained_restart().sim_check(|swarm, _| {
+        let summary = summarize("crash before the first chained slot", swarm);
+        swarm.with_node(&NodeId::dummy(NODE), |node| {
+            assert_eq!(node.incarnation(), 2, "{summary}");
+            assert!(!node.commits().is_empty(), "{summary}");
+            assert!(!node.blocks().is_empty(), "no block emitted\n{summary}");
+        });
+        assert_blocks_agree(swarm, Slot(SLOTS));
+    })
+}
+
+fn crash_before_the_first_chained_slot_today() -> Scenario {
+    unchained_restart()
+        .outcome(Outcome::Characterize)
         .sim_check(|swarm, _| {
-            let summary = summarize("crash before the first chained slot", swarm);
+            let summary = summarize("crash before the first chained slot today", swarm);
             swarm.with_node(&NodeId::dummy(NODE), |node| {
                 assert_eq!(node.incarnation(), 2, "{summary}");
-                assert!(!node.commits().is_empty(), "{summary}");
-                assert!(!node.blocks().is_empty(), "no block emitted\n{summary}");
+                assert!(node.commits().range(Slot(30)..).count() >= 20, "{summary}");
+                assert!(node.blocks().is_empty(), "{summary}");
             });
-            assert_blocks_agree(swarm, Slot(SLOTS));
+            assert_blocks_agree_from(swarm, Slot(SLOTS), |id| {
+                if u64::from(id) == NODE {
+                    Slot(SLOTS)
+                } else {
+                    Slot::FIRST
+                }
+            });
         })
 }
 
@@ -335,5 +358,9 @@ scenario! {
     #[ignore = "F-cs-unchained-restart: a Chain Sync log recovered without slot 0 and without a chained slot stays frozen, so the validator never emits a block"]
     fn a_validator_crashing_before_its_first_chained_slot_catches_up() {
         crash_before_the_first_chained_slot()
+    }
+
+    fn a_validator_crashing_before_its_first_chained_slot_never_emits_a_block_today() {
+        crash_before_the_first_chained_slot_today()
     }
 }

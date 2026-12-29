@@ -16,8 +16,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    oracle::{Safety, Violation},
-    scenario::{Needs, f},
+    needs::{CatchUp, behind, catch_up},
+    oracle::{CATCH_UP_K, RECOVERY_ALLOWANCE, Safety, Violation},
+    scenario::{Needs, Op, Persist, Stores, f},
 };
 
 pub(crate) struct Failure<'a> {
@@ -64,6 +65,21 @@ const KNOWN: &[KnownIssue] = &[
                     == failure.needs.nodes
         },
     },
+    KnownIssue {
+        id: "F-cs-unchained-restart",
+        summary: "a validator that joins with empty stores and crashes before its first chained \
+                  slot recovers a Chain Sync log with neither slot 0 nor a chained slot, which \
+                  stays frozen: it keeps voting and never emits a block",
+        pinned_test: "restart::a_validator_crashing_before_its_first_chained_slot_never_emits_a_block_today",
+        matches: |failure| {
+            failure.violated.is_empty()
+                && failure.floor
+                && !failure.missing.is_empty()
+                && failure
+                    .missing
+                    .is_subset(&unchained_restarts(failure.needs))
+        },
+    },
 ];
 
 const UNSIGNED: [&str; 4] = ["finalized", "coda-vote1", "coda-vote2", "coda-echo"];
@@ -89,6 +105,39 @@ fn quorate_targets(needs: &Needs, kinds: &[&str]) -> BTreeSet<u64> {
         );
     }
     quorate
+}
+
+fn unchained_restarts(needs: &Needs) -> BTreeSet<u64> {
+    let steps = &needs.schedule;
+    steps
+        .iter()
+        .filter_map(|join| match join.op {
+            Op::Join {
+                node,
+                stores: Stores::Empty,
+            } if catch_up(behind(join, Stores::Empty), needs.sync.profile)
+                == CatchUp::ChainSync =>
+            {
+                Some((node, join.at.0))
+            }
+            _ => None,
+        })
+        .filter(|(node, joined)| {
+            let catching_up = *joined..joined + RECOVERY_ALLOWANCE + CATCH_UP_K;
+            steps.iter().any(|crash| {
+                matches!(crash.op, Op::Crash { node: crashed, .. } if crashed == *node)
+                    && catching_up.contains(&crash.at.0)
+                    && steps.iter().any(|restart| {
+                        matches!(
+                            &restart.op,
+                            Op::Restart { node: restarted, persist: Persist::Kept }
+                                if restarted == node
+                        ) && restart.at > crash.at
+                    })
+            })
+        })
+        .map(|(node, _)| node)
+        .collect()
 }
 
 fn only_targets_dissent(disagreements: &[Violation], targets: &BTreeSet<u64>) -> bool {
@@ -130,9 +179,10 @@ mod tests {
 
     use super::*;
     use crate::{
+        configgen::SyncProfile,
         offset::Offset,
         oracle::Final,
-        scenario::{Injection, Question, Scenario},
+        scenario::{Injection, Loses, Question, Scenario},
         sim::{cadence_message, chain_sync_message},
     };
 
@@ -354,6 +404,79 @@ mod tests {
         assert_eq!(classified(&finalized, &[Safety::Agreement], false), None);
         let partial = forged(&chain_vote(), &[0, 1, 2], 2);
         assert_eq!(classified(&partial, &[], true), None);
+    }
+
+    fn late_scenario() -> Scenario {
+        Scenario::new(Question::Protocol, 4)
+            .seed(7)
+            .slots(100)
+            .scheme(Scheme::D33Secp)
+    }
+
+    fn late_joiner(crash: u64, persist: Persist) -> Needs {
+        late_scenario()
+            .join(Slot(15), 3, Stores::Empty)
+            .crash(Slot(crash), 3, Loses::Memory)
+            .restart(Slot(crash + 7), 3, persist)
+            .needs()
+            .expect("needs")
+    }
+
+    fn stalled(needs: &Needs, violated: &[Safety], missing: &[u64]) -> Option<&'static str> {
+        classify(&Failure {
+            needs,
+            violated,
+            disagreements: &[],
+            floor: true,
+            missing: missing.iter().copied().collect(),
+            other: false,
+        })
+    }
+
+    #[test]
+    fn a_late_joiner_restarted_before_it_caught_up_and_never_emitting_is_cs_unchained_restart() {
+        let needs = late_joiner(18, Persist::Kept);
+        assert_eq!(stalled(&needs, &[], &[3]), Some("F-cs-unchained-restart"));
+        assert_eq!(stalled(&needs, &[], &[2, 3]), None);
+        assert_eq!(stalled(&needs, &[], &[]), None);
+        assert_eq!(stalled(&needs, &[Safety::Agreement], &[3]), None);
+    }
+
+    #[test]
+    fn restarts_without_an_unchained_log_stay_unknown() {
+        assert_eq!(
+            stalled(&late_joiner(34, Persist::Kept), &[], &[3]),
+            Some("F-cs-unchained-restart")
+        );
+        assert_eq!(stalled(&late_joiner(35, Persist::Kept), &[], &[3]), None);
+        assert_eq!(stalled(&late_joiner(18, Persist::Lost), &[], &[3]), None);
+        let crashed = late_scenario()
+            .crash(Slot(18), 3, Loses::Memory)
+            .restart(Slot(25), 3, Persist::Kept)
+            .needs()
+            .expect("needs");
+        assert_eq!(stalled(&crashed, &[], &[3]), None);
+        let joined = late_scenario()
+            .join(Slot(15), 3, Stores::Empty)
+            .needs()
+            .expect("needs");
+        assert_eq!(stalled(&joined, &[], &[3]), None);
+        let stale = late_scenario()
+            .join(Slot(15), 3, Stores::Stale { frozen_at: Slot(5) })
+            .crash(Slot(18), 3, Loses::Memory)
+            .restart(Slot(25), 3, Persist::Kept)
+            .needs()
+            .expect("needs");
+        assert_eq!(stalled(&stale, &[], &[3]), None);
+        let state_synced = late_scenario()
+            .slots(500)
+            .sync_profile(SyncProfile::Small)
+            .join(Slot(350), 3, Stores::Empty)
+            .crash(Slot(353), 3, Loses::Memory)
+            .restart(Slot(360), 3, Persist::Kept)
+            .needs()
+            .expect("needs");
+        assert_eq!(stalled(&state_synced, &[], &[3]), None);
     }
 
     #[test]

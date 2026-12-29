@@ -1291,7 +1291,7 @@ pub(crate) enum CatchUp {
     StateSync,
 }
 
-fn catch_up(behind: u64, profile: SyncProfile) -> CatchUp {
+pub(crate) fn catch_up(behind: u64, profile: SyncProfile) -> CatchUp {
     let threshold = profile.live_to_statesync();
     if behind + CHAIN_SYNC_MARGIN < threshold {
         CatchUp::ChainSync
@@ -1302,7 +1302,7 @@ fn catch_up(behind: u64, profile: SyncProfile) -> CatchUp {
     }
 }
 
-fn behind(step: &Step, stores: Stores) -> u64 {
+pub(crate) fn behind(step: &Step, stores: Stores) -> u64 {
     step.at.0.saturating_sub(stores.frozen_at().0)
 }
 
