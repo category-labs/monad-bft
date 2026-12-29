@@ -155,21 +155,22 @@ pub(crate) fn finality<'a>(
     recorders: impl IntoIterator<Item = &'a Recorder>,
     proposing: Duration,
 ) -> String {
-    let mut finality: Vec<i128> = recorders
-        .into_iter()
-        .flat_map(|recorder| recorder.commits().iter())
-        .map(|(slot, (.., at))| at.as_nanos() - (Offset::deadline(slot.0) - proposing).as_nanos())
-        .collect();
+    let (mut finality, mut slot_zero) = (Vec::new(), Vec::new());
+    for (slot, (.., at)) in recorders.into_iter().flat_map(Recorder::commits) {
+        let after =
+            Offset::from_nanos(at.as_nanos() - (Offset::deadline(slot.0) - proposing).as_nanos());
+        match slot.0 {
+            0 => slot_zero.push(after),
+            _ => finality.push(after),
+        }
+    }
     finality.sort_unstable();
-    let percentile = |p: usize| {
-        let at = finality.get(finality.len().saturating_sub(1) * p / 100);
-        at.map_or("-".to_owned(), |nanos| {
-            format!("{:?}", Offset::from_nanos(*nanos))
-        })
-    };
+    let shown = |at: Option<&Offset>| at.map_or("-".to_owned(), |at| format!("{at:?}"));
+    let percentile = |p: usize| shown(finality.get(finality.len().saturating_sub(1) * p / 100));
     format!(
-        "commit after its slot's proposals open: p50 {} p99 {}",
+        "commit after its slot's proposals open: p50 {} p99 {} over slots 1 and up, slot 0 max {}",
         percentile(50),
-        percentile(99)
+        percentile(99),
+        shown(slot_zero.iter().max())
     )
 }

@@ -71,6 +71,7 @@ pub(crate) enum Warned {
     AfterRerun,
     BindMargin,
     HostBound,
+    Distorted,
 }
 
 impl fmt::Display for Warned {
@@ -79,6 +80,7 @@ impl fmt::Display for Warned {
             Self::AfterRerun => "inconclusive after a solo rerun",
             Self::BindMargin => "inconclusive (bind margin)",
             Self::HostBound => "inconclusive (host-bound)",
+            Self::Distorted => "inconclusive (distorted)",
         })
     }
 }
@@ -118,8 +120,9 @@ pub(crate) struct Rep {
     pub result: Final,
     pub note: Option<Note>,
     pub restarts: Vec<Duration>,
-    first_inconclusive: bool,
+    distorted: bool,
     floor_only: bool,
+    known: Option<&'static str>,
 }
 
 impl Rep {
@@ -137,7 +140,7 @@ impl Rep {
     fn known(&self) -> Option<&'static str> {
         match self.result {
             Final::Fail { known, .. } => known,
-            _ => None,
+            _ => self.known,
         }
     }
 
@@ -233,7 +236,12 @@ impl Distortion {
         }
     }
 
-    fn inconclusive(&self) -> Option<String> {
+    #[cfg(test)]
+    pub(crate) fn distorted_runs(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    fn distorted(&self) -> Option<String> {
         let count = self.count.fetch_add(1, Ordering::Relaxed) + 1;
         (count >= DISTORTED_SUMMARY && !self.summarized.swap(true, Ordering::Relaxed)).then(|| {
             format!(
@@ -264,6 +272,10 @@ fn margin_missed() -> Final {
         ],
         known: None,
     }
+}
+
+fn warnable(rerun: &Verdict) -> bool {
+    matches!(rerun.result, Final::Inconclusive { .. }) && !rerun.floor_failed()
 }
 
 pub(crate) type Attempt<'a> = dyn FnMut(&mut Scenario, &Selection, Tried) -> Attempted + 'a;
@@ -352,33 +364,39 @@ impl Runs<'_> {
         let mut tries = Tries::default();
         let Some(first) = self.attempt(seed, rep, false, &mut tries, backend) else {
             let solo = self.attempt(seed, rep, true, &mut tries, backend);
-            let (result, note) = match solo.map(|solo| solo.result) {
+            let (result, note) = match &solo {
                 None => (margin_missed(), None),
-                Some(solo) if solo.passed() => (solo, Some(Note::Warned(Warned::BindMargin))),
-                Some(solo @ Final::Inconclusive { .. }) => {
-                    (solo, Some(Note::Warned(Warned::AfterRerun)))
+                Some(solo) if solo.result.passed() => {
+                    (solo.result.clone(), Some(Note::Warned(Warned::BindMargin)))
                 }
-                Some(solo) => (solo, Some(Note::AfterMarginMissed)),
+                Some(solo) if warnable(solo) => {
+                    (solo.result.clone(), Some(Note::Warned(Warned::AfterRerun)))
+                }
+                Some(solo) => (solo.result.clone(), Some(Note::AfterMarginMissed)),
             };
             return Rep {
                 seed,
                 result,
                 note,
                 restarts: tries.restarts,
-                first_inconclusive: false,
+                distorted: solo.as_ref().is_some_and(Verdict::distorted),
                 floor_only: false,
+                known: solo.as_ref().and_then(Verdict::known),
             };
         };
         let runtime = first.selection.backend != Backend::Sim;
-        let first_inconclusive = runtime && matches!(first.result, Final::Inconclusive { .. });
+        let distorted = first.distorted();
+        let distorted_floor = first.distorted_floor();
         let floor_only = first.floor_only();
+        let known = first.known();
         let settled = |result: Final, note, restarts| Rep {
             seed,
             result,
             note,
             restarts,
-            first_inconclusive,
+            distorted,
             floor_only,
+            known,
         };
         match &first.result {
             result if result.passed() || !runtime => {
@@ -388,24 +406,41 @@ impl Runs<'_> {
             Final::Fail { .. } if first.safety_violated() => {
                 return settled(first.result.clone(), None, tries.restarts);
             }
-            Final::Inconclusive { .. } if first.selection.host_bound() => {
+            Final::Inconclusive { .. } if first.selection.host_bound() && !distorted_floor => {
                 let note = Some(Note::Warned(Warned::HostBound));
                 return settled(first.result.clone(), note, tries.restarts);
             }
             _ => {}
         }
         let second = self.attempt(seed, rep, true, &mut tries, backend);
-        let (result, note) = match (&first.result, second.map(|second| second.result)) {
+        if distorted_floor && let Some(second) = &second {
+            let (result, note) = match &second.result {
+                solo if solo.passed() => (first.result.clone(), Note::Warned(Warned::Distorted)),
+                solo if second.floor_failed() => (solo.clone(), Note::Reproduced),
+                solo @ Final::Inconclusive { .. } => {
+                    (solo.clone(), Note::Warned(Warned::AfterRerun))
+                }
+                solo => (solo.clone(), Note::AfterInconclusive),
+            };
+            return settled(result, Some(note), tries.restarts);
+        }
+        let (result, note) = match (&first.result, &second) {
             (Final::Inconclusive { .. }, None) => (margin_missed(), Note::AfterInconclusive),
             (failed, None) => (failed.clone(), Note::RerunMarginMissed),
-            (Final::Inconclusive { .. }, Some(second)) if second.passed() => (second, Note::Rerun),
-            (Final::Inconclusive { .. }, Some(second @ Final::Inconclusive { .. })) => {
-                (second, Note::Warned(Warned::AfterRerun))
+            (Final::Inconclusive { .. }, Some(second)) if second.result.passed() => {
+                (second.result.clone(), Note::Rerun)
             }
-            (Final::Inconclusive { .. }, Some(second)) => (second, Note::AfterInconclusive),
-            (failed, Some(Final::Fail { .. })) => (failed.clone(), Note::Reproduced),
-            (failed, Some(second)) if second.passed() => (failed.clone(), Note::Intermittent),
-            (failed, Some(second)) => (failed.clone(), Note::RerunWas(second.kind())),
+            (Final::Inconclusive { .. }, Some(second)) if warnable(second) => {
+                (second.result.clone(), Note::Warned(Warned::AfterRerun))
+            }
+            (Final::Inconclusive { .. }, Some(second)) => {
+                (second.result.clone(), Note::AfterInconclusive)
+            }
+            (failed, Some(second)) => match &second.result {
+                Final::Fail { .. } => (failed.clone(), Note::Reproduced),
+                rerun if rerun.passed() => (failed.clone(), Note::Intermittent),
+                rerun => (failed.clone(), Note::RerunWas(rerun.kind())),
+            },
         };
         settled(result, Some(note), tries.restarts)
     }
@@ -441,8 +476,8 @@ impl Runs<'_> {
             }
             _ => {}
         }
-        if rep.first_inconclusive
-            && let Some(summary) = self.distortion.inconclusive()
+        if rep.distorted
+            && let Some(summary) = self.distortion.distorted()
         {
             let _ = writeln!(io::stderr(), "{summary}");
         }
@@ -528,7 +563,7 @@ mod tests {
     fn the_distortion_summary_prints_once_at_the_threshold() {
         let distortion = Distortion::new();
         let lines: Vec<Option<String>> = (0..DISTORTED_SUMMARY + 2)
-            .map(|_| distortion.inconclusive())
+            .map(|_| distortion.distorted())
             .collect();
         let printed: Vec<usize> = (0..lines.len()).filter(|at| lines[*at].is_some()).collect();
         assert_eq!(printed, [DISTORTED_SUMMARY as usize - 1]);
@@ -537,6 +572,29 @@ mod tests {
             Some(
                 "::warning title=pq-harness::5 timing runs distorted: host likely outside envelope"
             )
+        );
+    }
+
+    #[test]
+    fn a_distorted_warning_keeps_the_known_issue_of_its_downgraded_failure() {
+        let rep = Rep {
+            seed: 1,
+            result: Final::Inconclusive {
+                reasons: vec!["distorted: the host probe stalled".to_owned()],
+            },
+            note: Some(Note::Warned(Warned::Distorted)),
+            restarts: Vec::new(),
+            distorted: true,
+            floor_only: false,
+            known: Some("F-sender-auth"),
+        };
+        assert!(rep.passed());
+        assert_eq!(rep.known(), Some("F-sender-auth"));
+        assert!(
+            rep.reasons()
+                .iter()
+                .any(|reason| reason.starts_with("known F-sender-auth — ")),
+            "{rep}"
         );
     }
 
@@ -550,8 +608,9 @@ mod tests {
             },
             note: Some(Note::Intermittent),
             restarts: Vec::new(),
-            first_inconclusive: false,
+            distorted: false,
             floor_only: true,
+            known: None,
         };
         assert_eq!(rep.known(), Some("F-sender-auth"));
         let reasons = rep.reasons();

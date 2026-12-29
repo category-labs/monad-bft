@@ -31,7 +31,10 @@ use std::{
 use monad_pq_api::Timestamp;
 use monad_pq_net::transport::{Link, REASSEMBLY_TIMEOUT};
 use monad_pq_node::harness::{HarnessTransport, WriterCrash, run_node_with};
-use tokio::{sync::oneshot, task};
+use tokio::{
+    sync::oneshot,
+    task::{self, LocalSet},
+};
 use tracing::Instrument;
 
 use self::hub::{Carried, Due, Hub, Incarnation, Injections, PortFault, Tick};
@@ -57,6 +60,7 @@ use crate::{
     select::Selection,
     settle::Attempted,
     tap::{Observer, Record, finality},
+    telemetry::{self, Canary, CanaryReport, Window},
 };
 
 pub(crate) const INBOUND_QUEUE: usize = 4096;
@@ -76,6 +80,8 @@ struct Faults {
     stop_grace: Option<Duration>,
     unmeasured: Option<&'static str>,
     forget_blocks: Option<u64>,
+    stall_every_node: Option<Duration>,
+    probe_stall: Option<Duration>,
 }
 
 impl Faults {
@@ -116,6 +122,7 @@ struct NodeEnd {
     changes: host::ChangeCursor,
     writer_joined: Option<Arc<AtomicBool>>,
     cancelled: bool,
+    canary: Option<CanaryReport>,
 }
 
 impl NodeEnd {
@@ -158,6 +165,8 @@ struct NodeRun {
     rules: Arc<[Armed<()>]>,
     seed: u64,
     gate: Duration,
+    window: Window,
+    stall_every_slot: Option<Duration>,
 }
 
 struct Up {
@@ -249,6 +258,7 @@ fn run_with(
     phases.end_at("lead", Instant::now() + proposals_open.since(clock.now()));
     let generator = configs.genesis_deadline(clock.genesis_deadline());
     let hub = Hub::new(&addresses, INBOUND_QUEUE, end, clock);
+    let probe = telemetry::probe_host(clock, needs.run_end(), faults.probe_stall);
     let release = needs.delaying().then(|| {
         let hub = Arc::clone(&hub);
         thread::Builder::new()
@@ -343,6 +353,8 @@ fn run_with(
             rules: Arc::clone(&rules),
             seed: needs.seed,
             gate: release_gate(needs.delta()),
+            window: Window::closed(),
+            stall_every_slot: faults.stall_every_node,
         };
         let _ = start.send(run);
     }
@@ -367,6 +379,7 @@ fn run_with(
         })
         .collect();
     let releases = release.map(|thread| thread.join());
+    let host_probe = probe.join().ok();
     phases.end_at("run", end);
     phases.end("teardown");
     let boots = joined.iter().filter_map(|joined| match joined {
@@ -457,6 +470,10 @@ fn run_with(
         txs_delivered: delivered_flags(&txs),
         double_votes: behavior::double_votes(&lowerings, needs.double_votes.len()),
         unmeasured,
+        canary: (settled.iter())
+            .map(|(_, end)| end.as_ref().and_then(|end| end.canary))
+            .collect(),
+        host_probe,
     };
     let verdict = judge(&records, selection);
     if let BindMargin::Missed(by) = margin
@@ -631,9 +648,14 @@ fn node_thread(node: u64, prepared: mpsc::Sender<()>, start: &mpsc::Receiver<Nod
     let cancel_at = run.end + cancel_after;
     let files = run.dir.clone();
     let hub = Arc::clone(&run.hub);
+    let canary = Arc::new(Canary::new(run.clock, run.end_at, run.window.clone()));
+    let local = LocalSet::new();
+    telemetry::watch(&local, &canary, run.stall_every_slot);
     let mut end = NodeEnd::default();
     let finished = runtime
-        .block_on(async { tokio::time::timeout_at(cancel_at.into(), live(run, &mut end)).await })
+        .block_on(local.run_until(async {
+            tokio::time::timeout_at(cancel_at.into(), live(run, &mut end)).await
+        }))
         .is_ok();
     hub.reached_end();
     runtime.shutdown_timeout(cancel_after / 2);
@@ -642,6 +664,7 @@ fn node_thread(node: u64, prepared: mpsc::Sender<()>, start: &mpsc::Receiver<Nod
         .take()
         .is_some_and(|joined| !joined.load(Ordering::Acquire));
     end.cancelled = !finished;
+    end.canary = Some(canary.report());
     if end.cancelled {
         let writer = match writer_leaked {
             true => "; its ledger writer had not stopped",
@@ -803,6 +826,7 @@ async fn live(mut run: NodeRun, end: &mut NodeEnd) {
         run.hub
             .fire(Trigger::Booted { node, incarnation }, up.booted);
         end.boots.push((incarnation, up.booted));
+        run.window.open_after(up.booted);
         run.recorder().booted(incarnation, up.booted);
         run.torn_tails(incarnation);
         let Up {
@@ -820,6 +844,7 @@ async fn live(mut run: NodeRun, end: &mut NodeEnd) {
             assert_eq!(*change, Change::Crash, "node {node} restarted while up");
             end.ran(*at, change, run.clock.now());
             run.hub.down(node);
+            run.window.close();
             writer_crash.crash();
             down_since = stop;
         }
@@ -933,6 +958,7 @@ mod tests {
         scenario::{Loses, Outcome, Persist, Question, Stores},
         select::{Env, select},
         settle::{Distortion, Note, Runs, Settled, Tried, Warned, retried},
+        telemetry::PROBE_LIMIT,
     };
 
     const LATE_BIND: Duration = Duration::from_millis(600);
@@ -1406,6 +1432,25 @@ mod tests {
         faults: impl Fn(Tried) -> Faults,
         nodes: Option<u64>,
     ) -> (Settled, Vec<Tried>) {
+        settled_into(make, admission, faults, nodes, &Distortion::new())
+    }
+
+    fn settled_counted(
+        make: &dyn Fn() -> Scenario,
+        admission: &Admission,
+        faults: impl Fn(Tried) -> Faults,
+        distortion: &Distortion,
+    ) -> (Settled, Vec<Tried>) {
+        settled_into(make, admission, faults, None, distortion)
+    }
+
+    fn settled_into(
+        make: &dyn Fn() -> Scenario,
+        admission: &Admission,
+        faults: impl Fn(Tried) -> Faults,
+        nodes: Option<u64>,
+        distortion: &Distortion,
+    ) -> (Settled, Vec<Tried>) {
         let selection = select(make().needs().expect("needs"), Env::default()).expect("in-process");
         let runs = Runs {
             make,
@@ -1413,7 +1458,7 @@ mod tests {
             base: &selection,
             test: SETTLED,
             admission,
-            distortion: &Distortion::new(),
+            distortion,
         };
         let mut tries = Vec::new();
         let settled = runs.settle(&mut |scenario, selection, tried| {
@@ -1627,6 +1672,283 @@ mod tests {
                 .collect()
         });
         assert_eq!(shown, ["pass [rerun]", "pass [rerun]"]);
+    }
+
+    const THIRD_OF_DELTA: Duration = Duration::from_millis(50);
+
+    fn steady_scenario() -> Scenario {
+        faulted_scenario().slots(40)
+    }
+
+    fn every_node_stalled(stall: Duration) -> Faults {
+        Faults {
+            stall_every_node: Some(stall),
+            ..Faults::default()
+        }
+    }
+
+    fn probe_stalled(stall: Duration) -> Faults {
+        Faults {
+            probe_stall: Some(stall),
+            ..Faults::default()
+        }
+    }
+
+    fn floor_miss(faults: Faults) -> Faults {
+        Faults {
+            forget_blocks: Some(3),
+            ..faults
+        }
+    }
+
+    fn telemetry(verdict: &Verdict) -> &crate::telemetry::Telemetry {
+        verdict.telemetry.as_ref().expect("runtime telemetry")
+    }
+
+    fn p99_sleep(report: Option<&CanaryReport>) -> Duration {
+        Duration::from_nanos(report.expect("reported").p99_ns)
+    }
+
+    fn node_canary(verdict: &Verdict, node: u64) -> Duration {
+        let canary = telemetry(verdict).canary.iter().find(|(of, _)| *of == node);
+        p99_sleep(canary.map(|(_, report)| report))
+    }
+
+    fn host_probe(verdict: &Verdict) -> Duration {
+        p99_sleep(telemetry(verdict).host_probe.as_ref())
+    }
+
+    fn probe_inside(verdict: &Verdict) -> bool {
+        let probe = telemetry(verdict).host_probe;
+        probe.is_some_and(|probe| !probe.over(PROBE_LIMIT))
+    }
+
+    #[test]
+    fn every_node_runtime_stalled_a_third_of_delta_every_slot_is_a_node_local_stall_never_distorting()
+     {
+        let verdict = faulted_run(&mut steady_scenario(), &every_node_stalled(THIRD_OF_DELTA));
+        let shown = telemetry(&verdict).to_string();
+        for node in 0..4 {
+            assert!(node_canary(&verdict, node) >= THIRD_OF_DELTA, "{verdict}");
+            assert!(
+                shown.contains(&format!(
+                    "; node-local stall (node {node}), never distorting"
+                )),
+                "{shown}"
+            );
+        }
+        assert!(probe_inside(&verdict), "{verdict}");
+        assert!(!verdict.distorted(), "{verdict}");
+    }
+
+    #[test]
+    fn a_floor_miss_beside_every_node_stalled_stays_a_red_fail() {
+        let faults = floor_miss(every_node_stalled(THIRD_OF_DELTA));
+        let verdict = faulted_run(&mut steady_scenario(), &faults);
+        assert!(probe_inside(&verdict), "{verdict}");
+        assert!(!verdict.distorted(), "{verdict}");
+        assert!(verdict.floor_only(), "{verdict}");
+    }
+
+    #[test]
+    fn a_stalled_host_probe_makes_the_run_distorted() {
+        let verdict = faulted_run(&mut steady_scenario(), &probe_stalled(THIRD_OF_DELTA));
+        assert!(host_probe(&verdict) >= THIRD_OF_DELTA, "{verdict}");
+        assert!(verdict.distorted(), "{verdict}");
+        assert!(verdict.result.passed(), "{verdict}");
+    }
+
+    #[test]
+    fn a_floor_miss_on_a_distorted_run_is_inconclusive_distorted_not_fail() {
+        let faults = floor_miss(probe_stalled(THIRD_OF_DELTA));
+        let verdict = faulted_run(&mut steady_scenario(), &faults);
+        let Final::Inconclusive { reasons } = &verdict.result else {
+            panic!("not inconclusive: {verdict}");
+        };
+        assert!(
+            reasons[0].starts_with("distorted: the host probe's p99 sleep "),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons[1].starts_with("liveness floor: no block node 3"),
+            "{reasons:?}"
+        );
+        assert!(verdict.distorted_floor(), "{verdict}");
+    }
+
+    #[test]
+    fn a_double_vote_beside_a_stalled_host_probe_is_still_observed() {
+        let mut scenario = steady_scenario()
+            .double_vote(1, Slot(4))
+            .outcome(Outcome::ExpectViolation(Some(Safety::NoEquivocation)));
+        let verdict = faulted_run(&mut scenario, &probe_stalled(THIRD_OF_DELTA));
+        assert!(verdict.distorted(), "{verdict}");
+        assert_eq!(
+            verdict.result,
+            Final::ExpectedViolationObserved {
+                oracles: vec![Safety::NoEquivocation]
+            },
+            "{verdict}"
+        );
+    }
+
+    #[test]
+    fn a_five_ms_host_probe_stall_every_slot_lands_outside_the_limit() {
+        let stall = Duration::from_millis(5);
+        let verdict = faulted_run(&mut steady_scenario(), &probe_stalled(stall));
+        assert!(host_probe(&verdict) >= stall, "{verdict}");
+        assert!(verdict.distorted(), "{verdict}");
+    }
+
+    #[test]
+    fn shaped_traffic_does_not_distort_and_a_floor_miss_beside_it_fails() {
+        let delay = Duration::from_millis(60);
+        let shaped = || {
+            steady_scenario()
+                .slots(45)
+                .delay(Slot(5)..Slot(30), [2, 3], [0, 1], ["vote"], delay)
+        };
+        let verdict = faulted_run(&mut shaped(), &Faults::default());
+        assert!(verdict.wire_rules[0].count > 0, "{verdict}");
+        assert!(!verdict.distorted(), "{verdict}");
+        let missed = faulted_run(&mut shaped(), &floor_miss(Faults::default()));
+        assert!(!missed.distorted(), "{missed}");
+        assert!(matches!(missed.result, Final::Fail { .. }), "{missed}");
+    }
+
+    fn distorted_floor_first(tried: Tried) -> Faults {
+        match tried.rerun {
+            true => Faults::default(),
+            false => floor_miss(probe_stalled(THIRD_OF_DELTA)),
+        }
+    }
+
+    #[test]
+    fn a_distorted_floor_only_failure_that_passes_solo_warns_inconclusive_distorted() {
+        let (_dir, admission) = lease_dir();
+        let distortion = Distortion::new();
+        let (settled, tries) = settled_counted(
+            &steady_scenario,
+            &admission,
+            distorted_floor_first,
+            &distortion,
+        );
+        assert!(settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].note, Some(Note::Warned(Warned::Distorted)));
+        assert!(
+            settled.to_string().starts_with(
+                "inconclusive (distorted), warned: distorted: the host probe's p99 sleep "
+            ),
+            "{settled}"
+        );
+        assert_eq!(tries.len(), 2);
+        assert_eq!(distortion.distorted_runs(), 1);
+        let warnings = warnings(&admission);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0]["warning"], "inconclusive (distorted)");
+    }
+
+    #[test]
+    fn a_distorted_floor_only_failure_that_fails_solo_stays_red() {
+        let (_dir, admission) = lease_dir();
+        let faults = |tried: Tried| floor_miss(distorted_floor_first(tried));
+        let (settled, tries) = settled(&steady_scenario, &admission, faults);
+        assert!(!settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].note, Some(Note::Reproduced));
+        assert!(
+            matches!(settled.reps[0].result, Final::Fail { .. }),
+            "{settled}"
+        );
+        assert_eq!(tries.len(), 2);
+    }
+
+    #[test]
+    fn a_distorted_floor_failure_distorted_again_solo_stays_red() {
+        let (_dir, admission) = lease_dir();
+        let faults = |_| floor_miss(probe_stalled(THIRD_OF_DELTA));
+        let (settled, tries) = settled(&steady_scenario, &admission, faults);
+        assert!(!settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].note, Some(Note::Reproduced));
+        assert!(
+            matches!(settled.reps[0].result, Final::Inconclusive { .. }),
+            "{settled}"
+        );
+        assert_eq!(tries.len(), 2);
+        assert!(warnings(&admission).is_empty());
+    }
+
+    #[test]
+    fn a_distorted_floor_failure_whose_solo_rerun_is_inconclusive_with_the_floor_held_warns() {
+        let (_dir, admission) = lease_dir();
+        let faults = |tried: Tried| match tried.rerun {
+            true => Faults {
+                unmeasured: Some(UNMEASURED),
+                ..Faults::default()
+            },
+            false => distorted_floor_first(tried),
+        };
+        let (settled, tries) = settled(&steady_scenario, &admission, faults);
+        assert!(settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].note, Some(Note::Warned(Warned::AfterRerun)));
+        assert_eq!(tries.len(), 2);
+        assert_eq!(
+            warnings(&admission)[0]["warning"],
+            "inconclusive after a solo rerun"
+        );
+    }
+
+    #[test]
+    fn every_attempt_missing_the_margin_then_a_distorted_floor_miss_solo_stays_red() {
+        let (_dir, admission) = lease_dir();
+        let distortion = Distortion::new();
+        let faults = |tried: Tried| match tried.rerun {
+            true => floor_miss(probe_stalled(THIRD_OF_DELTA)),
+            false => Faults {
+                boot_delay: Some((1, LATE_BIND)),
+                ..Faults::default()
+            },
+        };
+        let (settled, tries) = settled_counted(&steady_scenario, &admission, faults, &distortion);
+        assert!(!settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].note, Some(Note::AfterMarginMissed));
+        assert!(
+            matches!(settled.reps[0].result, Final::Inconclusive { .. }),
+            "{settled}"
+        );
+        assert_eq!(tries.len(), 4);
+        assert_eq!(distortion.distorted_runs(), 1);
+        assert!(warnings(&admission).is_empty());
+    }
+
+    #[test]
+    fn an_inconclusive_run_whose_solo_rerun_is_a_distorted_floor_miss_stays_red() {
+        let (_dir, admission) = lease_dir();
+        let faults = |tried: Tried| match tried.rerun {
+            true => floor_miss(probe_stalled(THIRD_OF_DELTA)),
+            false => Faults {
+                unmeasured: Some(UNMEASURED),
+                ..Faults::default()
+            },
+        };
+        let (settled, tries) = settled(&steady_scenario, &admission, faults);
+        assert!(!settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].note, Some(Note::AfterInconclusive));
+        assert!(
+            matches!(settled.reps[0].result, Final::Inconclusive { .. }),
+            "{settled}"
+        );
+        assert_eq!(tries.len(), 2);
+        assert!(warnings(&admission).is_empty());
+    }
+
+    #[test]
+    fn an_inconclusive_first_try_that_is_not_distorted_is_not_counted_as_distorted() {
+        let (_dir, admission) = lease_dir();
+        let distortion = Distortion::new();
+        let (settled, _) =
+            settled_counted(&faulted_scenario, &admission, unmeasured_first, &distortion);
+        assert_eq!(settled.reps[0].note, Some(Note::Rerun), "{settled}");
+        assert_eq!(distortion.distorted_runs(), 0);
     }
 
     #[test]

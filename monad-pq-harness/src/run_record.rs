@@ -39,6 +39,7 @@ use crate::{
     recorder::VoteKey,
     rules::{Count, TIMER_RESOLUTION, release_gate},
     scenario::{Change, PersistLog, WireAction, WireScope},
+    telemetry::CanaryReport,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -398,6 +399,8 @@ pub(crate) struct RunRecords {
     pub txs_delivered: Vec<Vec<bool>>,
     pub double_votes: Vec<Option<u64>>,
     pub unmeasured: Vec<String>,
+    pub canary: Vec<Option<CanaryReport>>,
+    pub host_probe: Option<CanaryReport>,
 }
 
 pub struct RunView<'a> {

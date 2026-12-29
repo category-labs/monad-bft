@@ -42,6 +42,7 @@ pub mod select;
 mod settle;
 pub mod sim;
 mod tap;
+mod telemetry;
 mod text;
 mod udp;
 mod workload;

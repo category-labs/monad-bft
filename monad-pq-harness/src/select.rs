@@ -17,8 +17,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsString,
-    fmt,
+    fmt, fs,
     path::PathBuf,
+    thread,
     time::Duration,
 };
 
@@ -715,6 +716,36 @@ pub(crate) struct HostEnv {
     pub admission_dir: AdmissionDir,
     pub solo: bool,
     pub stagger: Option<Duration>,
+    pub cpu: String,
+    pub cores: usize,
+    pub kernel: String,
+}
+
+impl HostEnv {
+    pub(crate) fn key(&self) -> String {
+        format!(
+            "{}, {} cores, kernel {}, TMPDIR on {}",
+            self.cpu, self.cores, self.kernel, self.tmpdir_fs
+        )
+    }
+}
+
+fn cpu_model() -> String {
+    let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let model = cpuinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("model name")?.split_once(':'));
+    model.map_or("unknown cpu".to_owned(), |(_, model)| {
+        model.trim().to_owned()
+    })
+}
+
+fn kernel() -> String {
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    match release.trim() {
+        "" => "unknown".to_owned(),
+        release => release.to_owned(),
+    }
 }
 
 impl Env {
@@ -731,6 +762,9 @@ impl Env {
                 });
                 Duration::from_millis(ms)
             }),
+            cpu: cpu_model(),
+            cores: thread::available_parallelism().map_or(1, |cores| cores.get()),
+            kernel: kernel(),
         };
         Self {
             host: Some(host),
@@ -880,6 +914,9 @@ impl fmt::Display for Selection {
                 },
                 admission::PROVISIONAL
             )?;
+            if self.backend != Backend::Sim {
+                writeln!(f, "  envelope: host {}; provisional defaults", host.key())?;
+            }
         }
         Ok(())
     }
@@ -1857,6 +1894,29 @@ mod tests {
             .expect("selected")
             .to_string();
         assert!(header.contains("sequential only"), "{header}");
+    }
+
+    #[test]
+    fn a_runtime_header_names_the_host_key_and_provisional_envelope_defaults() {
+        let env = Env::ambient();
+        let host = env.host.clone().expect("the ambient host");
+        assert!(!host.cpu.is_empty() && host.cores > 0 && !host.kernel.is_empty());
+        let runtime = Scenario::new(Question::Runtime, 4)
+            .slots(30)
+            .scheme(Scheme::D33LeanSig);
+        let runtime = plan(&runtime, env.clone()).expect("selected");
+        assert_ne!(runtime.backend, Backend::Sim);
+        let runtime = runtime.to_string();
+        assert!(
+            runtime.contains(&format!(
+                "  envelope: host {}; provisional defaults\n",
+                host.key()
+            )),
+            "{runtime}"
+        );
+        assert!(runtime.contains(&host.tmpdir_fs), "{runtime}");
+        let sim = plan(&plain(4), env).expect("selected").to_string();
+        assert!(!sim.contains("  envelope: "), "{sim}");
     }
 
     #[test]

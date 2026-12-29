@@ -37,6 +37,7 @@ use crate::{
     },
     scenario::{FragmentAttack, InjectFragment, Needs, Op, Outcome, Persist, Stores, WireAction},
     select::{Backend, Selection},
+    telemetry::Telemetry,
     text::{declared_byzantine, list, nodes},
 };
 
@@ -1034,6 +1035,10 @@ pub(crate) struct Verdict {
     pub hub: BTreeMap<u64, HubCounts>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unmeasured: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<Telemetry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downgraded_known: Option<&'static str>,
     pub result: Final,
 }
 
@@ -1047,9 +1052,29 @@ impl Verdict {
     }
 
     pub(crate) fn floor_only(&self) -> bool {
-        matches!(&self.result, Final::Fail { causes, .. } if causes.len() == 1)
-            && self.floor.status == FloorStatus::Failed
-            && !self.safety_violated()
+        matches!(&self.result, Final::Fail { causes, .. }
+            if floor_only(causes, &self.floor, &self.selection.needs, &self.safety))
+    }
+
+    pub(crate) fn distorted(&self) -> bool {
+        self.telemetry
+            .as_ref()
+            .is_some_and(|telemetry| telemetry.distorted.is_some())
+    }
+
+    pub(crate) fn distorted_floor(&self) -> bool {
+        matches!(self.result, Final::Inconclusive { .. }) && self.floor_failed() && self.distorted()
+    }
+
+    pub(crate) fn floor_failed(&self) -> bool {
+        self.floor.status == FloorStatus::Failed
+    }
+
+    pub(crate) fn known(&self) -> Option<&'static str> {
+        match self.result {
+            Final::Fail { known, .. } => known,
+            _ => self.downgraded_known,
+        }
     }
 
     fn report(&self, oracle: Safety) -> Option<&SafetyReport> {
@@ -1388,6 +1413,9 @@ impl fmt::Display for Judged<'_> {
         }
         for why in &verdict.unmeasured {
             writeln!(f, "  unmeasured: {why}")?;
+        }
+        if let Some(telemetry) = &verdict.telemetry {
+            writeln!(f, "{telemetry}")?;
         }
         write!(f, "  oracle verdict: {}", verdict.result)?;
         let unexercised = verdict
@@ -1946,6 +1974,10 @@ fn open_revotes(needs: &Needs, ops: &[Activation]) -> Vec<String> {
     reasons
 }
 
+fn floor_only(causes: &[String], floor: &Floor, needs: &Needs, safety: &[SafetyReport]) -> bool {
+    causes.len() == 1 && floor.status == FloorStatus::Failed && violated(needs, safety).is_empty()
+}
+
 fn violated(needs: &Needs, safety: &[SafetyReport]) -> Vec<Safety> {
     let expected = expected(needs.outcome);
     safety
@@ -2343,6 +2375,25 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         }
         result => result,
     };
+    let telemetry = Telemetry::of(records, needs, selection.backend);
+    let distorted = (telemetry.as_ref())
+        .and_then(|telemetry| telemetry.distorted.as_ref())
+        .map(|distorted| format!("distorted: {distorted}"));
+    let mut downgraded_known = None;
+    let result = match (result, distorted) {
+        (Final::Fail { causes, known }, Some(distorted))
+            if floor_only(&causes, &floor, needs, &safety) =>
+        {
+            downgraded_known = known;
+            Final::Inconclusive {
+                reasons: [distorted].into_iter().chain(causes).collect(),
+            }
+        }
+        (Final::Inconclusive { reasons }, Some(distorted)) => Final::Inconclusive {
+            reasons: [distorted].into_iter().chain(reasons).collect(),
+        },
+        (result, _) => result,
+    };
     let path_mix = (0..needs.nodes)
         .map(|node| (node, records.node(node).path_mix()))
         .collect();
@@ -2363,6 +2414,8 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
             .filter_map(|node| Some((node, records.node(node).hub?)))
             .collect(),
         unmeasured,
+        telemetry,
+        downgraded_known,
         result,
     }
 }
@@ -3154,6 +3207,8 @@ mod tests {
             txs_delivered: Vec::new(),
             double_votes: Vec::new(),
             unmeasured: vec!["a drop count unread".to_owned()],
+            canary: Vec::new(),
+            host_probe: None,
         };
         let verdict = judge(&records, &selection);
         assert_eq!(

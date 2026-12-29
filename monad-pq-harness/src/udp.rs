@@ -42,6 +42,7 @@ use crate::{
     select::Selection,
     settle::Attempted,
     tap::finality,
+    telemetry::{self, CanaryReport},
 };
 
 pub(crate) const POLL: Duration = Duration::from_millis(20);
@@ -56,6 +57,7 @@ struct Faults {
     children: BTreeMap<u64, ChildFaults>,
     mux: MuxFaults,
     unsettled: bool,
+    probe_stall: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -83,6 +85,7 @@ struct Node {
     unseen_votes: Option<String>,
     kernel_drops: Vec<(u32, Option<u64>)>,
     cpu: Option<Duration>,
+    canary: Option<CanaryReport>,
 }
 
 fn offset(at_ns: i64) -> Offset {
@@ -120,8 +123,9 @@ impl Node {
                     self.tap_votes.entry(payload).or_insert(offset(at_ns));
                     Ok(())
                 }
-                Event::Quiesced { votes } => {
+                Event::Quiesced { votes, canary } => {
                     self.quiesced = true;
+                    self.canary = canary;
                     if votes != self.tap_vote_events {
                         self.failed(NodeFailure::Host(format!(
                             "its tap streamed {votes} votes by the quiesce point, but the harness \
@@ -645,6 +649,7 @@ fn run_counted(
         };
         return (Attempted::MarginMissed(by), teardown);
     }
+    let probe = telemetry::probe_host(clock, needs.run_end(), faults.probe_stall);
     let selection = &margin.judged(selection);
     print!("{selection}");
     let scheduled = schedule(scenario, needs, clock);
@@ -699,6 +704,7 @@ fn run_counted(
     phases.end("settle");
     let unflushed = quiesce(&mux, &mut nodes);
     let report = mux.stop();
+    let host_probe = probe.join().ok();
     phases.end("teardown");
     let mut unmeasured = mux_failures(&mut nodes, &report);
     unmeasured.extend(unflushed);
@@ -754,6 +760,8 @@ fn run_counted(
             })
             .collect(),
         unmeasured,
+        canary: nodes.iter().map(|state| state.canary).collect(),
+        host_probe,
     };
     let verdict = judge_and_check(scenario, selection, &records);
     print_host(&nodes, &report, proposing, started.elapsed());
@@ -1105,6 +1113,7 @@ mod tests {
         scenario::{Loses, Question},
         select::{Backend, Env, select},
         settle::{Distortion, Runs, Settled, Tried, rep_seed, retried},
+        telemetry::PROBE_LIMIT,
     };
 
     const HOSTED: &str = "udp::tests::hosted";
@@ -1233,6 +1242,47 @@ mod tests {
 
     fn at_slot(slot: u64) -> Option<i64> {
         i64::try_from(Offset::deadline(slot).as_nanos()).ok()
+    }
+
+    #[test]
+    fn every_child_whose_node_runtime_stalls_a_third_of_delta_every_slot_is_a_node_local_stall() {
+        let stalled = ChildFaults {
+            stall_every_slot_ms: Some(50),
+            ..ChildFaults::default()
+        };
+        let verdict = faulted(&Faults {
+            children: (0..4).map(|node| (node, stalled.clone())).collect(),
+            ..Faults::default()
+        });
+        let telemetry = verdict.telemetry.as_ref().expect("runtime telemetry");
+        assert_eq!(telemetry.canary.len(), 4, "{telemetry}");
+        let shown = telemetry.to_string();
+        for node in 0..4 {
+            assert!(
+                shown.contains(&format!(
+                    "; node-local stall (node {node}), never distorting"
+                )),
+                "{shown}"
+            );
+        }
+        let probe = telemetry.host_probe.expect("the host probe reported");
+        assert!(!probe.over(PROBE_LIMIT), "{telemetry}");
+        assert!(!verdict.distorted(), "{verdict}");
+    }
+
+    #[test]
+    fn a_stalled_host_probe_beside_the_mux_makes_the_run_distorted() {
+        let verdict = faulted(&Faults {
+            probe_stall: Some(Duration::from_millis(50)),
+            ..Faults::default()
+        });
+        let telemetry = verdict.telemetry.as_ref().expect("runtime telemetry");
+        assert!(verdict.distorted(), "{verdict}");
+        assert!(
+            (telemetry.distorted.as_deref())
+                .is_some_and(|distorted| distorted.starts_with("the host probe's p99 sleep ")),
+            "{telemetry}"
+        );
     }
 
     #[test]
@@ -1450,7 +1500,15 @@ mod tests {
         let mut quiesced = up(Exit::Killed);
         quiesced.settle((
             Exit::Killed,
-            vec![vote(1), vote(2), Event::Quiesced { votes: 2 }, vote(3)],
+            vec![
+                vote(1),
+                vote(2),
+                Event::Quiesced {
+                    votes: 2,
+                    canary: None,
+                },
+                vote(3),
+            ],
         ));
         assert!(failures(&quiesced).is_empty(), "{:?}", failures(&quiesced));
         assert!(!quiesced.lossy && !quiesced.gone);
@@ -1463,7 +1521,16 @@ mod tests {
     #[test]
     fn a_quiesce_ack_whose_vote_count_the_harness_did_not_receive_is_a_host_failure() {
         let mut node = up(Exit::Killed);
-        node.settle((Exit::Killed, vec![vote(1), Event::Quiesced { votes: 2 }]));
+        node.settle((
+            Exit::Killed,
+            vec![
+                vote(1),
+                Event::Quiesced {
+                    votes: 2,
+                    canary: None,
+                },
+            ],
+        ));
         assert_eq!(
             failures(&node),
             ["host: its tap streamed 2 votes by the quiesce point, but the harness received 1"]

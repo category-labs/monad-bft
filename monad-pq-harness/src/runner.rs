@@ -600,6 +600,8 @@ fn sequential_swarm(
             txs_delivered,
             double_votes,
             unmeasured: Vec::new(),
+            canary: Vec::new(),
+            host_probe: None,
         },
         _store_dir: store_dir,
     }

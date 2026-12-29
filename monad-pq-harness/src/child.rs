@@ -53,7 +53,7 @@ use rustix::{
     time::{ClockId, clock_gettime},
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, task::LocalSet};
 use tracing::Instrument as _;
 
 use crate::{
@@ -65,6 +65,7 @@ use crate::{
     runner::{CHILD_ENV, DESCRIBE_ENV},
     scenario::{Needs, Scenario},
     tap::{Observer, Record},
+    telemetry::{self, Canary, CanaryReport, Window},
 };
 
 const PROTO: u32 = 6;
@@ -92,6 +93,8 @@ pub(crate) struct ChildFaults {
     pub tap_stall_at_ns: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tap_stall_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_every_slot_ms: Option<u64>,
 }
 
 impl ChildFaults {
@@ -293,6 +296,8 @@ pub(crate) enum Event {
     Flushed,
     Quiesced {
         votes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        canary: Option<CanaryReport>,
     },
     Stopping,
     Ended,
@@ -679,7 +684,7 @@ enum Out {
     Commit(Slot, Metablock, CommitPath, Offset),
     Vote(Vec<u8>, Offset),
     Sync(mpsc::SyncSender<()>),
-    Quiesced,
+    Quiesced(CanaryReport),
     Last,
 }
 
@@ -688,7 +693,10 @@ fn write_out(out: mpsc::Receiver<Out>, mut tap_stall: Option<(Offset, Duration)>
     for out in out {
         let event = match out {
             Out::Event(event) => event,
-            Out::Quiesced => Event::Quiesced { votes },
+            Out::Quiesced(canary) => Event::Quiesced {
+                votes,
+                canary: Some(canary),
+            },
             Out::Block(ObservedBlock { entry, path, at }) => Event::Block {
                 block: WireBlock::of(&entry, path),
                 at_ns: nanos(at),
@@ -803,14 +811,14 @@ impl Stream {
         }
     }
 
-    fn quiesce(&self) {
+    fn quiesce(&self, canary: CanaryReport) {
         self.drain();
         if !self.finished.swap(true, Ordering::Relaxed) {
             for failure in host::mispairings(&self.run, self.node) {
                 self.event(Event::Host { failure });
             }
         }
-        self.send(Out::Quiesced);
+        self.send(Out::Quiesced(canary));
     }
 
     fn last(&self) -> ! {
@@ -960,7 +968,12 @@ fn await_genesis(node_clock: &Clock) -> (Timestamp, Instant) {
     }
 }
 
-fn serve_commands(stream: &Stream, quiesce_delay: Option<Duration>, stop: oneshot::Sender<()>) {
+fn serve_commands(
+    stream: &Stream,
+    canary: &Canary,
+    quiesce_delay: Option<Duration>,
+    stop: oneshot::Sender<()>,
+) {
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else {
             break;
@@ -974,7 +987,7 @@ fn serve_commands(stream: &Stream, quiesce_delay: Option<Duration>, stop: onesho
                 if let Some(delay) = quiesce_delay {
                     thread::sleep(delay);
                 }
-                stream.quiesce();
+                stream.quiesce(canary.report());
             }
             Ok(Command::Stop) => {
                 stream.event(Event::Stopping);
@@ -1120,6 +1133,14 @@ pub(crate) fn host(mut scenario: Scenario, test: &str, spec: &OsStr) -> ! {
         .filter(|_| spec.incarnation == 0)
         .map(Duration::from_millis);
     let quiesce_delay = spec.faults.quiesce_delay_ms.map(Duration::from_millis);
+    let window = Window::closed();
+    let canary = Arc::new(Canary::new(clock, needs.run_end(), window.clone()));
+    let local = LocalSet::new();
+    telemetry::watch(
+        &local,
+        &canary,
+        spec.faults.stall_every_slot_ms.map(Duration::from_millis),
+    );
     let node = async move {
         assert!(!boot_panic, "a test fault in node {id}'s boot");
         if let Some(delay) = boot_delay {
@@ -1128,6 +1149,7 @@ pub(crate) fn host(mut scenario: Scenario, test: &str, spec: &OsStr) -> ! {
         let harnessed = run_node_with(config, options)
             .await
             .unwrap_or_else(|error| refuse(format!("boot failed: {error}")));
+        window.open_after(clock.now());
         let bound = match harnessed.bound {
             Some(bound) => bound,
             None => observed_bound
@@ -1141,8 +1163,9 @@ pub(crate) fn host(mut scenario: Scenario, test: &str, spec: &OsStr) -> ! {
             bound,
             bind_ms: genesis_received.elapsed().as_secs_f64() * 1e3,
         });
+        let reported = Arc::clone(&canary);
         thread::spawn(move || {
-            observe::harness_code(|| serve_commands(&served, quiesce_delay, stop));
+            observe::harness_code(|| serve_commands(&served, &reported, quiesce_delay, stop));
         });
         let _writer_crash = harnessed.writer_crash;
         tokio::select! {
@@ -1150,7 +1173,7 @@ pub(crate) fn host(mut scenario: Scenario, test: &str, spec: &OsStr) -> ! {
             _ = stopped => false,
         }
     };
-    let ended = runtime.block_on(node.instrument(run.span()));
+    let ended = runtime.block_on(local.run_until(node.instrument(run.span())));
     runtime.shutdown_timeout(QUIESCE);
     if ended {
         stream.event(Event::Ended);
@@ -1285,12 +1308,11 @@ mod tests {
             .filter(|event| matches!(event, Event::Vote { .. }))
             .count();
         assert!(streamed > 0, "{events:?}");
-        assert_eq!(
-            events[acked],
-            Event::Quiesced {
-                votes: u64::try_from(streamed).expect("a count")
-            }
-        );
+        let Event::Quiesced { votes, canary } = &events[acked] else {
+            panic!("not a quiesce ack: {:?}", events[acked]);
+        };
+        assert_eq!(*votes, u64::try_from(streamed).expect("a count"));
+        assert!(canary.is_some(), "{events:?}");
         assert!(!events.contains(&Event::Stopping), "{events:?}");
     }
 
@@ -1576,8 +1598,24 @@ mod tests {
                 "{\"event\":\"double_voted\",\"op\":1,\"count\":2}",
             ),
             (
-                Event::Quiesced { votes: 3 },
+                Event::Quiesced {
+                    votes: 3,
+                    canary: None,
+                },
                 "{\"event\":\"quiesced\",\"votes\":3}",
+            ),
+            (
+                Event::Quiesced {
+                    votes: 3,
+                    canary: Some(CanaryReport {
+                        ticks: 4,
+                        span_ms: 7,
+                        p99_ns: 5,
+                        max_ns: 6,
+                    }),
+                },
+                "{\"event\":\"quiesced\",\"votes\":3,\"canary\":{\"ticks\":4,\"span_ms\":7,\
+                 \"p99_ns\":5,\"max_ns\":6}}",
             ),
             (Event::Stopping, "{\"event\":\"stopping\"}"),
             (

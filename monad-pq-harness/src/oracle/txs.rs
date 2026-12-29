@@ -455,6 +455,8 @@ mod tests {
             txs_delivered: Vec::new(),
             double_votes: Vec::new(),
             unmeasured: Vec::new(),
+            canary: Vec::new(),
+            host_probe: None,
         }
     }
 

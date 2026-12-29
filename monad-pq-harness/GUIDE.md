@@ -122,8 +122,9 @@ other than the liveness floor (a correct node's panic is one) is judged instead,
 miss as a precondition.
 If all three attempts miss, the run is retried under a solo lease: missing there too is a
 host failure (red); passing solo warns `inconclusive (bind margin)` and passes;
-inconclusive solo warns `inconclusive after a solo rerun`. Mid-run restarts take genesis
-at once and are not checked against the margin. Both margins are provisional.
+inconclusive solo with the floor held warns `inconclusive after a solo rerun`. Mid-run
+restarts take genesis at once and are not checked against the margin. Both margins are
+provisional.
 
 Teardown settles, then quiesces, then kills, with no fixed sleep. On UDP the harness
 first flushes every live child's tap stream up to the run's end, then waits, polling,
@@ -139,6 +140,28 @@ inconclusive (its last tap events are unflushed). The harness kill is not a node
 failure; a child that exits on its own before it still is. The `phases:` line after the
 verdict gives the spawn, prepared, lead, run, post-run (UDP), settle (UDP) and teardown
 times.
+
+Every runtime run is checked against an envelope by a host probe: a 1 ms sleep loop on a
+harness thread of its own (its own runtime, beside the in-process hub or the UDP mux, sharing
+no runtime or lock with node, hub or mux code), over the steady window from 15 slots after
+genesis to the run's end. Its input is the p99 sleep past the 1 ms tick over the idle baseline
+(1.14 ms); past the limit (1 ms, provisional: 3 × the worst solo figure on one host, 287 µs at
+in-process n=16, rounded up; S6-M2 sets it) the run is distorted. A window spanning under 1 s
+is "not applicable", never unmeasured. Nothing else makes a run distorted, so a protocol
+slowdown cannot excuse itself; a protocol bug that spins every node on a host with fewer cores
+than threads can still delay the probe, a known residual. Each node runtime also carries a
+canary on its own thread (in-process: the node thread; UDP: the child's main thread, returned
+with the quiesce ack, so a crashed incarnation's canary is not reported), from 15 slots after
+its boot (`run_node_with` returning) and only while up; a node whose canary passes 2 ms (its
+own solo figures × 3) prints `node-local stall (node k), never distorting`. The verdict prints
+a `steady window` line (the probe and the worst node canary) and a `limits: host probe ..:
+inside` or `distorted: ..` line; neither the host-load finality print below nor the release
+lag line distorts, and release lag keeps its own unmeasured gate. The header's `envelope:`
+line names the host (CPU, cores, kernel, TMPDIR filesystem) and says `provisional defaults`.
+A distorted run's liveness-floor failure alone becomes `inconclusive: distorted: ..`, and an
+inconclusive result is labelled the same way; safety oracles, `tx-committed` and vacuity are
+never changed. The host-load finality print (`commit after its slot's proposals open`)
+excludes slot 0 from its p50/p99 and shows slot 0 apart.
 
 The output's admission line shows the lane, the wait and the runs beside it; the
 header's TMPDIR line marks the k, stagger and costs provisional (one host). Lib tests
@@ -819,7 +842,8 @@ duplicating `.link` and `.hold_until`.
   "delivered nothing", a milestone not met, a short join that State Synced). **The test
   fails.** Fix the scenario.
 - `inconclusive: <reasons>`: a measurement the run depends on is missing (an
-  unmeasured gate, a possibly-missed fragment, an unjudged node). **The test fails**
+  unmeasured gate, a possibly-missed fragment, an unjudged node), or the run left the
+  envelope (`distorted: ..`, first) and failed only its liveness floor. **The test fails**
   on the sim; at runtime it reruns (below).
 - `fail: <causes>`: an oracle fired unexpectedly, the floor failed ("liveness floor:
   no block node 3 at slot 12..=39"), the expected violation was not observed (with
@@ -843,18 +867,19 @@ released; the output labels it `solo rerun`:
 
 | first run | action |
 |---|---|
-| missed the genesis bind margin on all three attempts | solo rerun (three attempts again): pass ⇒ warn `inconclusive (bind margin)`; inconclusive ⇒ warn `inconclusive after a solo rerun`; missed again ⇒ red host failure; otherwise red, labelled |
+| missed the genesis bind margin on all three attempts | solo rerun (three attempts again): pass ⇒ warn `inconclusive (bind margin)`; inconclusive with the floor held ⇒ warn `inconclusive after a solo rerun`; missed again ⇒ red host failure; otherwise red, labelled |
 | vacuous, or a fail with a safety oracle violated (`tx-committed` too) | red, no rerun |
+| a fail on the liveness floor alone in a distorted run (now `inconclusive: distorted: ..`) | rerun: pass ⇒ warn `inconclusive (distorted)` and pass; the floor failing again, distorted or not ⇒ red `[reproduced 2/2]`; inconclusive with the floor held ⇒ warn `inconclusive after a solo rerun` and pass; otherwise red |
 | inconclusive, above the timing-faithful n | warn `inconclusive (host-bound)` and pass, no rerun |
-| inconclusive | rerun: pass ⇒ `pass [rerun]`; inconclusive again ⇒ warn `inconclusive after a solo rerun` and pass; otherwise red |
-| any other fail, the liveness floor alone included | rerun for the label, red: `[intermittent 1/2]` if the rerun passes, `[reproduced 2/2]` if it fails, else `[rerun vacuous]`, `[rerun inconclusive]` or `[rerun margin-missed]` |
+| inconclusive | rerun: pass ⇒ `pass [rerun]`; inconclusive again with the floor held ⇒ warn `inconclusive after a solo rerun` and pass; otherwise red |
+| any other fail, the liveness floor alone in an undistorted run included | rerun for the label, red: `[intermittent 1/2]` if the rerun passes, `[reproduced 2/2]` if it fails, else `[rerun vacuous]`, `[rerun inconclusive]` or `[rerun margin-missed]` |
 
 A warning goes to stderr as `::warning title=pq-harness::<test> ..` (a GitHub annotation
 in CI) and as a JSON line in `warnings.jsonl` in the admission dir, keyed by
 `GITHUB_RUN_ID-GITHUB_RUN_ATTEMPT-GITHUB_JOB` or else the parent pid and its start time,
 with the failure's known issue if it matches one. An intermittent fail on the liveness
 floor alone also writes a triage line there, and stays red. After 5 runtime runs in one
-process went inconclusive on their first try, one more warning says the host is likely
+process were distorted on their first try, one more warning says the host is likely
 outside the envelope. Under `.repeat(n)` each rep follows this on its own.
 
 **Refusals** panic with `<test>: refused before genesis:` and one reason per line, or
