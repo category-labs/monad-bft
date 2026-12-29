@@ -501,6 +501,155 @@ fn a_lagging_node_pulls_metablocks_and_proposals_from_peers() {
     }
 }
 
+// what `sync` votes when its refresh is due
+fn refreshed_votes(sync: &mut ChainSync) -> Vec<ChainVote> {
+    drain(sync);
+    sync.handle_due(T0 + config().vote_refresh);
+    votes(&drain(sync))
+}
+
+#[test]
+fn a_refresh_sends_the_vote_at_the_certified_cap_and_the_latest() {
+    let mut sync = up_to_date(0, 4, 2);
+    for from in [1, 2] {
+        receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(2)));
+    }
+    assert_eq!(sync.latest_cert, Slot(2));
+    // one vote is both
+    assert_eq!(refreshed_votes(&mut sync), vec![vote(2)]);
+    commit(&mut sync, 2);
+    assert_eq!(refreshed_votes(&mut sync), vec![vote(2), vote(3)]);
+
+    // a certified cap below an anchor has no vote of ours
+    let mut sync = node(0, 4);
+    anchor(&mut sync, 9);
+    for from in 1..=3 {
+        receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(5)));
+    }
+    assert_eq!(sync.latest_cert, Slot(5));
+    assert_eq!(refreshed_votes(&mut sync), vec![vote(10)]);
+}
+
+// 0 and 1 finalized slot 39 after 40, so neither voted for cap 40, and their
+// tips differ; 2 was anchored at 39, so it votes for cap 40; 3 is silent
+#[test]
+#[ignore = "F-cs-echo-anchor: no cap gets the votes of three validators, so the certificate stays at 31"]
+fn validators_around_an_anchor_certify_past_it() {
+    let ahead = |me, other, slots| {
+        let mut sync = up_to_date(me, 4, 39);
+        for from in [other, 3] {
+            receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(31)));
+        }
+        assert_eq!(sync.latest_cert, Slot(31));
+        for slot in 40..slots {
+            commit(&mut sync, slot);
+        }
+        commit(&mut sync, 39);
+        sync
+    };
+    let mut anchored = node(2, 4);
+    anchor(&mut anchored, 39);
+    let mut net = Net::new([(0, ahead(0, 1, 41)), (1, ahead(1, 0, 42)), (2, anchored)]);
+    net.run(T0 + TimestampDelta::from_millis(3_000));
+    for sync in net.nodes.values() {
+        assert!(sync.latest_cert >= Slot(39));
+    }
+}
+
+#[test]
+fn below_the_tip_only_a_hash_of_our_chain_is_echoed() {
+    let echoed = |sync: &mut ChainSync, voters: [u64; 3], vote| {
+        for from in voters {
+            receive(sync, from, ChainSyncMessage::ChainVote(vote));
+        }
+        votes(&drain(sync))
+    };
+    // 1, 2 and 3 are a small set, no quorum with us; 1, 2 and 4 are a quorum
+    let mut sync = node(0, 5);
+    let stakes = epoch_with_stakes(&[1, 1, 1, 1, 4], 2);
+    sync.handle(T0, ChainSyncInput::Epoch(stakes));
+    anchor(&mut sync, 9);
+    // slot 10 last: caps 11 and 12 are on our chain, without our vote
+    for slot in [12, 11, 10] {
+        commit(&mut sync, slot);
+    }
+    drain(&mut sync);
+    assert_eq!(sync.metablock_tip(), Slot(13));
+
+    // unknown hashes: above the latest certificate, then at it and below
+    assert!(echoed(&mut sync, [1, 2, 3], vote(4)).is_empty());
+    assert!(echoed(&mut sync, [1, 2, 4], vote(5)).is_empty());
+    assert_eq!(sync.latest_cert, Slot(5));
+    assert!(echoed(&mut sync, [1, 2, 3], vote(3)).is_empty());
+
+    // known hashes: another one, then ours
+    let forged = ChainVote {
+        cap: Slot(11),
+        chain_hash: ChainHash([1; 32]),
+    };
+    assert!(echoed(&mut sync, [1, 2, 3], forged).is_empty());
+    assert_eq!(echoed(&mut sync, [1, 2, 3], vote(12)), vec![vote(12)]);
+}
+
+// at W = 100 and p = 60, validator 1 finalized every slot that may be open
+// above the certified cap, one at a time; 2 is at that cap, 3 is silent
+#[test]
+fn a_vote_per_open_slot_does_not_evict_the_one_at_the_certified_cap() {
+    const CERTIFIED: u64 = 6;
+    const OPEN: u64 = 2 * 100 - 60;
+    let mut lagging = ChainSync::new(ChainSyncConfig::default(), NodeId::dummy(0));
+    lagging.handle(T0, ChainSyncInput::Epoch(epoch_of(4)));
+    for slot in 0..CERTIFIED - 1 {
+        commit(&mut lagging, slot);
+    }
+    for cap in CERTIFIED..=CERTIFIED + OPEN {
+        receive(&mut lagging, 1, ChainSyncMessage::ChainVote(vote(cap)));
+    }
+    receive(
+        &mut lagging,
+        2,
+        ChainSyncMessage::ChainVote(vote(CERTIFIED)),
+    );
+    // with our echo
+    assert_eq!(lagging.latest_cert, Slot(CERTIFIED));
+    let requests = metablock_requests(&mut lagging);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1, Slot(CERTIFIED - 1)..Slot(CERTIFIED));
+}
+
+// validators 1 and 2 hold the certificate for cap 31, and only 2 finalized
+// slot 31; 3 is silent since. Votes for caps 31 and 32 are f+1 for neither
+#[test]
+fn a_laggard_catches_up_with_validators_at_two_caps() {
+    let certified = |me, other, slots| {
+        let mut sync = up_to_date(me, 4, slots);
+        for from in [other, 3] {
+            receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(31)));
+        }
+        assert_eq!(sync.latest_cert, Slot(31));
+        drain(&mut sync);
+        sync
+    };
+    let mut lagging = up_to_date(0, 4, 20);
+    drain(&mut lagging);
+    receive(&mut lagging, 1, ChainSyncMessage::ChainVote(vote(31)));
+    receive(&mut lagging, 2, ChainSyncMessage::ChainVote(vote(32)));
+    assert!(drain(&mut lagging).is_empty());
+
+    let nodes = [
+        (0, lagging),
+        (1, certified(1, 2, 31)),
+        (2, certified(2, 1, 32)),
+    ];
+    let mut net = Net::new(nodes);
+    net.run(T0 + TimestampDelta::from_millis(3_000));
+    assert_eq!(net.nodes[&0].metablock_tip(), Slot(31));
+    assert_eq!(
+        certs(&net.take(0)).last().map(|cert| cert.vote),
+        Some(vote(31))
+    );
+}
+
 // peers stop repeating votes of certified caps: a laggard may see votes only
 // at the head, so pulled batches wait in the buffer until the chain reaches it
 #[test]
@@ -553,6 +702,35 @@ fn metablock_requests(sync: &mut ChainSync) -> Vec<(u64, Range<Slot>)> {
         .collect()
 }
 
+// Cadence closes the slots of a certificate, so one missing slot is pulled;
+// for f+1 votes alone it is not, since its own commit may still come
+#[test]
+fn a_certificate_above_the_tip_is_pulled_at_any_lag() {
+    // the window keeps the votes at the cap itself, whatever its size
+    for vote_window in [0, config().vote_window] {
+        let mut sync = node(0, 7);
+        sync.config.vote_window = vote_window;
+        for slot in 0..5 {
+            commit(&mut sync, slot);
+        }
+        // f+1 votes and our echo: 4 of the 5 of a quorum
+        for from in 1..=3 {
+            receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(6)));
+        }
+        assert_eq!(sync.own_votes.get(&Slot(6)), Some(&chain_to(6)));
+        assert!(metablock_requests(&mut sync).is_empty());
+        receive(&mut sync, 4, ChainSyncMessage::ChainVote(vote(6)));
+        assert_eq!(sync.latest_cert, Slot(6));
+        let requests = metablock_requests(&mut sync);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1, Slot(5)..Slot(6));
+        // the own commit ends the pull
+        commit(&mut sync, 5);
+        sync.handle_due(T0 + config().pull_retry);
+        assert!(metablock_requests(&mut sync).is_empty());
+    }
+}
+
 // one round: `server` answers every request as if it were the addressee
 fn serve_pulls(lagging: &mut ChainSync, server: &mut ChainSync) -> bool {
     let requests = metablock_requests(lagging);
@@ -575,10 +753,11 @@ fn serve_pulls(lagging: &mut ChainSync, server: &mut ChainSync) -> bool {
 
 #[test]
 fn only_the_outstanding_responder_is_heard_within_its_range() {
-    let mut lagging = node(0, 4);
-    let mut ahead = up_to_date(1, 4, 10);
+    // f+1 votes of 7 and our echo are no certificate, which would pull sooner
+    let mut lagging = node(0, 7);
+    let mut ahead = up_to_date(1, 7, 10);
     drain(&mut ahead);
-    for from in [1, 2] {
+    for from in [1, 2, 3] {
         for cap in 1..=10 {
             receive(&mut lagging, from, ChainSyncMessage::ChainVote(vote(cap)));
         }
@@ -772,6 +951,169 @@ fn a_trickling_responder_is_replaced_at_its_span_deadline() {
     assert_eq!(first_honest, 7, "{asked:?}");
 }
 
+// node 1 leaves out slot 0 and repeats the others: replaced one timeout after
+// its last new slot, not at its span deadline (5 batches x 1 s)
+#[test]
+fn a_responder_repeating_itself_is_replaced_after_the_timeout() {
+    const CAP: u64 = 15;
+    let mut lagging = node(0, 4);
+    for from in [1, 2, 3] {
+        receive(&mut lagging, from, ChainSyncMessage::ChainVote(vote(CAP)));
+    }
+    let mut now = T0;
+    loop {
+        let requests = metablock_requests(&mut lagging);
+        if requests.iter().any(|(to, _)| *to != 1) {
+            break;
+        }
+        now = now + TimestampDelta::from_millis(20);
+        for (to, slots) in requests {
+            let metablocks = (slots.start.get().max(1)..slots.end.get())
+                .map(|slot| (Slot(slot), metablock(slot)))
+                .collect();
+            let inbound = Inbound {
+                sender: NodeId::dummy(to),
+                message: ChainSyncMessage::MetablockResp { metablocks },
+            };
+            lagging.handle(now, ChainSyncInput::Received(inbound));
+        }
+        lagging.handle_due(now);
+    }
+    assert!(now >= T0 + config().responder_timeout);
+    assert!(
+        now <= T0 + config().responder_timeout + config().pull_retry,
+        "{now:?}"
+    );
+
+    // the next one serves the span
+    let mut honest = up_to_date(2, 4, CAP);
+    drain(&mut honest);
+    lagging.handle_due(now + config().pull_retry);
+    while serve_pulls(&mut lagging, &mut honest) {}
+    assert_eq!(lagging.metablock_tip(), Slot(CAP));
+}
+
+// whom a node of `n` that gets no answer asks in each turn of one
+// responder_timeout; `voters[turn]` vote for a new cap as the turn begins
+fn asked_by_turn(me: u64, n: u64, voters: &[Vec<u64>]) -> Vec<u64> {
+    let mut sync = node(me, n);
+    let mut asked = Vec::new();
+    for (turn, voters) in voters.iter().enumerate() {
+        let start = T0 + config().responder_timeout * turn;
+        let vote = vote(5 * (turn as u64 + 1));
+        for from in voters {
+            let inbound = Inbound {
+                sender: NodeId::dummy(*from),
+                message: ChainSyncMessage::ChainVote(vote),
+            };
+            sync.handle(start, ChainSyncInput::Received(inbound));
+        }
+        // the second is a retry; the next votes come before another is due
+        for millis in [1, 801] {
+            sync.handle_due(start + TimestampDelta::from_millis(millis));
+        }
+        let to: BTreeSet<u64> = metablock_requests(&mut sync)
+            .into_iter()
+            .map(|(to, _)| to)
+            .collect();
+        assert_eq!(to.len(), 1, "turn {turn}: {to:?}");
+        asked.extend(to);
+    }
+    asked
+}
+
+// F-cs-same-responder: `HOLDER` alone has the missing slot; before each turn
+// the silent colluders choose who of them votes, knowing whom we would ask
+#[test]
+fn colluders_cannot_keep_the_only_holder_from_being_asked() {
+    const N: u64 = 11;
+    const HOLDER: u64 = 9;
+    const COLLUDERS: [u64; 3] = [0, 8, 10];
+    for me in 1..=7 {
+        let mut turns: Vec<Vec<u64>> = Vec::new();
+        loop {
+            let schedules = (0..1u32 << COLLUDERS.len()).map(|picked| {
+                let votes = |id: &u64| match COLLUDERS.iter().position(|c| c == id) {
+                    Some(colluder) => picked & (1 << colluder) != 0,
+                    None => *id != me,
+                };
+                let mut schedule = turns.clone();
+                schedule.push((0..N).filter(votes).collect());
+                schedule
+            });
+            let avoids =
+                |schedule: &Vec<Vec<u64>>| asked_by_turn(me, N, schedule).last() != Some(&HOLDER);
+            let Some(schedule) = schedules.rev().find(avoids) else {
+                break;
+            };
+            turns = schedule;
+            // the holder, never asked, precedes whoever had a turn: at most
+            // one turn for each validator but us and the holder
+            assert!(turns.len() as u64 <= N - 2, "node {me} never asks");
+        }
+    }
+}
+
+// 0 answers garbage without slot 0, then 7 and 8 end the pull: they evict
+// their votes for its cap. 1, asked first in the next pull, is not blamed
+#[test]
+fn an_ended_pull_leaves_nothing_to_the_next() {
+    let vote_all = |sync: &mut ChainSync, voters: &[u64], cap| {
+        for from in voters {
+            receive(sync, *from, ChainSyncMessage::ChainVote(vote(cap)));
+        }
+    };
+    let response = |slots: Range<u64>, metablock_of: fn(u64) -> Metablock| {
+        let metablocks = slots.map(|slot| (Slot(slot), metablock_of(slot))).collect();
+        ChainSyncMessage::MetablockResp { metablocks }
+    };
+    let one_vote_each = ChainSyncConfig {
+        max_votes_per_validator: 1,
+        ..config()
+    };
+    let mut sync = ChainSync::new(one_vote_each, NodeId::dummy(2));
+    sync.handle(T0, ChainSyncInput::Epoch(epoch_of(10)));
+
+    vote_all(&mut sync, &[0, 1, 7, 8], 20);
+    let requests = metablock_requests(&mut sync);
+    assert!(!requests.is_empty());
+    for (to, slots) in requests {
+        assert_eq!(to, 0);
+        let slots = slots.start.get().max(1)..slots.end.get();
+        receive(&mut sync, 0, response(slots, |slot| metablock(slot + 1)));
+    }
+    assert!(!sync.pulled.is_empty());
+    vote_all(&mut sync, &[7, 8], 1_000);
+    assert!(sync.pull.is_none());
+    drain(&mut sync);
+
+    vote_all(&mut sync, &[1, 3, 4, 5], 21);
+    loop {
+        let requests = metablock_requests(&mut sync);
+        if requests.is_empty() {
+            break;
+        }
+        for (to, slots) in requests {
+            assert_eq!(to, 1);
+            let slots = slots.start.get()..slots.end.get();
+            receive(&mut sync, 1, response(slots, metablock));
+        }
+    }
+    assert_eq!(sync.metablock_tip(), Slot(21));
+}
+
+// F-cs-same-responder: 6 misses the votes of some turns; once back it goes
+// before everyone who had a turn, even if all others had theirs meanwhile
+#[test]
+fn a_voter_that_was_away_keeps_its_place() {
+    let regular = [1, 2, 3, 4];
+    let voters: Vec<Vec<u64>> = [&[][..], &[], &[], &[], &[], &[5, 6], &[5], &[5, 6], &[5, 6]]
+        .iter()
+        .map(|others| [&regular[..], others].concat())
+        .collect();
+    assert_eq!(asked_by_turn(0, 7, &voters), [1, 2, 3, 4, 1, 5, 2, 6, 3]);
+}
+
 // the head runs more than vote_window past the span's cap during a pull:
 // the certs it forms would prune the votes the span validates against
 #[test]
@@ -865,8 +1207,9 @@ fn a_reply_after_a_retry_is_still_heard() {
 
 #[test]
 fn a_pulled_chain_that_misses_the_votes_is_dropped() {
-    let mut sync = node(0, 4);
-    for from in [1, 2] {
+    // f+1 votes of 7 and our echo are no certificate, which would pull sooner
+    let mut sync = node(0, 7);
+    for from in [1, 2, 3] {
         for cap in 1..=6 {
             receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(cap)));
         }
@@ -891,22 +1234,26 @@ fn a_pulled_chain_that_misses_the_votes_is_dropped() {
     assert_eq!(sync.metablock_tip(), Slot(2));
     assert!(sync.pulled.is_empty());
 
-    // the next request skips the blamed responder, even on its turn
-    let mut honest = up_to_date(3, 4, 6);
-    drain(&mut honest);
-    for round in 0..3 {
-        sync.handle_due(T0 + TimestampDelta::from_millis(1_000 * (round + 1)));
+    // the others stay silent for a turn each: the third turn would be the
+    // liar's again, and is skipped
+    let mut asked = Vec::new();
+    let mut now = T0;
+    for _ in 0..3 {
+        sync.handle_due(now);
         let requests = metablock_requests(&mut sync);
-        assert!(requests.iter().all(|(to, _)| *to != liar));
-        for (to, slots) in requests {
-            receive(&mut honest, 0, ChainSyncMessage::MetablockReq { slots });
-            for output in drain(&mut honest) {
-                if let ChainSyncOutput::Send(Outbound { message, .. }) = output {
-                    receive(&mut sync, to, message);
-                }
-            }
-        }
+        assert!(!requests.is_empty());
+        assert!(requests.iter().all(|(to, _)| *to != liar), "{asked:?}");
+        asked.push(requests[0].0);
+        now = now + config().responder_timeout;
     }
+    assert_ne!(asked[0], asked[1]);
+    assert_eq!(asked[0], asked[2]);
+
+    // then the one asked last answers the retry
+    let mut honest = up_to_date(asked[2], 7, 6);
+    drain(&mut honest);
+    sync.handle_due(T0 + config().responder_timeout * 2 + config().pull_retry);
+    while serve_pulls(&mut sync, &mut honest) {}
     assert_eq!(sync.metablock_tip(), Slot(6));
     assert_eq!(sync.committed_via_chain_sync(Slot(2)), Some(true));
 }

@@ -836,6 +836,45 @@ mod tests {
         assert!(handoffs(&outputs).is_empty());
     }
 
+    // Refreshed votes for two states are f+1 for neither: State Sync relies on
+    // Chain Sync to keep the chain moving until both execute a common state
+    #[test]
+    fn a_laggard_between_votes_for_two_states_syncs_at_their_next_common_one() {
+        let mut ahead = [1, 2].map(|id| (id, small_node(id, 4)));
+        for (id, sync) in &mut ahead {
+            for slot in 40..=39 + *id {
+                let executed = StateSyncInput::Executed(state(slot, slot as u8));
+                sync.handle(Timestamp::GENESIS, executed);
+            }
+            drain(sync);
+        }
+        let mut lagging = small_node(0, 4);
+        let mut now = Timestamp::GENESIS;
+        for _ in 0..5 {
+            now = now + StateSyncConfig::default().vote_refresh;
+            for (id, sync) in &mut ahead {
+                sync.handle_due(now);
+                let sent = sent_votes(&drain(sync));
+                assert_eq!(sent, [StateVote::from(state(39 + *id, 39 + *id as u8))]);
+                vote_from(&mut lagging, *id, 39 + *id, 39 + *id as u8);
+            }
+        }
+        assert!(!lagging.is_syncing());
+        assert!(sent_votes(&drain(&mut lagging)).is_empty());
+
+        // the chain moves: validator 1 executes slot 41 too
+        vote_from(&mut lagging, 1, 41, 41);
+        assert_eq!(requests(&drain(&mut lagging))[0].1, Slot(41));
+        respond(&mut lagging, 2, state(41, 41));
+        assert_eq!(
+            handoffs(&drain(&mut lagging)),
+            vec![
+                ("apply", Slot(41), hash(41)),
+                ("anchor", Slot(41), hash(41))
+            ]
+        );
+    }
+
     #[test]
     fn a_response_without_a_quorum_is_held_until_votes_back_it() {
         let mut sync = small_node(0, 8);

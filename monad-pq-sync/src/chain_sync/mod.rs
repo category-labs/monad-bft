@@ -57,8 +57,9 @@ use super::quorum::{Electorate, VoteTally, same_validators};
 
 #[derive(Clone, Debug)]
 pub struct ChainSyncConfig {
-    // pull only when f+1 validators vote a cap this many slots past the
-    // metablock tip, so Cadence's own commits are not raced
+    // without a certificate above the metablock tip, pull only when f+1
+    // validators vote a cap this many slots past it, so Cadence's own
+    // commits are not raced
     pub lag_threshold: u64,
     // slots per MetablockReq; a MetablockResp of more than 7 slots of 5
     // lanes exceeds one 1472 B frame (F-compat)
@@ -75,8 +76,9 @@ pub struct ChainSyncConfig {
     pub proposal_timeout: TimestampDelta,
     // slots above the emit tip whose missing proposals are requested
     pub proposal_window: u64,
-    // the latest own vote is resent once this long after the last send,
-    // the paper's cumulative FinalizedUpTo (§6). deviation(F-cs-repeat)
+    // the latest own vote and the one at the latest certificate are resent
+    // once this long after the last send, the paper's cumulative
+    // FinalizedUpTo (§6). deviation(F-cs-repeat)
     pub vote_refresh: TimestampDelta,
     // emitted slots kept (and persisted) below the emit tip, for serving;
     // also the most metablocks held above the emit tip. Memory: lanes ×
@@ -84,6 +86,8 @@ pub struct ChainSyncConfig {
     pub retention: u64,
     // votes kept below the latest certificate's cap
     pub vote_window: u64,
+    // at least 2W - p + 1: a vote per slot the Conductor may hold open, and
+    // the one at the certified cap; the lowest are evicted first
     pub max_votes_per_validator: usize,
 }
 
@@ -104,7 +108,7 @@ impl Default for ChainSyncConfig {
             // node just under that lag needs next
             retention: 4_000,
             vote_window: 64,
-            max_votes_per_validator: 128,
+            max_votes_per_validator: 512,
         }
     }
 }
@@ -179,8 +183,11 @@ const MAX_OUTSTANDING: usize = 4;
 // further behind the target than at its selection.
 struct Pull {
     target: ChainVote,
-    // rotates the choice of a new responder
-    attempt: usize,
+    // responders chosen so far
+    turns: usize,
+    // the last turn of each: the next is the candidate whose turn is longest
+    // ago, whoever joins or leaves the candidates
+    last_turn: BTreeMap<NodeId, usize>,
     next_due: Timestamp,
     responder: Option<NodeId>,
     // the last progress from the responder, or its selection
@@ -570,7 +577,8 @@ impl ChainSync {
                     tracing::error!(?vote, "f+1 chain votes contradict our chain");
                     return;
                 }
-                // older than what we retain
+                // unknown, as below an Anchor: a chain that we do not hold.
+                // deviation(F-cs-echo-anchor)
                 None => return,
             }
         }
@@ -833,7 +841,11 @@ impl ChainSync {
             }
             fresh.push((slot, (metablock, sender)));
         }
-        let added = !fresh.is_empty();
+        // a slot pulled before is no progress, or a responder that repeats
+        // itself keeps its turn
+        let added = fresh
+            .iter()
+            .any(|(slot, _)| !self.pulled.contains_key(slot));
         self.pulled.extend(fresh);
         // progress: ask for the next batch at once
         if added && let Some(pull) = &mut self.pull {
@@ -936,15 +948,21 @@ impl ChainSync {
         let lag = self.config.lag_threshold;
         let active = target.is_some_and(|target| {
             let far = target.cap.get() > self.meta_tip.get().saturating_add(lag);
-            far || (self.pull.is_some() && target.cap > self.meta_tip)
+            // our certificate closed these slots in Cadence: no repeat of
+            // their messages brings them any more
+            let closed = self.latest_cert > self.meta_tip;
+            far || (target.cap > self.meta_tip && (closed || self.pull.is_some()))
         });
         let Some(target) = target.filter(|_| active) else {
+            // or the first responder of the next pull is blamed for them
+            self.pulled.clear();
             self.pull = None;
             return;
         };
         let pull = self.pull.get_or_insert(Pull {
             target,
-            attempt: 0,
+            turns: 0,
+            last_turn: BTreeMap::new(),
             next_due: now,
             responder: None,
             since: now,
@@ -967,7 +985,7 @@ impl ChainSync {
             return;
         };
         pull.next_due = now + self.config.pull_retry;
-        let (target, attempt) = (pull.target, pull.attempt);
+        let target = pull.target;
         let slot = Self::vote_slot(target.cap).expect("cap above zero");
         let Some(electorate) = self.electorate(slot) else {
             return;
@@ -1022,8 +1040,12 @@ impl ChainSync {
             Some(responder) => responder,
             None => {
                 // a new responder serves a new span from the tip
-                let responder = candidates[attempt % candidates.len()];
-                pull.attempt += 1;
+                let responder = candidates
+                    .into_iter()
+                    .min_by_key(|node| pull.last_turn.get(node))
+                    .expect("not empty");
+                pull.turns += 1;
+                pull.last_turn.insert(responder, pull.turns);
                 if pull.responder.is_some() {
                     self.pulled.clear();
                 }
@@ -1299,14 +1321,26 @@ impl Component for ChainSync {
         let refresh_due = self
             .last_vote_at
             .is_some_and(|at| at + self.config.vote_refresh <= now);
-        if let Some(vote) = self.latest_vote.filter(|_| refresh_due) {
-            let slot = Self::vote_slot(vote.cap).expect("cap above zero");
-            if let Some(electorate) = self.electorate(slot) {
-                self.outbox.push_back(ChainSyncOutput::Send(Outbound {
-                    to: Recipients::Validators(slot, electorate.everyone()),
-                    message: ChainSyncMessage::ChainVote(vote),
-                    qos: Qos::default(),
-                }));
+        if let Some(latest) = self.latest_vote.filter(|_| refresh_due) {
+            // votes count by exact cap and our latest ones may differ: f+1 of
+            // us share the highest certified cap, whose votes repeat no more
+            let certified = self
+                .own_votes
+                .get(&self.latest_cert)
+                .filter(|_| self.latest_cert != latest.cap)
+                .map(|chain_hash| ChainVote {
+                    cap: self.latest_cert,
+                    chain_hash: *chain_hash,
+                });
+            for vote in certified.into_iter().chain([latest]) {
+                let slot = Self::vote_slot(vote.cap).expect("cap above zero");
+                if let Some(electorate) = self.electorate(slot) {
+                    self.outbox.push_back(ChainSyncOutput::Send(Outbound {
+                        to: Recipients::Validators(slot, electorate.everyone()),
+                        message: ChainSyncMessage::ChainVote(vote),
+                        qos: Qos::default(),
+                    }));
+                }
             }
             self.last_vote_at = Some(now);
         }
