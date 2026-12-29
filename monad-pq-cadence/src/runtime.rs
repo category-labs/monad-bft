@@ -250,7 +250,12 @@ impl Runtime {
     // A record shows that the slot was opened and took part: an own vote
     // with a root, a path vote that is not all-fast-⊥, an adopted
     // metablock or Coda's memory. A declined or materialized slot casts
-    // none of them.
+    // none of them. Neither does an opened slot that has only cast ⊥: one
+    // before its vote, or one that finalized the empty metablock and
+    // started no fallback (P-fallback-on-demand). After a restart with a
+    // clock behind its start, such a slot takes part again when the clock
+    // reaches the start, where the gate opens it; until then it drops the
+    // Coda messages, which their senders repeat.
     fn participated(record: &SlotPersist) -> bool {
         let root = |entries: &Metablock| entries.iter().any(|entry| *entry != Entry::Excluded);
         let not_fast_bot = |entries: &Lanes<PathEntry>| {

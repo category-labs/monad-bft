@@ -168,7 +168,7 @@ enum Torn {
     AllButLast,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 struct RootId {
     slot: Slot,
     lane: u8,
@@ -301,13 +301,19 @@ struct Node {
     // messages repeated until CapAgreed
     live: Vec<(Slot, Recipients, CadenceWireMsg)>,
     da: SimDa,
+    // the signed headers a crash took from the node's DA, each with the
+    // owners of the chunks it held with it (F-da-replay)
+    da_lost: Vec<(RootId, BTreeSet<u64>)>,
     trace: Trace,
     monitor: Monitor,
     rewrite: Option<Rewrite>,
     torn: Option<Torn>,
     // the node's clock minus the true time, in nanoseconds
     offset: i128,
-    // the highest cap of a chain cert delivered
+    // The highest cap of a chain cert the node holds: delivered, and not
+    // lost in a crash before it was written. Chain Sync keeps its latest
+    // cert in memory only, so after a restart it certifies again, from the
+    // votes that the others refresh, whatever the store of Cadence lacks.
     certified: u64,
 }
 
@@ -521,6 +527,7 @@ impl Sim {
                 store: PersistStore::default(),
                 live: Vec::new(),
                 da: SimDa::new(Timestamp::GENESIS),
+                da_lost: Vec::new(),
                 trace: Trace::default(),
                 monitor,
                 rewrite: None,
@@ -728,6 +735,12 @@ impl Sim {
                 }
                 node.cadence = Some(cadence);
                 node.torn = None;
+                // a cert whose write the crash cut short comes again
+                let agreed = node.store.entries().find_map(|(_, value)| match value {
+                    PersistValue::Conductor(conductor) => Some(conductor.agreed_cap.get()),
+                    PersistValue::Slot(_) => None,
+                });
+                node.certified = agreed.unwrap_or(0);
                 node.monitor.restart(&node.store);
                 node.da = SimDa::new(self.now);
                 self.with_node(id, |cadence, now| cadence.recovered(now));
@@ -779,6 +792,13 @@ impl Sim {
         node.torn = None;
         // the network's repeats and DA die with the process
         node.live.clear();
+        for ((slot, lane), lane_held) in &node.da.proposals {
+            for held in lane_held.iter().filter(|held| held.has_header) {
+                let (slot, lane, pid) = (*slot, *lane, held.pid);
+                let root = RootId { slot, lane, pid };
+                node.da_lost.push((root, held.chunks_of.clone()));
+            }
+        }
         node.da = SimDa::new(self.now);
         self.queue
             .retain(|_, ev| !matches!(ev, Ev::Da { to, .. } if *to == id));
@@ -1355,6 +1375,57 @@ impl Sim {
         let j = Lane::new_unchecked(root.lane);
         let event = CadenceInput::DAEvent(root.slot, ChorusDAEvent { j, event });
         self.with_node(to, |cadence, now| cadence.handle(now, event));
+    }
+
+    // The roots of a slot that no pull brings any more (F-da-replay): a
+    // crash took the signed header from a validator's DA, and no validator
+    // holds it or is about to. A header comes only from the dissemination,
+    // which is not repeated, or from a validator that holds it.
+    fn roots_lost_for_good(&self, slot: Slot) -> Vec<RootId> {
+        let mut roots: Vec<RootId> = Vec::new();
+        let lost = self.nodes.iter().flat_map(|node| node.da_lost.iter());
+        for (root, _) in lost.filter(|(root, _)| root.slot == slot) {
+            let holds = |node: &Node| {
+                let lane = node.da.proposals.get(&(root.slot, root.lane));
+                let mut held = lane.into_iter().flatten();
+                held.any(|held| held.pid == root.pid && held.has_header)
+            };
+            let brings = |ev: &Ev| {
+                matches!(
+                    ev,
+                    Ev::Da { root: other, step: DaStep::Disseminated | DaStep::Served { .. }, .. }
+                        if other == root
+                )
+            };
+            if !roots.contains(root)
+                && !self.nodes.iter().any(holds)
+                && !self.queue.values().any(brings)
+            {
+                roots.push(*root);
+            }
+        }
+        roots
+    }
+
+    // What a DA that persisted these roots would hold after the restarts:
+    // each validator gets back what its crashes took of them.
+    fn restore_da(&mut self, roots: &[RootId]) {
+        for id in 0..self.n {
+            let node = &self.nodes[id as usize];
+            if node.cadence.is_none() {
+                continue;
+            }
+            for (root, chunks_of) in node.da_lost.clone() {
+                let da = &self.nodes[id as usize].da;
+                if !roots.contains(&root) || !da.deadlines.contains_key(&root.slot) {
+                    continue;
+                }
+                self.da_header(id, root);
+                let held = self.nodes[id as usize].da.held(root);
+                held.chunks_of.extend(chunks_of);
+                self.da_decode(id, root);
+            }
+        }
     }
 
     fn planned(&self, root: RootId) -> Root {
@@ -2456,6 +2527,59 @@ fn coda_decides_in_view_one_with_its_leader_offline() {
         assert!(voted >= prepared + DELTA * 2, "node {id}");
         assert!(*time < prepared + DELTA * 4, "node {id}");
         assert!(sim.commit(id, 3).is_some(), "node {id} kept going");
+    }
+}
+
+// deviation(P-fallback-on-demand). Validator 0 is Byzantine: its vote for
+// the root of lane 0 reaches nodes 2 and 3, which hold the root, and its
+// fast path vote for it reaches node 3 only; then it says nothing. Node 3
+// finalizes on the fast path, alone: fewer than f + 1 correct validators
+// did, so the halting gadget finalizes nobody. Nodes 1 and 2 need the
+// fallback and start it at D + 2Δ, and it has a quorum only with node 3,
+// which starts it when their first Coda messages arrive. All three halt
+// within Λ.
+#[test]
+fn a_validator_that_finalized_alone_joins_the_fallback_of_the_others() {
+    let mut sim = Sim::new(4, 1);
+    assert_eq!(sim.index(0), ValidatorIndex::new_unchecked(0));
+    sim.drop = Box::new(|from, _, _| from == 0);
+    sim.plan(0, 0, vec![partial(0, 0, &[0, 2, 3])]);
+    let d = deadline(0);
+    sim.inject_vote(d, 0, &[2, 3], &[root(0, 0)]);
+    sim.inject_vote(d, 0, &[1], &[Entry::Excluded]);
+    sim.inject_path(d + LATENCY, 0, &[3], &[PathEntry::Fast(root(0, 0))]);
+    sim.start();
+    sim.run_until(deadline(12));
+    sim.check_invariants();
+
+    let k = CadenceConfig::views_to_a_correct_leader(&sim.stake_of);
+    let lambda = DELTA * CadenceConfig::halt_bound_deltas(k) as usize;
+    let first_coda = |id| {
+        let sent = coda_sent(sim.trace(id), 0, 0);
+        sent.first().map(|(time, _)| *time).expect("took part")
+    };
+    let (fast, _, metablock, path) = sim.commit(3, 0).expect("committed");
+    assert_eq!(*metablock, sim.full_metablock(0));
+    assert_eq!(*path, CommitPath::Fast);
+    for id in [1, 2] {
+        let (_, _, metablock, path) = sim.commit(id, 0).expect("committed");
+        assert_eq!(*metablock, sim.full_metablock(0), "node {id}");
+        assert_eq!(*path, CommitPath::Coda, "node {id}");
+        assert_eq!(first_coda(id), d + DELTA * 2, "node {id}");
+    }
+    // finalized before the adoption was due, and asked one latency after it
+    assert!(*fast < d + DELTA * 2);
+    assert_eq!(first_coda(3), d + DELTA * 2 + LATENCY);
+    for id in 1..4 {
+        assert_eq!(sim.adopted(id, 0, 0), Some(root(0, 0)), "node {id}");
+        let completed = SlotLifecycle::Completed { slot: Slot(0) };
+        let mut lifecycle = sim.trace(id).lifecycle.iter();
+        let (halted, _) = lifecycle
+            .find(|(_, event)| *event == completed)
+            .expect("halted");
+        assert!(*halted <= d + lambda, "node {id}: halted at {halted:?}");
+        assert!(sim.probe(id).declined.is_empty(), "node {id}");
+        assert!(sim.commit(id, 8).is_some(), "node {id} kept going");
     }
 }
 
@@ -3593,6 +3717,50 @@ fn a_full_stall_heals_with_a_constant_number_of_range_messages() {
             // between: the same for a backlog of 14 slots and one of 54
             assert!(count[0] <= 2 && (1..=2).contains(&count[1]), "{count:?}");
             assert!((1..=2).contains(&count[2]), "{count:?}");
+        }
+    }
+}
+
+// deviation(P-fallback-on-demand). The B slots that were open during the
+// stall get their votes after the heal, past D + 2Δ: one call casts the path
+// vote, finalizes on the fast path and finds the clean sets. Every validator
+// finalizes so, nobody needs the fallback, and no Coda message is sent for
+// any slot.
+#[test]
+fn a_full_stall_heals_without_a_coda_message() {
+    let b = 6;
+    let Stalled {
+        mut sim,
+        declined,
+        healed,
+    } = full_stall(b, 40);
+    let open = 4..declined.start;
+    assert_eq!(open.end - open.start, b);
+    for id in 0..4 {
+        for slot in open.clone() {
+            assert_eq!(opened_at(sim.trace(id), slot).len(), 1, "slot {slot}");
+            assert!(sim.commit(id, slot).is_none(), "slot {slot} is stalled");
+            assert!(healed > deadline(slot) + DELTA * 2);
+        }
+    }
+    sim.heal();
+    sim.run_until(healed + INTERVAL * 14);
+    sim.check_invariants();
+    let end = declined.end + 12;
+    for id in 0..4 {
+        let trace = sim.trace(id);
+        for slot in 0..end {
+            let (_, _, _, path) = sim.commit(id, slot).expect("committed");
+            assert_eq!(*path, CommitPath::Fast, "node {id}, slot {slot}");
+            let completed = SlotLifecycle::Completed { slot: Slot(slot) };
+            assert!(trace.lifecycle.iter().any(|(_, e)| *e == completed));
+            assert!(fallback_sent(trace, slot).is_empty(), "slot {slot}");
+            let adopted = sim.record(id, slot).and_then(|r| r.adopted.as_ref());
+            assert!(adopted.is_none(), "node {id}, slot {slot}");
+        }
+        for slot in open.clone() {
+            let (_, _, metablock, _) = sim.commit(id, slot).expect("committed");
+            assert_eq!(*metablock, sim.full_metablock(slot));
         }
     }
 }

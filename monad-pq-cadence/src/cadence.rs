@@ -91,9 +91,11 @@ const CODA_FAILED_VIEW_DELTAS: u64 = CODA_VIEW_TIMEOUT_DELTAS + 5;
 // VOTE-2.
 const CODA_DECIDING_VIEW_DELTAS: u64 = 5;
 // Λ − ℓ_fb in Δ: 2 until a first correct validator takes part, 3 until all
-// do, 3 until Coda has its input (1 for the votes, 1 for the path votes
-// and the data deadline, 1 for the clean sets), 2 from its decision to the
-// last halt, and 1 that the derivation does not need.
+// do, 3 until a validator that has not finalized gives Coda its input (1
+// for the votes, 1 for the path votes and the data deadline, 1 for the
+// clean sets), 1 until its first Coda message makes those that finalized
+// give theirs, and 2 from Coda's decision to the last halt. The derivation
+// needs all of it.
 const HALT_BEFORE_CODA_DELTAS: u64 = 11;
 
 impl CadenceConfig {
@@ -117,15 +119,22 @@ impl CadenceConfig {
     /// `max(GST, D) + 2Δ`, the slot ends empty within `3Δ`. Otherwise all
     /// of them take part within `d = 3Δ` of the first one, and from the
     /// time `P` at which all take part they halt within
-    /// `ℓ_Q = 3Δ + ℓ_fb + 2Δ`, and 1Δ is added to that.
+    /// `ℓ_Q = 4Δ + ℓ_fb + 2Δ`.
     ///
     /// Before Coda. By `P + Δ` every correct validator holds every correct
     /// vote. By `P + 2Δ` it has sent its path vote: a lane whose root DA has
     /// not resolved gets the fallback entry ⊥ at the data deadline
     /// `D + 2Δ`, which is at most `P + 2Δ`. By `P + 3Δ` it holds every
-    /// correct path vote, has a clean set on every lane and gives Coda its
-    /// input, if DA resolved the root of every correct fast entry by then
-    /// (one pull and its answer from `P + Δ`: the base's premise).
+    /// correct path vote and has a clean set on every lane, if DA resolved
+    /// the root of every correct fast entry by then (one pull and its
+    /// answer from `P + Δ`: the base's premise). A validator that has not
+    /// finalized then gives Coda its input. One that has finalized gives it
+    /// when a Coda message of another validator arrives (the slot instance's
+    /// P-fallback-on-demand). If every correct validator has finalized by
+    /// `P + 3Δ` and none gave its input, all hold a quorum of `Finalized`
+    /// and halt by `P + 4Δ`. Otherwise the first Coda message of one that
+    /// gave its input reaches the others by `P + 4Δ`, and all have given
+    /// theirs by then: `T0 ≤ P + 4Δ`.
     ///
     /// Coda, one instance per lane, from the time `T0` at which every
     /// correct validator takes part and has given its input. Let `W` be the
@@ -150,8 +159,7 @@ impl CadenceConfig {
     /// The bound assumes that a message is delivered within Δ after GST,
     /// also to a validator that opens the slot late. Here what a declined
     /// slot dropped comes again with the sender's next repeat, so the
-    /// repeater's longest gap adds to the bound; the 1Δ of slack does not
-    /// cover it.
+    /// repeater's longest gap adds to the bound, which has no slack for it.
     pub fn halt_bound_deltas(views_to_a_correct_leader: u64) -> u64 {
         CODA_FAILED_VIEW_DELTAS
             .saturating_mul(views_to_a_correct_leader)
@@ -467,11 +475,19 @@ mod tests {
         NonZeroU64::new(span.div_ceil(100)).unwrap()
     }
 
-    // the constants against the ones of monad-pq-coda: T = 4
+    // The constants against the ones of monad-pq-coda, T = 4, and against
+    // the terms of the derivation: 2Δ until a first correct validator takes
+    // part, 3Δ until all do, 3Δ until the clean sets, 1Δ until those that
+    // finalized are asked, (T + 5)k + 5 for Coda, 2Δ until the last halt.
     #[test]
     fn the_halt_bound_is_sixteen_and_nine_per_view() {
         for k in [1u64, 2, 11, 64] {
             assert_eq!(CadenceConfig::halt_bound_deltas(k), 16 + 9 * k);
+            let coda = (CODA_VIEW_TIMEOUT_DELTAS + 5) * k + 5;
+            assert_eq!(
+                CadenceConfig::halt_bound_deltas(k),
+                2 + 3 + 3 + 1 + coda + 2
+            );
         }
         assert_eq!(CadenceConfig::halt_bound_deltas(u64::MAX), u64::MAX);
     }

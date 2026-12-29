@@ -37,6 +37,16 @@
 //! and the runtime sends it in the validator's range of that kind. A range
 //! of another validator that covers the slot reaches the instance through
 //! [`QuantumChorus::inject`], as that sender's per-slot message.
+//!
+//! deviation(P-fallback-on-demand): a validator that finalized the slot, on
+//! any path, before it started the fallback starts it only once another
+//! validator sent it a Coda message for the slot. A validator that has not
+//! finalized starts it as in Alg. 1, so whoever needs the fallback asks for
+//! it with its first Coda message, and the others join within Δ. Without
+//! the rule every validator starts the fallback in every slot that it
+//! finalizes after `D + 2Δ`, also when all of them finalize on the fast
+//! path together and the halting gadget ends the slot one message later:
+//! after a long stall that is every slot that was open in it.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -123,6 +133,10 @@ pub struct QuantumChorus {
     // digests, the oldest first
     forgeries: BTreeMap<ValidatorIndex, VecDeque<[u8; 32]>>,
     coda_wake: Option<Timestamp>,
+    // Another validator sent a Coda message for the slot while it took part.
+    // Not in the record: the senders repeat their Coda messages for as
+    // long as they have not halted the slot.
+    asked: bool,
     // the fallback's record of a recovered slot, resumed when the gate
     // opens the slot again
     fallback_deferred: bool,
@@ -474,7 +488,9 @@ impl QuantumChorus {
                         Choice::Empty => Entry::Excluded,
                     };
                     if self.context.may_name(*lane, named) {
+                        // counted before the own input, if this starts it
                         self.fallback.handle_message(now, sender, *lane, *message);
+                        self.asked = true;
                     }
                 }
                 true
@@ -536,6 +552,7 @@ impl QuantumChorus {
             pins: Pins::default(),
             forgeries: BTreeMap::new(),
             coda_wake: None,
+            asked: false,
             fallback_deferred: false,
             steps_scheduled: false,
             outputs: VecDeque::new(),
@@ -685,9 +702,15 @@ impl QuantumChorus {
         }
     }
 
-    // Steps 4 and 5, which start the fallback, also after finalizing
+    // Steps 4 and 5, which start the fallback.
+    // deviation(P-fallback-on-demand): after finalizing only once another
+    // validator sent a Coda message for the slot. The fallback runs until
+    // the halt from then on.
     fn adopt(&mut self, now: Timestamp) {
         if !self.participating || self.record.adopted.is_some() || now < self.after_deadline(2) {
+            return;
+        }
+        if self.record.finalized.is_some() && !self.asked {
             return;
         }
         if let Some(adopted) = self.every_lane(|lane| lane.adopt()) {

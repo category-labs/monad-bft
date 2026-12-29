@@ -461,10 +461,10 @@ Examples, computed from the formulas above and not measured (equal stake, Δ = 2
 `ℓ_Q` the halting latency of a slot once every correct validator takes part. If no correct
 validator takes part before `max(GST, D_s) + 2Δ`, the slot ends empty within `3Δ` (the declined
 mode waits for no data); otherwise all take part within `d_tot` of the first. This part is the
-specification's and does not depend on Coda or on Step 3. Here `ℓ_Q = 3Δ + ℓ_fb + 2Δ` is
+specification's and does not depend on Coda or on Step 3. Here `ℓ_Q = 4Δ + ℓ_fb + 2Δ` is
 derived from the slot consensus and from Coda as they are implemented, with
-`ℓ_fb = ((T_c + 5)·k + 5)Δ = (9k + 5)Δ` Coda's latency. That gives `Λ = (15 + 9k)Δ`; the
-configuration uses `(16 + 9k)Δ`, one Δ more.
+`ℓ_fb = ((T_c + 5)·k + 5)Δ = (9k + 5)Δ` Coda's latency. That gives `Λ = (16 + 9k)Δ`, the
+value of the configuration, without slack.
 
 Before Coda. Let every correct validator take part by `t` and `P = max(t, GST, D_s)`:
 
@@ -473,13 +473,14 @@ Before Coda. Let every correct validator take part by `t` and `P = max(t, GST, D
 | `P` | it has cast its vote: at `D_s`, when it declined, or at once when it opened the slot late |
 | `P + Δ` | it holds every correct vote. A root that correct validators with a small quorum of the stake voted for is a candidate and is pinned with all of them |
 | `P + 2Δ` | it has sent its path vote: the round is over at `D_s + Δ` with the votes of a quorum, and a lane that still waits for DA gets the fallback entry ⊥ at the data deadline `D_s + 2Δ ≤ P + 2Δ` |
-| `P + 3Δ` | it holds every correct path vote and accepts their entries, has a clean set on every lane, adopts and gives Coda its input. For the root of a correct fast entry this needs DA: the root has a quorum of votes, so it is a candidate at every correct validator by `P + Δ`, and DA decodes it by one pull and its answer |
+| `P + 3Δ` | it holds every correct path vote and accepts their entries and has a clean set on every lane. If it has not finalized, it adopts and gives Coda its input. For the root of a correct fast entry this needs DA: the root has a quorum of votes, so it is a candidate at every correct validator by `P + Δ`, and DA decodes it by one pull and its answer |
+| `P + 4Δ` | it has given Coda its input, or it has halted. A validator that finalized before its clean sets were complete gives its input only when a Coda message of another validator arrives (`docs/pq-node-api/findings.md` P-fallback-on-demand). If no correct validator gave its input by `P + 3Δ`, all of them have finalized by then, each holds the `Finalized` of the others Δ later, and all halt. Otherwise the first Coda message of a correct validator that gave its input reaches every other one by `P + 4Δ`, and that one has its clean sets since `P + 3Δ` |
 
 Two premises are the base's and are not checked here: DA answers a pull within one round trip
 after GST, and a small quorum (by stake) of correct holders is enough to decode.
 
 Coda. One instance runs per lane; the instances are independent, share the leader of a view
-number and send their messages of one step in one message. Let `T0 ≤ P + 3Δ` be the time from
+number and send their messages of one step in one message. Let `T0 ≤ P + 4Δ` be the time from
 which every correct validator takes part and has given its input, and `W` the highest view of a
 lane that a correct validator entered by `T0` (0: none). The rules are those of
 `monad-pq-coda`: a validator sends SAFE for a value on a quorum of CANDIDATE or a small quorum
@@ -514,17 +515,20 @@ validator halted before all decided, all halt Δ later. If one halted earlier, a
 correct `Finalized` was sent before, all finalize within Δ and halt within 2Δ of that halt. So
 the last halt is at most 2Δ after the time by which Coda decides.
 
-Sum: `2Δ + 3Δ + 3Δ + (9k + 5)Δ + 2Δ = (15 + 9k)Δ`. The constant of the configuration,
-`(16 + 9k)Δ`, was set for a Step 3 that waited until `D_s + 3Δ` and for the earlier Coda, whose
-view timeout was 5Δ and whose view cost `(5 + 4)Δ`. The view of this Coda costs the same 9Δ
-(`(4 + 5)Δ`: its entry takes a round more), so the term of Coda is unchanged and has no slack,
-and the one Δ of Step 3 is kept as slack. It is not removed, because the bound rests on a
-premise the node does not meet exactly: a message is delivered within Δ after GST, also to a
-validator that opens the slot late. A slot in declined mode drops votes with roots, path votes
-and Coda messages, and gets them again with the sender's next repeat, which comes up to the
-repeater's back-off limit later (4Δ by default, 2Δ while the slot makes progress; §7). The time
-by which all hold a message sent before `P` is then `P` plus that gap plus Δ, and Λ grows by
-the gap. The slack does not cover it (§13.3).
+Sum: `2Δ + 3Δ + 4Δ + (9k + 5)Δ + 2Δ = (16 + 9k)Δ`, the constant of the configuration. The
+constant was set for a Step 3 that waited until `D_s + 3Δ` and for the earlier Coda, whose view
+timeout was 5Δ and whose view cost `(5 + 4)Δ`. The view of this Coda costs the same 9Δ
+(`(4 + 5)Δ`: its entry takes a round more), so the term of Coda is unchanged. The one Δ that
+Step 3 no longer needs is the Δ by which a validator that finalized gives Coda its input later
+than one that did not. Coda's term counts from `T0` and holds for any state at `T0`, so inputs
+that are Δ apart cost that Δ once: the dummy view has no timer, and a validator casts its vote
+in it whatever view it has entered. The bound has no slack, and it rests on a premise the node
+does not meet exactly: a message is delivered within Δ after GST, also to a validator that
+opens the slot late. A slot in declined mode drops votes with roots, path votes and Coda
+messages, and gets them again with the sender's next repeat, which comes up to the repeater's
+back-off limit later (4Δ by default, 2Δ while the slot makes progress; §7). The time by which
+all hold a message sent before `P` is then `P` plus that gap plus Δ, and Λ grows by the gap.
+The same holds for the Coda message that asks a validator for its input (§13.3).
 
 Not derived here: the boundary cases in which a message arrives exactly when a timer of Coda
 expires, and that `2Δ + d_tot` of the specification holds with chain certs as a second source
@@ -552,7 +556,8 @@ nothing is wrong.
 Three points where the node differs from the configuration of the formal model:
 
 - The model's votes carry chunks; here Step 3 waits for DA until the data deadline, which costs
-  Δ, and one more Δ is kept as slack (above).
+  Δ, and a validator that finalized starts the fallback only when another validator's Coda
+  message arrives, which costs one more Δ (above).
 - The model has `lead = Δ`. The default lead is larger (`L + 2Δ` at the usual values). The
   timed claims are stated for the model's configuration; for the default they are argued with
   `lead` in place of Δ in the gate premise, which is what the formula for `B` does.

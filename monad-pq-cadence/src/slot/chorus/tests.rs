@@ -553,6 +553,214 @@ fn the_adopted_entries_start_every_lane_in_the_same_message() {
     assert_eq!(steps, [(0, Step::Vote1, 0), (1, Step::Vote1, 0)]);
 }
 
+// The votes and path votes of validators 1 and 2 for the empty metablock:
+// with the own ones, the fast path and a clean set on every lane.
+fn others_take_the_empty_fast_path(node: &mut Node, now: u64) {
+    for from in 1..3 {
+        node.vote(now, from, &[OUT, OUT]);
+    }
+    for from in 1..3 {
+        node.path(now, from, &[OUT_FAST, OUT_FAST]);
+    }
+}
+
+fn dummy_vote(node: &mut Node, now: u64, from: u64, lane: u8) {
+    node.coda(now, from, lane, Step::Vote1, Choice::Value(OUT));
+}
+
+fn sent_in_lane(node: &Node, lane: usize, step: Step) -> usize {
+    let Some(coda) = node.stored.coda.as_ref() else {
+        return 0;
+    };
+    let sent = coda[Lane::new_unchecked(lane as u8)].sent.iter();
+    sent.filter(|message| message.step == step).count()
+}
+
+// deviation(P-fallback-on-demand): the slot of a stall. Everything arrives
+// past D + 2Δ, and one call casts the path vote, finalizes on the fast path
+// and finds the clean sets.
+#[test]
+fn a_finalized_slot_starts_the_fallback_only_when_asked() {
+    let late = D + 6 * DELTA;
+    let mut node = Node::new(4, 2);
+    node.wake(late);
+    others_take_the_empty_fast_path(&mut node, late);
+    assert_eq!(node.commits, [(empty(), CommitPath::Fast)]);
+    for wake in [late, late + DELTA, late + 20 * DELTA] {
+        node.wake(wake);
+        node.chorus.handle_timer(at(wake), ChorusTimer::Adoption);
+        node.drain();
+    }
+    assert_eq!(node.adopted(), None);
+    assert!(node.stored.coda.is_none());
+    assert_eq!(node.count(is_coda), 0);
+    assert!(node.sent.is_empty(), "the empty outcome is in the ranges");
+
+    // an own Coda message that the network loops back, a stranger's and one
+    // for another slot ask for nothing
+    let message = CodaMessage {
+        step: Step::Vote1,
+        view: 0,
+        value: Choice::Value(OUT),
+    };
+    let lane = Lane::new_unchecked(0);
+    let messages = vec![LaneMessage { lane, message }];
+    let (slot, other) = (SLOT, Slot(SLOT.get() + 1));
+    let asking = CadenceWireMsg::Coda {
+        slot,
+        messages: messages.clone(),
+    };
+    node.deliver(late, 0, asking.clone());
+    node.deliver(late, 9, asking);
+    let slot = other;
+    node.deliver(late, 3, CadenceWireMsg::Coda { slot, messages });
+    // nor does one that names a root on a lane out of range
+    dummy_vote(&mut node, late, 3, 7);
+    assert_eq!((node.adopted(), node.count(is_coda)), (None, 0));
+
+    // validator 3 did not finalize and started the fallback
+    let asked = late + 21 * DELTA;
+    dummy_vote(&mut node, asked, 3, 0);
+    assert_eq!(node.adopted(), Some(vec![OUT, OUT]));
+    assert_eq!(node.count(is_coda), 1);
+    let Some(CadenceWireMsg::Coda { messages, .. }) = node.sent.last() else {
+        panic!("the inputs are sent last");
+    };
+    let steps: Vec<_> = messages
+        .iter()
+        .map(|m| (usize::from(m.lane), m.message.step, m.message.view))
+        .collect();
+    // The message that asked is counted: with the own vote it makes the
+    // f + 1 behind the CANDIDATE of lane 0, and with one more the quorum
+    // behind the second vote. Lane 1 has two votes then.
+    let inputs = [(0, Step::Vote1, 0), (1, Step::Vote1, 0)];
+    assert_eq!(steps, [inputs[0], (0, Step::Candidate, 1), inputs[1]]);
+    dummy_vote(&mut node, asked, 1, 0);
+    dummy_vote(&mut node, asked, 1, 1);
+    assert_eq!(sent_in_lane(&node, 0, Step::Vote2), 1);
+    assert_eq!(sent_in_lane(&node, 1, Step::Vote2), 0);
+    assert_eq!(node.commits.len(), 1);
+    assert!(!node.chorus.is_halted());
+}
+
+#[test]
+fn a_slot_that_has_not_finalized_starts_the_fallback_unasked() {
+    let mut node = Node::new(7, 2);
+    for from in 1..5 {
+        node.vote(D, from, &[OUT, OUT]);
+        node.path(D + 60, from, &[OUT_FALLBACK, OUT_FALLBACK]);
+    }
+    node.wake(D + 2 * DELTA);
+    assert!(node.commits.is_empty());
+    assert_eq!(node.adopted(), Some(vec![OUT, OUT]));
+    assert_eq!(node.count(is_coda), 1);
+    // finalizing afterwards stops nothing: the fallback runs until the halt
+    for from in 1..4 {
+        node.finalized(D + 3 * DELTA, from, &[OUT, OUT]);
+    }
+    assert_eq!(node.commits, [(empty(), CommitPath::HaltingGadget)]);
+    assert!(!node.chorus.is_halted());
+    for from in 1..5 {
+        dummy_vote(&mut node, D + 3 * DELTA, from, 0);
+    }
+    assert_eq!(sent_in_lane(&node, 0, Step::Vote2), 1);
+}
+
+// The request is remembered until the conditions of Steps 4 and 5 hold.
+#[test]
+fn a_request_before_the_adoption_is_due_starts_the_fallback_then() {
+    let mut node = Node::new(4, 2);
+    node.wake(D);
+    others_take_the_empty_fast_path(&mut node, D + 5);
+    assert_eq!(node.commits, [(empty(), CommitPath::Fast)]);
+    dummy_vote(&mut node, D + 10, 3, 0);
+    node.wake(D + 2 * DELTA - 1);
+    assert_eq!((node.adopted(), node.count(is_coda)), (None, 0));
+    node.wake(D + 2 * DELTA);
+    assert_eq!(node.adopted(), Some(vec![OUT, OUT]));
+    assert_eq!(node.count(is_coda), 1);
+
+    // finalized through the halting gadget, without a clean set: asked, it
+    // waits for one as before
+    let mut node = Node::new(7, 2);
+    node.wake(D);
+    for from in 1..4 {
+        node.finalized(D + 5, from, &[OUT, OUT]);
+    }
+    assert_eq!(node.commits, [(empty(), CommitPath::HaltingGadget)]);
+    assert!(!node.chorus.is_halted());
+    dummy_vote(&mut node, D + 3 * DELTA, 6, 0);
+    assert_eq!((node.adopted(), node.count(is_coda)), (None, 0));
+    for from in 1..5 {
+        node.vote(D + 3 * DELTA, from, &[OUT, OUT]);
+        node.path(D + 3 * DELTA, from, &[OUT_FAST, OUT_FAST]);
+    }
+    assert_eq!(node.adopted(), Some(vec![OUT, OUT]));
+    assert_eq!(node.count(is_coda), 1);
+}
+
+// The request is not in the record: the repeat of the Coda message asks the
+// restarted validator again, and the repeats of the votes bring its clean
+// sets back.
+#[test]
+fn a_restarted_finalized_slot_sends_no_coda_message_and_can_still_be_asked() {
+    let late = D + 6 * DELTA;
+    let mut node = Node::new(4, 2);
+    node.wake(late);
+    others_take_the_empty_fast_path(&mut node, late);
+    assert_eq!(node.commits, [(empty(), CommitPath::Fast)]);
+    assert!(node.stored.adopted.is_none() && node.stored.coda.is_none());
+
+    let mut node = node.restarted(late + DELTA);
+    node.wake(late + 2 * DELTA);
+    assert_eq!(node.commits, [(empty(), CommitPath::Fast)]);
+    assert_eq!((node.adopted(), node.count(is_coda)), (None, 0));
+    dummy_vote(&mut node, late + 2 * DELTA, 3, 0);
+    assert_eq!(node.adopted(), None, "the votes were lost in the crash");
+    others_take_the_empty_fast_path(&mut node, late + 3 * DELTA);
+    assert_eq!(node.adopted(), Some(vec![OUT, OUT]));
+    assert_eq!(node.count(is_coda), 1);
+
+    // asked before the crash and not started: the next repeat asks again
+    let mut node = Node::new(4, 2);
+    node.wake(D);
+    others_take_the_empty_fast_path(&mut node, D + 5);
+    dummy_vote(&mut node, D + 10, 3, 0);
+    let mut node = node.restarted(D + 3 * DELTA);
+    others_take_the_empty_fast_path(&mut node, D + 3 * DELTA);
+    assert_eq!((node.adopted(), node.count(is_coda)), (None, 0));
+    dummy_vote(&mut node, D + 4 * DELTA, 3, 0);
+    assert_eq!(node.adopted(), Some(vec![OUT, OUT]));
+    assert_eq!(node.count(is_coda), 1);
+}
+
+// A declined slot drops the Coda messages; opened late it is asked by the
+// next repeat of one.
+#[test]
+fn a_declined_slot_that_finalized_is_asked_after_its_opening() {
+    let seed = DeclineSeed {
+        path_vote: true,
+        finalized: Some(CommitPath::Fast),
+    };
+    let mut node = Node::declined(4, 2, seed);
+    for from in 1..3 {
+        node.inject(
+            D + 5,
+            &[(from, RangeKind::Vote), (from, RangeKind::PathVote)],
+        );
+    }
+    dummy_vote(&mut node, D + 3 * DELTA, 3, 0);
+    let opened = D + 4 * DELTA;
+    node.participate(opened);
+    node.wake(opened);
+    assert!(!node.chorus.is_halted());
+    assert_eq!((node.adopted(), node.count(is_coda)), (None, 0));
+    dummy_vote(&mut node, opened + DELTA, 3, 0);
+    assert_eq!(node.adopted(), Some(vec![OUT, OUT]));
+    assert_eq!(node.count(is_coda), 1);
+    assert!(node.commits.is_empty(), "committed by the book already");
+}
+
 #[test]
 fn the_fallback_finalizes_once_every_lane_decided_and_empty_excludes() {
     let mut node = Node::new(4, 2);

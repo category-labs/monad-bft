@@ -29,6 +29,20 @@
 //! In a run without Byzantine validators the speculation lemma is checked
 //! too: no validator speculates on a metablock other than the decided one.
 //!
+//! One open issue is left out of the liveness and punctuality checks, by its
+//! cause and not by its effect: DA persists nothing, so a root whose signed
+//! header only validators held that crashed afterwards is never decoded, and
+//! a slot that needs it never ends (deviation(F-da-replay)). A run counts as
+//! such only if all of this holds. Every correct validator's log ends at the
+//! same slot. A crash took the signed header of a root of that slot, and no
+//! validator holds it or is about to. Over another run's time after GST no
+//! log moves. With what the crashes took of those roots given back to the
+//! validators that lost it, and nothing else, every log passes the mark of a
+//! live run within that time again. Such a run is counted and printed, its
+//! safety is checked to its end as any other's, and
+//! `the_da_replay_runs_are_live` holds the seeds found so far to the full
+//! check.
+//!
 //! `fast_adversarial_sweep` runs a few dozen seeds, and
 //! `fast_adversarial_sweep_with_rival_roots` as many with proposers that
 //! send two rival roots on a lane. The long form, `adversarial_sweep`, runs
@@ -61,6 +75,8 @@ fn rival_roots() -> bool {
 
 thread_local! {
     static RIVAL_ROOTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // every stall is an anomaly, whatever its cause
+    static STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // the least B the configuration admits: B·τ ≥ lead + Δ
@@ -260,6 +276,8 @@ struct Verdict {
     safety: Vec<String>,
     liveness: Vec<String>,
     punctuality: Vec<String>,
+    // the run met F-da-replay: the slot and its lost roots
+    da_replay: Option<String>,
     // what the run exercised
     stats: Stats,
 }
@@ -695,12 +713,6 @@ fn run_case(case: &Case, verdict: &mut Verdict) {
             .and_then(crate::Cadence::probe)
             .map_or(0, |probe| probe.declined.len());
     }
-    verdict.safety.extend(sim.violations.iter().cloned());
-    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| sim.check_invariants())) {
-        let what = panic.downcast_ref::<String>().cloned().unwrap_or_default();
-        verdict.safety.push(what);
-    }
-
     // liveness: every slot with its deadline a margin before the end
     let live_margin = 100 * default_b.max(b) + 1_000;
     let last = (case.end_ms - live_margin).saturating_sub(200) / 100;
@@ -745,6 +757,57 @@ fn run_case(case: &Case, verdict: &mut Verdict) {
             }
         }
     }
+
+    // deviation(F-da-replay): a stall by its cause; the header of the module
+    // has the conditions
+    if !verdict.liveness.is_empty()
+        && !STRICT.with(|on| on.get())
+        && let Some(known) = da_replay(&mut sim, case, live_margin)
+    {
+        if std::env::var("SWEEP_SEED").is_ok() {
+            eprintln!("{known}: {:#?}", (&verdict.liveness, &verdict.punctuality));
+        }
+        verdict.liveness.clear();
+        verdict.punctuality.clear();
+        verdict.da_replay = Some(known);
+    }
+
+    // safety, to the end of what ran
+    verdict.safety.extend(sim.violations.iter().cloned());
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| sim.check_invariants())) {
+        let what = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+        verdict.safety.push(what);
+    }
+}
+
+// Whether the stall of a run is F-da-replay and nothing else; then the slot
+// and the roots. The run goes on for twice its time after GST: once as it
+// is, where no log may move, and once with the lost roots given back, where
+// every log must pass the mark of a live run.
+fn da_replay(sim: &mut Sim, case: &Case, live_margin: u64) -> Option<String> {
+    let correct: Vec<u64> = (0..case.n).filter(|id| sim.is_correct(*id)).collect();
+    let ends = |sim: &Sim| -> Vec<u64> {
+        let ends = correct.iter().map(|id| sim.monitor(*id).log_end());
+        ends.collect()
+    };
+    let stuck = ends(sim);
+    let slot = stuck[0];
+    let roots = sim.roots_lost_for_good(Slot(slot));
+    if roots.is_empty() || stuck.iter().any(|end| *end != slot) {
+        return None;
+    }
+    let span = case.end_ms - case.gst_ms;
+    sim.run_until(at(case.end_ms + span));
+    if ends(sim) != stuck || sim.roots_lost_for_good(Slot(slot)) != roots {
+        return None;
+    }
+    sim.restore_da(&roots);
+    let end_ms = case.end_ms + 2 * span;
+    sim.run_until(at(end_ms));
+    let last = (end_ms - live_margin).saturating_sub(200) / 100;
+    let is_live = ends(sim).iter().all(|end| *end > last);
+    let pids: Vec<_> = roots.iter().map(|root| (root.lane, root.pid)).collect();
+    is_live.then(|| format!("F-da-replay: slot {slot}, the roots {pids:?}"))
 }
 
 // what a node saw and did of one slot, for a seed run alone
@@ -791,6 +854,7 @@ fn sweep(seeds: std::ops::Range<u64>, verbose: bool) -> (u64, Vec<(u64, Verdict)
     let mut runs = 0;
     let mut stats = Stats::default();
     let mut anomalies = Vec::new();
+    let mut known = Vec::new();
     for seed in seeds {
         let mut case = Case::of(seed);
         // to shrink a failing case: SWEEP_STRIP=byzantine,restarts,network,proposals,offsets,stakes
@@ -816,6 +880,10 @@ fn sweep(seeds: std::ops::Range<u64>, verbose: bool) -> (u64, Vec<(u64, Verdict)
         let verdict = run(&case);
         runs += 1;
         stats.add(verdict.stats);
+        if let Some(met) = &verdict.da_replay {
+            eprintln!("SWEEP seed {seed} met {met}");
+            known.push(seed);
+        }
         if !verdict.clean() {
             eprintln!(
                 "SWEEP seed {seed} n {} B {:?} gst {}: {verdict:#?}",
@@ -825,6 +893,7 @@ fn sweep(seeds: std::ops::Range<u64>, verbose: bool) -> (u64, Vec<(u64, Verdict)
         }
     }
     eprintln!("SWEEP exercised {stats:?}");
+    eprintln!("SWEEP {} met F-da-replay {known:?}", known.len());
     (runs, anomalies)
 }
 
@@ -859,6 +928,23 @@ fn adversarial_sweep() {
         "anomalies at seeds {:?}",
         anomalies.iter().map(|(seed, _)| seed).collect::<Vec<_>>()
     );
+}
+
+// Seeds in which a crash takes the only signed headers of a root that a slot
+// needs. A seed means something for one version of `Case::of` and of the
+// rules only: a change there voids the list.
+const DA_REPLAY_SEEDS: [u64; 1] = [1190];
+
+#[test]
+#[ignore = "F-da-replay: DA persists nothing, so a root whose signed header only restarted validators held is never decoded and its slot never ends"]
+fn the_da_replay_runs_are_live() {
+    STRICT.with(|on| on.set(true));
+    let mut failed = Vec::new();
+    for seed in DA_REPLAY_SEEDS {
+        let (_, anomalies) = sweep(seed..seed + 1, false);
+        failed.extend(anomalies.into_iter().map(|(seed, _)| seed));
+    }
+    assert!(failed.is_empty(), "anomalies at seeds {failed:?}");
 }
 
 // Rival roots of an equivocating proposer, each reaching more than f
