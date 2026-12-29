@@ -18,6 +18,7 @@ use std::{
     env,
     ffi::OsString,
     fmt,
+    path::PathBuf,
     time::Duration,
 };
 
@@ -26,6 +27,7 @@ use monad_pq_net::transport::{MAX_BYTES_PER_SENDER, MAX_IN_FLIGHT};
 use serde::Serialize;
 
 use crate::{
+    admission::{self, AdmissionDir},
     configgen::{SIM_SCHEME_ENV, needs_hollow, parse_scheme, scheme_name, scheme_spellings},
     inprocess::INBOUND_QUEUE,
     mux::FRAGMENTED_KINDS,
@@ -41,8 +43,10 @@ use crate::{
     udp::POLL,
 };
 
-const MEASURED: &str = "measured on one host, 2026-12-21: clean 30-slot runs, release build, \
-                        tmpfs, sim timing preset";
+const MEASURED: &str = concat!(
+    admission::provisional!(),
+    ": clean 30-slot runs, release build, tmpfs, sim timing preset"
+);
 const UDP_HOLD: &str = "the mux sends a fired hold's datagrams one at a time, so a large \
                         release can go out late; each run gates its own release lateness";
 const PAST_WIRE_RULES: &str = "; sent by the harness past the wire rules: a partition, isolate or \
@@ -699,28 +703,52 @@ impl fmt::Display for Label {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
-pub(crate) struct Env(BTreeMap<String, String>);
+pub(crate) struct Env {
+    vars: BTreeMap<String, String>,
+    pub host: Option<HostEnv>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct HostEnv {
+    pub tmpdir: PathBuf,
+    pub tmpdir_fs: String,
+    pub admission_dir: AdmissionDir,
+    pub solo: bool,
+}
 
 impl Env {
     pub(crate) fn ambient() -> Self {
-        Self::from_vars(env::vars_os())
+        let tmpdir = env::temp_dir();
+        let host = HostEnv {
+            tmpdir_fs: admission::filesystem(&tmpdir),
+            tmpdir,
+            admission_dir: AdmissionDir::ambient(),
+            solo: env::var_os(admission::SOLO_ENV).is_some_and(|solo| solo == "1"),
+        };
+        Self {
+            host: Some(host),
+            ..Self::from_vars(env::vars_os())
+        }
+    }
+
+    pub(crate) fn solo(&self) -> bool {
+        self.host.as_ref().is_some_and(|host| host.solo)
     }
 
     fn from_vars(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
-        Self(
-            vars.into_iter()
-                .filter_map(|(name, value)| {
-                    let name = name.into_string().ok()?;
-                    let ours = name.starts_with("PQ_") && !name.starts_with("PQ_HARNESS_");
-                    ours.then(|| (name, value.to_string_lossy().into_owned()))
-                })
-                .collect(),
-        )
+        let vars = vars.into_iter().filter_map(|(name, value)| {
+            let name = name.into_string().ok()?;
+            let ours = name.starts_with("PQ_") && !name.starts_with("PQ_HARNESS_");
+            ours.then(|| (name, value.to_string_lossy().into_owned()))
+        });
+        Self {
+            vars: vars.collect(),
+            ..Self::default()
+        }
     }
 
     fn contradiction(&self, needs: &Needs) -> Option<String> {
-        let value = self.0.get(SIM_SCHEME_ENV)?;
+        let value = self.vars.get(SIM_SCHEME_ENV)?;
         match parse_scheme(value) {
             Some(scheme) if scheme == needs.scheme => None,
             Some(_) => Some(format!(
@@ -811,8 +839,25 @@ impl fmt::Display for Selection {
         for precondition in &self.preconditions {
             writeln!(f, "  precondition: {precondition}")?;
         }
-        for (name, value) in &self.env.0 {
+        for (name, value) in &self.env.vars {
             writeln!(f, "  env: {name}={value}")?;
+        }
+        if let Some(host) = &self.env.host {
+            writeln!(
+                f,
+                "  env: TMPDIR {} on {}; leases in {}{}; admission numbers {}",
+                host.tmpdir.display(),
+                host.tmpdir_fs,
+                host.admission_dir,
+                match host.solo {
+                    true => format!(
+                        "; {}=1, so the run holds the host alone",
+                        admission::SOLO_ENV
+                    ),
+                    false => String::new(),
+                },
+                admission::PROVISIONAL
+            )?;
         }
         Ok(())
     }
@@ -1006,10 +1051,11 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
             crate::child::WORKERS
         )),
     }
-    preconditions.push(
-        "timing is faithful only while the run has the host to itself, not beside parallel tests"
-            .to_owned(),
-    );
+    preconditions.push(format!(
+        "timing is faithful only in the timing lane: at most {} timing runs on the host and \
+         no bulk run beside them",
+        admission::TIMING_LANE_RUNS
+    ));
     if let Some(limits) = backend.limits() {
         match needs.timing {
             TimingPreset::Sim if needs.nodes > limits.timing_faithful_nodes => {
@@ -1496,7 +1542,7 @@ mod tests {
         assert!(refusal.to_string().contains("contradicts"), "{refusal}");
         let selection = plan(&plain(4), env(SIM_SCHEME_ENV, "d33")).expect("the same scheme");
         assert_eq!(
-            selection.env.0.get(SIM_SCHEME_ENV).map(String::as_str),
+            selection.env.vars.get(SIM_SCHEME_ENV).map(String::as_str),
             Some("d33")
         );
         let refusal = plan(&plain(4), env(SIM_SCHEME_ENV, "rot13")).expect_err("refused");
@@ -1513,9 +1559,9 @@ mod tests {
             (bad.clone(), "1".into()),
             ("PQ_ODD".into(), bad),
         ]);
-        let names: Vec<&str> = env.0.keys().map(String::as_str).collect();
+        let names: Vec<&str> = env.vars.keys().map(String::as_str).collect();
         assert_eq!(names, ["PQ_ODD", "PQ_SIM_THREADS"]);
-        assert_eq!(env.0["PQ_ODD"], "PQ_\u{fffd}");
+        assert_eq!(env.vars["PQ_ODD"], "PQ_\u{fffd}");
     }
 
     #[test]

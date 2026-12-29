@@ -32,6 +32,7 @@ use monad_sim_swarm::{Link, Network, Parallel, Swarm, Wiring};
 use serde::Serialize;
 
 use crate::{
+    admission::{self, Admission, Lane, LaneKind},
     behavior, child,
     configgen::ConfigGen,
     files::RunDir,
@@ -65,6 +66,8 @@ struct Description<'a> {
     needs: Option<&'a Needs>,
     selection: Option<&'a Selection>,
     refusal: Option<&'a Refusal>,
+    lane: Option<LaneKind>,
+    cost: Option<u64>,
     env: &'a Env,
 }
 
@@ -83,6 +86,11 @@ pub fn run(mut scenario: Scenario) {
             needs: needs.as_ref().ok(),
             selection: planned.as_ref().ok(),
             refusal: planned.as_ref().err(),
+            lane: planned
+                .as_ref()
+                .ok()
+                .map(|selection| admission::lane(selection).kind()),
+            cost: planned.as_ref().ok().map(admission::cost),
             env: &env,
         };
         describe(&path, &description);
@@ -97,12 +105,36 @@ pub fn run(mut scenario: Scenario) {
         selection.variant(),
         selection.needs.seed
     );
-    let verdict = match selection.backend {
-        Backend::Sim => run_sim(&mut scenario, &selection),
-        Backend::InProcess => inprocess::run(&mut scenario, &selection),
-        Backend::Udp => udp::run(&mut scenario, &selection, &test),
-    };
+    let lane = admission::lane(&selection);
+    let verdict = attempt(&mut scenario, &selection, &test, lane);
     assert!(verdict.result.passed(), "{test}: {}", verdict.result);
+}
+
+fn attempt(scenario: &mut Scenario, selection: &Selection, test: &str, lane: Lane) -> Verdict {
+    let host = selection
+        .env
+        .host
+        .as_ref()
+        .expect("a run's env is the ambient one");
+    let admission = Admission::host(host.admission_dir.clone());
+    let lease = admission.admit(test, lane);
+    print!("{test}: {lane}, admitted after {:?}", lease.waited);
+    if !lease.beside.is_empty() {
+        print!(" beside {}", lease.beside.join(", "));
+    }
+    if selection.backend != Backend::Sim {
+        let gated = admission.start_gate(selection.needs.nodes);
+        print!(
+            "; run start gated {gated:?} (stagger {:?})",
+            admission::stagger(selection.needs.nodes)
+        );
+    }
+    println!();
+    match selection.backend {
+        Backend::Sim => run_sim(scenario, selection),
+        Backend::InProcess => inprocess::run(scenario, selection),
+        Backend::Udp => udp::run(scenario, selection, test),
+    }
 }
 
 pub(crate) fn judge_and_check(
@@ -1283,6 +1315,61 @@ mod tests {
         assert_eq!(line["needs"]["schedule"][0]["op"]["kind"], "crash");
         assert_eq!(line["selection"]["backend"], "sim");
         assert!(line["refusal"].is_null(), "{line}");
+        assert_eq!(line["lane"], "bulk");
+        assert_eq!(line["cost"], parallel_check_threads() as u64);
+    }
+
+    #[test]
+    fn a_timing_lane_run() {
+        let scenario = Scenario::new(Question::Runtime, 4)
+            .seed(0xAD)
+            .slots(8)
+            .scheme(Scheme::D33Secp);
+        assert_eq!(admission::lane(&selected(&scenario)), Lane::Timing);
+        run(scenario);
+    }
+
+    #[test]
+    fn a_timing_run_waits_while_a_bulk_lease_is_held() {
+        let _host = Admission::host(admission::AdmissionDir::ambient()).admit(
+            "runner::tests::a_timing_run_waits_while_a_bulk_lease_is_held",
+            Lane::Timing,
+        );
+        let dir = tempfile::tempdir().expect("dir");
+        let admission = Admission::host(admission::AdmissionDir::given(dir.path().to_owned()));
+        let bulk = admission.admit("bulk holder", Lane::Bulk { cost: 1 });
+        let mut child = std::process::Command::new(env::current_exe().expect("the test binary"))
+            .args(["--exact", "runner::tests::a_timing_lane_run", "--nocapture"])
+            .env(admission::ADMISSION_DIR_ENV, dir.path())
+            .env_remove(admission::SOLO_ENV)
+            .env_remove(CHILD_ENV)
+            .env_remove(DESCRIBE_ENV)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("the test binary runs");
+        let queued = std::time::Instant::now();
+        let waiting = loop {
+            let table = admission.table();
+            let entry = table.entries.iter().find(|entry| entry.pid == child.id());
+            if let Some(entry) = entry {
+                break entry.clone();
+            }
+            if let Some(status) = child.try_wait().expect("the child's status") {
+                panic!("the child exited before queueing: {status}");
+            }
+            assert!(queued.elapsed() < Duration::from_secs(60), "never queued");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(waiting.lane, LaneKind::Timing);
+        assert!(!waiting.granted);
+        assert_eq!(waiting.test, "runner::tests::a_timing_lane_run");
+        drop(bulk);
+        let output = child.wait_with_output().expect("the run ends");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("timing lane, admitted after"), "{stdout}");
+        assert!(stdout.contains("oracle verdict: pass"), "{stdout}");
+        assert!(admission.table().entries.is_empty());
     }
 
     #[test]

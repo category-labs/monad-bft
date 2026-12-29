@@ -15,6 +15,7 @@
 
 //! Whole-validator scenario harnesses for the monad-pq node.
 
+mod admission;
 mod behavior;
 mod child;
 pub mod configgen;

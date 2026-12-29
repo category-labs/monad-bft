@@ -75,8 +75,8 @@ export TRIEDB_TARGET=triedb_driver CC=gcc-15 CXX=g++-15 CFLAGS=-march=haswell \
   CXXFLAGS=-march=haswell ASMFLAGS=-march=haswell RUSTFLAGS="-C target-cpu=haswell"
 cargo test --release -p monad-pq-harness --all-features --test scenarios -- --nocapture <filter>
 cargo nextest run --release -p monad-pq-harness --all-features --test scenarios --no-capture <filter>
-# timing-faithful runtime runs: the harness profile, alone on the host
-cargo nextest run --cargo-profile harness -p monad-pq-harness --all-features --test scenarios -j 1 <filter>
+# timing-faithful runtime runs: the harness profile; PQ_HARNESS_SOLO=1 runs each alone on the host
+cargo nextest run --cargo-profile harness -p monad-pq-harness --all-features --test scenarios <filter>
 # describe pass: needs + selection or refusal per scenario as JSON lines; runs nothing
 PQ_HARNESS_DESCRIBE=/abs/path/describe.jsonl \
   cargo test --release -p monad-pq-harness --all-features --test scenarios -- --include-ignored
@@ -91,6 +91,24 @@ without running, so a test expecting `"vacuous: .."` or any other run-time panic
 in that pass. Every `PQ_*` variable but `PQ_HARNESS_*` is echoed in the header;
 `PQ_SIM_SCHEME` that contradicts `.scheme(..)` is refused, and
 `PQ_SIM_THREADS` sets the determinism rerun's threads (default 4).
+
+Admission: every run takes a lease from a host-wide table in `$TMPDIR/pq-harness-<euid>/`
+(a 0700 dir of your own; `PQ_HARNESS_ADMISSION_DIR` moves it, and then it may be a
+shared dir its owner provisions) before its backend starts, so `cargo test` threads,
+nextest processes and separate test binaries share one budget (the host's cores). Pids
+in the table are checked against `/proc`, so use one pid namespace per admission dir. A
+sim run and a runtime run with no wall-clock gate take the bulk lane, costing the
+determinism rerun's threads on the sim (1 with `.sim_sequential()`) and the measured
+cores of its backend and n at runtime. A runtime run under Assert, or with a delay or
+hold, a crash, restart or join, or txs, takes the timing lane: at most 2 at once, in
+queue order, never beside bulk, and a waiting timing run holds back new bulk ones.
+`PQ_HARNESS_SOLO=1` makes every run hold the host alone. A runtime run then waits on a
+host-wide start gate that spaces run starts (not the node spawns within a run, nor
+mid-run restarts) by a stagger growing with n. The run's deadlines start after both. The
+output's admission line shows the lane, the wait and the runs beside it; the header's
+TMPDIR line marks the k, stagger and costs provisional (one host). Lib tests that call a
+backend directly bypass admission. nextest has no host-wide solo of its own: tests of
+other crates take no lease. The describe pass adds `lane` and `cost` to each line.
 
 ## 3. The value
 
@@ -658,11 +676,11 @@ A `.rule(Rule { .. })` is labelled by its action and matcher, as the template ro
   or for ops sharing a message (recipient, claimed sender, kind and payload) with an
   undelivered injection. It is `Some` in-process. `delivered(op)` is always counted.
 - **Timing on in-process and UDP.** The header always says "timing is faithful only
-  while the run has the host to itself, not beside parallel tests". Outside the
-  `harness` profile it adds the precondition "build: profile <p>, ..; run under
-  --cargo-profile harness for timing-faithful results". Only above the timing-faithful
-  n (under the `Sim` preset) or under any other timing preset does it add an "advisory,
-  not judged" line. None of these fails the run.
+  in the timing lane: at most 2 timing runs on the host and no bulk run beside them".
+  Outside the `harness` profile it adds the precondition "build: profile <p>, ..; run
+  under --cargo-profile harness for timing-faithful results". Only above the
+  timing-faithful n (under the `Sim` preset) or under any other timing preset does it add
+  an "advisory, not judged" line. None of these fails the run.
 - **Wall-clock gates.** In-process and UDP judge their own lateness: a scheduled change
   more than 2 slots late is a host failure; delayed messages released more than
   `max(1 ms, Δ/20)` late at p99, or a held burst whose sends are that late (or any held
