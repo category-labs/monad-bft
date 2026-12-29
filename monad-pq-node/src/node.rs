@@ -200,6 +200,10 @@ impl<W> Node<NodeRouter, W> {
 
         let cadence_config = config.cadence()?;
         let schedule = cadence_config.schedule;
+        // a correct validator's tip is at most the book window past its
+        // agreed cap: a pull follows a responder's own vote that far
+        let mut chain_sync_config = config.chain_sync();
+        chain_sync_config.span_tail = chain_sync_config.span_tail.max(cadence_config.book_window);
         let cadence = Cadence::new(cadence_config, epoch_handle.clone());
         let da_config = node_config.da.runtime(node_config.cadence.delta);
         let da = Da::new(da_config, credential, epoch_handle.clone());
@@ -232,7 +236,7 @@ impl<W> Node<NodeRouter, W> {
             cadence: Part::new(cadence, cadence_store),
             da: Part::new(da, Unit::default()),
             proposing: Part::new(proposing, Unit::default()),
-            chain_sync: Part::new(ChainSync::new(config.chain_sync(), me), chain_sync_store),
+            chain_sync: Part::new(ChainSync::new(chain_sync_config, me), chain_sync_store),
             translation: Part::new(Translation::default(), Unit::default()),
             ledger: Part::new(Ledger::new(config.ledger()), ledger_store),
             state_sync: Part::new(StateSync::new(config.state_sync(), me), Unit::default()),

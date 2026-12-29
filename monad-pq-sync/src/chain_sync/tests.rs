@@ -583,12 +583,17 @@ fn only_the_outstanding_responder_is_heard_within_its_range() {
             receive(&mut lagging, from, ChainSyncMessage::ChainVote(vote(cap)));
         }
     }
-    // the pull started at the first cap past the lag threshold (3), so the
-    // responder's span is 0..3: one batch
+    // the pull started at the first cap past the lag threshold (3), with
+    // the responder's span up to its own highest vote: 0..10 from node 1
     let requests = metablock_requests(&mut lagging);
-    assert_eq!(requests.len(), 1);
     let asked = requests[0].0;
-    assert_eq!(requests[0].1, Slot(0)..Slot(3));
+    assert_eq!(asked, 1);
+    assert!(requests.iter().all(|(to, _)| *to == asked));
+    let ranges: Vec<Range<Slot>> = requests.into_iter().map(|(_, slots)| slots).collect();
+    assert_eq!(
+        ranges,
+        [0..3, 3..6, 6..9, 9..10].map(|slots| Slot(slots.start)..Slot(slots.end))
+    );
     let other = if asked == 1 { 2 } else { 1 };
     let honest = |range: Range<u64>| ChainSyncMessage::MetablockResp {
         metablocks: range.map(|slot| (Slot(slot), metablock(slot))).collect(),
@@ -618,7 +623,7 @@ fn a_node_behind_by_more_than_retention_is_stranded() {
         receive(&mut lagging, from, ChainSyncMessage::ChainVote(vote(far)));
     }
     assert!(metablock_requests(&mut lagging).is_empty());
-    assert_eq!(lagging.out_of_reach(), Some(vote(far)));
+    assert_eq!(lagging.out_of_reach(), Some(Slot(far)));
 
     // a voted cap within reach is pulled as usual
     receive(
@@ -871,8 +876,9 @@ fn a_pulled_chain_that_misses_the_votes_is_dropped() {
             receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(cap)));
         }
     }
+    // the pull started at cap 3; the responder's span runs to its vote at 6
     let requests = metablock_requests(&mut sync);
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
     let (liar, slots) = requests[0].clone();
     assert_eq!(slots, Slot(0)..Slot(3));
 
@@ -1581,4 +1587,375 @@ fn retention_bounds_the_log_and_its_store() {
     assert_eq!(sync.emitted.len(), 4);
     let kept: BTreeSet<Slot> = store.entries().map(|(slot, _)| *slot).collect();
     assert_eq!(kept, (16..20).map(Slot).collect());
+}
+
+// F-cs-cumulative: the sends of a node's own chain votes, with their
+// recipients and repeat
+fn vote_sends(outputs: &[ChainSyncOutput]) -> Vec<(ChainVote, Recipients, Option<RepeatUntil>)> {
+    outputs
+        .iter()
+        .filter_map(|output| match output {
+            ChainSyncOutput::Send(Outbound {
+                to,
+                message: ChainSyncMessage::ChainVote(vote),
+                qos,
+            }) => Some((*vote, to.clone(), qos.repeat_until)),
+            _ => None,
+        })
+        .collect()
+}
+
+// a run of slots chained between two polls costs one vote, whatever its
+// length: the vote for the last cap attests the chain below it
+#[test]
+fn a_run_chained_between_two_polls_gets_one_vote() {
+    for run in [3u64, 300, 3_000] {
+        let mut sync = node(0, 4);
+        for slot in 0..run {
+            commit(&mut sync, slot);
+        }
+        let outputs = drain(&mut sync);
+        let sent = vote_sends(&outputs);
+        assert_eq!(sent.len(), 1, "run = {run}");
+        assert_eq!(sent[0].0, vote(run));
+        assert_eq!(sent[0].2, Some(RepeatUntil::CapAdvanced(Slot(run - 1))));
+        // slot by slot, each poll finds a new tip: one vote per slot
+        for slot in run..run + 3 {
+            commit(&mut sync, slot);
+            assert_eq!(votes(&drain(&mut sync)), vec![vote(slot + 1)]);
+        }
+        // nothing new, no vote
+        commit(&mut sync, run);
+        assert!(votes(&drain(&mut sync)).is_empty());
+    }
+}
+
+// votes at different caps of our chain: each counts for every cap up to its
+// own, so the cert forms at the highest cap a quorum reaches
+#[test]
+fn votes_at_different_caps_of_our_chain_form_a_cert() {
+    let mut sync = node(0, 4);
+    for slot in 0..10 {
+        commit(&mut sync, slot);
+    }
+    assert_eq!(votes(&drain(&mut sync)), vec![vote(10)]);
+    receive(&mut sync, 1, ChainSyncMessage::ChainVote(vote(8)));
+    assert!(certs(&drain(&mut sync)).is_empty());
+    // ours at 10, validator 1 at 8, validator 2 at 6: a quorum of 3 at cap 6
+    receive(&mut sync, 2, ChainSyncMessage::ChainVote(vote(6)));
+    let formed = certs(&drain(&mut sync));
+    assert_eq!(formed.len(), 1);
+    assert_eq!(formed[0].vote, vote(6));
+    assert_eq!(formed[0].signers.len(), 3);
+    // validator 3 at 9: the third highest is now 8
+    receive(&mut sync, 3, ChainSyncMessage::ChainVote(vote(9)));
+    let formed = certs(&drain(&mut sync));
+    assert_eq!(formed.len(), 1);
+    assert_eq!(formed[0].vote, vote(8));
+    let signers: Vec<usize> = formed[0].signers.iter().map(|index| index.get()).collect();
+    assert_eq!(signers, vec![0, 1, 3]);
+
+    // a vote for another chain at a cap we hold counts for nothing
+    let mut sync = node(0, 4);
+    for slot in 0..10 {
+        commit(&mut sync, slot);
+    }
+    drain(&mut sync);
+    receive(&mut sync, 1, ChainSyncMessage::ChainVote(vote(8)));
+    let forged = ChainVote {
+        cap: Slot(9),
+        chain_hash: ChainHash([7; 32]),
+    };
+    receive(&mut sync, 2, ChainSyncMessage::ChainVote(forged));
+    assert!(certs(&drain(&mut sync)).is_empty());
+    assert_eq!(sync.latest_cert, Slot::FIRST);
+}
+
+// a vote above our tip cannot be checked: it counts once our chain reaches
+// its cap, and only if our chain hashes to it there
+#[test]
+fn votes_above_our_tip_count_once_our_chain_reaches_them() {
+    let mut sync = node(0, 4);
+    for slot in 0..4 {
+        commit(&mut sync, slot);
+    }
+    drain(&mut sync);
+    receive(&mut sync, 1, ChainSyncMessage::ChainVote(vote(7)));
+    receive(&mut sync, 2, ChainSyncMessage::ChainVote(vote(9)));
+    let forged = ChainVote {
+        cap: Slot(8),
+        chain_hash: ChainHash([7; 32]),
+    };
+    receive(&mut sync, 3, ChainSyncMessage::ChainVote(forged));
+    assert!(certs(&drain(&mut sync)).is_empty());
+    // our tip reaches 7: ours, validator 1's vote at 7; validator 2's is
+    // still above, validator 3's will never match
+    for slot in 4..7 {
+        commit(&mut sync, slot);
+    }
+    assert!(certs(&drain(&mut sync)).is_empty());
+    for slot in 7..9 {
+        commit(&mut sync, slot);
+    }
+    let formed = certs(&drain(&mut sync));
+    assert_eq!(formed.last().expect("a cert").vote, vote(7));
+    assert_eq!(sync.latest_cert, Slot(7));
+}
+
+// F-cs-cumulative: validators whose runs ended at four different slots each
+// send one vote, so no cap has two votes for itself. Those ahead certify at
+// once, at the highest cap of their chain that a quorum reaches. Those
+// behind cannot check the higher votes; they get the votes at their own cap
+// as answers to the repeats of their vote.
+#[test]
+fn validators_with_different_tips_agree_on_a_cap() {
+    let tips = [(0u64, 10u64), (1, 11), (2, 12), (3, 14)];
+    let mut net = Net::new(tips.map(|(id, tip)| (id, up_to_date(id, 4, tip))));
+    net.settle();
+    let certs_of = |net: &Net| -> Vec<u64> {
+        let certs = net.nodes.values().map(|sync| sync.latest_cert.get());
+        certs.collect()
+    };
+    // a quorum of 3 reaches cap 11; each node certifies what it can check
+    assert_eq!(certs_of(&net), vec![0, 0, 10, 11]);
+    // one vote each: nothing was echoed or answered
+    assert_eq!(net.count("vote"), 4 * 3);
+
+    // the refresh repeats each latest vote; those past its cap answer
+    net.run(T0 + TimestampDelta::from_millis(2_500));
+    assert_eq!(certs_of(&net), vec![10, 11, 11, 11]);
+    for (id, tip) in tips {
+        let cert = certs(&net.take(id)).last().cloned().expect("a cert");
+        assert_eq!(cert.vote, vote(tip.min(11)), "node {id}");
+        assert!(cert.signers.len() >= 3);
+    }
+    // two refreshes of 4 votes to 3 peers each, and per refresh an answer
+    // from every validator past the repeated cap: 3 + 2 + 1
+    let later = net.count("vote") - 4 * 3;
+    assert!(later <= 2 * (4 * 3 + 6), "{later} votes");
+}
+
+// F-cs-cumulative: the latest votes of the others name three different
+// caps, so no cap has f+1 votes for itself. The laggard aims at the cap
+// f+1 vote at or beyond and takes the chain a responder serves up to the
+// responder's own vote: the votes on that chain accept it up to the cap
+// f+1 of them reach.
+#[test]
+fn a_lagging_node_catches_up_to_votes_at_different_caps() {
+    let mut net = Net::new([
+        (0, node(0, 4)),
+        (1, up_to_date(1, 4, 20)),
+        (2, up_to_date(2, 4, 22)),
+        (3, up_to_date(3, 4, 24)),
+    ]);
+    net.run(T0 + TimestampDelta::from_millis(6_000));
+    let lagging = &net.nodes[&0];
+    // f+1 = 2 of the three reach cap 22
+    assert_eq!(lagging.metablock_tip(), Slot(22));
+    assert_eq!(lagging.emit_tip(), Slot(22));
+    assert_eq!(lagging.committed_via_chain_sync(Slot(21)), Some(true));
+    assert!(lagging.pulled.is_empty());
+    // with the laggard's vote a quorum of 3 reaches cap 22, also at the
+    // validator behind it (the votes for that very cap and the echo)
+    for sync in net.nodes.values() {
+        assert_eq!(sync.latest_cert, Slot(22));
+    }
+    // the first responder's chain ended below the cap f+1 reach; the
+    // next one's ran to its own vote at 24
+    assert!(net.count("metablock-req") >= 8);
+}
+
+// a single validator's vote for a far cap, with whatever hash and however
+// often, starts no pull, no echo, no answer and no cert
+#[test]
+fn one_vote_for_a_far_cap_moves_nothing() {
+    let mut sync = node(0, 4);
+    for slot in 0..5 {
+        commit(&mut sync, slot);
+    }
+    drain(&mut sync);
+    for far in [6u64, 1_000, 2_999, 1_000_000] {
+        let forged = ChainVote {
+            cap: Slot(far),
+            chain_hash: ChainHash([9; 32]),
+        };
+        for _ in 0..3 {
+            receive(&mut sync, 1, ChainSyncMessage::ChainVote(forged));
+        }
+    }
+    assert!(drain(&mut sync).is_empty());
+    assert_eq!(sync.metablock_tip(), Slot(5));
+    assert_eq!(sync.latest_cert, Slot::FIRST);
+    assert!(sync.pull.is_none());
+    assert_eq!(sync.out_of_reach(), None);
+    // In a pull that f+1 others start it may be asked first (it votes
+    // beyond the target), and its span runs to its vote within `span_tail`
+    // of the target, no further; it serves nothing and is replaced
+    let mut honest = up_to_date(3, 4, 12);
+    drain(&mut honest);
+    for from in [2, 3] {
+        receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(12)));
+    }
+    let mut now = T0;
+    let mut asked = BTreeSet::new();
+    for _ in 0..20 {
+        for (to, slots) in metablock_requests(&mut sync) {
+            assert!(slots.end.get() <= 12 + config().span_tail);
+            asked.insert(to);
+            if to == 1 {
+                continue;
+            }
+            receive(&mut honest, 0, ChainSyncMessage::MetablockReq { slots });
+            for output in drain(&mut honest) {
+                if let ChainSyncOutput::Send(Outbound { message, .. }) = output {
+                    receive(&mut sync, to, message);
+                }
+            }
+        }
+        if sync.metablock_tip() == Slot(12) {
+            break;
+        }
+        now = now + config().pull_retry;
+        sync.handle_due(now);
+    }
+    assert_eq!(sync.metablock_tip(), Slot(12));
+    assert!(asked.contains(&1), "{asked:?}");
+    assert!(now <= T0 + config().responder_timeout + config().pull_retry);
+}
+
+// F-cs-cumulative: a repeated vote below our tip is answered with our vote
+// at its cap, to the repeating validator alone
+#[test]
+fn a_repeated_vote_below_our_latest_is_answered() {
+    let mut sync = node(0, 8);
+    for slot in 0..10 {
+        commit(&mut sync, slot);
+    }
+    drain(&mut sync);
+    let repeat = |sync: &mut ChainSync, at: Timestamp, vote: ChainVote| {
+        let inbound = Inbound {
+            sender: NodeId::dummy(1),
+            message: ChainSyncMessage::ChainVote(vote),
+        };
+        sync.handle(at, ChainSyncInput::Received(inbound));
+        vote_sends(&drain(sync))
+    };
+    // a first vote asks for nothing
+    assert!(repeat(&mut sync, T0, vote(7)).is_empty());
+    // its repeat: our vote at cap 7, once, not repeated
+    let answer = repeat(&mut sync, T0, vote(7));
+    assert_eq!(
+        answer,
+        vec![(vote(7), Recipients::Node(NodeId::dummy(1)), None)]
+    );
+    // at most one answer per vote_refresh
+    assert!(repeat(&mut sync, T0, vote(7)).is_empty());
+    let later = T0 + config().vote_refresh;
+    assert_eq!(repeat(&mut sync, later, vote(7)).len(), 1);
+    // a vote at our own cap needs none: our latest vote is that
+    let later = later + config().vote_refresh;
+    assert!(repeat(&mut sync, later, vote(10)).is_empty());
+    assert!(repeat(&mut sync, later, vote(10)).is_empty());
+    // once the validator votes beyond the cap, its old vote is not answered
+    assert!(repeat(&mut sync, later, vote(9)).is_empty());
+    assert!(repeat(&mut sync, later, vote(7)).is_empty());
+    // a vote for another chain is never answered
+    let forged = ChainVote {
+        cap: Slot(3),
+        chain_hash: ChainHash([7; 32]),
+    };
+    let mut sync = node(0, 8);
+    for slot in 0..10 {
+        commit(&mut sync, slot);
+    }
+    drain(&mut sync);
+    assert!(repeat(&mut sync, T0, forged).is_empty());
+    assert!(repeat(&mut sync, T0, forged).is_empty());
+}
+
+// only the highest own vote repeats, so that it can replace the earlier
+// ones in the repeater: a vote below it is sent once
+#[test]
+fn only_the_highest_own_vote_repeats() {
+    let mut sync = node(0, 4);
+    // an echo above the tip, then the tip below it
+    for from in [1, 2] {
+        receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(5)));
+    }
+    let echo = vote_sends(&drain(&mut sync));
+    assert_eq!(echo.len(), 1);
+    assert_eq!(
+        (echo[0].0, echo[0].2),
+        (vote(5), Some(RepeatUntil::CapAdvanced(Slot(4))))
+    );
+    commit(&mut sync, 0);
+    let tip = vote_sends(&drain(&mut sync));
+    assert_eq!(tip.len(), 1);
+    assert_eq!((tip[0].0, tip[0].2), (vote(1), None));
+    // past the echoed cap the tip vote is the highest again
+    for slot in 1..6 {
+        commit(&mut sync, slot);
+    }
+    let tip = vote_sends(&drain(&mut sync));
+    assert_eq!(tip.len(), 1);
+    assert_eq!(
+        (tip[0].0, tip[0].2),
+        (vote(6), Some(RepeatUntil::CapAdvanced(Slot(5))))
+    );
+    use monad_pq_api::network::Superseding as _;
+    let key = |vote| ChainSyncMessage::ChainVote(vote).repeat_key();
+    assert!(key(vote(6)).is_some());
+    assert_eq!(key(vote(6)), key(vote(5)));
+    let request = ChainSyncMessage::MetablockReq {
+        slots: Slot(0)..Slot(3),
+    };
+    assert_eq!(request.repeat_key(), None);
+}
+
+// a restart votes the recovered tip again with the hash it voted before,
+// and never another hash at a cap it voted
+#[test]
+fn a_restart_votes_its_tip_again_with_the_same_hash() {
+    let mut sync = node(0, 4);
+    let mut store = PersistStore::<Slot, LogRecord>::default();
+    let mut voted: BTreeMap<Slot, ChainHash> = BTreeMap::new();
+    let mut record = |outputs: &[ChainSyncOutput]| {
+        for vote in votes(outputs) {
+            let earlier = voted.insert(vote.cap, vote.chain_hash);
+            assert!(earlier.is_none_or(|earlier| earlier == vote.chain_hash));
+        }
+    };
+    // a run in one step, then slot by slot
+    for slot in 0..40 {
+        commit(&mut sync, slot);
+        resolve(&mut sync, slot);
+    }
+    for command in sync.poll_persists() {
+        store.apply(command);
+    }
+    record(&drain(&mut sync));
+    for slot in 40..43 {
+        commit(&mut sync, slot);
+        resolve(&mut sync, slot);
+        for command in sync.poll_persists() {
+            store.apply(command);
+        }
+        record(&drain(&mut sync));
+    }
+
+    let mut restarted = ChainSync::new(config(), NodeId::dummy(0));
+    for (slot, record) in store.entries() {
+        restarted.recover(*slot, record.clone());
+    }
+    restarted.recovered(T0);
+    restarted.handle(T0, ChainSyncInput::Epoch(epoch_of(4)));
+    let outputs = drain(&mut restarted);
+    assert_eq!(votes(&outputs), vec![vote(43)]);
+    record(&outputs);
+    for slot in 43..60 {
+        commit(&mut restarted, slot);
+    }
+    let outputs = drain(&mut restarted);
+    assert_eq!(votes(&outputs), vec![vote(60)]);
+    record(&outputs);
 }

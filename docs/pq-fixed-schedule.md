@@ -298,8 +298,13 @@ Three mechanisms bring it back, in the order of how far behind it is.
    small quorum of matching `Finalized` finalizes a slot at the validator, a quorum halts it:
    in an instance, in the book for empty slots (rule 3), or through materialization for
    non-empty ones. The payloads of a materialized slot are pulled by DA after its `Opened`.
-2. **Chain Sync.** Validators send chain votes for the prefix they have committed; a quorum of
-   stake in matching votes is a `ChainCert`. Cadence takes its cap as the agreed cap: the gate
+2. **Chain Sync.** Validators send chain votes for the prefix they have committed. A chain
+   vote is a range: it covers every slot below its cap. A validator sends one vote for the tip
+   its log reached in one step, also when that step chained a run of slots (the empty slots of
+   a healed stall), and only its highest vote is in repeat. A `ChainCert` forms at the highest
+   cap of the validator's own chain that a quorum of stake votes at or beyond, each with a
+   vote that matches the validator's chain at the vote's own cap, or at a cap and hash that a
+   quorum votes for exactly (F-cs-cumulative). Cadence takes its cap as the agreed cap: the gate
    jumps, instances and book entries below it are dropped, `CapAgreed` is emitted. The slots
    below the cap are filled by Chain Sync's metablock and proposal pulls and committed with
    `CommitPath::ChainSync`. Because the majority's repeats end at its own `CapAgreed`, a
@@ -312,9 +317,14 @@ Three mechanisms bring it back, in the order of how far behind it is.
 validator on a quorum of matching `Finalized`, and it treats a cumulative message as its
 sender's per-slot `Finalized` for every slot it covers, leaving the binding of the content to
 the implementation. A chain vote at cap c carries the hash of the log below c, so it is its
-sender's `Finalized` for every slot below c with the metablock the hash fixes. A `ChainCert` is
-a quorum of stake in matching chain votes, hence a quorum of matching `Finalized` for every slot
-below its cap, and the jump is the strong step of the halting gadget for all of them at once.
+sender's `Finalized` for every slot below c with the metablock the hash fixes. The hash chains
+the metablock hashes, so a vote at a cap c' above c fixes the log below c as well: two votes
+match below c if they are for the same cap and hash, or if the receiver holds a chain that
+hashes to each of them at the vote's own cap. A `ChainCert` at cap c is a quorum of stake in
+chain votes at c or beyond that match below c in this sense, hence a quorum of matching
+`Finalized` for every slot below c, and the jump is the strong step of the halting gadget for
+all of them at once. A vote that the receiver cannot compare with a chain it holds counts only
+for its own cap and hash.
 The slots the jump passes are halted and were neither opened nor declined, which the gate rule
 permits (a halted slot is never opened). This is an argument by reduction; chain votes and chain
 certs themselves are not in the formal model.
@@ -567,8 +577,13 @@ Three points where the node differs from the configuration of the formal model:
 
 A stall of K slots costs a validator one `RangeVote` signature and broadcast per deadline while
 it lasts, K commits of the empty metablock and K `Completed` when it heals, and O(1) messages
-per kind for the backlog. A validator whose cap is stuck keeps bounded state: the book stops at
-`cap + W`, and everything beyond is learned through Chain Sync.
+per kind for the backlog. Past Cadence the K commits are local work per slot: K log records
+(up to three writes each), K emitted blocks, K executions and K ledger records. Chain Sync and
+State Sync send one chain vote and one state vote per run that commits and executes in one
+step of the node, not per slot (F-cs-cumulative, F-ss-cumulative); the book decides at most
+`W` slots past the agreed cap, so the backlog commits in about K / `W` such runs. A validator
+whose cap is stuck keeps bounded state: the book stops at `cap + W`, and everything beyond is
+learned through Chain Sync.
 
 ### 12.1 The early buffer
 
@@ -802,6 +817,23 @@ Details, what is and is not comparable, limits and the records:
   or after a delay (plain abstention is not live with silent Byzantine validators when fewer
   than f + 1 correct ones finalized fast); or repeat Coda messages only until the slot halts
   (F-cadence-abandon).
+- The first second after the heal of a stall of K slots has two parts (PF-18). The Chain Sync
+  and State Sync part no longer grows with the slots: a run that chains or executes in one
+  step gets one vote, and a vote counts for every slot below it (§8, F-cs-cumulative,
+  F-ss-cumulative). At n = 32 with stub votes, seed 1, the second costs 23, 28 and 60 Mbit/s
+  and 33, 47 and 152 thousand messages per validator for K = 300, 2 000 and 10 000 (before:
+  30, 72 and 241 Mbit/s and 46, 128 and 526 thousand); chain and state votes together are 0.1,
+  0.3 and 0.9 Mbit/s of it (before: 5.7, 44 and 185). The Coda part is what still grows: 10,
+  15 and 49 Mbit/s and 30, 43 and 147 thousand `coda` messages per validator, as before the
+  change (11, 15 and 46 Mbit/s). The slot consensus decides a decline range of at most
+  `book_window` slots past the agreed cap, so a stall of K slots is emitted in about
+  K / `book_window` runs; after each run the gate opens up to `B` further past slots late, and
+  those start Coda by the rule of the item above. A node opened 3, 242 and 2 154 slots late on
+  average in the three runs (the link from these counts to the Coda messages is inferred, not
+  traced). The votes follow the number of runs as well (0.8, 1.5 and 2.6 thousand chain votes
+  per validator in the five seconds after the heal, against 0.8, 21 and 266 thousand before).
+  Work that stays per slot is local: the commit, the log records, the execution and the ledger
+  record of each slot.
 - A late joiner opens up to `B` slots late and sends a range over every past slot before its
   first chain cert lets it jump (PF-N5). After the jump it sends no range that lies below the
   agreed cap and has no range in repeat

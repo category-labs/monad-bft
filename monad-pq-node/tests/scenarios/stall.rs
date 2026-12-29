@@ -184,6 +184,40 @@ fn a_full_stall_heals_off_the_slot_grid() {
     assert_full_stall_heals("stall off the grid", &swarm, STALLED, offset);
 }
 
+// F-cs-cumulative, F-ss-cumulative: the backlog of a stall commits and
+// executes in runs, and a run costs one chain vote and one state vote. A
+// stall longer by 1000 slots (100 s) adds the refreshes of the latest votes
+// over that time and the answers to them, not a vote per slot.
+#[test]
+fn a_longer_stall_adds_no_vote_per_slot() {
+    const LONGER: u64 = 1_000;
+    let sent = |stalled: u64| {
+        let swarm = run(stalled, Duration::ZERO, None, validators(), |_| {});
+        assert_full_stall_heals("stall", &swarm, stalled, Duration::ZERO);
+        let most = |kind: &str| {
+            let ids = swarm.node_ids();
+            let sent = ids
+                .iter()
+                .map(|id| swarm.with_node(id, |node| node.sent(kind)));
+            sent.max().expect("validators")
+        };
+        (most("chain-vote"), most("state-vote"))
+    };
+    let (short, long) = (sent(STALLED), sent(STALLED + LONGER));
+    let others = VALIDATORS - 1;
+    // per second of stall: one refresh to the others, and an answer to each
+    // of their refreshes
+    let seconds = LONGER / 10;
+    let allowed = seconds * 2 * others + 20 * others;
+    assert!(allowed < LONGER * others / 4);
+    for (kind, short, long) in [("chain", short.0, long.0), ("state", short.1, long.1)] {
+        assert!(
+            long <= short + allowed,
+            "{kind} votes: {short} after {STALLED} slots, {long} after {LONGER} more"
+        );
+    }
+}
+
 // A validator that declined slots in a stall crashes and restarts while
 // the stall goes on. Its own ranges and the book's decisions are
 // persisted, so the new incarnation sends no vote with a root in a slot it

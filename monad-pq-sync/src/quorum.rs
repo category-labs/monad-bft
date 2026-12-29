@@ -15,6 +15,12 @@
 
 //! Vote counting shared by Chain Sync and State Sync: one vote per validator
 //! per cap, weighed by stake as monad-mcp-cadence weighs its QCs.
+//!
+//! A vote is cumulative: it attests everything below its cap. `VoteTally`
+//! keeps the votes as they were cast, for a receiver that cannot check them
+//! yet; `Support` keeps, per validator, the highest cap at which one of its
+//! votes was checked against the receiver's own chain or state, and counts
+//! the validator for every cap up to it (F-cs-cumulative).
 
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -212,6 +218,44 @@ impl<H: Copy + Ord> VoteTally<H> {
         })
     }
 
+    // whether `voter` has voted exactly this before: the vote is a repeat
+    pub(crate) fn has(&self, voter: ValidatorIndex, cap: Slot, value: H) -> bool {
+        let votes = self.by_validator.get(&voter);
+        votes.is_some_and(|votes| votes.get(&cap) == Some(&value))
+    }
+
+    // the highest cap up to `limit` that `voter` voted
+    pub(crate) fn highest_of(&self, voter: ValidatorIndex, limit: Slot) -> Option<Slot> {
+        let votes = self.by_validator.get(&voter)?;
+        votes.range(..=limit).next_back().map(|(cap, _)| *cap)
+    }
+
+    // per validator, the highest cap up to `limit` it voted, highest first
+    pub(crate) fn claims(&self, limit: Slot) -> Vec<(ValidatorIndex, Slot)> {
+        let mut claims: Vec<(ValidatorIndex, Slot)> = self
+            .by_validator
+            .iter()
+            .filter_map(|(voter, votes)| {
+                let (cap, _) = votes.range(..=limit).next_back()?;
+                Some((*voter, *cap))
+            })
+            .collect();
+        claims.sort_by_key(|(_, cap)| std::cmp::Reverse(*cap));
+        claims
+    }
+
+    // every (cap, value) voted within `caps`, with its voters
+    pub(crate) fn voted_in(
+        &self,
+        caps: impl std::ops::RangeBounds<Slot>,
+    ) -> impl Iterator<Item = (Slot, H, &ValidatorSet)> {
+        self.counts.range(caps).flat_map(|(cap, values)| {
+            values
+                .iter()
+                .map(move |(value, voters)| (*cap, *value, voters))
+        })
+    }
+
     // the validators whose votes reach cap or beyond
     pub(crate) fn voters_from(&self, cap: Slot) -> ValidatorSet {
         self.by_validator
@@ -253,6 +297,66 @@ impl<H: Copy + Ord> VoteTally<H> {
         }
         self.by_validator.retain(|_, votes| !votes.is_empty());
         self.counts = self.counts.split_off(&floor);
+    }
+}
+
+// Per validator, the highest cap (Chain Sync) or slot (State Sync) at which
+// a vote of it equals what this node holds there. A vote attests everything
+// below it, and what this node holds below a point is fixed by the point
+// (the chain hash covers the chain; execution is a function of the chain),
+// so the validator supports every point up to its highest checked one.
+#[derive(Default)]
+pub(crate) struct Support {
+    highest: BTreeMap<ValidatorIndex, Slot>,
+}
+
+impl Support {
+    // whether `voter`'s highest checked point rose
+    pub(crate) fn raise(&mut self, voter: ValidatorIndex, point: Slot) -> bool {
+        match self.highest.entry(voter) {
+            Entry::Occupied(known) if *known.get() >= point => false,
+            Entry::Occupied(mut known) => {
+                known.insert(point);
+                true
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(point);
+                true
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.highest.clear();
+    }
+
+    // The highest point past `above` whose supporters (the validators
+    // checked at it or beyond) `reach`, with them. None above: any point.
+    pub(crate) fn highest_reached(
+        &self,
+        above: Option<Slot>,
+        reach: impl Fn(Slot, &ValidatorSet) -> bool,
+    ) -> Option<(Slot, ValidatorSet)> {
+        let mut points: Vec<(Slot, ValidatorIndex)> = self
+            .highest
+            .iter()
+            .filter(|(_, point)| above.is_none_or(|above| **point > above))
+            .map(|(voter, point)| (*point, *voter))
+            .collect();
+        points.sort_by_key(|(point, _)| std::cmp::Reverse(*point));
+        let mut supporters = ValidatorSet::default();
+        let mut points = points.into_iter().peekable();
+        while let Some((point, voter)) = points.next() {
+            supporters.insert(voter);
+            // every validator checked at this very point first
+            if points.peek().is_some_and(|(next, _)| *next == point) {
+                continue;
+            }
+            if reach(point, &supporters) {
+                return Some((point, supporters));
+            }
+        }
+        None
     }
 }
 
@@ -337,6 +441,62 @@ mod tests {
         assert_eq!(tally.insert(voter(2), Slot(5), 'a'), None);
         assert!(tally.voters(Slot(5), 'a').is_empty());
         assert_eq!(tally.voters_from(Slot(91)).len(), 1);
+    }
+
+    #[test]
+    fn the_tally_knows_repeats_and_each_validators_highest_vote() {
+        let mut tally = VoteTally::new(8);
+        for (index, cap) in [(0, 3), (0, 9), (1, 5), (2, 40)] {
+            tally.insert(voter(index), Slot(cap), 'a');
+        }
+        assert!(tally.has(voter(0), Slot(3), 'a'));
+        assert!(!tally.has(voter(0), Slot(3), 'b'));
+        assert!(!tally.has(voter(1), Slot(3), 'a'));
+        assert_eq!(tally.highest_of(voter(0), Slot::MAX_CAP), Some(Slot(9)));
+        assert_eq!(tally.highest_of(voter(0), Slot(8)), Some(Slot(3)));
+        assert_eq!(tally.highest_of(voter(0), Slot(2)), None);
+        assert_eq!(
+            tally.claims(Slot(20)),
+            vec![(voter(0), Slot(9)), (voter(1), Slot(5))]
+        );
+        let voted: Vec<(Slot, char)> = tally
+            .voted_in(Slot(4)..=Slot(9))
+            .map(|(cap, value, _)| (cap, value))
+            .collect();
+        assert_eq!(voted, vec![(Slot(5), 'a'), (Slot(9), 'a')]);
+    }
+
+    // a validator checked at a point supports every point below it
+    #[test]
+    fn support_counts_a_validator_for_every_point_up_to_its_highest() {
+        let mut support = Support::default();
+        assert!(support.raise(voter(0), Slot(10)));
+        assert!(support.raise(voter(1), Slot(7)));
+        assert!(support.raise(voter(2), Slot(7)));
+        assert!(support.raise(voter(3), Slot(4)));
+        assert!(!support.raise(voter(3), Slot(4)));
+        assert!(!support.raise(voter(0), Slot(2)));
+        let at_least = |count: usize| move |_: Slot, voters: &ValidatorSet| voters.len() >= count;
+        assert_eq!(
+            support.highest_reached(None, at_least(1)),
+            Some((Slot(10), set(&[0])))
+        );
+        // both validators at 7 count there, with the one beyond
+        assert_eq!(
+            support.highest_reached(None, at_least(2)),
+            Some((Slot(7), set(&[0, 1, 2])))
+        );
+        assert_eq!(
+            support.highest_reached(None, at_least(4)),
+            Some((Slot(4), set(&[0, 1, 2, 3])))
+        );
+        assert_eq!(support.highest_reached(Some(Slot(4)), at_least(4)), None);
+        assert_eq!(support.highest_reached(None, at_least(5)), None);
+        assert!(support.raise(voter(3), Slot(8)));
+        assert_eq!(
+            support.highest_reached(Some(Slot(4)), at_least(4)),
+            Some((Slot(7), set(&[0, 1, 2, 3])))
+        );
     }
 
     #[test]

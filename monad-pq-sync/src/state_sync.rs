@@ -17,12 +17,40 @@
 //! behind local execution, and fetches a whole state when execution lags.
 //! Sync mode, its rounds, re-targeting and the hand-off to Chain Sync:
 //! docs/pq-node-api/findings.md, F-cs-jump.
+//!
+//! State votes are cumulative (F-ss-cumulative). A vote names the last
+//! executed slot, the state root after it and the chain hash R_slot. The
+//! chain hash fixes the chain up to the slot and execution is a function of
+//! the chain, so the vote attests the state after every earlier slot too.
+//!
+//! - One vote per poll. Execution may pass any number of slots between two
+//!   polls of this component (a run of slots emitted at once); the vote for
+//!   the last one is cast, the others are not. In steady state that is one
+//!   vote per slot, as before.
+//! - A vote that equals our own state at its slot counts its voter for
+//!   every slot up to it. A `StateCert` forms at the highest slot that
+//!   validators with a quorum of the stake are counted for, with our own
+//!   state at that slot. Safety: every counted vote was compared with our
+//!   state at its own slot, so the correct voters among the quorum executed
+//!   our chain up to their slot and, execution being deterministic, hold our
+//!   state at the certified slot. The gate behind local execution
+//!   (F-ss-gate) is the comparison itself. A vote above our execution counts
+//!   for nothing until we execute its slot.
+//! - A validator behind us in execution cannot compare our latest vote. If
+//!   it repeats its own vote (its refresh), it has no cert for it; we answer
+//!   it, alone and at most once per `vote_refresh`, with our vote at its
+//!   slot, which it counts as any vote.
+//!
+//! Sync mode is unchanged: it weighs votes for one exact (slot, root, chain
+//! hash), since a syncing node has no state to compare a higher vote with.
+//! Such votes coincide whenever execution advances slot by slot, and the
+//! latest vote of every validator is refreshed.
 
 use std::collections::{BTreeMap, VecDeque};
 
 use monad_pq_api::{
     Component, EpochHandle, Inbound, NodeId, Outbound, Qos, Recipients, Slot, SlotLifecycle,
-    Timestamp, TimestampDelta,
+    Timestamp, TimestampDelta, ValidatorIndex,
     chain_sync::ChainHash,
     ledger::{ExecState, ExecStateData, StateRoot},
     state_sync::{
@@ -31,7 +59,7 @@ use monad_pq_api::{
     },
 };
 
-use super::quorum::{Electorate, VoteTally, same_validators};
+use super::quorum::{Electorate, Support, VoteTally, same_validators};
 
 #[derive(Clone, Debug)]
 pub struct StateSyncConfig {
@@ -97,10 +125,18 @@ pub struct StateSync {
     local: Option<ExecState>,
     own_roots: BTreeMap<Slot, Voted>,
     votes: VoteTally<Voted>,
+    // per validator, the highest slot at which a vote of it is our state
+    support: Support,
     own_votes: BTreeMap<Slot, Voted>,
     latest_vote: Option<StateVote>,
     last_vote_at: Option<Timestamp>,
     latest_cert: Option<Slot>,
+    // execution may have advanced since the last poll: vote at the next
+    vote_due: bool,
+    // per validator, when a repeated vote of it was last answered
+    answered: BTreeMap<ValidatorIndex, Timestamp>,
+    // the time of the last call
+    clock: Timestamp,
     // Some in sync mode
     round: Option<Round>,
     // rounds re-targeted since sync mode was entered
@@ -122,10 +158,14 @@ impl StateSync {
             local: None,
             own_roots: BTreeMap::new(),
             votes,
+            support: Support::default(),
             own_votes: BTreeMap::new(),
             latest_vote: None,
             last_vote_at: None,
             latest_cert: None,
+            vote_due: false,
+            answered: BTreeMap::new(),
+            clock: Timestamp::MIN,
             round: None,
             retargets: 0,
             held: BTreeMap::new(),
@@ -177,7 +217,7 @@ impl StateSync {
             .map(|(slot, value)| vote_of(slot, value))
     }
 
-    fn on_executed(&mut self, now: Timestamp, state: ExecState) {
+    fn on_executed(&mut self, state: ExecState) {
         if self.local.is_some_and(|local| state.slot <= local.slot) {
             return;
         }
@@ -196,13 +236,39 @@ impl StateSync {
         while self.own_roots.len() > self.config.own_history.max(1) {
             self.own_roots.pop_first();
         }
-        match self.own_votes.get(&vote.slot) {
-            Some(own) if *own == voted(&vote) => {}
-            Some(_) => tracing::error!(?vote, "our state differs from a vote we echoed"),
-            None => self.cast(now, vote),
+        if self
+            .own_votes
+            .get(&vote.slot)
+            .is_some_and(|own| *own != voted(&vote))
+        {
+            tracing::error!(?vote, "our state differs from a vote we echoed");
         }
-        // a quorum that formed before we executed this far
-        self.check_cert(vote);
+        // cast at the next poll, for the last state executed until then
+        self.vote_due = true;
+        // the votes for this state that came before we executed this far
+        let voters = self.votes.voters(vote.slot, voted(&vote));
+        let mut raised = false;
+        for voter in voters.iter() {
+            raised |= self.support.raise(voter, vote.slot);
+        }
+        if raised {
+            self.check_cert();
+        }
+    }
+
+    // A vote for the last executed state, once per slot and once per poll.
+    // deviation(F-ss-cumulative)
+    fn vote_local(&mut self, now: Timestamp) {
+        if !std::mem::take(&mut self.vote_due) {
+            return;
+        }
+        let Some(local) = self.local else {
+            return;
+        };
+        let vote = StateVote::from(local);
+        if !self.own_votes.contains_key(&vote.slot) {
+            self.cast(now, vote);
+        }
     }
 
     fn cast(&mut self, now: Timestamp, vote: StateVote) {
@@ -221,8 +287,19 @@ impl StateSync {
         }
         self.last_vote_at = Some(now);
         self.send_vote(vote, &electorate);
-        self.votes.insert(me, vote.slot, voted(&vote));
-        self.check_cert(vote);
+        if self.votes.insert(me, vote.slot, voted(&vote)).is_some() {
+            self.check_vote(me, vote);
+        }
+    }
+
+    // deviation(F-ss-cumulative): a vote that is our state at its slot
+    // counts its voter for every slot up to it
+    fn check_vote(&mut self, voter: ValidatorIndex, vote: StateVote) {
+        if self.own_roots.get(&vote.slot) == Some(&voted(&vote))
+            && self.support.raise(voter, vote.slot)
+        {
+            self.check_cert();
+        }
     }
 
     fn send_vote(&mut self, vote: StateVote, electorate: &Electorate) {
@@ -233,19 +310,22 @@ impl StateSync {
         }));
     }
 
-    // page: "gated behind local exec": a quorum and our own equal state
-    fn check_cert(&mut self, vote: StateVote) {
-        let fresh = self.latest_cert.is_none_or(|latest| vote.slot > latest);
-        if !fresh || self.own_roots.get(&vote.slot) != Some(&voted(&vote)) {
-            return;
-        }
-        let Some(electorate) = self.electorate(vote.slot) else {
+    // page: "gated behind local exec": our own state at the highest slot
+    // that a quorum votes at or beyond, each with a vote equal to our state
+    // at the vote's slot. deviation(F-ss-cumulative)
+    fn check_cert(&mut self) {
+        let quorum = |slot: Slot, voters: &monad_pq_api::ValidatorSet| {
+            let electorate = self.electorate(slot);
+            electorate.is_some_and(|electorate| electorate.is_quorum(voters))
+        };
+        let Some((slot, signers)) = self.support.highest_reached(self.latest_cert, quorum) else {
             return;
         };
-        let signers = self.votes.voters(vote.slot, voted(&vote));
-        if !electorate.is_quorum(&signers) {
+        // None: older than the history of our own states
+        let Some(value) = self.own_roots.get(&slot).copied() else {
             return;
-        }
+        };
+        let vote = vote_of(slot, value);
         self.latest_cert = Some(vote.slot);
         self.outbox
             .push_back(StateSyncOutput::StateCert(StateCert { vote, signers }));
@@ -277,6 +357,17 @@ impl StateSync {
                 self.votes.insert(me, slot, value);
             }
         }
+        self.answered.clear();
+        self.support.clear();
+        for (slot, value, voters) in self.votes.voted_in(..) {
+            if self.own_roots.get(&slot) != Some(&value) {
+                continue;
+            }
+            for voter in voters.iter() {
+                self.support.raise(voter, slot);
+            }
+        }
+        self.check_cert();
     }
 
     fn receive(&mut self, now: Timestamp, sender: NodeId, message: StateSyncMessage) {
@@ -297,14 +388,54 @@ impl StateSync {
         let Some(voter) = electorate.index_of(&sender) else {
             return;
         };
+        if self.votes.has(voter, vote.slot, voted(&vote)) {
+            if electorate.me.is_some() {
+                self.answer(now, sender, voter, vote);
+            }
+            return;
+        }
         let Some(voters) = self.votes.insert(voter, vote.slot, voted(&vote)) else {
             return;
         };
         if electorate.is_small(&voters) && electorate.me.is_some() {
             self.echo(now, vote);
         }
-        self.check_cert(vote);
+        self.check_vote(voter, vote);
         self.try_apply(now);
+    }
+
+    // deviation(F-ss-cumulative): a validator that repeats a vote has no
+    // cert for it. We executed past its slot to the same state there, and
+    // our latest vote, the only one we resend, names a slot it has not
+    // executed. So it gets our vote at its slot, alone and at most once per
+    // `vote_refresh`; nothing for a first vote, and nothing once it votes
+    // beyond that slot
+    fn answer(&mut self, now: Timestamp, sender: NodeId, voter: ValidatorIndex, vote: StateVote) {
+        if sender == self.me {
+            return;
+        }
+        let past = self
+            .latest_vote
+            .is_some_and(|latest| latest.slot > vote.slot);
+        let stays = self.votes.highest_of(voter, Slot::MAX_CAP) == Some(vote.slot);
+        if !past || !stays || self.own_roots.get(&vote.slot) != Some(&voted(&vote)) {
+            return;
+        }
+        // never a second, different vote of ours at a slot
+        let own = self.own_votes.get(&vote.slot);
+        if own.is_some_and(|own| *own != voted(&vote)) {
+            return;
+        }
+        let last = self.answered.get(&voter);
+        if last.is_some_and(|last| now < *last + self.config.vote_refresh) {
+            return;
+        }
+        self.answered.insert(voter, now);
+        self.outbox.push_back(StateSyncOutput::Send(Outbound {
+            to: Recipients::Node(sender),
+            message: StateSyncMessage::StateVote(vote),
+            qos: Qos::default(),
+        }));
     }
 
     // page: "echo on f+1 votes", unless it contradicts our own state
@@ -497,6 +628,7 @@ impl Component for StateSync {
     type PersistV = ();
 
     fn handle(&mut self, now: Timestamp, input: StateSyncInput) {
+        self.clock = now;
         match input {
             StateSyncInput::Epoch(epoch) => self.set_epoch(epoch),
             StateSyncInput::Lifecycle(event) => {
@@ -507,7 +639,7 @@ impl Component for StateSync {
                     self.prune_votes(slot);
                 }
             }
-            StateSyncInput::Executed(state) => self.on_executed(now, state),
+            StateSyncInput::Executed(state) => self.on_executed(state),
             StateSyncInput::Received(Inbound { sender, message }) => {
                 self.receive(now, sender, message)
             }
@@ -516,6 +648,7 @@ impl Component for StateSync {
     }
 
     fn poll(&mut self) -> Option<StateSyncOutput> {
+        self.vote_local(self.clock);
         self.outbox.pop_front()
     }
 
@@ -529,6 +662,7 @@ impl Component for StateSync {
     }
 
     fn handle_due(&mut self, now: Timestamp) {
+        self.clock = now;
         let refresh_due = self
             .last_vote_at
             .is_some_and(|at| at + self.config.vote_refresh <= now);
@@ -939,5 +1073,122 @@ mod tests {
                 .iter()
                 .any(|(kind, ..)| *kind == "apply")
         );
+    }
+
+    fn executed(sync: &mut StateSync, slot: u64) {
+        // the state of slot s is `state(s, s as u8)`
+        sync.handle(
+            Timestamp::GENESIS,
+            StateSyncInput::Executed(state(slot, slot as u8)),
+        );
+    }
+
+    fn vote_at(slot: u64) -> StateVote {
+        StateVote::from(state(slot, slot as u8))
+    }
+
+    // F-ss-cumulative: a run of slots executed between two polls costs one
+    // vote, for the last state
+    #[test]
+    fn a_run_executed_between_two_polls_gets_one_vote() {
+        let mut sync = node(0, 4);
+        for slot in 0..200 {
+            executed(&mut sync, slot);
+        }
+        assert_eq!(sent_votes(&drain(&mut sync)), vec![vote_at(199)]);
+        // slot by slot: one vote per slot
+        for slot in 200..203 {
+            executed(&mut sync, slot);
+            assert_eq!(sent_votes(&drain(&mut sync)), vec![vote_at(slot)]);
+        }
+        assert!(drain(&mut sync).is_empty());
+    }
+
+    // F-ss-cumulative: votes at different slots, each equal to our state at
+    // its slot, form a cert at the highest slot a quorum reaches
+    #[test]
+    fn votes_at_different_slots_of_our_execution_form_a_cert() {
+        let mut sync = node(0, 4);
+        for slot in 0..=10 {
+            executed(&mut sync, slot);
+        }
+        drain(&mut sync);
+        vote_from(&mut sync, 1, 8, 8);
+        assert!(certs(&drain(&mut sync)).is_empty());
+        // ours at 10, validator 1 at 8, validator 2 at 6: 3 of 4 at slot 6
+        vote_from(&mut sync, 2, 6, 6);
+        let formed = certs(&drain(&mut sync));
+        assert_eq!(formed.len(), 1);
+        assert_eq!(formed[0].vote, vote_at(6));
+        assert_eq!(formed[0].signers.len(), 3);
+        // another state at a slot we executed counts for nothing
+        vote_from(&mut sync, 3, 9, 1);
+        assert!(certs(&drain(&mut sync)).is_empty());
+        // a state above our execution counts once we executed its slot
+        vote_from(&mut sync, 2, 12, 12);
+        assert!(certs(&drain(&mut sync)).is_empty());
+        for slot in 11..=12 {
+            executed(&mut sync, slot);
+        }
+        let formed = certs(&drain(&mut sync));
+        assert_eq!(formed.len(), 1);
+        assert_eq!(formed[0].vote, vote_at(8));
+        let signers: Vec<usize> = formed[0].signers.iter().map(|index| index.get()).collect();
+        assert_eq!(signers, vec![0, 1, 2]);
+    }
+
+    // F-ss-cumulative: a repeated vote below our latest one, for our state
+    // at its slot, is answered to the repeating validator alone
+    #[test]
+    fn a_repeated_vote_below_our_latest_is_answered() {
+        let mut sync = node(0, 8);
+        for slot in 0..=10 {
+            executed(&mut sync, slot);
+        }
+        drain(&mut sync);
+        let repeat = |sync: &mut StateSync, at: Timestamp, slot: u64, byte: u8| {
+            let inbound = Inbound {
+                sender: NodeId::dummy(1),
+                message: StateSyncMessage::StateVote(StateVote::from(state(slot, byte))),
+            };
+            sync.handle(at, StateSyncInput::Received(inbound));
+            let outputs = drain(sync);
+            let answers: Vec<(Recipients, StateVote)> = outputs
+                .into_iter()
+                .filter_map(|output| match output {
+                    StateSyncOutput::Send(Outbound {
+                        to,
+                        message: StateSyncMessage::StateVote(vote),
+                        ..
+                    }) => Some((to, vote)),
+                    _ => None,
+                })
+                .collect();
+            answers
+        };
+        let start = Timestamp::GENESIS;
+        assert!(repeat(&mut sync, start, 7, 7).is_empty());
+        assert_eq!(
+            repeat(&mut sync, start, 7, 7),
+            vec![(Recipients::Node(NodeId::dummy(1)), vote_at(7))]
+        );
+        // at most one answer per vote_refresh
+        assert!(repeat(&mut sync, start, 7, 7).is_empty());
+        let later = start + StateSyncConfig::default().vote_refresh;
+        assert_eq!(repeat(&mut sync, later, 7, 7).len(), 1);
+        // our own latest slot needs no answer; another state gets none
+        let later = later + StateSyncConfig::default().vote_refresh;
+        assert!(repeat(&mut sync, later, 10, 10).is_empty());
+        assert!(repeat(&mut sync, later, 10, 10).is_empty());
+        // once the validator votes beyond the slot, its old vote is not answered
+        assert!(repeat(&mut sync, later, 9, 9).is_empty());
+        assert!(repeat(&mut sync, later, 7, 7).is_empty());
+        let mut sync = node(0, 8);
+        for slot in 0..=10 {
+            executed(&mut sync, slot);
+        }
+        drain(&mut sync);
+        assert!(repeat(&mut sync, start, 3, 1).is_empty());
+        assert!(repeat(&mut sync, start, 3, 1).is_empty());
     }
 }
