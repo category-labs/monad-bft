@@ -24,6 +24,7 @@ pub(crate) struct Failure<'a> {
     pub needs: &'a Needs,
     pub violated: &'a [Safety],
     pub floor: bool,
+    pub missing: BTreeSet<u64>,
     pub other: bool,
 }
 
@@ -39,12 +40,14 @@ const KNOWN: &[KnownIssue] = &[
         id: "F-sender-auth",
         summary: "the transport takes the claimed sender as is and Finalized and Coda \
                   messages are unsigned, so f+1 senders forged at one validator make it \
-                  finalize or decide a metablock nobody decided",
+                  finalize or decide a metablock nobody decided, with no self-heal after a \
+                  forged finalization",
         pinned_test: "spoofing::finalized_forged_from_f_plus_one_senders_forks_the_target_today",
         matches: |failure| {
+            let quorate = quorate_targets(failure.needs, &UNSIGNED);
             failure.violated == [Safety::Agreement]
-                && !failure.floor
-                && !quorate_targets(failure.needs, &UNSIGNED).is_empty()
+                && !quorate.is_empty()
+                && (!failure.floor || failure.missing.is_subset(&quorate))
         },
     },
     KnownIssue {
@@ -169,10 +172,15 @@ mod tests {
     }
 
     fn classified(needs: &Needs, violated: &[Safety], floor: bool) -> Option<&'static str> {
+        let missing = match floor {
+            true => (0..needs.nodes).collect(),
+            false => BTreeSet::new(),
+        };
         classify(&Failure {
             needs,
             violated,
             floor,
+            missing,
             other: false,
         })
     }
@@ -231,6 +239,21 @@ mod tests {
                 KNOWN[0].summary
             )
         );
+    }
+
+    #[test]
+    fn a_forged_finalization_that_stalls_only_its_targets_is_still_sender_auth() {
+        let needs = forged(&finalized(), &[3], 2);
+        let stalled = |missing: &[u64]| Failure {
+            needs: &needs,
+            violated: &[Safety::Agreement],
+            floor: true,
+            missing: missing.iter().copied().collect(),
+            other: false,
+        };
+        assert_eq!(classify(&stalled(&[3])), Some("F-sender-auth"));
+        assert_eq!(classify(&stalled(&[2, 3])), None);
+        assert_eq!(classify(&stalled(&[2])), None);
     }
 
     #[test]
@@ -303,6 +326,7 @@ mod tests {
                 needs: &finalized,
                 violated: &[Safety::Agreement],
                 floor: false,
+                missing: BTreeSet::new(),
                 other: true,
             }),
             None

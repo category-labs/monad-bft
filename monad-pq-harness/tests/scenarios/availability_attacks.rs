@@ -33,8 +33,8 @@ use monad_mcp_node::{
     da::{Chunk, ChunksSubset, FirstHopDissemination},
 };
 use monad_pq_api::{
-    Entry, Inbound, Lane, Metablock, Outbound, ProposalDAEvent, ProposalId, ProposalScope, Qos,
-    Recipients, WirePriority,
+    Inbound, Lane, Outbound, ProposalDAEvent, ProposalId, ProposalScope, Qos, Recipients,
+    WirePriority,
     da::Pull,
     network::{AppMessage, NetworkInput, NetworkOutput, WireOutbound},
     proposing::ProposingOutput,
@@ -50,7 +50,7 @@ use crate::{
         Attacked, DaEvents, SCHEME, SLOTS, base, committed, da_events, decoded_at, epoch, large,
         pulls, voted,
     },
-    rules::{delta, epoch_of, ms_after, offset_of, wait_until, with_node},
+    rules::{bottom, delta, epoch_of, ms_after, offset_of, wait_until, with_node},
 };
 
 const PROPOSER: u64 = 0;
@@ -466,14 +466,6 @@ fn pull_flood(flooding: bool) -> Scenario {
     })
 }
 
-fn bottom(slot: Slot) -> Metablock {
-    epoch()
-        .proposers_at(slot)
-        .expect("in the epoch")
-        .occupancy()
-        .map(|_| Entry::Excluded)
-}
-
 fn repeats_of_old_slot(node: &SimNode, window: Range<Offset>) -> usize {
     let window = time_at(window.start)..time_at(window.end);
     node.sends()
@@ -497,7 +489,7 @@ fn pumping(pumped: bool) -> Scenario {
                 claimed: PUMPER,
                 message: cadence_message(CadenceWireMsg::signed_vote(
                     Slot(slot),
-                    bottom(Slot(slot)),
+                    bottom(&epoch(), Slot(slot)),
                     &key,
                 )),
             });

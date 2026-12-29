@@ -102,7 +102,7 @@ in that pass. Every `PQ_*` variable but `PQ_HARNESS_*` is echoed in the header;
 | `.seed(seed: u64)` | default 0; drives the sim, the config and every per-transmission draw |
 | `.outcome(outcome: Outcome)` | `Assert` (default), `ExpectViolation(Some(Safety::X))` or `ExpectViolation(None)`, `Characterize` |
 | `.timing(timing: TimingPreset)` | `Sim` (default: Δ 150 ms, slots 100 ms apart) or `Wan { delta_ms }`; `TimingPreset::Sim.delta()` gives Δ at build time (`needs.delta()` only in checks) |
-| `.repeater(interval: Duration, backoff_limit: Duration)` | `[pq]` repeater; whole ms, limit ≥ interval; refused at a limit ≥ 5Δ wherever the floor judges a recovery; each repeat is one more `Sent` in `sends()`, a wire-dropped one too |
+| `.repeater(interval: Duration, backoff_limit: Duration)` | `[pq]` repeater; whole ms, limit ≥ interval; refused at a limit ≥ 5Δ wherever the floor judges a recovery; each repeat is one more `Sent` in `sends()`, a wire-dropped one too, byte-identical to its original; under the `Sim` preset a clean run of four caps every slot before even a 50 ms interval and repeats nothing (`replay_attacks.rs` pins it), so a scenario about repeats needs a stall (there: `.late_votes` on two of four) |
 | `.source(source: Source)` | every node's proposal source: `Random` (default), `Fixed`, `Mempool` |
 | `.node_source(node: u64, source: Source)` | one node's source |
 | `.sync_profile(sync: SyncProfile)` | `Default` (State Sync past 3000 slots behind) or `Small` (300); normally derived |
@@ -397,7 +397,10 @@ the proposer's payload as `Effect::Proposing(ProposingOutput::Propose(scope, pay
 `Effect::Network(NetworkOutput::ToWire(outbound))` (a `WireMessage::Chunk` there is one
 encoded chunk; rewrite its bytes here), and decoded inbound messages as
 `Effect::Network(NetworkOutput::Received(Inbound { sender, message: AppMessage::Pull(..) | ..}))`
-(`monad_pq_api::network`); not forwarding a received `Pull` is a node that never answers
+(`monad_pq_api::network`); inbound raw frames arrive as
+`Effect::Transport(TransportOutput::FromWire(..))` and a router puts a raw frame on the wire
+with `sink.send(Routed::Transport(TransportInput::ToWire(outbound)))`
+(`monad_pq_api::transport`); not forwarding a received `Pull` is a node that never answers
 pulls; `.drop_kind(.., [victim], .., ["da-pull"])` is a network that loses its pulls. `.sim_observe` sees inbound raw frames as
 `Effect::Transport(TransportOutput::FromWire(..))`. A node serves each requester at most
 the header, the requester's chunks and its own per Δ per proposal, so a pull flood is bounded per
@@ -508,8 +511,11 @@ it builds by `link.from`. A drop's `nodes` match the sender or the recipient, a 
 sender only. A drop lands in the sender's `Sent.dropped`, not its `to`, and a delay in its
 `to` times. `DropRule` is
 `Box<dyn Fn(&Link<NodeId>, &SimMessage) -> bool>` (`link.from`, `link.to`,
-`link.now`, `msg.kind`, `msg.message`); `DelayRule` is `Box<dyn Fn(Time, &WireMessage,
-NodeId) -> Option<Duration>>` (send time, message, recipient). Ready-made rules:
+`link.now`, `msg.kind`, `msg.message`, `msg.resend`: a Cadence payload the sender already
+sent to that recipient, i.e. a repeat); `DelayRule` is `Box<dyn Fn(Time, &WireMessage,
+NodeId) -> Option<Duration>>` (send time, message, recipient), with no `resend`: to tell a
+repeat there, keep the first `(recipient, payload)` in the closure's state. Returning
+`release - now` from a delay holds an original and its repeats to one release. Ready-made rules:
 `silent_proposers(cfg, set)` (a proposer's own headers and chunks never leave it),
 `relayed_chunks(cfg, set)` (drop the chunks `set` relays for other lanes). Network
 pieces: `reliable()` (10 ms links), `drop_any(network, rules)`. Message helpers:
@@ -575,10 +581,11 @@ pub(crate) fn lag_ms(slot: Slot, at: Offset) -> i128 {
 }
 ```
 
-After a partition or isolation, `commits` includes slots Chain Sync filled (filter them
-out with `commit_paths`), and slots that commit just after a window opens were decided
+After a partition or isolation, `run.commits(node)` (`RunView`) includes slots Chain Sync
+filled (filter them out with `commit_paths`; `SimNode::commits()` never has them), and slots that commit just after a window opens were decided
 before it. `RunView` has no per-message receive record: to show a message was
-**received** on the sim, count it in `.sim_observe(receiver, ..)` with `inbound_cadence`.
+**received** on the sim, count it in `.sim_observe(receiver, ..)` with `inbound_cadence`,
+which also sees the node's own broadcasts looped back (sender == the node).
 Injections appear there too, under the claimed sender, so the order of a forgery and the
 genuine copy (which one took a first-wins seat) is checkable; the observer's `now` is node
 time, `Offset::from_nanos(now.as_nanos() as i128)`. What a node sent itself is
@@ -597,7 +604,7 @@ captured by both closures.
 
 | reader | returns |
 |---|---|
-| `blocks()` / `commits()` | slot → ledger record (any path) / `(Metablock, CommitPath, Offset)` |
+| `blocks()` / `commits()` | slot → ledger record (any path) / `(Metablock, CommitPath, Offset)`, its own decisions only: a slot Chain Sync filled is in `blocks()` and `blocks_on(CommitPath::ChainSync)`, not here |
 | `blocks_on(path)`, `committed_on(path)` | `Vec<Slot>` |
 | `block_time(slot)`, `commit_time(slot)`, `first_sent_at(kind, slot)` | `Option<Time>` (sim time) |
 | `decided()`, `last_committed_by(time)` | `Vec<(Slot, Time, CommitPath)>`, `Option<Slot>` |
@@ -898,9 +905,10 @@ fn finalized_forged_from_f_plus_one_senders_forks_the_target_today() {
 
 ## 10. Gotchas
 
-- Sim closures (`.sim_node`, `.sim_network`, `.sim_at`, `.sim_drop`, `.sim_delay`) are
-  `Fn` and run again for the parallel rerun: build per-run state inside the closure, or
-  the rerun diverges ("a hatch keeps state across the two runs"). `.sim_check`,
+- Sim closures (`.sim_node`, `.sim_network`, `.sim_at`, `.sim_drop`, `.sim_delay`) and
+  `.behavior` wraps are `Fn` and run again for the parallel rerun: build per-run state
+  inside the closure (a router's own fields), or the rerun diverges ("a hatch keeps state
+  across the two runs"); an `Arc` shared with a check may only record, never steer. `.sim_check`,
   `.sim_probe` and `.sim_observe` run once, on the sequential run.
 - `swarm.set_network(..)` replaces the whole network including `.sim_network` drop
   rules; `drop_any` takes the network's one drop slot. Never set a mid-run network

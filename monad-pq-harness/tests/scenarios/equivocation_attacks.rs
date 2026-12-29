@@ -15,11 +15,7 @@
 
 //! Votes, path votes, `Finalized` and Coda messages told to one audience differently from another.
 
-use std::{
-    collections::BTreeSet,
-    ops::Range,
-    sync::{Arc, Mutex},
-};
+use std::{collections::BTreeSet, ops::Range};
 
 use alloy_rlp::Decodable as _;
 use monad_mcp_common::{spec::validator::ValidatorData as _, stub::KeyPair};
@@ -28,7 +24,7 @@ use monad_pq_cadence::PathEntry;
 use monad_pq_coda::{CodaMessage, CodaMetablock, CodaValue};
 use monad_pq_harness::prelude::*;
 
-use crate::rules::{delta, ids, offset_of};
+use crate::rules::{Heard, delta, hear, heard_from, ids};
 
 const SEED: u64 = 0xE9A7;
 const SLOTS: u64 = 60;
@@ -157,44 +153,8 @@ fn view_one_input(swarm: &Swarm<SimNode>, node: u64, slot: Slot) -> CodaMetabloc
 
 fn coda_start(swarm: &Swarm<SimNode>, node: u64, slot: Slot) -> Offset {
     swarm.with_node(&NodeId::dummy(node), |node| {
-        let sent = &node.own_votes()[&(slot, "coda-vote1", 1)];
-        let incarnations = sent.values().next().expect("sent");
-        *incarnations.values().next().expect("sent")
+        crate::rules::coda_start(node, slot).expect("sent")
     })
-}
-
-type Heard = Arc<Mutex<Vec<(u64, NodeId, Offset, CadenceWireMsg)>>>;
-
-fn hear(scenario: Scenario, receivers: &[u64], heard: &Heard) -> Scenario {
-    receivers.iter().fold(scenario, |scenario, &receiver| {
-        let heard = Arc::clone(heard);
-        scenario.sim_observe(receiver, move |now, effect| {
-            if let Some((sender, message)) = inbound_cadence(effect) {
-                let mut heard = heard.lock().expect("not poisoned");
-                heard.push((receiver, sender, offset_of(now), message.clone()));
-            }
-        })
-    })
-}
-
-fn heard_from(
-    heard: &Heard,
-    receiver: u64,
-    sender: u64,
-    kind: &str,
-    slot: Slot,
-) -> Vec<(Offset, CadenceWireMsg)> {
-    let heard = heard.lock().expect("not poisoned");
-    heard
-        .iter()
-        .filter(|(to, from, _, message)| {
-            *to == receiver
-                && *from == NodeId::dummy(sender)
-                && cadence_slot(message) == slot
-                && wire_kind(&cadence_message(message.clone())) == kind
-        })
-        .map(|(_, _, at, message)| (*at, message.clone()))
-        .collect()
 }
 
 type Twin = fn(&CadenceWireMsg, &KeyPair) -> Option<CadenceWireMsg>;

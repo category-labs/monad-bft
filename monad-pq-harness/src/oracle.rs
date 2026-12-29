@@ -2080,6 +2080,7 @@ fn result(
             needs,
             violated: &violated,
             floor: floor.status == FloorStatus::Failed,
+            missing: floor.missing().map(|(node, _)| *node).collect(),
             other,
         });
         return Final::Fail { causes, known };

@@ -15,7 +15,9 @@
 
 //! Typed wire rules: late votes on the sim, in-process and UDP, and a vacuity control.
 
-use monad_pq_api::Lane;
+use std::sync::{Arc, Mutex};
+
+use monad_pq_api::{Entry, Lane, Metablock};
 use monad_pq_harness::{
     prelude::*,
     sim::{LATENCY, time_at},
@@ -114,6 +116,56 @@ pub(crate) fn path_mix(run: &RunView<'_>, node: u64, slots: std::ops::Range<u64>
 pub(crate) fn all_fast(run: &RunView<'_>, node: u64, slots: std::ops::Range<u64>) -> bool {
     let mix = path_mix(run, node, slots.clone());
     mix.fast == mix.total() && mix.fast as usize == slots.count()
+}
+
+pub(crate) fn bottom(epoch: &EpochHandle, slot: Slot) -> Metablock {
+    epoch
+        .proposers_at(slot)
+        .expect("in the epoch")
+        .occupancy()
+        .map(|_| Entry::Excluded)
+}
+
+pub(crate) fn coda_start(node: &SimNode, slot: Slot) -> Option<Offset> {
+    let sent = node.own_votes().get(&(slot, "coda-vote1", 1))?;
+    sent.values()
+        .flat_map(|incarnations| incarnations.values())
+        .min()
+        .copied()
+}
+
+pub(crate) type Heard = Arc<Mutex<Vec<(u64, NodeId, Offset, CadenceWireMsg)>>>;
+
+pub(crate) fn hear(scenario: Scenario, receivers: &[u64], heard: &Heard) -> Scenario {
+    receivers.iter().fold(scenario, |scenario, &receiver| {
+        let heard = Arc::clone(heard);
+        scenario.sim_observe(receiver, move |now, effect| {
+            if let Some((sender, message)) = inbound_cadence(effect) {
+                let mut heard = heard.lock().expect("not poisoned");
+                heard.push((receiver, sender, offset_of(now), message.clone()));
+            }
+        })
+    })
+}
+
+pub(crate) fn heard_from(
+    heard: &Heard,
+    receiver: u64,
+    sender: u64,
+    kind: &str,
+    slot: Slot,
+) -> Vec<(Offset, CadenceWireMsg)> {
+    let heard = heard.lock().expect("not poisoned");
+    heard
+        .iter()
+        .filter(|(to, from, _, message)| {
+            *to == receiver
+                && *from == NodeId::dummy(sender)
+                && cadence_slot(message) == slot
+                && wire_kind(&cadence_message(message.clone())) == kind
+        })
+        .map(|(_, _, at, message)| (*at, message.clone()))
+        .collect()
 }
 
 fn late_votes() -> Scenario {

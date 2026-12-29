@@ -33,6 +33,7 @@ mod network_da_attacks;
 mod partition;
 mod partition_attacks;
 mod persist;
+mod replay_attacks;
 mod restart;
 mod rules;
 mod skew;
