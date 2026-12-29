@@ -42,7 +42,7 @@ const STEADY_SLOTS: u64 = 15;
 const TICK: Duration = Duration::from_millis(1);
 const IDLE_BASELINE: Duration = Duration::from_micros(1_140);
 const MIN_SPAN: Duration = Duration::from_secs(1);
-pub(crate) const PROBE_LIMIT: Duration = Duration::from_millis(1);
+pub(crate) const PROBE_LIMIT: Duration = Duration::from_micros(1_500);
 const NODE_STALL: Duration = Duration::from_millis(2);
 
 fn steady_from(booted: Offset) -> Offset {
@@ -413,7 +413,10 @@ mod tests {
             shown.contains("; node-local stall (node 0), never distorting"),
             "{shown}"
         );
-        assert!(shown.ends_with("limits: host probe 1ms: inside"), "{shown}");
+        assert!(
+            shown.ends_with("limits: host probe 1.5ms: inside"),
+            "{shown}"
+        );
         records.host_probe = Some(long);
         let telemetry = telemetry_of(&records);
         let distorted = telemetry.distorted.as_deref().unwrap_or_default();

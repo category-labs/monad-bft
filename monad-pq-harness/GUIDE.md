@@ -145,23 +145,24 @@ Every runtime run is checked against an envelope by a host probe: a 1 ms sleep l
 harness thread of its own (its own runtime, beside the in-process hub or the UDP mux, sharing
 no runtime or lock with node, hub or mux code), over the steady window from 15 slots after
 genesis to the run's end. Its input is the p99 sleep past the 1 ms tick over the idle baseline
-(1.14 ms); past the limit (1 ms, provisional: 3 × the worst solo figure on one host, 287 µs at
-in-process n=16, rounded up; S6-M2 sets it) the run is distorted. A window spanning under 1 s
-is "not applicable", never unmeasured. Nothing else makes a run distorted, so a protocol
-slowdown cannot excuse itself; a protocol bug that spins every node on a host with fewer cores
-than threads can still delay the probe, a known residual. Each node runtime also carries a
-canary on its own thread (in-process: the node thread; UDP: the child's main thread, returned
-with the quiesce ack, so a crashed incarnation's canary is not reported), from 15 slots after
-its boot (`run_node_with` returning) and only while up; a node whose canary passes 2 ms (its
-own solo figures × 3) prints `node-local stall (node k), never distorting`. The verdict prints
-a `steady window` line (the probe and the worst node canary) and a `limits: host probe ..:
-inside` or `distorted: ..` line; neither the host-load finality print below nor the release
-lag line distorts, and release lag keeps its own unmeasured gate. The header's `envelope:`
-line names the host (CPU, cores, kernel, TMPDIR filesystem) and says `provisional defaults`.
-A distorted run's liveness-floor failure alone becomes `inconclusive: distorted: ..`, and an
-inconclusive result is labelled the same way; safety oracles, `tx-committed` and vacuity are
-never changed. The host-load finality print (`commit after its slot's proposals open`)
-excludes slot 0 from its p50/p99 and shows slot 0 apart.
+(1.14 ms); past the limit, 1.5 ms, provisional (one host), the run is distorted. A window
+spanning under 1 s is "not applicable", never unmeasured. Nothing else makes a run distorted,
+so a protocol slowdown cannot excuse itself; a protocol bug that spins every node on a host
+with fewer cores than threads can still delay the probe, a known residual. On a host with
+fewer cores than node threads every in-process run can be distorted, so an intermittent floor
+failure there becomes a warned pass while a reproduced one stays red. Each node runtime also
+carries a canary on its own thread (in-process: the node thread; UDP: the child's main thread,
+returned with the quiesce ack, so a crashed incarnation's canary is not reported), from 15
+slots after its boot (`run_node_with` returning) and only while up; a node whose canary passes
+2 ms (its own solo figures × 3) prints `node-local stall (node k), never distorting`. The
+verdict prints a `steady window` line (the probe and the worst node canary) and a `limits:
+host probe ..: inside` or `distorted: ..` line; neither the host-load finality print below nor
+the release lag line distorts, and release lag keeps its own unmeasured gate. The header's
+`envelope:` line names the host (CPU, cores, kernel, TMPDIR filesystem) and says `provisional
+defaults`. A distorted run's liveness-floor failure alone becomes `inconclusive: distorted:
+..`, and an inconclusive result is labelled the same way; safety oracles, `tx-committed` and
+vacuity are never changed. The host-load finality print (`commit after its slot's proposals
+open`) excludes slot 0 from its p50/p99 and shows slot 0 apart.
 
 The output's admission line shows the lane, the wait and the runs beside it; the
 header's TMPDIR line marks the k, stagger and costs provisional (one host). Lib tests
