@@ -21,56 +21,25 @@
 
 use monad_pq_harness::prelude::*;
 
-const SEED: u64 = 0x5717;
-pub(crate) const SLOTS: u64 = 80;
-pub(crate) const SPLIT: (u64, u64) = (15, 35);
+use crate::rules::{commits_within, nothing_commits_in_the_window, split, split_offsets};
 
-pub(crate) fn split(validators: u64) -> Scenario {
-    Scenario::new(Question::Protocol, validators)
-        .seed(SEED)
-        .slots(SLOTS)
-        .scheme(Scheme::D33LeanSig)
-}
-
-pub(crate) fn commits_within(run: &RunView<'_>, node: u64, from: Offset, to: Offset) -> usize {
-    run.commits(node)
-        .filter(|(_, at)| (from..to).contains(at))
-        .count()
-}
-
-// a margin for the slots already decided when the split starts
-const SETTLE: Duration = Duration::from_millis(500);
-
-pub(crate) fn split_offsets() -> (Offset, Offset) {
-    (
-        Offset::deadline(SPLIT.0) + SETTLE,
-        Offset::deadline(SPLIT.1),
-    )
-}
-
-pub(crate) fn nothing_commits_in_the_window(run: &RunView<'_>) {
-    let (settled, healed) = split_offsets();
-    for node in 0..run.nodes() {
-        assert_eq!(commits_within(run, node, settled, healed), 0, "node {node}");
-        let after = commits_within(run, node, healed, Offset::end_of(SLOTS));
-        assert!(after > 0, "node {node} did not resume");
-    }
-}
+const SLOTS: u64 = 80;
+const SPLIT: (u64, u64) = (15, 35);
 
 fn halves<G: IntoIterator<Item = u64>>(
     validators: u64,
     groups: impl IntoIterator<Item = G>,
 ) -> Scenario {
-    split(validators)
+    split(validators, SLOTS)
         .partition(Slot(SPLIT.0)..Slot(SPLIT.1), groups)
-        .check(|run, _| nothing_commits_in_the_window(run))
+        .check(|run, _| nothing_commits_in_the_window(run, SPLIT, SLOTS))
 }
 
 fn minority() -> Scenario {
-    split(4)
+    split(4, SLOTS)
         .isolate(Slot(SPLIT.0)..Slot(SPLIT.1), 3)
         .check(|run, _| {
-            let (settled, healed) = split_offsets();
+            let (settled, healed) = split_offsets(SPLIT);
             assert_eq!(commits_within(run, 3, settled, healed), 0);
             let filled = run
                 .commits(3)

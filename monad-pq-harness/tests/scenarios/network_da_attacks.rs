@@ -13,8 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! The network starving validators of a lane's chunks, and a proposer whose chunks decode
-//! to another root, each with its control.
+//! Validators starved of a lane's chunks, and chunks that decode to another root.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -27,7 +26,7 @@ use monad_pq_harness::{prelude::*, sim::time_at};
 
 use crate::{
     da::{
-        Attacked, SEED, base, committed, da_events, da_logs, decoded_at, epoch, failed_to_decode,
+        Attacked, base, committed, da_events, da_logs, decoded_at, epoch, failed_to_decode,
         header_at, large, pulls, voted,
     },
     rules::{delta, epoch_of, ids, lane_of, wait_until, with_node},
@@ -55,7 +54,9 @@ const VICTIM: u64 = 3;
 const STARVED: [u64; 3] = [1, 2, 3];
 const ALL: [u64; 4] = [0, 1, 2, 3];
 const HOLLOW: Scheme = Scheme::D33HollowLeanSig;
-const UNTAINTED_SEED: u64 = SEED + 1;
+// a taint reaches every live copy of the message: no other run may share the attack's payloads
+const TAINTED_PAYLOADS_SEED: u64 = 0x7A17;
+const UNTAINTED_PAYLOADS_SEED: u64 = TAINTED_PAYLOADS_SEED + 1;
 
 type Arrivals = Arc<Mutex<Vec<(Slot, NodeId, WireChunkId)>>>;
 type TaintedSlots = Arc<Mutex<BTreeSet<Slot>>>;
@@ -157,7 +158,7 @@ fn disjoint_views(split: bool) -> Scenario {
     let scenario = match split {
         true => {
             let scenario = withhold_chunks(base(), &RIGHT, &LEFT_SIDE, false);
-            withhold_chunks(scenario, &LEFT, &RIGHT_SIDE, false).outcome(Outcome::Characterize)
+            withhold_chunks(scenario, &LEFT, &RIGHT_SIDE, false)
         }
         false => base(),
     };
@@ -165,7 +166,14 @@ fn disjoint_views(split: bool) -> Scenario {
     scenario.sim_check(move |swarm, _| {
         let healed = Offset::deadline(LEFT.hatch().end.0);
         let (mut tied, mut decided_by_coda) = (0, 0);
-        for ((slot, left), (_, right)) in LEFT.lanes().into_iter().zip(RIGHT.lanes()) {
+        let right_lanes: BTreeMap<Slot, Lane> = RIGHT.lanes().into_iter().collect();
+        let both: Vec<(Slot, Lane, Lane)> = LEFT
+            .lanes()
+            .into_iter()
+            .filter_map(|(slot, left)| Some((slot, left, *right_lanes.get(&slot)?)))
+            .collect();
+        assert!(both.len() >= 5, "{both:?}");
+        for (slot, left, right) in both {
             let deadline = Offset::deadline(slot.0);
             for (side, own, other) in [(LEFT_SIDE, left, right), (RIGHT_SIDE, right, left)] {
                 for node in side {
@@ -229,18 +237,16 @@ fn straddling(late: bool) -> Scenario {
     let late_half = ids(LATE_HALF);
     let hatch = ATTACKED.hatch();
     let scenario = match late {
-        true => base()
-            .sim_delay_during(hatch.start, hatch.end, 0..4, move |config| {
-                let (epoch, late_half) = (epoch_of(config), late_half.clone());
-                Box::new(move |now, message, to| {
-                    let slot = ATTACKED.chunk(&epoch, message)?;
-                    if !late_half.contains(&to) {
-                        return None;
-                    }
-                    wait_until(now, Offset::deadline(slot.0) + INTO_THE_NEXT_SLOT)
-                })
+        true => base().sim_delay_during(hatch.start, hatch.end, 0..4, move |config| {
+            let (epoch, late_half) = (epoch_of(config), late_half.clone());
+            Box::new(move |now, message, to| {
+                let slot = ATTACKED.chunk(&epoch, message)?;
+                if !late_half.contains(&to) {
+                    return None;
+                }
+                wait_until(now, Offset::deadline(slot.0) + INTO_THE_NEXT_SLOT)
             })
-            .outcome(Outcome::Characterize),
+        }),
         false => base(),
     };
     let (scenario, logs) = da_logs(scenario, &ALL);
@@ -346,7 +352,7 @@ fn pull_blackhole(blackholed: bool) -> Scenario {
             .check(|run, _| assert!(run.acted(0, WireAction::Drop) > 0)),
         false => scenario,
     };
-    let (scenario, events) = da_events(scenario.outcome(Outcome::Characterize), VICTIM);
+    let (scenario, events) = da_events(scenario, VICTIM);
     scenario.sim_check(move |swarm, _| {
         assert!(with_node(swarm, VICTIM, pulls) > 0);
         let healed = Offset::deadline(hatch.end.0);
@@ -412,11 +418,13 @@ fn hollow_lanes(seed: u64) -> Vec<(Slot, Lane)> {
 
 fn mismatched_root(tainting: bool) -> Scenario {
     let tainted = TaintedSlots::default();
-    let seed = if tainting { SEED } else { UNTAINTED_SEED };
+    let seed = match tainting {
+        true => TAINTED_PAYLOADS_SEED,
+        false => UNTAINTED_PAYLOADS_SEED,
+    };
     let scenario = match tainting {
         true => {
             let tainted = Arc::clone(&tainted);
-            // a taint reaches every live copy of the message: keep the attack's payloads unique
             large(PROPOSER)
                 .seed(seed)
                 .scheme(HOLLOW)

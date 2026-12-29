@@ -16,13 +16,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    oracle::Safety,
+    oracle::{Safety, Violation},
     scenario::{Needs, f},
 };
 
 pub(crate) struct Failure<'a> {
     pub needs: &'a Needs,
     pub violated: &'a [Safety],
+    pub disagreements: &'a [Violation],
     pub floor: bool,
     pub missing: BTreeSet<u64>,
     pub other: bool,
@@ -47,6 +48,7 @@ const KNOWN: &[KnownIssue] = &[
             let quorate = quorate_targets(failure.needs, &UNSIGNED);
             failure.violated == [Safety::Agreement]
                 && !quorate.is_empty()
+                && only_targets_dissent(failure.disagreements, &quorate)
                 && (!failure.floor || failure.missing.is_subset(&quorate))
         },
     },
@@ -64,13 +66,7 @@ const KNOWN: &[KnownIssue] = &[
     },
 ];
 
-const UNSIGNED: [&str; 5] = [
-    "finalized",
-    "coda-prepare",
-    "coda-vote1",
-    "coda-vote2",
-    "coda-echo",
-];
+const UNSIGNED: [&str; 4] = ["finalized", "coda-vote1", "coda-vote2", "coda-echo"];
 
 fn quorate_targets(needs: &Needs, kinds: &[&str]) -> BTreeSet<u64> {
     let mut quorate = BTreeSet::new();
@@ -93,6 +89,18 @@ fn quorate_targets(needs: &Needs, kinds: &[&str]) -> BTreeSet<u64> {
         );
     }
     quorate
+}
+
+fn only_targets_dissent(disagreements: &[Violation], targets: &BTreeSet<u64>) -> bool {
+    !disagreements.is_empty()
+        && disagreements.iter().all(|violation| {
+            violation
+                .origins
+                .iter()
+                .filter(|group| !group.iter().all(|node| targets.contains(node)))
+                .count()
+                <= 1
+        })
 }
 
 pub(crate) fn classify(failure: &Failure) -> Option<&'static str> {
@@ -171,6 +179,14 @@ mod tests {
         )
     }
 
+    fn node_3_dissents() -> Vec<Violation> {
+        vec![Violation {
+            slot: 20,
+            origins: vec![vec![0, 1, 2], vec![3]],
+            what: "different Cadence commits".to_owned(),
+        }]
+    }
+
     fn classified(needs: &Needs, violated: &[Safety], floor: bool) -> Option<&'static str> {
         let missing = match floor {
             true => (0..needs.nodes).collect(),
@@ -179,6 +195,7 @@ mod tests {
         classify(&Failure {
             needs,
             violated,
+            disagreements: &node_3_dissents(),
             floor,
             missing,
             other: false,
@@ -244,9 +261,11 @@ mod tests {
     #[test]
     fn a_forged_finalization_that_stalls_only_its_targets_is_still_sender_auth() {
         let needs = forged(&finalized(), &[3], 2);
+        let disagreements = node_3_dissents();
         let stalled = |missing: &[u64]| Failure {
             needs: &needs,
             violated: &[Safety::Agreement],
+            disagreements: &disagreements,
             floor: true,
             missing: missing.iter().copied().collect(),
             other: false,
@@ -254,6 +273,34 @@ mod tests {
         assert_eq!(classify(&stalled(&[3])), Some("F-sender-auth"));
         assert_eq!(classify(&stalled(&[2, 3])), None);
         assert_eq!(classify(&stalled(&[2])), None);
+    }
+
+    #[test]
+    fn an_agreement_violation_away_from_the_forged_targets_is_not_sender_auth() {
+        let split_at = |needs: &Needs, origins: Vec<Vec<u64>>| {
+            classify(&Failure {
+                needs,
+                violated: &[Safety::Agreement],
+                disagreements: &[Violation {
+                    slot: 20,
+                    origins,
+                    what: "different Cadence commits".to_owned(),
+                }],
+                floor: false,
+                missing: BTreeSet::new(),
+                other: false,
+            })
+        };
+        let needs = forged(&finalized(), &[3], 2);
+        let split = |origins| split_at(&needs, origins);
+        assert_eq!(split(vec![vec![0, 1, 2], vec![3]]), Some("F-sender-auth"));
+        assert_eq!(split(vec![vec![0, 1, 3], vec![2]]), None);
+        assert_eq!(split(vec![vec![0, 1], vec![2], vec![3]]), None);
+        let everyone = forged(&finalized(), &[0, 1, 2, 3], 2);
+        assert_eq!(
+            split_at(&everyone, vec![vec![0, 1], vec![2], vec![3]]),
+            Some("F-sender-auth")
+        );
     }
 
     #[test]
@@ -325,6 +372,7 @@ mod tests {
             classify(&Failure {
                 needs: &finalized,
                 violated: &[Safety::Agreement],
+                disagreements: &node_3_dissents(),
                 floor: false,
                 missing: BTreeSet::new(),
                 other: true,

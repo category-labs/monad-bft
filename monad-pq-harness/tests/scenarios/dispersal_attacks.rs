@@ -207,7 +207,7 @@ fn early_votes_for_a_subset() -> Scenario {
     let held = hold_chunks(large(PROPOSER), PROPOSER, &STARVED, |slot| {
         Offset::deadline(slot.0) - propose_before_deadline() + EARLY_LEAD
     });
-    let (scenario, logs) = da_logs(held.outcome(Outcome::Characterize), &STARVED);
+    let (scenario, logs) = da_logs(held, &STARVED);
     scenario.sim_check(move |swarm, _| {
         for (slot, lane) in ATTACKED.lanes() {
             let vote_at = |node| {
@@ -230,7 +230,7 @@ fn early_votes_for_a_subset() -> Scenario {
 
 fn minimal_dispersal() -> Scenario {
     let withheld = drop_chunks(large(PROPOSER), PROPOSER, &STARVED);
-    let (scenario, logs) = da_logs(withheld.outcome(Outcome::Characterize), &STARVED);
+    let (scenario, logs) = da_logs(withheld, &STARVED);
     scenario.sim_check(move |swarm, _| {
         for (slot, lane) in ATTACKED.lanes() {
             let deadline = Offset::deadline(slot.0);
@@ -292,7 +292,7 @@ fn relays_decode_without_the_proposer() -> Scenario {
 
 fn relay_withheld() -> Scenario {
     let attacked = drop_chunks(relays_critical(large(PROPOSER)), RELAY_WITHHOLDER, &[LATE]);
-    let (scenario, logs) = da_logs(attacked.outcome(Outcome::Characterize), &[LATE]);
+    let (scenario, logs) = da_logs(attacked, &[LATE]);
     scenario.sim_check(move |swarm, _| {
         assert!(with_node(swarm, LATE, pulls) > 0);
         let direct = i128::try_from(DIRECT_CHUNKS_AFTER_DEADLINE.as_millis()).expect("fits");
@@ -316,7 +316,7 @@ fn released_after_the_deadline() -> Scenario {
     let released = hold_chunks(large(PROPOSER), PROPOSER, &victims, |slot| {
         Offset::deadline(slot.0) + RELEASED_AFTER_DEADLINE
     });
-    let (scenario, logs) = da_logs(released.outcome(Outcome::Characterize), &victims);
+    let (scenario, logs) = da_logs(released, &victims);
     scenario.sim_check(move |swarm, _| {
         for (slot, lane) in ATTACKED.lanes() {
             let deadline = Offset::deadline(slot.0);
@@ -342,7 +342,7 @@ fn landing_at_the_data_deadline(after_ms: i128) -> Scenario {
     let arrive_at = move |slot| plus_ms(data_deadline(slot), after_ms);
     let held = hold_chunks(large(PROPOSER), PROPOSER, &STARVED, arrive_at);
     let held = honest_but_slow_link(held, HOLDER, &STARVED, arrive_at);
-    let (scenario, logs) = da_logs(held.outcome(Outcome::Characterize), &STARVED);
+    let (scenario, logs) = da_logs(held, &STARVED);
     scenario.sim_check(move |swarm, _| {
         for (slot, lane) in ATTACKED.lanes() {
             for node in STARVED {
@@ -372,7 +372,7 @@ fn clean_set_completed(after_gate_ms: i128) -> Scenario {
         drop_chunks(large(PROPOSER), PROPOSER, &STARVED),
         after_gate_ms,
     );
-    let (scenario, heard) = path_votes_heard(scenario.outcome(Outcome::Characterize), LATE);
+    let (scenario, heard) = path_votes_heard(scenario, LATE);
     scenario.sim_check(move |swarm, _| {
         let heard = heard.lock().expect("not poisoned");
         for (slot, lane) in ATTACKED.lanes() {

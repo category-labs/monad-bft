@@ -13,9 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! Old or repeated messages put back on the wire: cross-slot and below-cap replays, stale
-//! chunks, a joiner fed old `Finalized`, repeats dropped or bunched and pull answers bounced
-//! back, each with its control.
+//! Old or repeated messages put back on the wire, each with its control.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -836,7 +834,6 @@ fn bounced_answers(bouncing: bool) -> Scenario {
     let (record_pulls, record_bounced) = (Arc::clone(&pulls), Arc::clone(&bounced));
     let (seen, record_landed) = (Arc::clone(&bounced), Arc::clone(&landed));
     base()
-        .outcome(Outcome::Characterize)
         .behavior(REPLAYER, move |inner, config, _| BounceAnswers {
             inner,
             bouncing,

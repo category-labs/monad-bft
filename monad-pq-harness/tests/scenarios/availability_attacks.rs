@@ -13,8 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! A byzantine node misusing data availability: corrupt relays, refused or flooded pulls,
-//! empty proposals, misplaced headers and pumped repeats, each with its control.
+//! A byzantine node misusing data availability, each attack with its control.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -106,7 +105,7 @@ fn decoded_payload(events: &DaEvents, slot: Slot, lane: Lane) -> Option<Bytes> {
     })
 }
 
-fn pid_of(event: &ProposalDAEvent) -> ProposalId {
+fn event_pid(event: &ProposalDAEvent) -> ProposalId {
     match event {
         ProposalDAEvent::HeaderReceived(signed) => signed.header.pid(),
         ProposalDAEvent::ObligationFulfilled(pid) | ProposalDAEvent::Resolved(pid, _) => *pid,
@@ -117,7 +116,7 @@ fn events_of(events: &DaEvents, pid: ProposalId) -> Vec<(Offset, ProposalDAEvent
     let events = events.lock().expect("not poisoned");
     events
         .iter()
-        .filter(|(.., event)| pid_of(event) == pid)
+        .filter(|(.., event)| event_pid(event) == pid)
         .map(|(at, .., event)| (*at, event.clone()))
         .collect()
 }
@@ -418,7 +417,7 @@ fn serving(node: &SimNode, epoch: &EpochHandle, to: u64, slot: Slot) -> Serving 
 
 fn pull_flood(flooding: bool) -> Scenario {
     let sent = Arc::new(AtomicU64::new(0));
-    let scenario = base().outcome(Outcome::Characterize);
+    let scenario = base();
     let scenario = match flooding {
         true => {
             let sent = Arc::clone(&sent);
@@ -477,7 +476,6 @@ fn repeats_of_old_slot(node: &SimNode, window: Range<Offset>) -> usize {
 
 fn pumping(pumped: bool) -> Scenario {
     let scenario = base()
-        .outcome(Outcome::Characterize)
         .repeater(REPEAT_INTERVAL, BACKOFF_LIMIT)
         .partition(STALL, [vec![0, 1], vec![2, 3]]);
     let scenario = match pumped {

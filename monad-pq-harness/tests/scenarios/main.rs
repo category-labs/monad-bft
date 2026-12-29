@@ -25,6 +25,7 @@ mod equivocation;
 mod equivocation_attacks;
 mod fast;
 mod fragments;
+mod gadget_attacks;
 mod hatches;
 mod inprocess;
 mod links;

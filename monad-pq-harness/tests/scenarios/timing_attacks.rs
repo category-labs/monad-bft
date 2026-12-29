@@ -26,7 +26,7 @@ use monad_pq_harness::{
     sim::{LATENCY, time_at},
 };
 
-use crate::rules::{all_fast, lag_ms, median_lag_ms, path_mix};
+use crate::rules::{all_fast, delta, lag_ms, median_lag_ms, path_mix};
 
 const SEED: u64 = 0x7141;
 const SLOTS: u64 = 60;
@@ -59,17 +59,13 @@ const SLOW_RECEIVER: u64 = 0;
 const ONE_WAY_DELAY: Duration = Duration::from_millis(200);
 const PHASE_DELAY: Duration = Duration::from_millis(500);
 
-type Heard = Arc<Mutex<BTreeMap<Slot, Offset>>>;
+type FirstHeard = Arc<Mutex<BTreeMap<Slot, Offset>>>;
 
 fn base() -> Scenario {
     Scenario::new(Question::Protocol, 4)
         .seed(SEED)
         .slots(SLOTS)
         .scheme(Scheme::D33LeanSig)
-}
-
-fn delta() -> Duration {
-    TimingPreset::Sim.delta()
 }
 
 fn every_slot_fast(run: &RunView<'_>, slots: Range<u64>) {
@@ -92,8 +88,8 @@ fn first_heard(
     receiver: u64,
     sender: u64,
     which: fn(&CadenceWireMsg) -> bool,
-) -> (Scenario, Heard) {
-    let heard = Heard::default();
+) -> (Scenario, FirstHeard) {
+    let heard = FirstHeard::default();
     let record = Arc::clone(&heard);
     let scenario = scenario.sim_observe(receiver, move |now, effect| {
         if let Some((from, message)) = inbound_cadence(effect)
@@ -108,7 +104,7 @@ fn first_heard(
     (scenario, heard)
 }
 
-fn heard_in(heard: &Heard, slots: Range<u64>) -> BTreeMap<Slot, Offset> {
+fn heard_in(heard: &FirstHeard, slots: Range<u64>) -> BTreeMap<Slot, Offset> {
     let heard = heard.lock().expect("not poisoned");
     heard
         .range(Slot(slots.start)..Slot(slots.end))
@@ -124,7 +120,7 @@ fn just_after_the_timer() -> Range<Duration> {
     delta() + Duration::from_nanos(1)..delta() + JUST
 }
 
-fn votes_heard_within(heard: &Heard, after_deadline: Range<Duration>) {
+fn votes_heard_within(heard: &FirstHeard, after_deadline: Range<Duration>) {
     let heard = heard_in(heard, INSIDE);
     assert_eq!(heard.len(), INSIDE.count(), "{heard:?}");
     for (slot, at) in heard {
@@ -134,13 +130,12 @@ fn votes_heard_within(heard: &Heard, after_deadline: Range<Duration>) {
     }
 }
 
-// proposer 1's header reaches the others after the deadline, so they vote at it, not early
-fn votes_at_the_deadline() -> Scenario {
+fn votes_at_the_deadline_behind_proposer_1_s_late_header() -> Scenario {
     base().delay(WINDOW, [1], [0, 2, 3], [HEADER], LATE_HEADER)
 }
 
-fn deciding_vote_landing(after_deadline: Duration) -> (Scenario, Heard) {
-    let scenario = votes_at_the_deadline()
+fn deciding_vote_landing(after_deadline: Duration) -> (Scenario, FirstHeard) {
+    let scenario = votes_at_the_deadline_behind_proposer_1_s_late_header()
         .late_votes(WINDOW, DECIDING_VOTER, after_deadline - LATENCY)
         .check(|run, _| {
             assert!(run.acted(0, WireAction::Delay) > 0);
@@ -149,8 +144,8 @@ fn deciding_vote_landing(after_deadline: Duration) -> (Scenario, Heard) {
     first_heard(scenario, 0, DECIDING_VOTER, is_vote)
 }
 
-fn every_deadline_vote_landing(after_deadline: Duration) -> (Scenario, Heard) {
-    let scenario = votes_at_the_deadline()
+fn every_deadline_vote_landing(after_deadline: Duration) -> (Scenario, FirstHeard) {
+    let scenario = votes_at_the_deadline_behind_proposer_1_s_late_header()
         .delay(
             WINDOW,
             DEADLINE_VOTERS,
@@ -167,7 +162,7 @@ fn every_deadline_vote_landing(after_deadline: Duration) -> (Scenario, Heard) {
 
 fn kept_fast_waiting(
     scenario: Scenario,
-    heard: Heard,
+    heard: FirstHeard,
     after_deadline: Range<Duration>,
 ) -> Scenario {
     let waited = after_deadline.start.as_millis() as i128;
@@ -182,9 +177,12 @@ fn kept_fast_waiting(
         .sim_check(move |_, _| votes_heard_within(&heard, after_deadline))
 }
 
-fn sent_to_coda(scenario: Scenario, heard: Heard, after_deadline: Range<Duration>) -> Scenario {
+fn sent_to_coda(
+    scenario: Scenario,
+    heard: FirstHeard,
+    after_deadline: Range<Duration>,
+) -> Scenario {
     scenario
-        .outcome(Outcome::Characterize)
         .check(|run, _| {
             for node in 0..run.nodes() {
                 let mix = path_mix(run, node, INSIDE);
@@ -224,17 +222,15 @@ fn jittered(jitter: Duration) -> Scenario {
 }
 
 fn jittered_links() -> Scenario {
-    jittered(Duration::from_millis(300))
-        .outcome(Outcome::Characterize)
-        .check(|run, _| {
-            assert!(run.overtakes(0) > 0);
-            for node in 0..run.nodes() {
-                let mix = path_mix(run, node, INSIDE);
-                let off = mix.total() - mix.fast;
-                println!("node {node}: {mix:?}");
-                assert!(off >= 3 && mix.fast >= 3, "node {node}: {mix:?}");
-            }
-        })
+    jittered(Duration::from_millis(300)).check(|run, _| {
+        assert!(run.overtakes(0) > 0);
+        for node in 0..run.nodes() {
+            let mix = path_mix(run, node, INSIDE);
+            let off = mix.total() - mix.fast;
+            println!("node {node}: {mix:?}");
+            assert!(off >= 3 && mix.fast >= 3, "node {node}: {mix:?}");
+        }
+    })
 }
 
 fn unjittered_links() -> Scenario {
@@ -336,7 +332,6 @@ fn coda_slots(swarm: &Swarm<SimNode>, id: NodeId) -> Vec<Slot> {
 
 fn latency_near_delta() -> Scenario {
     latency(SUSTAINED, delta() + Duration::from_millis(10))
-        .outcome(Outcome::Characterize)
         .check(|run, _| {
             for node in 0..run.nodes() {
                 let mix = path_mix(run, node, INSIDE.start..SUSTAINED.end.0);
@@ -446,15 +441,13 @@ fn phase_locked(from_ms: u64) -> Scenario {
 }
 
 fn locked_to_the_deadline() -> Scenario {
-    phase_locked(75)
-        .outcome(Outcome::Characterize)
-        .check(|run, _| {
-            for node in 0..run.nodes() {
-                let mix = path_mix(run, node, INSIDE);
-                println!("node {node}: {mix:?}");
-                assert!(mix.coda >= 3, "node {node}: {mix:?}");
-            }
-        })
+    phase_locked(75).check(|run, _| {
+        for node in 0..run.nodes() {
+            let mix = path_mix(run, node, INSIDE);
+            println!("node {node}: {mix:?}");
+            assert!(mix.coda >= 3, "node {node}: {mix:?}");
+        }
+    })
 }
 
 fn half_a_slot_out_of_phase() -> Scenario {

@@ -19,12 +19,14 @@ use std::{collections::BTreeSet, ops::Range};
 
 use alloy_rlp::Decodable as _;
 use monad_mcp_common::{spec::validator::ValidatorData as _, stub::KeyPair};
-use monad_pq_api::{Entry, Lane, Lanes, Metablock, ProposalId};
+use monad_pq_api::{Entry, Lane, Lanes, Metablock};
 use monad_pq_cadence::PathEntry;
 use monad_pq_coda::{CodaMessage, CodaMetablock, CodaValue};
 use monad_pq_harness::prelude::*;
 
-use crate::rules::{Heard, delta, hear, heard_from, ids};
+use crate::rules::{
+    Heard, bottom, delta, fabricated, finalized, hear, heard_from, ids, injection, sent_cadence,
+};
 
 const SEED: u64 = 0xE9A7;
 const SLOTS: u64 = 60;
@@ -55,16 +57,6 @@ fn lane_of(validators: u64, slot: Slot, proposer: u64) -> Lane {
     crate::rules::lane_of(&epoch(validators), slot, proposer).expect("a proposer of the slot")
 }
 
-fn bottom(validators: u64) -> Metablock {
-    occupied(validators, SLOT).map(|_| Entry::Excluded)
-}
-
-fn fabricated(byte: u8) -> ProposalId {
-    let mut rlp = vec![0xa0];
-    rlp.extend([byte; 32]);
-    ProposalId::decode(&mut &rlp[..]).expect("a pid")
-}
-
 fn coda_wire(slot: Slot, message: &CodaMessage) -> WireMessage {
     cadence_message(CadenceWireMsg::Coda {
         slot,
@@ -74,15 +66,6 @@ fn coda_wire(slot: Slot, message: &CodaMessage) -> WireMessage {
 
 fn uniform(lanes: usize, value: CodaValue) -> CodaMetablock {
     Lanes::new(lanes, |_| value)
-}
-
-fn injection(at: Offset, to: u64, claimed: u64, message: &WireMessage) -> Injection {
-    Injection {
-        at,
-        to,
-        claimed,
-        message: message.clone(),
-    }
 }
 
 fn withhold(scenario: Scenario, slots: Range<u64>, starved: &[u64]) -> Scenario {
@@ -98,14 +81,6 @@ fn withhold(scenario: Scenario, slots: Range<u64>, starved: &[u64]) -> Scenario 
                 && da_scope(&message.message).is_some_and(|scope| slots.contains(&scope.slot.0))
         })
     })
-}
-
-fn sent_cadence(node: &SimNode, kind: &str, slot: Slot) -> Vec<CadenceWireMsg> {
-    node.sent_votes()
-        .into_iter()
-        .filter(|vote| vote.key.0 == slot && vote.key.1 == kind)
-        .map(|vote| vote.message)
-        .collect()
 }
 
 fn path_vote_of(swarm: &Swarm<SimNode>, node: u64, slot: Slot) -> (Lanes<PathEntry>, Offset) {
@@ -295,38 +270,35 @@ fn path_vote_split(validators: u64) -> Split {
 }
 
 fn vote_split_drops_the_withheld_root() -> Scenario {
-    vote_split()
-        .scenario(false)
-        .outcome(Outcome::Characterize)
-        .sim_check(|swarm, _| {
-            let summary = summarize("vote split", swarm);
-            let blocks = assert_blocks_agree(swarm, Slot(SLOTS));
-            for slot in SPLIT.map(Slot) {
-                let lane = lane_of(4, slot, 0);
-                let (told_a, _) = path_vote_of(swarm, 0, slot);
-                assert!(
-                    matches!(told_a[lane], PathEntry::Fallback(Entry::Included(_))),
-                    "{slot:?}\n{summary}"
-                );
-                for id in [2, 3] {
-                    let (told_b, _) = path_vote_of(swarm, id, slot);
-                    assert_eq!(
-                        told_b[lane],
-                        PathEntry::Fast(Entry::Excluded),
-                        "{id} {slot:?}"
-                    );
-                }
+    vote_split().scenario(false).sim_check(|swarm, _| {
+        let summary = summarize("vote split", swarm);
+        let blocks = assert_blocks_agree(swarm, Slot(SLOTS));
+        for slot in SPLIT.map(Slot) {
+            let lane = lane_of(4, slot, 0);
+            let (told_a, _) = path_vote_of(swarm, 0, slot);
+            assert!(
+                matches!(told_a[lane], PathEntry::Fallback(Entry::Included(_))),
+                "{slot:?}\n{summary}"
+            );
+            for id in [2, 3] {
+                let (told_b, _) = path_vote_of(swarm, id, slot);
                 assert_eq!(
-                    blocks[&slot].entries[lane],
-                    Entry::Excluded,
-                    "{slot:?}\n{summary}"
+                    told_b[lane],
+                    PathEntry::Fast(Entry::Excluded),
+                    "{id} {slot:?}"
                 );
-                for id in [0, 2, 3].map(NodeId::dummy) {
-                    let path = swarm.with_node(&id, |node| node.commits()[&slot].1);
-                    assert_eq!(path, CommitPath::Coda, "{id:?} {slot:?}\n{summary}");
-                }
             }
-        })
+            assert_eq!(
+                blocks[&slot].entries[lane],
+                Entry::Excluded,
+                "{slot:?}\n{summary}"
+            );
+            for id in [0, 2, 3].map(NodeId::dummy) {
+                let path = swarm.with_node(&id, |node| node.commits()[&slot].1);
+                assert_eq!(path, CommitPath::Coda, "{id:?} {slot:?}\n{summary}");
+            }
+        }
+    })
 }
 
 fn finalized_sources(validators: u64) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
@@ -334,10 +306,6 @@ fn finalized_sources(validators: u64) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
     let receivers: Vec<u64> = (f(validators)..validators).collect();
     let (half_a, half_b) = receivers.split_at(receivers.len() / 2);
     (senders, half_a.to_vec(), half_b.to_vec())
-}
-
-fn finalized(slot: Slot, metablock: Metablock) -> WireMessage {
-    cadence_message(CadenceWireMsg::Finalized { slot, metablock })
 }
 
 fn fast_everywhere(name: &'static str, swarm: &Swarm<SimNode>) {
@@ -360,7 +328,7 @@ fn finalized_split(validators: u64) -> Scenario {
         }
     });
     let told = [
-        (half_a.clone(), bottom(validators)),
+        (half_a.clone(), bottom(&epoch(validators), SLOT)),
         (half_b.clone(), forged_root),
     ];
     let mut injections = Vec::new();
@@ -543,13 +511,11 @@ fn fabricated_fallback() -> Scenario {
 const POLLUTER: u64 = 3;
 const VICTIM: u64 = 0;
 
-// node 2 path-votes Fallback(⊥), reaching the victim before node 1's Fallback(root)
 fn polluted(inject: bool) -> Scenario {
     let validators = 4;
     let about = SLOT..Slot(SLOT.0 + 1);
     let window = Slot(SLOT.0 - 10)..Slot(SLOT.0 + 5);
     let scenario = withhold(base(validators), SLOT.0..SLOT.0 + 1, &[2, 3])
-        .outcome(Outcome::Characterize)
         .rule(Rule {
             name: "node 1's vote reaches node 2 late".to_owned(),
             window: window.clone(),
@@ -627,9 +593,12 @@ const LATE_VOTER: u64 = 3;
 fn deadline_adjacent(at: Offset, path_vote: PathEntry, path_voted_at: Offset) -> Scenario {
     let about = SLOT..Slot(SLOT.0 + 1);
     let key = NodeId::dummy(LATE_VOTER).keypair();
-    let vote = cadence_message(CadenceWireMsg::signed_vote(SLOT, bottom(4), &key));
+    let vote = cadence_message(CadenceWireMsg::signed_vote(
+        SLOT,
+        bottom(&epoch(4), SLOT),
+        &key,
+    ));
     let scenario = withhold(base(4), SLOT.0..SLOT.0 + 1, &[1, 2])
-        .outcome(Outcome::Characterize)
         .byzantine(LATE_VOTER)
         .rule(Rule {
             name: "node 3's vote never reaches node 0".to_owned(),
@@ -767,7 +736,7 @@ fn finalized_race(validators: u64) -> Scenario {
     for (step, slot) in SWEEP.enumerate() {
         let nudge = Duration::from_micros(250 * step as u64);
         let at = Offset::deadline(slot) - genuine - Duration::from_millis(2) + nudge;
-        let message = finalized(Slot(slot), bottom(validators));
+        let message = finalized(Slot(slot), bottom(&epoch(validators), Slot(slot)));
         for &to in &receivers {
             for &from in &senders {
                 injections.push(injection(at, to, from, &message));
@@ -787,7 +756,7 @@ fn finalized_race(validators: u64) -> Scenario {
                     for slot in SWEEP.map(Slot) {
                         let got = heard_from(&heard, to, from, "finalized", slot);
                         let forged = got.iter().position(|(_, message)| {
-                            matches!(message, CadenceWireMsg::Finalized { metablock, .. } if *metablock == bottom(validators))
+                            matches!(message, CadenceWireMsg::Finalized { metablock, .. } if *metablock == bottom(&epoch(validators), slot))
                         });
                         match forged {
                             Some(0) => {

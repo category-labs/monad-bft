@@ -26,13 +26,13 @@ use std::{
 
 use monad_pq_harness::prelude::*;
 
-use crate::{
-    partition::{
-        SLOTS, SPLIT, commits_within, nothing_commits_in_the_window, split, split_offsets,
-    },
-    rules::{all_fast, lag_ms, median_lag_ms},
+use crate::rules::{
+    all_fast, commits_within, lag_ms, median_lag_ms, nothing_commits_in_the_window, split,
+    split_offsets,
 };
 
+const SLOTS: u64 = 80;
+const SPLIT: (u64, u64) = (15, 35);
 const WINDOW: Range<Slot> = Slot(SPLIT.0)..Slot(SPLIT.1);
 const QUIET: u64 = 3;
 const VOTES: [&str; 4] = ["vote", "path-vote", "coda-vote1", "coda-vote2"];
@@ -46,7 +46,7 @@ const INSIDE: Range<u64> = 22..36;
 const AFTER: Range<u64> = SPLIT.1 + 10..SLOTS;
 
 fn fast_through_the_window(run: &RunView<'_>, node: u64) {
-    let (settled, healed) = split_offsets();
+    let (settled, healed) = split_offsets(SPLIT);
     let decided: BTreeSet<Slot> = run
         .commits(node)
         .filter(|(_, at)| (settled..healed).contains(at))
@@ -77,28 +77,32 @@ fn own_sent_between(
 }
 
 fn no_quorate_third() -> Scenario {
-    split(7)
+    split(7, SLOTS)
         .partition(WINDOW, [vec![0, 1], vec![2, 3], vec![4, 5, 6]])
         .check(|run, _| {
             assert!(run.acted(0, WireAction::Drop) > 0);
-            nothing_commits_in_the_window(run);
+            nothing_commits_in_the_window(run, SPLIT, SLOTS);
         })
         .sim_check(|swarm, _| {
             assert_blocks_agree(swarm, Slot(SLOTS));
             for id in swarm.node_ids() {
-                let coda =
-                    own_sent_between(swarm, id, |kind| kind.starts_with("coda"), split_offsets());
+                let coda = own_sent_between(
+                    swarm,
+                    id,
+                    |kind| kind.starts_with("coda"),
+                    split_offsets(SPLIT),
+                );
                 assert_eq!(coda, 0, "{id:?}");
             }
         })
 }
 
 fn quorate_side() -> Scenario {
-    split(7)
+    split(7, SLOTS)
         .partition(WINDOW, [vec![0, 1, 2, 3, 4], vec![5, 6]])
         .check(|run, _| {
             assert!(run.acted(0, WireAction::Drop) > 0);
-            let (settled, healed) = split_offsets();
+            let (settled, healed) = split_offsets(SPLIT);
             for node in 0..run.nodes() {
                 let during = commits_within(run, node, settled, healed);
                 match node {
@@ -115,7 +119,7 @@ fn quorate_side() -> Scenario {
 fn one_way_cut() -> Scenario {
     let heard = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&heard);
-    split(4)
+    split(4, SLOTS)
         .rule(Rule {
             name: "nodes 1, 2, 3 hear no one".to_owned(),
             window: WINDOW,
@@ -124,7 +128,7 @@ fn one_way_cut() -> Scenario {
         })
         .sim_observe(0, move |now, effect| {
             let at = Offset::from_nanos(now.as_nanos() as i128);
-            let (settled, healed) = split_offsets();
+            let (settled, healed) = split_offsets(SPLIT);
             if let Some((sender, CadenceWireMsg::Vote { .. })) = inbound_cadence(effect)
                 && sender != NodeId::dummy(0)
                 && (settled..healed).contains(&at)
@@ -134,7 +138,7 @@ fn one_way_cut() -> Scenario {
         })
         .check(|run, _| {
             assert!(run.acted(0, WireAction::Drop) > 0);
-            nothing_commits_in_the_window(run);
+            nothing_commits_in_the_window(run, SPLIT, SLOTS);
         })
         .sim_check(move |swarm, _| {
             assert_eq!(heard.load(Ordering::Relaxed), 0b1110);
@@ -143,7 +147,7 @@ fn one_way_cut() -> Scenario {
                 swarm,
                 NodeId::dummy(0),
                 |kind| kind == "finalized",
-                split_offsets(),
+                split_offsets(SPLIT),
             );
             assert_eq!(finalized, 0);
         })
@@ -191,7 +195,7 @@ fn coda_at_the_heal(swarm: &Swarm<SimNode>, id: NodeId) -> BTreeMap<Slot, u64> {
 }
 
 fn cut_mid_coda() -> Scenario {
-    starve_lane_zero(split(4))
+    starve_lane_zero(split(4, SLOTS))
         .partition(Slot(CUT_AT)..WINDOW.end, [[0, 1], [2, 3]])
         .check(|run, _| assert!(run.acted(0, WireAction::Drop) > 0))
         .sim_check(|swarm, _| {
@@ -229,7 +233,7 @@ fn reached_between(swarm: &Swarm<SimNode>, id: NodeId, from: Time, to: Time) -> 
 }
 
 fn churn() -> Scenario {
-    let rotating = (SPLIT.0..SPLIT.1).fold(split(4), |scenario, slot| {
+    let rotating = (SPLIT.0..SPLIT.1).fold(split(4, SLOTS), |scenario, slot| {
         let pairing = PAIRINGS[(slot % 3) as usize];
         scenario.partition(Slot(slot)..Slot(slot + 1), pairing)
     });
@@ -238,7 +242,7 @@ fn churn() -> Scenario {
             for op in 0..(SPLIT.1 - SPLIT.0) as usize {
                 assert!(run.acted(op, WireAction::Drop) > 0, "op {op}");
             }
-            nothing_commits_in_the_window(run);
+            nothing_commits_in_the_window(run, SPLIT, SLOTS);
         })
         .sim_check(|swarm, _| {
             assert_blocks_agree(swarm, Slot(SLOTS));
@@ -258,7 +262,7 @@ fn churn() -> Scenario {
 }
 
 fn quiet_votes() -> Scenario {
-    split(4)
+    split(4, SLOTS)
         .drop_kind(WINDOW, [QUIET], [0, 1, 2], VOTES)
         .check(|run, _| {
             assert!(run.acted(0, WireAction::Drop) > 0);
@@ -300,7 +304,7 @@ fn slow_node() -> Scenario {
         delay: SLOWER_BY,
         ..LinkFault::default()
     };
-    split(4)
+    split(4, SLOTS)
         .link(WINDOW, [SLOW], [0, 1, 2], link)
         .link(WINDOW, [0, 1, 2], [SLOW], link)
         .check(|run, _| {
@@ -323,7 +327,7 @@ fn slow_node() -> Scenario {
 }
 
 fn ordinary_links() -> Scenario {
-    split(4).check(|run, _| {
+    split(4, SLOTS).check(|run, _| {
         for node in 0..run.nodes() {
             fast_through_the_window(run, node);
             assert!(all_fast(run, node, INSIDE), "node {node}");

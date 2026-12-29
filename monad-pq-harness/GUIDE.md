@@ -341,90 +341,7 @@ the copies a node received are `run.copies(node)`. Only in a clean control (no c
 loss) does `Σ copies == acted(op, WireAction::Duplicate)` hold; with crashes or loss
 assert `> 0`. The "no copy reached a node" vacuity check is run-wide, not per rule.
 
-**DA dispersal is two hops.** A proposer sends its signed header to every validator and
-each chunk owner its chunks; each owner then relays its chunks to the others. A
-`da-chunk` rule `.from([p])` therefore matches p's own lane on the first hop **and**
-every other lane p relays, while the victim still gets p's lane relayed by the other
-owners. No matcher selects a lane; to starve one lane, use a sim hatch keyed on
-`da_scope(&msg)` and the lane's proposer (`silent_proposers`, `relayed_chunks`) and
-check that the attack happened. Pull answers are `da-signed-header` and `da-chunk`
-messages too, so a kind-based DA drop also kills recovery by pull. A node holding
-chunks without their header pulls it, once the chunks' senders hold more than a third
-of the stake, from those senders only: delaying only `da-signed-header` from p costs a
-victim one pull round trip while other owners hold the header and relay to it.
-
-At the sim's default 4 KiB proposals one owner's chunks decode the proposal, so a
-withheld relay changes nothing. To make relays matter, give the proposer large fixed
-proposals: `.node_config(p, |c| { c.node.proposal.source = SourceKind::Fixed;
-c.node.proposal.max_payload_bytes = Some(64 << 10); })` (`SourceKind` is
-`monad_mcp_node::config::SourceKind`; with `.node_source(p, ..)` as well it is refused).
-Under `large`, a proposal is 180 chunks, any 54 decode, and each validator owns 45; the
-share's chunk ids change from slot to slot, so pick a chunk by its link, not by its id.
-A decode rebuilds the node's own chunks and fulfils its obligation, so denying a
-validator its own chunks, or the proposer's direct chunks altogether, changes nothing
-while relays still bring 54, and never causes a pull. A `DelayRule` gets the recipient,
-not the sender, so a per-sender lane rule is one `.sim_delay` per sender. A hold on an
-honest node's link (say, the other holder's link to the victims) is an honest but slow
-link, a delay that counts toward no f, not a second byzantine node. Prove the starvation
-at the victim, not just that a rule acted: `.sim_observe(victim, ..)` sees DA's per-lane
-events, when the header arrived (`HeaderReceived`), when its own chunks did or it
-decoded (`ObligationFulfilled`) and when it decoded (`Resolved(_, Ok(_))`). That the
-proposer's direct chunks were late is in the proposer's `sends()`, as
-`direct_chunks_handed` reads them.
-
-excerpt of tests/scenarios/da.rs::da_events
-```rust
-let scenario = scenario.sim_observe(node, move |now, effect| {
-    if let Effect::Da(DAOutput::Consensus(slot, ChorusDAEvent { j, event })) = effect {
-        let mut events = record.lock().expect("not poisoned");
-        events.push((offset_of(now), *slot, *j, event.clone()));
-    }
-});
-```
-
-`ChorusDAEvent` and `ProposalDAEvent` are in `monad_pq_api`, `DAOutput` in
-`monad_pq_api::da`. `da.rs` keeps them per node (`da_logs`) and reads them with
-`header_at`, `own_chunks_at`, `decoded_at` and `failed_to_decode`. A victim may never
-vote at all: if the others finalize the slot before D, it finalizes by the halting
-gadget on their `Finalized` and halts the slot.
-
-**DA in a router or an injection.** A chunk carries its Merkle proof, so a chunk with
-altered bytes is dropped on arrival (bad proof) and acts as a withheld relay: it never
-makes a decode fail (`Resolved(_, Err(_))` comes only from a proposer whose chunks do
-not encode back to their root). A router sees a node's DA traffic at three points:
-the proposer's payload as `Effect::Proposing(ProposingOutput::Propose(scope, payload))`
-(`monad_pq_api::proposing`), outbound frames as
-`Effect::Network(NetworkOutput::ToWire(outbound))` (a `WireMessage::Chunk` there is one
-encoded chunk; rewrite its bytes here), and decoded inbound messages as
-`Effect::Network(NetworkOutput::Received(Inbound { sender, message: AppMessage::Pull(..) | ..}))`
-(`monad_pq_api::network`); inbound raw frames arrive as
-`Effect::Transport(TransportOutput::FromWire(..))` and a router puts a raw frame on the wire
-with `sink.send(Routed::Transport(TransportInput::ToWire(outbound)))`
-(`monad_pq_api::transport`); not forwarding a received `Pull` is a node that never answers
-pulls; `.drop_kind(.., [victim], .., ["da-pull"])` is a network that loses its pulls. `.sim_observe` sees inbound raw frames as
-`Effect::Transport(TransportOutput::FromWire(..))`. A node serves each requester at most
-the header, the requester's chunks and its own per Δ per proposal, so a pull flood is bounded per
-window. To build DA messages: `monad_pq_api::da::Pull` with
-`monad_mcp_node::da::ChunksSubset`; a validly signed header and its chunks for any scope
-with `monad_mcp_node::da::FirstHopDissemination::build(scheme, scope, &payload,
-&NodeCredential::dummy(signer), &epoch.validators_at(slot)?)` (`NodeCredential` in
-`monad_mcp_node::common`), then `.signed_header_msg().write()` for a
-`WireMessage::SignedHeader` and `Chunk { header, chunk_id, data }.write()`
-(`monad_mcp_node::da::Chunk`, from `.into_disseminations(&[])`) for a `WireMessage::Chunk`.
-A mempool payload is `rlp[sealed_at_ns, txs]`: `monad_mcp_ledger::{decode_sealed_batch,
-encode_batch}`.
-
-A chunk that passes its proof but whose proposal decodes to another root (`Resolved(_,
-Err(InvalidEncoding))`) needs a byzantine proposer, and only a hollow scheme can build
-one: under `.scheme(Scheme::D33HollowLeanSig)` (this crate's tests enable `hollow`), the
-proposer's router reads its outbound `WireMessage::SignedHeader` with
-`monad_mcp_node::da::SignedHeaderMsg::read` and calls
-`monad_mcp_node::da::taint(&msg.signed_header.header)` before any chunk lands
-(`network_da_attacks.rs`). A taint marks every live copy of that message in the process,
-so a control running beside it in one `cargo test` process must use another seed, and give
-the tainted proposer large fixed payloads. A correct node can vote such a root (its own
-chunks fulfil the obligation in the instant the decode fails) yet still commits the lane
-as ⊥.
+DA dispersal, pulls and taints are in Protocol facts at the end of this section.
 
 ### Workload
 
@@ -468,22 +385,54 @@ Prefer `.link` (every backend) to `.link_latency` and `.jitter`. The default sim
 is `sim::LATENCY` (10 ms) on every link, lossless: a message arrives that long after it
 leaves its sender's wire rules, so a rule delay of `d` lands it `d + LATENCY` after the send.
 
-**Slot timers.** Under `Sim` a proposer disperses slot s 500 ms (the `ProposalConfig`
-default) before `deadline(s)` (D). A node votes on slot s at D, or earlier once every
-occupied lane is positive at it: it holds the lane's header and its own chunks of it (or
-has decoded it); a lane not positive by D gets a ⊥ vote. It path-votes at D+Δ once a
-quorum has voted, or as soon as every lane has a matching quorum of votes, except that a
-lane whose root has f+1 positive votes but is not decoded here waits for DA until the
-data deadline D+3Δ, then takes `Fallback(⊥)` if f+1 voted against the root, otherwise it
-keeps waiting. DA pulls a pinned root's missing parts from D+Δ. A node adopts and starts
-Coda at D+2Δ, or when its last clean set completes if later. Coda drops a message that
-lands before its own start (only a repeat counts), so a node that adopts after the
-others' view-1 VOTE-2s landed misses view 1 and finalizes by the halting gadget
-(`dispersal_attacks.rs`). Under `Sim`, D+Δ falls half a slot interval past a slot
-boundary. A path vote at D+Δ is fast on a lane only if the votes it holds by then match
-on it, so delaying votes that all match only postpones the fast path; it is lost when
-votes cast at D disagree without the late one (`timing_attacks.rs` forces votes at D
-with a header that lands after it).
+### Protocol facts
+
+What the node does that scenarios lean on; a file named after a fact exercises it.
+Under `Sim`, D is `deadline(s)` for slot s.
+
+**DA dispersal**
+
+- Dispersal is two hops: a proposer sends its signed header to every validator and each chunk owner its chunks; each owner then relays its chunks to the others. A `da-chunk` rule `.from([p])` matches p's own lane on the first hop **and** every lane p relays, while the victim still gets p's lane relayed by the other owners.
+- No matcher selects a lane. To starve one, use a sim hatch keyed on `da_scope(&msg)` and the lane's proposer (`silent_proposers`, `relayed_chunks`), and check that the attack happened.
+- Pull answers are `da-signed-header` and `da-chunk` messages too, so a kind-based DA drop also kills recovery by pull. A node holding chunks without their header pulls it, once the chunks' senders hold more than a third of the stake, from those senders only: delaying only `da-signed-header` from p costs a victim one pull round trip while other owners hold the header and relay to it.
+- At the default 4 KiB proposals one owner's chunks decode the proposal, so a withheld relay changes nothing. To make relays matter, give the proposer large fixed proposals: `.node_config(p, |c| { c.node.proposal.source = SourceKind::Fixed; c.node.proposal.max_payload_bytes = Some(64 << 10); })` (`SourceKind` is `monad_mcp_node::config::SourceKind`; with `.node_source(p, ..)` as well it is refused). That `.node_config` counts toward f (section 4), so at n = 4 a test whose attacker is another node is labelled "exceeds f".
+- Under `large`, a proposal is 180 chunks, any 54 decode, and each validator owns 45; the share's chunk ids change from slot to slot, so pick a chunk by its link, not by its id.
+- A decode rebuilds the node's own chunks and fulfils its obligation, so denying a validator its own chunks, or the proposer's direct chunks altogether, changes nothing while relays still bring 54, and never causes a pull.
+- A `DelayRule` gets the recipient, not the sender, so a per-sender lane rule is one `.sim_delay` per sender. A hold on an honest node's link (say, the other holder's link to the victims) is an honest but slow link, a delay that counts toward no f, not a second byzantine node.
+- Prove the starvation at the victim, not just that a rule acted: `.sim_observe(victim, ..)` sees DA's per-lane events, when the header arrived (`HeaderReceived`), when its own chunks did or it decoded (`ObligationFulfilled`) and when it decoded (`Resolved(_, Ok(_))`). That the proposer's direct chunks were late is in the proposer's `sends()`, as `direct_chunks_handed` reads them.
+
+excerpt of tests/scenarios/da.rs::da_events
+```rust
+let scenario = scenario.sim_observe(node, move |now, effect| {
+    if let Effect::Da(DAOutput::Consensus(slot, ChorusDAEvent { j, event })) = effect {
+        let mut events = record.lock().expect("not poisoned");
+        events.push((offset_of(now), *slot, *j, event.clone()));
+    }
+});
+```
+
+- `ChorusDAEvent` and `ProposalDAEvent` are in `monad_pq_api`, `DAOutput` in `monad_pq_api::da`. `da.rs` keeps them per node (`da_logs`) and reads them with `header_at`, `own_chunks_at`, `decoded_at` and `failed_to_decode`.
+- A victim may never vote at all: if the others finalize the slot before D, it finalizes by the halting gadget on their `Finalized` and halts the slot.
+- A chunk carries its Merkle proof, so a chunk with altered bytes is dropped on arrival (bad proof) and acts as a withheld relay: it never makes a decode fail. `Resolved(_, Err(_))` comes only from a proposer whose chunks do not encode back to their root.
+- A node serves each requester at most the header, the requester's chunks and its own per Δ per proposal, so a pull flood is bounded per window. A router not forwarding a received `Pull` is a node that never answers pulls; `.drop_kind(.., [victim], .., ["da-pull"])` is a network that loses its pulls.
+- A router sees a node's DA traffic at three points: the proposer's payload as `Effect::Proposing(ProposingOutput::Propose(scope, payload))` (`monad_pq_api::proposing`); outbound frames as `Effect::Network(NetworkOutput::ToWire(outbound))` (a `WireMessage::Chunk` there is one encoded chunk; rewrite its bytes here); decoded inbound messages as `Effect::Network(NetworkOutput::Received(Inbound { sender, message: AppMessage::Pull(..) | ..}))` (`monad_pq_api::network`). Inbound raw frames arrive as `Effect::Transport(TransportOutput::FromWire(..))`, which `.sim_observe` sees too; a router puts a raw frame on the wire with `sink.send(Routed::Transport(TransportInput::ToWire(outbound)))` (`monad_pq_api::transport`).
+- To build DA messages: `monad_pq_api::da::Pull` with `monad_mcp_node::da::ChunksSubset`; a validly signed header and its chunks for any scope with `monad_mcp_node::da::FirstHopDissemination::build(scheme, scope, &payload, &NodeCredential::dummy(signer), &epoch.validators_at(slot)?)` (`NodeCredential` in `monad_mcp_node::common`), then `.signed_header_msg().write()` for a `WireMessage::SignedHeader` and `Chunk { header, chunk_id, data }.write()` (`monad_mcp_node::da::Chunk`, from `.into_disseminations(&[])`) for a `WireMessage::Chunk`. A mempool payload is `rlp[sealed_at_ns, txs]`: `monad_mcp_ledger::{decode_sealed_batch, encode_batch}`.
+- A chunk that passes its proof but whose proposal decodes to another root (`Resolved(_, Err(InvalidEncoding))`) needs a byzantine proposer, and only a hollow scheme can build one: under `.scheme(Scheme::D33HollowLeanSig)` (this crate's tests enable `hollow`), the proposer's router reads its outbound `WireMessage::SignedHeader` with `monad_mcp_node::da::SignedHeaderMsg::read` and calls `monad_mcp_node::da::taint(&msg.signed_header.header)` before any chunk lands, and the proposer gets large fixed payloads (`network_da_attacks.rs`). A taint marks every live copy of that message in the process, so a control running beside it in one `cargo test` process must use another seed. A correct node can vote such a root (its own chunks fulfil the obligation in the instant the decode fails) yet still commits the lane as ⊥.
+
+**Slot timers**
+
+- A proposer disperses slot s 500 ms (the `ProposalConfig` default) before D.
+- A node votes on slot s at D, or earlier once every occupied lane is positive at it: it holds the lane's header and its own chunks of it (or has decoded it). A lane not positive by D gets a ⊥ vote. Votes usually go out early, about 470 ms before D, so a `.late_votes` or `.delay` on votes changes a path vote only if it exceeds that lead plus Δ (`gadget_attacks.rs` uses 1 s).
+- It path-votes at D+Δ once a quorum has voted, or as soon as every lane has a matching quorum of votes, except that a lane whose root has f+1 positive votes but is not decoded here waits for DA until the data deadline D+3Δ, then takes `Fallback(⊥)` if f+1 voted against the root, otherwise it keeps waiting. Under `Sim`, D+Δ falls half a slot interval past a slot boundary.
+- A path vote at D+Δ is fast on a lane only if the votes it holds by then match on it: delaying votes that all match only postpones the fast path; it is lost when votes cast at D disagree without the late one (`timing_attacks.rs` forces votes at D with a header that lands after it).
+- DA pulls a pinned root's missing parts from D+Δ.
+- A node adopts and starts Coda at D+2Δ, or when its last clean set completes if later. Coda drops a message that lands before its own start (only a repeat counts), so a node that adopts after the others' view-1 VOTE-2s landed misses view 1 and finalizes by the halting gadget (`dispersal_attacks.rs`).
+
+**Ties and Coda inputs**
+
+- A lane without a quorum of matching votes is path-voted `Fallback` of an f+1-backed root this node decoded (most backed, then lowest pid).
+- A node's Coda input on the lane comes from its clean set: the heaviest accepted fast value, then fallback path votes by arrival (its own counts when sent) until a quorum. With no fast entry in it, the input is the root with the most backing (at least f+1) in the set, then the lowest pid; otherwise ⊥.
+- At n = 4 a clean set has 3 members, so two roots always split 2–1 and the pid tie-break cannot fire. A path vote that reaches one validator late therefore changes that validator's input only (`gadget_attacks.rs` steers one input of an equivocated lane this way).
 
 ## 5. Sim hatches
 
@@ -506,8 +455,9 @@ unless noted. Use one only where no typed op says it.
 | `.sim_sequential()` | skip the parallel determinism rerun; say why |
 
 `.sim_drop` and `.sim_delay` act as wire rules at the sender: the closure is built once per
-run and shared by every sender, from many threads in the parallel rerun, so key any state
-it builds by `link.from`. A drop's `nodes` match the sender or the recipient, a delay's the
+run and shared by every sender, from many threads in the parallel rerun, so a `DropRule`
+keys any state it builds by `link.from`; a `DelayRule` has no sender, so keep its state per
+recipient or give each sender its own `.sim_delay`. A drop's `nodes` match the sender or the recipient, a delay's the
 sender only. A drop lands in the sender's `Sent.dropped`, not its `to`, and a delay in its
 `to` times. `DropRule` is
 `Box<dyn Fn(&Link<NodeId>, &SimMessage) -> bool>` (`link.from`, `link.to`,
@@ -522,7 +472,10 @@ pieces: `reliable()` (10 ms links), `drop_any(network, rules)`. Message helpers:
 `da_scope`, `message_slot`, `cadence_of`, `coda_of`, `sim_wire_size`, `lane_slots(cfg,
 who, from, to, every)`. An equivocating proposer: `let split = Equivocation::new(half_b,
 |slot| .., Equivocations::default())`, then `split.wrap(inner, cfg, epoch)` inside a
-router (below).
+router (below). Its `Equivocations` fills with the (A, B) pids per `(slot, lane index)`
+as each envelope resolves; a router that steers on them (say, to vote B to half B)
+creates the map inside the `.behavior` closure, so it is per run, and shares it with the
+equivocator; a map shared with a check may only record.
 
 The router below wraps an equivocating proposer in one node's `.behavior` as
 `Relay { inner: split.wrap(inner, config, epoch), .. }`:
@@ -604,7 +557,7 @@ captured by both closures.
 
 | reader | returns |
 |---|---|
-| `blocks()` / `commits()` | slot → ledger record (any path) / `(Metablock, CommitPath, Offset)`, its own decisions only: a slot Chain Sync filled is in `blocks()` and `blocks_on(CommitPath::ChainSync)`, not here |
+| `blocks()` / `commits()` | slot → ledger record (any path) / `(Metablock, CommitPath, Offset)`, its own decisions only: a slot Chain Sync filled is in `blocks()` and `blocks_on(CommitPath::ChainSync)`, not here; a decision whose proposals never arrive is in `commits()` only, and the node emits no block from that slot on |
 | `blocks_on(path)`, `committed_on(path)` | `Vec<Slot>` |
 | `block_time(slot)`, `commit_time(slot)`, `first_sent_at(kind, slot)` | `Option<Time>` (sim time) |
 | `decided()`, `last_committed_by(time)` | `Vec<(Slot, Time, CommitPath)>`, `Option<Slot>` |
@@ -889,7 +842,12 @@ excerpt of tests/scenarios/spoofing.rs::finalized_forged_from_f_plus_one_senders
 ```rust
 #[ignore = "F-sender-auth, F-cadence-unsigned: Finalized is unsigned and the sender unauthenticated, so f+1 forged senders make a validator finalize their metablock"]
 fn finalized_forged_from_f_plus_one_senders_changes_nothing() {
-    untouched("spoofing finalized f+1".to_owned(), forge_finalized_at_the_target())
+    untouched(
+        "spoofing finalized f+1".to_owned(),
+        SLOTS,
+        SLOT,
+        forge_finalized_at_the_target(),
+    )
 }
 
 fn finalized_forged_from_f_plus_one_senders_forks_the_target_today() {
@@ -897,6 +855,10 @@ fn finalized_forged_from_f_plus_one_senders_forks_the_target_today() {
 }
 ```
 
+- **Use `Characterize` only when the run is beyond f or the liveness floor is expected to
+  fail; say why** (in the test name or an assertion message). The header's "exceeds f"
+  label alone is not a reason: `.node_config`, withholding drops and `.inject` senders raise it. A within-f attack runs under
+  `Assert`, so the floor judges every (node, slot) the attack leaves in scope.
 - **Don't conclude from code reading.** State only what the run's records and your
   asserts show; say "not shown" otherwise.
 - **Don't fake a runtime question with a hatch.** If the attack needs frames, sockets,

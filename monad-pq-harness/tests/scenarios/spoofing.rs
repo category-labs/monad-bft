@@ -46,6 +46,8 @@ use monad_pq_harness::{
     sim::{cadence_message, chain_sync_message},
 };
 
+use crate::rules::{FORGED_CAP, injection, untouched};
+
 const SEED: u64 = 0x5900F;
 const SLOTS: u64 = 60;
 // the slot the forged Cadence messages speak of
@@ -54,8 +56,6 @@ const SLOT: Slot = Slot(20);
 // window is), and nothing of it is on the wire yet (proposals are sealed
 // 500 ms before the deadline, deviation(F-early-commit)).
 const LEAD: Duration = Duration::from_millis(800);
-// the forged chain votes name this cap, far past the run
-const FORGED_CAP: Slot = Slot(100_000);
 // the slots the forged Coda messages arrive in
 const CODA_FORGED: Range<u64> = 5..25;
 
@@ -97,38 +97,9 @@ fn base(validators: u64) -> Scenario {
         .scheme(Scheme::D33LeanSig)
 }
 
-fn injection(at: Offset, to: u64, claimed: u64, message: &WireMessage) -> Injection {
-    Injection {
-        at,
-        to,
-        claimed,
-        message: message.clone(),
-    }
-}
-
-// every validator commits every slot on the fast path, emits the same
-// entries, and the slot the forgeries speak of includes proposals
-fn untouched(name: String, scenario: Scenario) -> Scenario {
-    scenario.sim_check(move |swarm, _| {
-        let summary = summarize(&name, swarm);
-        let blocks = assert_blocks_agree(swarm, Slot(SLOTS));
-        assert_committed_on(swarm, Slot(SLOTS), CommitPath::Fast);
-        let included = blocks[&SLOT].entries.iter().filter(|e| e.is_included());
-        assert!(included.count() > 0, "{SLOT:?} is empty\n{summary}");
-        for id in swarm.node_ids() {
-            let cap = swarm.with_node(&id, |node| node.agreed_cap());
-            assert!(
-                cap >= Slot(SLOTS / 2),
-                "{id:?} agreed cap {cap:?}\n{summary}"
-            );
-            assert!(cap < FORGED_CAP, "{id:?} agreed cap {cap:?}\n{summary}");
-        }
-    })
-}
-
 // to every validator: `message` as from each of the first `senders` other
 // validators
-fn forge_from_validators(
+pub(crate) fn forge_from_validators(
     validators: u64,
     senders: u64,
     at: Offset,
@@ -158,7 +129,12 @@ fn finalized_from_f_senders(validators: u64) -> Scenario {
         forge_time(),
         &message,
     ));
-    untouched(format!("spoofing finalized f {validators}"), scenario)
+    untouched(
+        format!("spoofing finalized f {validators}"),
+        SLOTS,
+        SLOT,
+        scenario,
+    )
 }
 
 // Votes and path votes are signed: under any claimed sender, one signed
@@ -178,7 +154,12 @@ fn votes_with_a_foreign_key(validators: u64) -> Scenario {
         base(validators).inject([&vote, &path_vote].into_iter().flat_map(|message| {
             forge_from_validators(validators, everyone, forge_time(), message)
         }));
-    untouched(format!("spoofing votes {validators}"), scenario)
+    untouched(
+        format!("spoofing votes {validators}"),
+        SLOTS,
+        SLOT,
+        scenario,
+    )
 }
 
 // f forged chain votes for a cap far ahead, at every validator: below the
@@ -195,7 +176,12 @@ fn chain_votes_from_f_senders(validators: u64) -> Scenario {
         forge_time(),
         &vote,
     ));
-    untouched(format!("spoofing chain votes f {validators}"), scenario)
+    untouched(
+        format!("spoofing chain votes f {validators}"),
+        SLOTS,
+        SLOT,
+        scenario,
+    )
 }
 
 // a claimed sender outside the validator set has no seat, however many of
@@ -233,6 +219,8 @@ fn finalized_from_non_validators() -> Scenario {
     let validators = 4;
     untouched(
         "spoofing finalized strangers".to_owned(),
+        SLOTS,
+        SLOT,
         finalized_forged_from_strangers(validators),
     )
     .sim_check(move |swarm, _| {
@@ -468,7 +456,12 @@ scenario! {
     // "NodeId(3) disagrees on Slot(20)" (the next test pins the details).
     #[ignore = "F-sender-auth, F-cadence-unsigned: Finalized is unsigned and the sender unauthenticated, so f+1 forged senders make a validator finalize their metablock"]
     fn finalized_forged_from_f_plus_one_senders_changes_nothing() {
-        untouched("spoofing finalized f+1".to_owned(), forge_finalized_at_the_target())
+        untouched(
+            "spoofing finalized f+1".to_owned(),
+            SLOTS,
+            SLOT,
+            forge_finalized_at_the_target(),
+        )
     }
 
     fn finalized_forged_from_f_plus_one_senders_forks_the_target_today() {
@@ -480,7 +473,12 @@ scenario! {
     // forgery (the next test pins the details).
     #[ignore = "F-sender-auth, F-cs-echo-above: chain votes are unsigned and echoed on f+1 without a chain behind them, so f+1 forged senders at every validator close the chain up to the forged cap"]
     fn chain_votes_forged_from_f_plus_one_senders_change_nothing() {
-        untouched("spoofing chain votes f+1".to_owned(), forge_chain_votes_everywhere())
+        untouched(
+            "spoofing chain votes f+1".to_owned(),
+            SLOTS,
+            SLOT,
+            forge_chain_votes_everywhere(),
+        )
     }
 
     fn chain_votes_forged_from_f_plus_one_senders_stop_the_chain_today() {

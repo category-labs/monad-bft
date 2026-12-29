@@ -2079,6 +2079,10 @@ fn result(
         let known = known::classify(&Failure {
             needs,
             violated: &violated,
+            disagreements: safety
+                .iter()
+                .find(|report| report.oracle == Safety::Agreement)
+                .map_or(&[], |report| &report.violations),
             floor: floor.status == FloorStatus::Failed,
             missing: floor.missing().map(|(node, _)| *node).collect(),
             other,

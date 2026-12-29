@@ -17,7 +17,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use monad_pq_api::{Entry, Lane, Metablock};
+use alloy_rlp::Decodable as _;
+use monad_pq_api::{Entry, Lane, Metablock, ProposalId};
 use monad_pq_harness::{
     prelude::*,
     sim::{LATENCY, time_at},
@@ -33,7 +34,10 @@ fn base() -> Scenario {
         .scheme(Scheme::D33LeanSig)
 }
 
+const SETTLE_BEFORE_THE_SPLIT: Duration = Duration::from_millis(500);
 const LATE_BY: Duration = Duration::from_millis(200);
+
+pub(crate) const FORGED_CAP: Slot = Slot(100_000);
 
 pub(crate) fn delta() -> Duration {
     TimingPreset::Sim.delta()
@@ -126,12 +130,90 @@ pub(crate) fn bottom(epoch: &EpochHandle, slot: Slot) -> Metablock {
         .map(|_| Entry::Excluded)
 }
 
+pub(crate) fn pid_of(bytes: [u8; 32]) -> ProposalId {
+    let mut rlp = vec![0xa0];
+    rlp.extend(bytes);
+    ProposalId::decode(&mut &rlp[..]).expect("a pid")
+}
+
+pub(crate) fn fabricated(byte: u8) -> ProposalId {
+    pid_of([byte; 32])
+}
+
+pub(crate) fn finalized(slot: Slot, metablock: Metablock) -> WireMessage {
+    cadence_message(CadenceWireMsg::Finalized { slot, metablock })
+}
+
+pub(crate) fn injection(at: Offset, to: u64, claimed: u64, message: &WireMessage) -> Injection {
+    Injection {
+        at,
+        to,
+        claimed,
+        message: message.clone(),
+    }
+}
+
 pub(crate) fn coda_start(node: &SimNode, slot: Slot) -> Option<Offset> {
     let sent = node.own_votes().get(&(slot, "coda-vote1", 1))?;
     sent.values()
         .flat_map(|incarnations| incarnations.values())
         .min()
         .copied()
+}
+
+pub(crate) fn split(validators: u64, slots: u64) -> Scenario {
+    Scenario::new(Question::Protocol, validators)
+        .seed(SEED)
+        .slots(slots)
+        .scheme(Scheme::D33LeanSig)
+}
+
+pub(crate) fn commits_within(run: &RunView<'_>, node: u64, from: Offset, to: Offset) -> usize {
+    run.commits(node)
+        .filter(|(_, at)| (from..to).contains(at))
+        .count()
+}
+
+pub(crate) fn split_offsets(split: (u64, u64)) -> (Offset, Offset) {
+    (
+        Offset::deadline(split.0) + SETTLE_BEFORE_THE_SPLIT,
+        Offset::deadline(split.1),
+    )
+}
+
+pub(crate) fn nothing_commits_in_the_window(run: &RunView<'_>, split: (u64, u64), slots: u64) {
+    let (settled, healed) = split_offsets(split);
+    for node in 0..run.nodes() {
+        assert_eq!(commits_within(run, node, settled, healed), 0, "node {node}");
+        let after = commits_within(run, node, healed, Offset::end_of(slots));
+        assert!(after > 0, "node {node} did not resume");
+    }
+}
+
+pub(crate) fn sent_cadence(node: &SimNode, kind: &str, slot: Slot) -> Vec<CadenceWireMsg> {
+    node.sent_votes()
+        .into_iter()
+        .filter(|vote| vote.key.0 == slot && vote.key.1 == kind)
+        .map(|vote| vote.message)
+        .collect()
+}
+
+pub(crate) fn untouched(name: String, slots: u64, slot: Slot, scenario: Scenario) -> Scenario {
+    scenario.sim_check(move |swarm, _| {
+        let summary = summarize(&name, swarm);
+        let blocks = assert_blocks_agree(swarm, Slot(slots));
+        assert_committed_on(swarm, Slot(slots), CommitPath::Fast);
+        let included = blocks[&slot].entries.iter().filter(|e| e.is_included());
+        assert!(included.count() > 0, "{slot:?} is empty\n{summary}");
+        for id in swarm.node_ids() {
+            let cap = swarm.with_node(&id, |node| node.agreed_cap());
+            assert!(
+                cap >= Slot(slots / 2),
+                "{id:?} agreed cap {cap:?}\n{summary}"
+            );
+            assert!(cap < FORGED_CAP, "{id:?} agreed cap {cap:?}\n{summary}");
+        }
+    })
 }
 
 pub(crate) type Heard = Arc<Mutex<Vec<(u64, NodeId, Offset, CadenceWireMsg)>>>;
