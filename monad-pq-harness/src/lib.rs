@@ -39,6 +39,7 @@ pub mod run_record;
 pub mod runner;
 pub mod scenario;
 pub mod select;
+mod settle;
 pub mod sim;
 mod tap;
 mod text;

@@ -75,6 +75,9 @@ impl Scenario {
         if self.slots == 0 {
             reasons.push("the scenario runs no slots: set .slots(n)".to_owned());
         }
+        if self.repeat == 0 {
+            reasons.push("the scenario runs no reps: .repeat(n) takes n of 1 or more".to_owned());
+        }
         if !reasons.is_empty() {
             return Err(Refusal::Scenario(reasons));
         }

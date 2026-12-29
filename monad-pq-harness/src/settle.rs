@@ -1,0 +1,449 @@
+// Copyright (C) 2025 Category Labs, Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+use std::{
+    env, fmt,
+    io::{self, Write},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
+
+use rapidhash::v3::rapidhash_v3;
+use rustix::process::{Pid, getppid};
+use serde::Serialize;
+
+use crate::{
+    admission::{self, Admission, Lane},
+    known,
+    oracle::{Final, Verdict},
+    scenario::Scenario,
+    select::{Backend, Selection, select},
+};
+
+const DISTORTED_SUMMARY: u64 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tried {
+    pub rep: u64,
+    pub rerun: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Warned {
+    AfterRerun,
+    HostBound,
+}
+
+impl fmt::Display for Warned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::AfterRerun => "inconclusive after a solo rerun",
+            Self::HostBound => "inconclusive (host-bound)",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Note {
+    Rerun,
+    Warned(Warned),
+    Intermittent,
+    Reproduced,
+    RerunWas(&'static str),
+    AfterInconclusive,
+}
+
+impl fmt::Display for Note {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rerun => f.write_str("rerun"),
+            Self::Warned(warned) => write!(f, "{warned}"),
+            Self::Intermittent => f.write_str("intermittent 1/2"),
+            Self::Reproduced => f.write_str("reproduced 2/2"),
+            Self::RerunWas(kind) => write!(f, "rerun {kind}"),
+            Self::AfterInconclusive => f.write_str("on a solo rerun after an inconclusive attempt"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Rep {
+    pub seed: u64,
+    pub result: Final,
+    pub note: Option<Note>,
+    first_inconclusive: bool,
+    floor_only: bool,
+}
+
+impl Rep {
+    pub(crate) fn passed(&self) -> bool {
+        self.result.passed() || matches!(self.note, Some(Note::Warned(_)))
+    }
+
+    fn kind(&self) -> &'static str {
+        match self.note {
+            Some(Note::Warned(_)) => "inconclusive",
+            _ => self.result.kind(),
+        }
+    }
+
+    fn known(&self) -> Option<&'static str> {
+        match self.result {
+            Final::Fail { known, .. } => known,
+            _ => None,
+        }
+    }
+
+    fn reasons(&self) -> Vec<String> {
+        let mut reasons = self.result.reasons();
+        if let Some(issue) = self.known().and_then(known::issue) {
+            reasons.push(format!(
+                "known {} — {}; pinned by {}",
+                issue.id, issue.summary, issue.pinned_test
+            ));
+        }
+        reasons
+    }
+}
+
+impl fmt::Display for Rep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.note {
+            Some(Note::Warned(warned)) => {
+                write!(f, "{warned}, warned: {}", self.reasons().join("; "))
+            }
+            Some(note) => write!(f, "{} [{note}]", self.result),
+            None => write!(f, "{}", self.result),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Settled {
+    pub reps: Vec<Rep>,
+}
+
+impl Settled {
+    pub(crate) fn passed(&self) -> bool {
+        self.reps.iter().all(Rep::passed)
+    }
+
+    pub(crate) fn tally(&self) -> String {
+        let mut kinds: Vec<(&str, usize)> = Vec::new();
+        for rep in &self.reps {
+            match kinds.iter_mut().find(|(kind, _)| *kind == rep.kind()) {
+                Some((_, count)) => *count += 1,
+                None => kinds.push((rep.kind(), 1)),
+            }
+        }
+        let total = self.reps.len();
+        let kinds = kinds
+            .iter()
+            .map(|(kind, count)| format!("{count}/{total} {kind}"));
+        kinds.collect::<Vec<_>>().join(", ")
+    }
+}
+
+impl fmt::Display for Settled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let [rep] = &self.reps[..] {
+            return write!(f, "{rep}");
+        }
+        write!(f, "{}", self.tally())?;
+        for (index, rep) in self.reps.iter().enumerate() {
+            write!(f, "; rep {} (seed {}): {rep}", index + 1, rep.seed)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Distortion {
+    count: AtomicU64,
+    summarized: AtomicBool,
+}
+
+impl Distortion {
+    pub(crate) const fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            summarized: AtomicBool::new(false),
+        }
+    }
+
+    fn inconclusive(&self) -> Option<String> {
+        let count = self.count.fetch_add(1, Ordering::Relaxed) + 1;
+        (count >= DISTORTED_SUMMARY && !self.summarized.swap(true, Ordering::Relaxed)).then(|| {
+            format!(
+                "::warning title=pq-harness::{count} timing runs distorted: host likely outside \
+                 envelope"
+            )
+        })
+    }
+}
+
+pub(crate) fn rep_seed(base: u64, rep: u64) -> u64 {
+    match rep {
+        0 => base,
+        rep => rapidhash_v3(&[base.to_le_bytes(), rep.to_le_bytes()].concat()),
+    }
+}
+
+pub(crate) type Attempt<'a> = dyn FnMut(&mut Scenario, &Selection, Tried) -> Verdict + 'a;
+
+pub(crate) struct Runs<'a> {
+    pub make: &'a dyn Fn() -> Scenario,
+    pub reps: u64,
+    pub base: &'a Selection,
+    pub test: &'a str,
+    pub admission: &'a Admission,
+    pub distortion: &'a Distortion,
+}
+
+impl Runs<'_> {
+    fn attempt(&self, seed: u64, tried: Tried, backend: &mut Attempt<'_>) -> Verdict {
+        let test = self.test;
+        let mut scenario = (self.make)();
+        scenario.seed = seed;
+        let needs = scenario
+            .needs()
+            .unwrap_or_else(|refusal| panic!("{test}: seed {seed}: {refusal}"));
+        let selection = select(needs, self.base.env.clone())
+            .unwrap_or_else(|refusal| panic!("{test}: seed {seed}: {refusal}"));
+        let mut label = String::new();
+        if self.reps > 1 {
+            label.push_str(&format!(", rep {}/{}", tried.rep + 1, self.reps));
+        }
+        if tried.rerun {
+            label.push_str(", solo rerun");
+        }
+        println!("{test}: on {}, seed {seed}{label}", selection.variant());
+        let lane = match tried.rerun {
+            true => Lane::Solo,
+            false => admission::lane(&selection),
+        };
+        let lease = self.admission.admit(test, lane);
+        print!("{test}: {lane}, admitted after {:?}", lease.waited);
+        if !lease.beside.is_empty() {
+            print!(" beside {}", lease.beside.join(", "));
+        }
+        if selection.backend != Backend::Sim {
+            let gated = self.admission.start_gate(selection.needs.nodes);
+            print!(
+                "; run start gated {gated:?} (stagger {:?})",
+                admission::stagger(selection.needs.nodes)
+            );
+        }
+        println!();
+        backend(&mut scenario, &selection, tried)
+    }
+
+    fn rep(&self, rep: u64, backend: &mut Attempt<'_>) -> Rep {
+        let seed = rep_seed(self.base.needs.seed, rep);
+        let first = self.attempt(seed, Tried { rep, rerun: false }, backend);
+        let runtime = first.selection.backend != Backend::Sim;
+        let settled = |result: Final, note| Rep {
+            seed,
+            result,
+            note,
+            first_inconclusive: runtime && matches!(first.result, Final::Inconclusive { .. }),
+            floor_only: first.floor_only(),
+        };
+        let rerun = match &first.result {
+            result if result.passed() || !runtime => return settled(first.result.clone(), None),
+            Final::Vacuous { .. } => return settled(first.result.clone(), None),
+            Final::Fail { .. } if first.safety_violated() => {
+                return settled(first.result.clone(), None);
+            }
+            Final::Inconclusive { .. } if first.selection.host_bound() => {
+                let note = Some(Note::Warned(Warned::HostBound));
+                return settled(first.result.clone(), note);
+            }
+            _ => Tried { rep, rerun: true },
+        };
+        let second = self.attempt(seed, rerun, backend).result;
+        let (result, note) = match (&first.result, second) {
+            (Final::Inconclusive { .. }, second) if second.passed() => (second, Note::Rerun),
+            (Final::Inconclusive { .. }, second @ Final::Inconclusive { .. }) => {
+                (second, Note::Warned(Warned::AfterRerun))
+            }
+            (Final::Inconclusive { .. }, second) => (second, Note::AfterInconclusive),
+            (failed, Final::Fail { .. }) => (failed.clone(), Note::Reproduced),
+            (failed, second) if second.passed() => (failed.clone(), Note::Intermittent),
+            (failed, second) => (failed.clone(), Note::RerunWas(second.kind())),
+        };
+        settled(result, Some(note))
+    }
+
+    fn log(&self, index: u64, rep: &Rep, what: &str) {
+        let line = LogLine {
+            run: run_key(),
+            test: self.test,
+            rep: index,
+            seed: rep.seed,
+            warning: what,
+            reasons: rep.reasons(),
+            known: rep.known(),
+        };
+        let line = serde_json::to_string(&line).expect("a warning serializes");
+        if let Err(error) = self.admission.warn(&line) {
+            eprintln!("{}: {error}", self.admission.warnings().display());
+        }
+    }
+
+    fn report(&self, index: u64, rep: &Rep) {
+        match rep.note {
+            Some(Note::Warned(warned)) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "{}",
+                    annotation(self.test, warned, &rep.reasons())
+                );
+                self.log(index, rep, &warned.to_string());
+            }
+            Some(Note::Intermittent) if rep.floor_only => {
+                self.log(index, rep, &Note::Intermittent.to_string());
+            }
+            _ => {}
+        }
+        if rep.first_inconclusive
+            && let Some(summary) = self.distortion.inconclusive()
+        {
+            let _ = writeln!(io::stderr(), "{summary}");
+        }
+    }
+
+    pub(crate) fn settle(&self, backend: &mut Attempt<'_>) -> Settled {
+        let test = self.test;
+        let mut settled = Settled::default();
+        for index in 0..self.reps {
+            let rep = self.rep(index, backend);
+            self.report(index, &rep);
+            match (self.reps, rep.note) {
+                (1, None) => {}
+                (1, Some(_)) => println!("{test}: settled: {rep}"),
+                (reps, _) => println!("{test}: rep {}/{reps}: {rep}", index + 1),
+            }
+            settled.reps.push(rep);
+        }
+        if self.reps > 1 {
+            println!("{test}: {} reps: {}", self.reps, settled.tally());
+        }
+        settled
+    }
+}
+
+#[derive(Serialize)]
+struct LogLine<'a> {
+    run: String,
+    test: &'a str,
+    rep: u64,
+    seed: u64,
+    warning: &'a str,
+    reasons: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    known: Option<&'static str>,
+}
+
+fn escaped(text: &str) -> String {
+    text.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+pub(crate) fn annotation(test: &str, warned: Warned, reasons: &[String]) -> String {
+    escaped(&format!(
+        "::warning title=pq-harness::{test} {warned}: {}",
+        reasons.join("; ")
+    ))
+}
+
+fn run_key() -> String {
+    let github = |name| env::var(name).unwrap_or_default();
+    match env::var("GITHUB_RUN_ID") {
+        Ok(run) => format!(
+            "{run}-{}-{}",
+            github("GITHUB_RUN_ATTEMPT"),
+            github("GITHUB_JOB")
+        ),
+        Err(_) => {
+            let parent = u32::try_from(Pid::as_raw(getppid())).unwrap_or_default();
+            let started = admission::starttime(parent).unwrap_or_default();
+            format!("{parent}@{started}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rep_zero_keeps_the_base_seed_and_later_reps_differ() {
+        let seeds: Vec<u64> = (0..4).map(|rep| rep_seed(7, rep)).collect();
+        assert_eq!(seeds[0], 7);
+        let mut distinct = seeds.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 4);
+        assert_ne!(rep_seed(8, 1), seeds[1]);
+    }
+
+    #[test]
+    fn the_distortion_summary_prints_once_at_the_threshold() {
+        let distortion = Distortion::new();
+        let lines: Vec<Option<String>> = (0..DISTORTED_SUMMARY + 2)
+            .map(|_| distortion.inconclusive())
+            .collect();
+        let printed: Vec<usize> = (0..lines.len()).filter(|at| lines[*at].is_some()).collect();
+        assert_eq!(printed, [DISTORTED_SUMMARY as usize - 1]);
+        assert_eq!(
+            lines[printed[0]].as_deref(),
+            Some(
+                "::warning title=pq-harness::5 timing runs distorted: host likely outside envelope"
+            )
+        );
+    }
+
+    #[test]
+    fn a_logged_failure_keeps_its_known_issue() {
+        let rep = Rep {
+            seed: 1,
+            result: Final::Fail {
+                causes: vec!["liveness floor: no block node 3 at slot 4".to_owned()],
+                known: Some("F-sender-auth"),
+            },
+            note: Some(Note::Intermittent),
+            first_inconclusive: false,
+            floor_only: true,
+        };
+        assert_eq!(rep.known(), Some("F-sender-auth"));
+        let reasons = rep.reasons();
+        assert_eq!(reasons.len(), 2);
+        assert!(
+            reasons[1].starts_with("known F-sender-auth — "),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn a_warning_is_one_github_annotation_line() {
+        let reasons = ["late by 50%".to_owned(), "two\nlines".to_owned()];
+        assert_eq!(
+            annotation("a::test", Warned::AfterRerun, &reasons),
+            "::warning title=pq-harness::a::test inconclusive after a solo rerun: late by 50%25; \
+             two%0Alines"
+        );
+    }
+}

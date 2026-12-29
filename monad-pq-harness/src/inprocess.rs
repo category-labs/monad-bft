@@ -73,6 +73,8 @@ struct Faults {
     pend_at_end: Option<u64>,
     block_at_end: Option<(u64, Duration)>,
     stop_grace: Option<Duration>,
+    unmeasured: Option<&'static str>,
+    forget_blocks: Option<u64>,
 }
 
 impl Faults {
@@ -377,6 +379,10 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
         .max()
         .unwrap_or_default();
     let mut unmeasured: Vec<String> = late_unmeasured(late).into_iter().collect();
+    unmeasured.extend(faults.unmeasured.map(str::to_owned));
+    if let Some(node) = faults.forget_blocks {
+        nodes[node as usize].blocks.clear();
+    }
     let lag = match &releases {
         Some(Ok(releases)) => {
             let lag = ReleaseLag::of(releases, unreleased);
@@ -869,10 +875,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        oracle::Final,
+        admission::{Admission, AdmissionDir},
+        oracle::{Final, Safety},
         rules::{Hold, Match},
-        scenario::{Loses, Persist, Question, Stores},
+        scenario::{Loses, Outcome, Persist, Question, Stores},
         select::{Env, select},
+        settle::{Distortion, Note, Runs, Settled, Tried, Warned},
     };
 
     fn faulted(faults: &Faults) -> Vec<String> {
@@ -1199,5 +1207,259 @@ mod tests {
             ]
         );
         assert_eq!(Lifecycle::of(&needs.schedule, 0), Lifecycle::default());
+    }
+
+    const SETTLED: &str = "inprocess::tests::settled";
+    const UNMEASURED: &str = "a test fault left the run unmeasured";
+
+    fn lease_dir() -> (tempfile::TempDir, Admission) {
+        let dir = tempfile::tempdir().expect("dir");
+        let admission = Admission::new(AdmissionDir::owned(dir.path().join("leases")), 8);
+        (dir, admission)
+    }
+
+    fn settled_as(
+        make: &dyn Fn() -> Scenario,
+        admission: &Admission,
+        faults: impl Fn(Tried) -> Faults,
+        nodes: Option<u64>,
+    ) -> (Settled, Vec<Tried>) {
+        let selection = select(make().needs().expect("needs"), Env::default()).expect("in-process");
+        let runs = Runs {
+            make,
+            reps: make().repeat,
+            base: &selection,
+            test: SETTLED,
+            admission,
+            distortion: &Distortion::new(),
+        };
+        let mut tries = Vec::new();
+        let settled = runs.settle(&mut |scenario, selection, tried| {
+            tries.push(tried);
+            let mut verdict = run_with(scenario, selection, &faults(tried));
+            if let Some(nodes) = nodes {
+                verdict.selection.needs.nodes = nodes;
+                assert!(verdict.selection.host_bound());
+            }
+            verdict
+        });
+        (settled, tries)
+    }
+
+    fn settled(
+        make: &dyn Fn() -> Scenario,
+        admission: &Admission,
+        faults: impl Fn(Tried) -> Faults,
+    ) -> (Settled, Vec<Tried>) {
+        settled_as(make, admission, faults, None)
+    }
+
+    fn unmeasured_first(tried: Tried) -> Faults {
+        Faults {
+            unmeasured: (!tried.rerun).then_some(UNMEASURED),
+            ..Faults::default()
+        }
+    }
+
+    fn floor_only_first(tried: Tried) -> Faults {
+        Faults {
+            forget_blocks: (!tried.rerun).then_some(3),
+            ..Faults::default()
+        }
+    }
+
+    fn warnings(admission: &Admission) -> Vec<serde_json::Value> {
+        let text = std::fs::read_to_string(admission.warnings()).unwrap_or_default();
+        let lines = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON line"));
+        lines.collect()
+    }
+
+    #[test]
+    fn an_inconclusive_run_that_passes_its_solo_rerun_passes_labelled_rerun() {
+        let (_dir, admission) = lease_dir();
+        let (settled, tries) = settled(&faulted_scenario, &admission, unmeasured_first);
+        assert!(settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].note, Some(Note::Rerun), "{settled}");
+        assert_eq!(settled.to_string(), "pass [rerun]");
+        assert_eq!(
+            tries.iter().map(|tried| tried.rerun).collect::<Vec<_>>(),
+            [false, true]
+        );
+        assert!(warnings(&admission).is_empty());
+    }
+
+    #[test]
+    fn an_inconclusive_run_inconclusive_again_solo_passes_with_a_warning() {
+        let (_dir, admission) = lease_dir();
+        let (settled, tries) = settled(&faulted_scenario, &admission, |_| Faults {
+            unmeasured: Some(UNMEASURED),
+            ..Faults::default()
+        });
+        assert!(settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].note, Some(Note::Warned(Warned::AfterRerun)));
+        assert_eq!(tries.len(), 2);
+        let warnings = warnings(&admission);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0]["test"], SETTLED);
+        assert_eq!(warnings[0]["warning"], "inconclusive after a solo rerun");
+        assert_eq!(warnings[0]["reasons"][0], UNMEASURED);
+        assert!(
+            warnings[0]["run"]
+                .as_str()
+                .is_some_and(|run| !run.is_empty())
+        );
+    }
+
+    #[test]
+    fn a_host_bound_floor_only_failure_takes_the_normal_path_and_stays_red() {
+        let (_dir, admission) = lease_dir();
+        let floor_only = |_| Faults {
+            forget_blocks: Some(3),
+            ..Faults::default()
+        };
+        let (settled, tries) = settled_as(&faulted_scenario, &admission, floor_only, Some(84));
+        assert!(!settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].note, Some(Note::Reproduced));
+        assert_eq!(tries.len(), 2);
+        assert!(warnings(&admission).is_empty());
+    }
+
+    #[test]
+    fn a_host_bound_inconclusive_run_warns_without_a_rerun() {
+        let (_dir, admission) = lease_dir();
+        let unmeasured = |_| Faults {
+            unmeasured: Some(UNMEASURED),
+            ..Faults::default()
+        };
+        let (settled, tries) = settled_as(&faulted_scenario, &admission, unmeasured, Some(84));
+        assert!(settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].note, Some(Note::Warned(Warned::HostBound)));
+        assert_eq!(tries.len(), 1);
+        assert_eq!(
+            warnings(&admission)[0]["warning"],
+            "inconclusive (host-bound)"
+        );
+    }
+
+    #[test]
+    fn a_floor_only_failure_that_passes_solo_stays_red_intermittent_with_a_triage_line() {
+        let (_dir, admission) = lease_dir();
+        let (settled, tries) = settled(&faulted_scenario, &admission, floor_only_first);
+        assert!(!settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].note, Some(Note::Intermittent));
+        let shown = settled.to_string();
+        assert!(
+            shown.starts_with("fail: liveness floor: no block node 3"),
+            "{shown}"
+        );
+        assert!(shown.ends_with("[intermittent 1/2]"), "{shown}");
+        assert_eq!(tries.len(), 2);
+        let warnings = warnings(&admission);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0]["warning"], "intermittent 1/2");
+        assert!(
+            warnings[0]["reasons"][0]
+                .as_str()
+                .is_some_and(|why| why.starts_with("liveness floor: no block node 3")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_failure_whose_rerun_is_inconclusive_is_labelled_by_the_rerun() {
+        let (_dir, admission) = lease_dir();
+        let faults = |tried: Tried| Faults {
+            forget_blocks: (!tried.rerun).then_some(3),
+            unmeasured: tried.rerun.then_some(UNMEASURED),
+            ..Faults::default()
+        };
+        let (settled, tries) = settled(&faulted_scenario, &admission, faults);
+        assert!(!settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].note, Some(Note::RerunWas("inconclusive")));
+        assert!(
+            settled.to_string().ends_with("[rerun inconclusive]"),
+            "{settled}"
+        );
+        assert_eq!(tries.len(), 2);
+    }
+
+    #[test]
+    fn a_safety_failure_is_red_and_not_rerun() {
+        let (_dir, admission) = lease_dir();
+        let make = || {
+            faulted_scenario()
+                .slots(20)
+                .double_vote(1, Slot(4))
+                .outcome(Outcome::ExpectViolation(Some(Safety::Agreement)))
+        };
+        let (settled, tries) = settled(&make, &admission, |_| Faults::default());
+        assert!(!settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].note, None);
+        let Final::Fail { causes, .. } = &settled.reps[0].result else {
+            panic!("not a failure: {settled}");
+        };
+        assert!(
+            causes
+                .iter()
+                .any(|cause| cause.starts_with("no-equivocation violated")),
+            "{causes:?}"
+        );
+        assert_eq!(tries.len(), 1);
+    }
+
+    #[test]
+    fn a_vacuous_run_is_red_and_not_rerun() {
+        let (_dir, admission) = lease_dir();
+        let make = || {
+            faulted_scenario()
+                .slots(30)
+                .drop_kind(Slot(4)..Slot(10), [1], [0, 2, 3], ["tx"])
+        };
+        let (settled, tries) = settled(&make, &admission, |_| Faults::default());
+        assert!(!settled.passed(), "{settled}");
+        assert!(
+            matches!(settled.reps[0].result, Final::Vacuous { .. }),
+            "{settled}"
+        );
+        assert_eq!(tries.len(), 1);
+    }
+
+    #[test]
+    fn two_inconclusive_runs_at_once_both_rerun_solo_and_finish() {
+        let (_dir, admission) = lease_dir();
+        let shown: Vec<String> = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let (settled, tries) =
+                            settled(&faulted_scenario, &admission, unmeasured_first);
+                        assert_eq!(tries.len(), 2);
+                        settled.to_string()
+                    })
+                })
+                .collect();
+            runs.into_iter()
+                .map(|run| run.join().expect("finished"))
+                .collect()
+        });
+        assert_eq!(shown, ["pass [rerun]", "pass [rerun]"]);
+    }
+
+    #[test]
+    fn a_rep_scoped_fault_fails_one_rep_and_every_rep_is_reported() {
+        let (_dir, admission) = lease_dir();
+        let make = || faulted_scenario().repeat(3);
+        let (settled, tries) = settled(&make, &admission, |tried| Faults {
+            forget_blocks: (tried.rep == 1).then_some(3),
+            ..Faults::default()
+        });
+        assert!(!settled.passed(), "{settled}");
+        assert_eq!(settled.tally(), "2/3 pass, 1/3 fail");
+        assert_eq!(settled.reps.len(), 3);
+        assert_eq!(settled.reps[1].note, Some(Note::Reproduced));
+        let reps: Vec<(u64, bool)> = tries.iter().map(|tried| (tried.rep, tried.rerun)).collect();
+        assert_eq!(reps, [(0, false), (1, false), (1, true), (2, false)]);
     }
 }

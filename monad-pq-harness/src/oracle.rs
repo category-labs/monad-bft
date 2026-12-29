@@ -958,6 +958,29 @@ impl Final {
                 | Self::Characterized
         )
     }
+
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::SafetyPassLivenessNotJudged { .. } => "safety-pass-liveness-not-judged",
+            Self::Fail { .. } => "fail",
+            Self::ExpectedViolationObserved { .. } => "expected-violation-observed",
+            Self::Characterized => "characterized",
+            Self::Vacuous { .. } => "vacuous",
+            Self::Inconclusive { .. } => "inconclusive",
+        }
+    }
+
+    pub(crate) fn reasons(&self) -> Vec<String> {
+        match self {
+            Self::Fail {
+                causes: reasons, ..
+            }
+            | Self::Vacuous { reasons }
+            | Self::Inconclusive { reasons } => reasons.clone(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 impl fmt::Display for Final {
@@ -1015,6 +1038,16 @@ pub(crate) struct Verdict {
 }
 
 impl Verdict {
+    pub(crate) fn safety_violated(&self) -> bool {
+        !violated(&self.selection.needs, &self.safety).is_empty()
+    }
+
+    pub(crate) fn floor_only(&self) -> bool {
+        matches!(&self.result, Final::Fail { causes, .. } if causes.len() == 1)
+            && self.floor.status == FloorStatus::Failed
+            && !self.safety_violated()
+    }
+
     fn report(&self, oracle: Safety) -> Option<&SafetyReport> {
         report(&self.safety, oracle)
     }
@@ -1909,6 +1942,17 @@ fn open_revotes(needs: &Needs, ops: &[Activation]) -> Vec<String> {
     reasons
 }
 
+fn violated(needs: &Needs, safety: &[SafetyReport]) -> Vec<Safety> {
+    let expected = expected(needs.outcome);
+    safety
+        .iter()
+        .filter(|report| {
+            report.fired() && !expected.contains(&report.oracle) && judges(needs, report.oracle)
+        })
+        .map(|report| report.oracle)
+        .collect()
+}
+
 fn judges(needs: &Needs, oracle: Safety) -> bool {
     match oracle {
         Safety::TxCommitted => matches!(
@@ -2019,13 +2063,7 @@ fn result(
     unseen: Vec<String>,
 ) -> Final {
     let expected = expected(needs.outcome);
-    let violated: Vec<Safety> = safety
-        .iter()
-        .filter(|report| {
-            report.fired() && !expected.contains(&report.oracle) && judges(needs, report.oracle)
-        })
-        .map(|report| report.oracle)
-        .collect();
+    let violated = violated(needs, safety);
     let mut other = !unconditional.is_empty();
     let mut causes: Vec<String> = unconditional;
     causes.extend(

@@ -32,7 +32,7 @@ use monad_sim_swarm::{Link, Network, Parallel, Swarm, Wiring};
 use serde::Serialize;
 
 use crate::{
-    admission::{self, Admission, Lane, LaneKind},
+    admission::{self, Admission, LaneKind},
     behavior, child,
     configgen::ConfigGen,
     files::{self, RunDir},
@@ -48,6 +48,7 @@ use crate::{
         SimObserver, Storage, WireScope, boots,
     },
     select::{Backend, Env, Refusal, Selection, select},
+    settle::{Distortion, Runs},
     sim::{
         LATENCY, NodeSpec, Observer, SimMessage, SimNode, at_deadline, clock_diff, crash_at,
         inject_at, inject_fragment_at, jittered_over, network_of, parallel_check_threads,
@@ -60,6 +61,8 @@ use crate::{
 pub(crate) const DESCRIBE_ENV: &str = "PQ_HARNESS_DESCRIBE";
 pub(crate) const CHILD_ENV: &str = "PQ_HARNESS_CHILD";
 
+static DISTORTION: Distortion = Distortion::new();
+
 #[derive(Serialize)]
 struct Description<'a> {
     test: &'a str,
@@ -68,16 +71,18 @@ struct Description<'a> {
     refusal: Option<&'a Refusal>,
     lane: Option<LaneKind>,
     cost: Option<u64>,
+    repeat: u64,
     env: &'a Env,
 }
 
 #[doc(hidden)]
-pub fn run(mut scenario: Scenario) {
+pub fn run(make: impl Fn() -> Scenario) {
     let test = current_test();
     if let Some(spec) = env::var_os(CHILD_ENV) {
-        child::host(scenario, &test, &spec);
+        child::host(make(), &test, &spec);
     }
     let env = Env::ambient();
+    let scenario = make();
     let needs = scenario.needs();
     let planned = needs.clone().and_then(|needs| select(needs, env.clone()));
     if let Some(path) = env::var_os(DESCRIBE_ENV) {
@@ -91,6 +96,7 @@ pub fn run(mut scenario: Scenario) {
                 .ok()
                 .map(|selection| admission::lane(selection).kind()),
             cost: planned.as_ref().ok().map(admission::cost),
+            repeat: scenario.repeat,
             env: &env,
         };
         describe(&path, &description);
@@ -100,17 +106,6 @@ pub fn run(mut scenario: Scenario) {
         return;
     }
     let selection = planned.unwrap_or_else(|refusal| refused(&test, &refusal));
-    println!(
-        "{test}: on {}, seed {}",
-        selection.variant(),
-        selection.needs.seed
-    );
-    let lane = admission::lane(&selection);
-    let verdict = attempt(&mut scenario, &selection, &test, lane);
-    assert!(verdict.result.passed(), "{test}: {}", verdict.result);
-}
-
-fn attempt(scenario: &mut Scenario, selection: &Selection, test: &str, lane: Lane) -> Verdict {
     let host = selection
         .env
         .host
@@ -118,19 +113,19 @@ fn attempt(scenario: &mut Scenario, selection: &Selection, test: &str, lane: Lan
         .expect("a run's env is the ambient one");
     files::sweep_once(&host.admission_dir.path);
     let admission = Admission::host(host.admission_dir.clone());
-    let lease = admission.admit(test, lane);
-    print!("{test}: {lane}, admitted after {:?}", lease.waited);
-    if !lease.beside.is_empty() {
-        print!(" beside {}", lease.beside.join(", "));
-    }
-    if selection.backend != Backend::Sim {
-        let gated = admission.start_gate(selection.needs.nodes);
-        print!(
-            "; run start gated {gated:?} (stagger {:?})",
-            admission::stagger(selection.needs.nodes)
-        );
-    }
-    println!();
+    let runs = Runs {
+        make: &make,
+        reps: scenario.repeat,
+        base: &selection,
+        test: &test,
+        admission: &admission,
+        distortion: &DISTORTION,
+    };
+    let settled = runs.settle(&mut |scenario, selection, _| backend(scenario, selection, &test));
+    assert!(settled.passed(), "{test}: {settled}");
+}
+
+fn backend(scenario: &mut Scenario, selection: &Selection, test: &str) -> Verdict {
     match selection.backend {
         Backend::Sim => run_sim(scenario, selection),
         Backend::InProcess => inprocess::run(scenario, selection),
@@ -636,10 +631,12 @@ mod tests {
 
     use super::*;
     use crate::{
+        admission::Lane,
         configgen::{deadline_of_slot, node_seed},
         offset::Offset,
         oracle::Final,
-        scenario::{FragmentAttack, Loses, Outcome, Question, Stores},
+        scenario::{FragmentAttack, Loses, Outcome, Question, Source, Stores},
+        settle::{Tried, rep_seed},
         sim::{
             ConfigSource as _, DropRule, Mute, Sent, cadence_of, drop_any, factory, message_slot,
             reliable, wire_kind,
@@ -1286,7 +1283,7 @@ mod tests {
 
     #[test]
     fn a_described_scenario() {
-        run(short().crash(Slot(4), 3, Loses::Memory));
+        run(|| short().crash(Slot(4), 3, Loses::Memory));
     }
 
     #[test]
@@ -1320,13 +1317,92 @@ mod tests {
         assert_eq!(line["cost"], parallel_check_threads() as u64);
     }
 
+    fn settled_by(
+        make: &dyn Fn() -> Scenario,
+        reps: u64,
+        backend: &mut crate::settle::Attempt<'_>,
+    ) -> crate::settle::Settled {
+        let dir = tempfile::tempdir().expect("dir");
+        let admission = Admission::new(admission::AdmissionDir::owned(dir.path().join("l")), 8);
+        let runs = Runs {
+            make,
+            reps,
+            base: &selected(&make()),
+            test: "runner::tests::settled",
+            admission: &admission,
+            distortion: &Distortion::new(),
+        };
+        runs.settle(backend)
+    }
+
+    #[test]
+    fn a_fired_tx_committed_at_runtime_is_safety_red_on_one_try() {
+        let make = || {
+            Scenario::new(Question::Protocol, 4)
+                .seed(7)
+                .slots(100)
+                .scheme(Scheme::D33Secp)
+                .sim_sequential()
+                .source(Source::Mempool)
+                .isolate(Slot(40)..Slot(75), 0)
+                .txs([0], Offset::deadline(44)..Offset::deadline(52), 8)
+                .judge_scoped_txs()
+        };
+        let mut tries: Vec<Tried> = Vec::new();
+        let settled = settled_by(&make, 1, &mut |scenario, selection, tried| {
+            tries.push(tried);
+            let mut verdict = run_sim(scenario, selection);
+            verdict.selection.backend = Backend::InProcess;
+            verdict
+        });
+        let [rep] = &settled.reps[..] else {
+            panic!("{settled}");
+        };
+        assert!(!settled.passed() && rep.note.is_none(), "{settled}");
+        assert!(
+            matches!(&rep.result, Final::Fail { causes, .. }
+                if causes.iter().any(|cause| cause.starts_with("tx-committed violated"))),
+            "{settled}"
+        );
+        assert_eq!(tries.len(), 1);
+    }
+
+    #[test]
+    fn a_sim_repeat_runs_every_rep_on_its_own_seed_and_never_reruns() {
+        let make = || short().repeat(3);
+        let mut tries = Vec::new();
+        let settled = settled_by(&make, 3, &mut |scenario, selection, tried| {
+            tries.push((tried, selection.needs.seed));
+            run_sim(scenario, selection)
+        });
+        assert!(settled.passed(), "{settled}");
+        assert_eq!(settled.tally(), "3/3 pass");
+        let seeds: Vec<u64> = (0..3).map(|rep| rep_seed(5, rep)).collect();
+        let tried: Vec<(u64, bool, u64)> = tries
+            .iter()
+            .map(|(tried, seed)| (tried.rep, tried.rerun, *seed))
+            .collect();
+        assert_eq!(
+            tried,
+            [
+                (0, false, seeds[0]),
+                (1, false, seeds[1]),
+                (2, false, seeds[2])
+            ]
+        );
+        let reps: Vec<u64> = settled.reps.iter().map(|rep| rep.seed).collect();
+        assert_eq!(reps, seeds);
+    }
+
     #[test]
     fn a_timing_lane_run() {
-        let scenario = Scenario::new(Question::Runtime, 4)
-            .seed(0xAD)
-            .slots(8)
-            .scheme(Scheme::D33Secp);
-        assert_eq!(admission::lane(&selected(&scenario)), Lane::Timing);
+        let scenario = || {
+            Scenario::new(Question::Runtime, 4)
+                .seed(0xAD)
+                .slots(8)
+                .scheme(Scheme::D33Secp)
+        };
+        assert_eq!(admission::lane(&selected(&scenario())), Lane::Timing);
         run(scenario);
     }
 
@@ -1385,12 +1461,15 @@ mod tests {
     #[should_panic(expected = "a failing author check")]
     fn a_failing_check_fails_the_run() {
         let (calls, called) = counter();
-        let checked = short().check(move |run, _| {
-            calls.fetch_add(1, Ordering::Relaxed);
-            assert_eq!(run.nodes(), 4);
-        });
+        let checked = move || {
+            let calls = Arc::clone(&calls);
+            short().check(move |run, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(run.nodes(), 4);
+            })
+        };
         run(checked);
         assert_eq!(called.load(Ordering::Relaxed), 1);
-        run(short().check(|_, _| panic!("a failing author check")));
+        run(|| short().check(|_, _| panic!("a failing author check")));
     }
 }

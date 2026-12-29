@@ -118,6 +118,7 @@ other crates take no lease. The describe pass adds `lane` and `cost` to each lin
 | `.slots(slots: u64)` | **required**: judges slots `0..slots`; the run goes on 10 slot intervals past it |
 | `.scheme(scheme: Scheme)` | **required**: `D33LeanSig` (signed headers fragment), `D33Secp`; `D33HollowLeanSig`/`D33HollowSecp` with the `hollow` feature, refused on UDP |
 | `.seed(seed: u64)` | default 0; drives the sim, the config and every per-transmission draw |
+| `.repeat(reps: u64)` | default 1; runs the scenario `reps` times in a row, rep i on seed `rapidhash(seed, i)` (rep 0 on `seed`), each rep its own run with its own lease; prints `k/N <verdict>` per kind and passes only if every rep passes |
 | `.outcome(outcome: Outcome)` | `Assert` (default), `ExpectViolation(Some(Safety::X))` or `ExpectViolation(None)`, `Characterize` |
 | `.timing(timing: TimingPreset)` | `Sim` (default: Δ is `preset::DELTA`, slots `preset::SLOT_INTERVAL` apart) or `Wan { delta_ms }`; a scenario reads the `Sim` timing from `preset` at build time (`needs.delta()` in checks) |
 | `.repeater(interval: Duration, backoff_limit: Duration)` | `[pq]` repeater; whole ms, limit ≥ interval; refused at a limit ≥ 5Δ wherever the floor judges a recovery; each repeat is one more `Sent` in `sends()`, a wire-dropped one too, byte-identical to its original; under the `Sim` preset a clean run of four caps every slot before even a 50 ms interval and repeats nothing (`replay_attacks.rs` pins it), so a scenario about repeats needs a stall (there: `.late_votes` on two of four) |
@@ -781,7 +782,8 @@ duplicating `.link` and `.hold_until`.
   "delivered nothing", a milestone not met, a short join that State Synced). **The test
   fails.** Fix the scenario.
 - `inconclusive: <reasons>`: a measurement the run depends on is missing (an
-  unmeasured gate, a possibly-missed fragment, an unjudged node). **The test fails.**
+  unmeasured gate, a possibly-missed fragment, an unjudged node). **The test fails**
+  on the sim; at runtime it reruns (below).
 - `fail: <causes>`: an oracle fired unexpectedly, the floor failed ("liveness floor:
   no block node 3 at slot 12..=39"), the expected violation was not observed (with
   hints), or a host failure (a node panic, a late boot, hub or mux loss). A failure that
@@ -793,7 +795,28 @@ and `.sim_check`s run, then on the sim the run repeats on parallel threads and m
 give the same `run_digest`; only then is the verdict asserted. A panicking check
 therefore fails the test with its own message, masking a failed verdict's panic text:
 read the printed verdict line (`--nocapture`). The test passes only if the verdict
-passed, every check passed and the digests match.
+passed, every check passed and the digests match. At runtime the checks run inside each
+attempt, outside the rerun and distortion policy below: a check that panics on the
+selected backend fails the test at once, with no rerun, whatever the verdict.
+
+**Runtime reruns.** The sim never reruns. On in-process and UDP a run that did not pass
+may rerun once, on the same seed, under a solo lease taken after its own lease is
+released; the output labels it `solo rerun`:
+
+| first run | action |
+|---|---|
+| vacuous, or a fail with a safety oracle violated (`tx-committed` too) | red, no rerun |
+| inconclusive, above the timing-faithful n | warn `inconclusive (host-bound)` and pass, no rerun |
+| inconclusive | rerun: pass ⇒ `pass [rerun]`; inconclusive again ⇒ warn `inconclusive after a solo rerun` and pass; otherwise red |
+| any other fail, the liveness floor alone included | rerun for the label, red: `[intermittent 1/2]` if the rerun passes, `[reproduced 2/2]` if it fails, else `[rerun vacuous]` or `[rerun inconclusive]` |
+
+A warning goes to stderr as `::warning title=pq-harness::<test> ..` (a GitHub annotation
+in CI) and as a JSON line in `warnings.jsonl` in the admission dir, keyed by
+`GITHUB_RUN_ID-GITHUB_RUN_ATTEMPT-GITHUB_JOB` or else the parent pid and its start time,
+with the failure's known issue if it matches one. An intermittent fail on the liveness
+floor alone also writes a triage line there, and stays red. After 5 runtime runs in one
+process went inconclusive on their first try, one more warning says the host is likely
+outside the envelope. Under `.repeat(n)` each rep follows this on its own.
 
 **Refusals** panic with `<test>: refused before genesis:` and one reason per line, or
 `refused: no backend meets the scenario's needs` with one `sim: ..`, `in-process: ..`,

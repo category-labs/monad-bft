@@ -62,7 +62,7 @@ macro_rules! scenario {
         $(#[$attr])*
         #[test]
         fn $name() {
-            $crate::runner::run($value)
+            $crate::runner::run(|| $value)
         }
         $crate::scenario! { $($rest)* }
     };
@@ -994,6 +994,7 @@ pub struct Scenario {
     pub(crate) outcome: Outcome,
     pub(crate) nodes: u64,
     pub(crate) seed: u64,
+    pub(crate) repeat: u64,
     pub(crate) slots: u64,
     pub(crate) scheme: Option<Scheme>,
     pub(crate) timing: TimingPreset,
@@ -1033,6 +1034,7 @@ impl Scenario {
             outcome: Outcome::default(),
             nodes,
             seed: 0,
+            repeat: 1,
             slots: 0,
             scheme: None,
             timing: TimingPreset::default(),
@@ -1068,6 +1070,11 @@ impl Scenario {
 
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = seed;
+        self
+    }
+
+    pub fn repeat(mut self, reps: u64) -> Self {
+        self.repeat = reps;
         self
     }
 

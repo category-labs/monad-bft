@@ -63,6 +63,7 @@ const SCHEMA: u32 = 1;
 pub(crate) const LOCK_FILE: &str = "leases.lock";
 pub(crate) const TABLE_FILE: &str = "leases.json";
 const TABLE_TMP_FILE: &str = "leases.json.tmp";
+const WARNINGS_FILE: &str = "warnings.jsonl";
 
 const IN_PROCESS_CENTICORES: [(u64, u64); 10] = [
     (4, 4),
@@ -515,6 +516,18 @@ impl Admission {
                 Some(wait) => thread::sleep(wait),
             }
         }
+    }
+
+    pub(crate) fn warn(&self, line: &str) -> io::Result<()> {
+        self.dir.secure()?;
+        let mut file = self
+            .dir
+            .open(WARNINGS_FILE, OFlags::WRONLY | OFlags::APPEND)?;
+        file.write_all(format!("{line}\n").as_bytes())
+    }
+
+    pub(crate) fn warnings(&self) -> PathBuf {
+        self.dir.path.join(WARNINGS_FILE)
     }
 
     #[cfg(test)]

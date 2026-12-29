@@ -877,16 +877,19 @@ mod tests {
 
     use super::*;
     use crate::{
+        admission::{Admission, AdmissionDir},
         host::Unreleased,
         mux::{Counts, SentVote, ToDown},
         oracle::Final,
         scenario::{Loses, Question},
         select::{Backend, Env, select},
+        settle::{Distortion, Runs, rep_seed},
     };
 
     const HOSTED: &str = "udp::tests::hosted";
     const HOSTED_BYZANTINE: &str = "udp::tests::hosted_byzantine";
     const HOSTED_RESTARTS: &str = "udp::tests::hosted_restarts";
+    const HOSTED_REPEATED: &str = "udp::tests::hosted_repeated";
     const SLOW_READY_MS: u64 = 1500;
 
     fn hosted_scenario() -> Scenario {
@@ -900,7 +903,40 @@ mod tests {
     #[test]
     #[ignore = "the body of the hosted children of the tests below"]
     fn hosted() {
-        crate::runner::run(hosted_scenario());
+        crate::runner::run(hosted_scenario);
+    }
+
+    fn repeated_scenario() -> Scenario {
+        hosted_scenario().repeat(2)
+    }
+
+    #[test]
+    #[ignore = "the body of the hosted children of the repeat test below"]
+    fn hosted_repeated() {
+        crate::runner::run(repeated_scenario);
+    }
+
+    #[test]
+    fn a_repeated_run_hosts_every_rep_on_its_own_seed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let admission = Admission::new(AdmissionDir::owned(dir.path().join("leases")), 8);
+        let selection =
+            select(repeated_scenario().needs().expect("needs"), Env::default()).expect("udp");
+        let runs = Runs {
+            make: &repeated_scenario,
+            reps: 2,
+            base: &selection,
+            test: HOSTED_REPEATED,
+            admission: &admission,
+            distortion: &Distortion::new(),
+        };
+        let mut tries = Vec::new();
+        let settled = runs.settle(&mut |scenario, selection, tried| {
+            tries.push((tried.rep, tried.rerun, selection.needs.seed));
+            run_with(scenario, selection, HOSTED_REPEATED, &Faults::default())
+        });
+        assert!(settled.passed(), "{settled}");
+        assert_eq!(tries, [(0, false, 0x0D9), (1, false, rep_seed(0x0D9, 1))]);
     }
 
     fn byzantine_scenario() -> Scenario {
@@ -910,7 +946,7 @@ mod tests {
     #[test]
     #[ignore = "the body of the hosted children of the byzantine test below"]
     fn hosted_byzantine() {
-        crate::runner::run(byzantine_scenario());
+        crate::runner::run(byzantine_scenario);
     }
 
     fn restarts_scenario() -> Scenario {
@@ -933,7 +969,7 @@ mod tests {
     #[test]
     #[ignore = "the body of the hosted children of the restarts test below"]
     fn hosted_restarts() {
-        crate::runner::run(restarts_scenario());
+        crate::runner::run(restarts_scenario);
     }
 
     fn faulted(faults: &Faults) -> Verdict {

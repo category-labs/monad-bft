@@ -788,6 +788,13 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
+    pub(crate) fn host_bound(&self) -> bool {
+        self.backend.limits().is_some_and(|limits| {
+            self.needs.timing == TimingPreset::Sim
+                && self.needs.nodes > limits.timing_faithful_nodes
+        })
+    }
+
     pub(crate) fn variant(&self) -> String {
         match (self.backend, &self.needs.sim_transport) {
             (Backend::Sim, Some(_)) => "sim (transport)".to_owned(),

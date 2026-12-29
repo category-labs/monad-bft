@@ -68,7 +68,7 @@ use crate::{
 };
 
 const PROTO: u32 = 4;
-const SPEC_VERSION: u32 = 2;
+const SPEC_VERSION: u32 = 3;
 const MARKER: &str = "@pq-child@ ";
 const TAIL: usize = 64;
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
@@ -133,6 +133,7 @@ pub(crate) struct Spec {
     pub genesis_deadline_ns: u64,
     pub clock: ClockSample,
     pub addresses: Vec<SocketAddr>,
+    pub seed: u64,
     pub needs: u64,
     pub parent: i32,
     #[serde(default)]
@@ -159,6 +160,7 @@ impl Spec {
                 .expect("a genesis deadline in u64 nanoseconds"),
             clock: ClockSample::take(&clock.node_clock()),
             addresses,
+            seed: needs.seed,
             needs: digest(needs),
             parent: i32::try_from(process::id()).expect("a pid"),
             faults: ChildFaults::default(),
@@ -850,7 +852,7 @@ fn serve_commands(stream: &Stream, stop: oneshot::Sender<()>) {
     let _ = stop.send(());
 }
 
-pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
+pub(crate) fn host(mut scenario: Scenario, test: &str, spec: &OsStr) -> ! {
     let started = Instant::now();
     observe::install_panic_hook();
     observe::abort_on_panic();
@@ -882,6 +884,7 @@ pub(crate) fn host(scenario: Scenario, test: &str, spec: &OsStr) -> ! {
     if spec.test != test {
         refuse(format!("the spec is for {}, this is {test}", spec.test));
     }
+    scenario.seed = spec.seed;
     let needs = scenario
         .needs()
         .unwrap_or_else(|refusal| refuse(refusal.to_string()));
@@ -1022,7 +1025,7 @@ mod tests {
     #[test]
     #[ignore = "the body of a hosted child, run by the tests below"]
     fn hosted() {
-        crate::runner::run(hosted_scenario());
+        crate::runner::run(hosted_scenario);
     }
 
     struct Harness {
@@ -1292,7 +1295,7 @@ mod tests {
     #[test]
     fn the_protocol_lines_are_stable() {
         let spec = Spec {
-            spec_version: 2,
+            spec_version: 3,
             test: "a::test".to_owned(),
             node: 2,
             incarnation: 1,
@@ -1303,15 +1306,16 @@ mod tests {
                 monotonic_ns: 11,
             },
             addresses: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 9))],
+            seed: 13,
             needs: 3,
             parent: 42,
             faults: ChildFaults::default(),
         };
         assert_eq!(
             serde_json::to_string(&spec).expect("serialized"),
-            "{\"spec_version\":2,\"test\":\"a::test\",\"node\":2,\"incarnation\":1,\
+            "{\"spec_version\":3,\"test\":\"a::test\",\"node\":2,\"incarnation\":1,\
              \"dir\":\"/run/dir\",\"genesis_deadline_ns\":7,\"clock\":{\"now_ns\":5,\
-             \"monotonic_ns\":11},\"addresses\":[\"127.0.0.1:9\"],\
+             \"monotonic_ns\":11},\"addresses\":[\"127.0.0.1:9\"],\"seed\":13,\
              \"needs\":3,\"parent\":42,\"faults\":{\"panic_at_ns\":null,\"exit_at_ns\":null,\
              \"boot_panic\":false}}"
         );
