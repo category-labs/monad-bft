@@ -35,7 +35,7 @@ use crate::{
     admission::{self, Admission, Lane, LaneKind},
     behavior, child,
     configgen::ConfigGen,
-    files::RunDir,
+    files::{self, RunDir},
     inprocess,
     offset::Offset,
     oracle::{Verdict, judge},
@@ -116,6 +116,7 @@ fn attempt(scenario: &mut Scenario, selection: &Selection, test: &str, lane: Lan
         .host
         .as_ref()
         .expect("a run's env is the ambient one");
+    files::sweep_once(&host.admission_dir.path);
     let admission = Admission::host(host.admission_dir.clone());
     let lease = admission.admit(test, lane);
     print!("{test}: {lane}, admitted after {:?}", lease.waited);

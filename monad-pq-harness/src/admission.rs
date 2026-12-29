@@ -57,9 +57,11 @@ const STAGGER_BASE: Duration = Duration::from_millis(20);
 const STAGGER_PER_NODE: Duration = Duration::from_millis(2);
 const STAGGER_MAX: Duration = Duration::from_millis(250);
 const POLL: Duration = Duration::from_millis(25);
+const WAITING_REPORT: Duration = Duration::from_secs(30);
+const RELEASE_TRIES: u32 = 3;
 const SCHEMA: u32 = 1;
-const LOCK_FILE: &str = "leases.lock";
-const TABLE_FILE: &str = "leases.json";
+pub(crate) const LOCK_FILE: &str = "leases.lock";
+pub(crate) const TABLE_FILE: &str = "leases.json";
 const TABLE_TMP_FILE: &str = "leases.json.tmp";
 
 const IN_PROCESS_CENTICORES: [(u64, u64); 10] = [
@@ -260,13 +262,24 @@ fn monotonic() -> Duration {
     Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
-fn starttime(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let fields = &stat[stat.rfind(')')? + 1..];
-    fields.split_whitespace().nth(19)?.parse().ok()
+fn read_starttime(pid: u32) -> io::Result<Option<u64>> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let fields = stat.rfind(')').map(|at| &stat[at + 1..]);
+    Ok(fields.and_then(|fields| fields.split_whitespace().nth(19)?.parse().ok()))
 }
 
-fn own_starttime() -> u64 {
+pub(crate) fn starttime(pid: u32) -> Option<u64> {
+    read_starttime(pid).ok().flatten()
+}
+
+pub(crate) fn gone(pid: u32, starttime: u64) -> bool {
+    match read_starttime(pid) {
+        Ok(read) => read.is_some_and(|read| read != starttime),
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+pub(crate) fn own_starttime() -> u64 {
     static STARTTIME: OnceLock<u64> = OnceLock::new();
     *STARTTIME.get_or_init(|| starttime(process::id()).expect("/proc/self/stat has a start time"))
 }
@@ -293,7 +306,7 @@ impl Entry {
     }
 
     fn alive(&self) -> bool {
-        starttime(self.pid) == Some(self.starttime)
+        !gone(self.pid, self.starttime)
     }
 }
 
@@ -435,19 +448,24 @@ impl Admission {
             beside: Vec::new(),
         };
         let asked = Instant::now();
+        let mut reported = asked;
         loop {
             let granted = self.locked(|table| {
                 if !table.entries.iter().any(|entry| entry.key() == me.key()) {
                     table.entries.push(me.clone());
                 }
+                let key = me.key();
+                let others = |granted| {
+                    let others = table
+                        .entries
+                        .iter()
+                        .filter(move |entry| entry.granted == granted && entry.key() != key);
+                    others.map(|entry| entry.test.clone()).collect::<Vec<_>>()
+                };
                 if !table.grantable(&me, self.budget) {
-                    return None;
+                    return Err([others(true), others(false)].concat());
                 }
-                let beside = table
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.granted && entry.key() != me.key());
-                let beside = beside.map(|entry| entry.test.clone()).collect();
+                let beside = others(true);
                 if let Some(entry) = table
                     .entries
                     .iter_mut()
@@ -455,12 +473,23 @@ impl Admission {
                 {
                     entry.granted = true;
                 }
-                Some(beside)
+                Ok(beside)
             });
-            if let Some(beside) = granted {
-                lease.waited = asked.elapsed();
-                lease.beside = beside;
-                return lease;
+            match granted {
+                Ok(beside) => {
+                    lease.waited = asked.elapsed();
+                    lease.beside = beside;
+                    return lease;
+                }
+                Err(waiting_on) if reported.elapsed() >= WAITING_REPORT => {
+                    reported = Instant::now();
+                    println!(
+                        "{test}: {lane}, waiting {:?} on {}",
+                        asked.elapsed(),
+                        waiting_on.join(", ")
+                    );
+                }
+                Err(_) => {}
             }
             thread::sleep(POLL);
         }
@@ -525,9 +554,18 @@ impl Admission {
 impl Drop for Lease {
     fn drop(&mut self) {
         let key = self.key;
-        let released = self
-            .admission
-            .try_locked(|table| table.entries.retain(|entry| entry.key() != key));
+        let release = || {
+            self.admission
+                .try_locked(|table| table.entries.retain(|entry| entry.key() != key))
+        };
+        let mut released = release();
+        for _ in 1..RELEASE_TRIES {
+            if released.is_ok() {
+                return;
+            }
+            thread::sleep(POLL);
+            released = release();
+        }
         if let Err(error) = released {
             eprintln!(
                 "the lease table in {}: release failed: {error}",
@@ -724,6 +762,14 @@ mod tests {
         assert!(entry_of(&admission.table(), "planted").is_none());
         plant(&admission, planted(pid, own_starttime()));
         assert!(entry_of(&admission.table(), "planted").is_some());
+    }
+
+    #[test]
+    fn a_process_is_gone_only_once_its_proc_entry_is_missing_or_its_pid_was_recycled() {
+        let pid = process::id();
+        assert!(!gone(pid, own_starttime()));
+        assert!(gone(pid, own_starttime() + 1));
+        assert!(gone(u32::MAX, 1));
     }
 
     #[test]
