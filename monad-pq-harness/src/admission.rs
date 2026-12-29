@@ -47,15 +47,15 @@ pub(crate) const SOLO_ENV: &str = "PQ_HARNESS_SOLO";
 pub(crate) const STAGGER_ENV: &str = "PQ_HARNESS_STAGGER_MS";
 macro_rules! provisional {
     () => {
-        "provisional: one host, 2026-12-21; second host pending"
+        "provisional: one host, 2026-12-21 and 2026-12-29; second host pending"
     };
 }
 pub(crate) use provisional;
 
 pub(crate) const PROVISIONAL: &str = provisional!();
 pub(crate) const TIMING_LANE_RUNS: usize = 2;
-const STAGGER_BASE: Duration = Duration::from_millis(20);
-const STAGGER_PER_NODE: Duration = Duration::from_millis(2);
+const STAGGER_BASE: Duration = Duration::from_millis(2);
+const STAGGER_PER_NODE: Duration = Duration::from_micros(500);
 const STAGGER_MAX: Duration = Duration::from_millis(250);
 const POLL: Duration = Duration::from_millis(25);
 const WAITING_REPORT: Duration = Duration::from_secs(30);

@@ -190,8 +190,8 @@ pub(crate) fn print_fires(scenario: &Scenario, board: &LiveBoard, source: &str, 
 }
 
 pub(crate) const GENESIS_RESTARTS: u32 = 2;
-const MARGIN_BASE: Duration = Duration::from_millis(200);
-const MARGIN_PER_NODE: Duration = Duration::from_millis(5);
+const MARGIN_BASE: Duration = Duration::from_millis(150);
+const MARGIN_PER_NODE: Duration = Duration::from_millis(20);
 const REQUIRED_BIND_MARGIN: Duration = Duration::from_millis(50);
 
 pub(crate) fn genesis_margin(nodes: u64) -> Duration {
