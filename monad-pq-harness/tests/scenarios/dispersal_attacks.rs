@@ -21,7 +21,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use monad_mcp_node::config::ProposalConfig;
 use monad_pq_api::{Entry, Lane};
 use monad_pq_cadence::PathEntry;
 use monad_pq_harness::{prelude::*, sim::time_at};
@@ -31,9 +30,7 @@ use crate::{
         Attacked, DaEvents, committed, da_logs, decoded_at, epoch, header_at, large, own_chunks_at,
         pulls, voted,
     },
-    rules::{
-        delta, epoch_of, ids, lag_ms, lane_of, ms_after, offset_of, plus_ms, wait_until, with_node,
-    },
+    rules::{epoch_of, ids, lag_ms, lane_of, ms_after, offset_of, plus_ms, wait_until, with_node},
 };
 
 const PROPOSER: u64 = 0;
@@ -61,18 +58,12 @@ struct Seen {
 
 type Heard = Arc<Mutex<BTreeMap<Slot, Vec<Offset>>>>;
 
-fn propose_before_deadline() -> Duration {
-    ProposalConfig::default()
-        .propose_before_deadline
-        .as_duration()
-}
-
 fn data_deadline(slot: Slot) -> Offset {
-    Offset::deadline(slot.0) + delta() * 3
+    Offset::deadline(slot.0) + preset::DELTA * 3
 }
 
 fn adoption_gate(slot: Slot) -> Offset {
-    Offset::deadline(slot.0) + delta() * 2
+    Offset::deadline(slot.0) + preset::DELTA * 2
 }
 
 fn hold_chunks(
@@ -205,7 +196,7 @@ fn full_dispersal() -> Scenario {
 
 fn early_votes_for_a_subset() -> Scenario {
     let held = hold_chunks(large(PROPOSER), PROPOSER, &STARVED, |slot| {
-        Offset::deadline(slot.0) - propose_before_deadline() + EARLY_LEAD
+        Offset::deadline(slot.0) - preset::PROPOSE_LEAD + EARLY_LEAD
     });
     let (scenario, logs) = da_logs(held, &STARVED);
     scenario.sim_check(move |swarm, _| {

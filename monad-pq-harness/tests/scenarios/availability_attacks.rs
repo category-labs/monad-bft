@@ -49,7 +49,7 @@ use crate::{
         Attacked, DaEvents, SCHEME, SLOTS, base, committed, da_events, decoded_at, epoch, large,
         pulls, voted,
     },
-    rules::{bottom, delta, epoch_of, ms_after, offset_of, wait_until, with_node},
+    rules::{bottom, epoch_of, ms_after, offset_of, wait_until, with_node},
 };
 
 const PROPOSER: u64 = 0;
@@ -292,7 +292,7 @@ fn holder_refuses(refusing: bool) -> Scenario {
             let deadline = Offset::deadline(slot.0);
             let decoded = decoded_at(&events, slot, lane).expect("decoded");
             let answered = with_node(swarm, BYZANTINE, |sim| {
-                let after = time_at(deadline + delta());
+                let after = time_at(deadline + preset::DELTA);
                 let chunks = ATTACKED.chunks_handed(sim, &epoch, VICTIM, slot);
                 chunks.into_iter().filter(|at| *at >= after).count()
             });
@@ -309,7 +309,7 @@ fn holder_refuses(refusing: bool) -> Scenario {
                 );
             } else {
                 assert!(answered > 0, "{slot:?}: the holder answered no pull");
-                let data_deadline = deadline + delta() * 3;
+                let data_deadline = deadline + preset::DELTA * 3;
                 assert!(decoded < data_deadline, "{slot:?}: decoded at {decoded:?}");
             }
             included_everywhere(swarm, &[PROPOSER, OTHER_OWNER, VICTIM], slot, lane);
@@ -398,7 +398,7 @@ fn serving(node: &SimNode, epoch: &EpochHandle, to: u64, slot: Slot) -> Serving 
     let (dispersed, served): (Vec<&Sent>, Vec<&Sent>) = lane
         .into_iter()
         .partition(|sent| sent.at.0 <= first + within);
-    let window = i128::try_from(delta().as_nanos()).expect("fits");
+    let window = i128::try_from(preset::DELTA.as_nanos()).expect("fits");
     let in_window = |start: i128| {
         let starting = |sent: &&&Sent| (0..window).contains(&(sent.at.0 - start));
         served.iter().filter(starting).count()

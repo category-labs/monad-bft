@@ -44,8 +44,7 @@ const SEED: u64 = 0x5CE3;
 const SLOTS: u64 = 80;
 // every validator emits the slots below it, however slow the clocks
 const HORIZON: Slot = Slot(60);
-// CadenceConfig::default().delta
-const DELTA_MS: i64 = 150;
+const DELTA_MS: i64 = preset::DELTA.as_millis() as i64;
 // clocks that start apart cost a few of the first slots, whose deadlines
 // are at hand for some validators and not for others
 const SETTLED: Slot = Slot(10);

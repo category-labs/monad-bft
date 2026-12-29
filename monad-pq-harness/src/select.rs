@@ -1794,8 +1794,8 @@ mod tests {
     #[test]
     fn the_needs_expose_the_timing_as_durations() {
         let needs = plain(4).needs().expect("needs");
-        assert_eq!(needs.delta(), std::time::Duration::from_millis(150));
-        assert_eq!(needs.slot_interval(), std::time::Duration::from_millis(100));
+        assert_eq!(needs.delta(), crate::preset::DELTA);
+        assert_eq!(needs.slot_interval(), crate::preset::SLOT_INTERVAL);
     }
 
     #[test]

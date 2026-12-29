@@ -25,7 +25,7 @@ use monad_pq_coda::{CodaMessage, CodaMetablock, CodaValue};
 use monad_pq_harness::prelude::*;
 
 use crate::rules::{
-    Heard, bottom, delta, fabricated, finalized, hear, heard_from, ids, injection, sent_cadence,
+    Heard, bottom, fabricated, finalized, hear, heard_from, ids, injection, sent_cadence,
 };
 
 const SEED: u64 = 0xE9A7;
@@ -557,7 +557,7 @@ fn polluted(inject: bool) -> Scenario {
     let key = NodeId::dummy(POLLUTER).keypair();
     let message = cadence_message(CadenceWireMsg::signed_path_vote(SLOT, entries, &key));
     scenario.byzantine(POLLUTER).inject([injection(
-        Offset::deadline(SLOT.0) + delta() / 2,
+        Offset::deadline(SLOT.0) + preset::DELTA / 2,
         VICTIM,
         POLLUTER,
         &message,
@@ -629,7 +629,7 @@ fn deadline_adjacent(at: Offset, path_vote: PathEntry, path_voted_at: Offset) ->
 }
 
 fn path_vote_time() -> Offset {
-    Offset::deadline(SLOT.0) + delta()
+    Offset::deadline(SLOT.0) + preset::DELTA
 }
 
 fn vote_just_before_the_path_vote() -> Scenario {
@@ -688,7 +688,7 @@ fn coda_cascade() -> Scenario {
     let senders = cascade_senders();
     let mut injections = Vec::new();
     for step in 0..10 {
-        let at = Offset::deadline(SLOT.0) + delta() * 2 + Duration::from_millis(step);
+        let at = Offset::deadline(SLOT.0) + preset::DELTA * 2 + Duration::from_millis(step);
         let prepare = coda_wire(SLOT, &prepare);
         injections.push(injection(at, CASCADE_VICTIM, senders[0], &prepare));
         for claimed in senders {

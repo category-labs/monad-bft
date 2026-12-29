@@ -31,7 +31,7 @@ const REBOOTED: Trigger = Trigger::Booted {
 fn hold(cap: Offset) -> Hold {
     Hold {
         until: REBOOTED,
-        after: TimingPreset::Sim.delta() * 2,
+        after: preset::DELTA * 2,
         cap,
     }
 }
@@ -45,7 +45,7 @@ fn narrowed() -> Match {
 }
 
 fn restart_cap() -> Offset {
-    Offset::deadline(RESTART.0) + TimingPreset::Sim.delta() * 2 + BOOT_MARGIN
+    Offset::deadline(RESTART.0) + preset::DELTA * 2 + BOOT_MARGIN
 }
 
 pub(crate) fn restart_after_voting_unheld(persist: Persist, outcome: Outcome) -> Scenario {

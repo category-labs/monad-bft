@@ -24,21 +24,22 @@ use std::{
 
 use monad_mcp_common::spec::KeyPair as _;
 use monad_mcp_node::config::{
-    CadenceConfig, DAConfig, LeaderElectionConfig, LedgerConfig, NetworkConfig, NodeConfig,
-    ProposalConfig, ProposalKeyPairs, SourceKind, ValidatorConfig,
+    CadenceConfig, DAConfig, DEFAULT_DELTA, DEFAULT_PROPOSE_BEFORE_DEADLINE, DEFAULT_SLOT_INTERVAL,
+    LeaderElectionConfig, LedgerConfig, NetworkConfig, NodeConfig, ProposalConfig,
+    ProposalKeyPairs, SourceKind, ValidatorConfig,
 };
 use monad_pq_api::{NodeId, Timestamp, TimestampDelta, da::Scheme};
 use monad_pq_node::config::{Config, DEFAULT_SCHEME, PqSection};
 use rapidhash::v3::rapidhash_v3;
 use serde::Serialize;
 
-use crate::files::node_dir;
+use crate::{files::node_dir, preset::GENESIS};
 
 pub const SIM_SCHEME_ENV: &str = "PQ_SIM_SCHEME";
 
-pub(crate) const SLOT_INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
+pub(crate) const SLOT_INTERVAL: TimestampDelta = DEFAULT_SLOT_INTERVAL;
 pub(crate) const LATE_TOLERANCE: Duration = Duration::from_nanos(SLOT_INTERVAL.as_nanos() * 2);
-pub const GENESIS_DEADLINE: Timestamp = Timestamp::from_millis(200);
+pub const GENESIS_DEADLINE: Timestamp = Timestamp::from_nanos(GENESIS.as_nanos());
 
 pub fn deadline_of_slot(slot: u64) -> Timestamp {
     GENESIS_DEADLINE
@@ -62,13 +63,11 @@ pub struct Timing {
 
 impl Timing {
     pub fn sim() -> Self {
-        let cadence = CadenceConfig::default();
-        let proposal = ProposalConfig::default();
         Self {
-            delta: cadence.delta,
+            delta: DEFAULT_DELTA,
             slot_interval: SLOT_INTERVAL,
-            propose_before_deadline: proposal.propose_before_deadline,
-            withhold_before_deadline: proposal.withhold_before_deadline,
+            propose_before_deadline: DEFAULT_PROPOSE_BEFORE_DEADLINE,
+            withhold_before_deadline: ProposalConfig::default().withhold_before_deadline,
             repeater_interval_ms: None,
             repeater_backoff_limit_ms: None,
         }
@@ -440,11 +439,11 @@ mod tests {
         let config = ConfigGen::sim(4, 7).node(2);
         config.validate().expect("valid");
         let node = &config.node;
-        assert_eq!(node.cadence.delta, TimestampDelta::from_millis(150));
+        assert_eq!(node.cadence.delta, DEFAULT_DELTA);
         assert_eq!(node.cadence.slot_interval, SLOT_INTERVAL);
         assert_eq!(
             node.proposal.propose_before_deadline,
-            TimestampDelta::from_millis(500)
+            DEFAULT_PROPOSE_BEFORE_DEADLINE
         );
         assert_eq!(node.proposal.source, SourceKind::Random);
         assert_eq!(node.proposal.max_payload_bytes, Some(MAX_PROPOSAL_LEN));

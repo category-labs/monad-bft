@@ -26,7 +26,7 @@ use monad_pq_harness::{
     sim::{LATENCY, time_at},
 };
 
-use crate::rules::{all_fast, delta, lag_ms, median_lag_ms, path_mix};
+use crate::rules::{all_fast, lag_ms, median_lag_ms, path_mix};
 
 const SEED: u64 = 0x7141;
 const SLOTS: u64 = 60;
@@ -113,11 +113,11 @@ fn heard_in(heard: &FirstHeard, slots: Range<u64>) -> BTreeMap<Slot, Offset> {
 }
 
 fn just_before_the_timer() -> Range<Duration> {
-    delta() - JUST..delta()
+    preset::DELTA - JUST..preset::DELTA
 }
 
 fn just_after_the_timer() -> Range<Duration> {
-    delta() + Duration::from_nanos(1)..delta() + JUST
+    preset::DELTA + Duration::from_nanos(1)..preset::DELTA + JUST
 }
 
 fn votes_heard_within(heard: &FirstHeard, after_deadline: Range<Duration>) {
@@ -193,22 +193,22 @@ fn sent_to_coda(
 }
 
 fn deciding_vote_before_the_timer() -> Scenario {
-    let (scenario, heard) = deciding_vote_landing(delta() - ONE_MS);
+    let (scenario, heard) = deciding_vote_landing(preset::DELTA - ONE_MS);
     kept_fast_waiting(scenario, heard, just_before_the_timer())
 }
 
 fn deciding_vote_after_the_timer() -> Scenario {
-    let (scenario, heard) = deciding_vote_landing(delta() + ONE_MS);
+    let (scenario, heard) = deciding_vote_landing(preset::DELTA + ONE_MS);
     sent_to_coda(scenario, heard, just_after_the_timer())
 }
 
 fn every_deadline_vote_before_the_timer() -> Scenario {
-    let (scenario, heard) = every_deadline_vote_landing(delta() - ONE_MS);
+    let (scenario, heard) = every_deadline_vote_landing(preset::DELTA - ONE_MS);
     kept_fast_waiting(scenario, heard, just_before_the_timer())
 }
 
 fn every_deadline_vote_after_the_timer() -> Scenario {
-    let (scenario, heard) = every_deadline_vote_landing(delta() + ONE_MS);
+    let (scenario, heard) = every_deadline_vote_landing(preset::DELTA + ONE_MS);
     sent_to_coda(scenario, heard, just_after_the_timer())
 }
 
@@ -290,12 +290,14 @@ fn latency(window: Range<Slot>, delay: Duration) -> Scenario {
 }
 
 fn latency_above_delta() -> Scenario {
-    latency(WINDOW, Duration::from_millis(200)).check(|run, _| {
+    let delay = preset::DELTA + Duration::from_millis(50);
+    latency(WINDOW, delay).check(move |run, _| {
+        let delay_ms = i128::try_from(delay.as_millis()).expect("fits");
         for node in 0..run.nodes() {
             let before = median_lag_ms(run, node, BEFORE);
             let inside = median_lag_ms(run, node, INSIDE);
             assert!(
-                inside - before >= 200,
+                inside - before >= delay_ms,
                 "node {node}: {before} then {inside} ms"
             );
             let mix = path_mix(run, node, INSIDE);
@@ -331,7 +333,7 @@ fn coda_slots(swarm: &Swarm<SimNode>, id: NodeId) -> Vec<Slot> {
 }
 
 fn latency_near_delta() -> Scenario {
-    latency(SUSTAINED, delta() + Duration::from_millis(10))
+    latency(SUSTAINED, preset::DELTA + Duration::from_millis(10))
         .check(|run, _| {
             for node in 0..run.nodes() {
                 let mix = path_mix(run, node, INSIDE.start..SUSTAINED.end.0);
@@ -354,7 +356,7 @@ fn latency_near_delta() -> Scenario {
 }
 
 fn latency_well_under_delta() -> Scenario {
-    latency(SUSTAINED, Duration::from_millis(100))
+    latency(SUSTAINED, preset::DELTA * 2 / 3)
         .check(|run, _| every_slot_fast(run, INSIDE.start..SUSTAINED.end.0))
         .sim_check(|swarm, _| {
             for id in swarm.node_ids() {

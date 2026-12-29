@@ -39,10 +39,6 @@ const LATE_BY: Duration = Duration::from_millis(200);
 
 pub(crate) const FORGED_CAP: Slot = Slot(100_000);
 
-pub(crate) fn delta() -> Duration {
-    TimingPreset::Sim.delta()
-}
-
 pub(crate) fn ids(nodes: impl IntoIterator<Item = u64>) -> Vec<NodeId> {
     nodes.into_iter().map(NodeId::dummy).collect()
 }

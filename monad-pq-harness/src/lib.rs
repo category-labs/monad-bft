@@ -31,6 +31,7 @@ mod needs;
 pub mod observe;
 pub mod offset;
 pub mod oracle;
+pub mod preset;
 mod recorder;
 mod rules;
 pub mod run_record;
@@ -66,6 +67,7 @@ pub mod prelude {
         configgen::{ConfigGen, SyncProfile},
         offset::Offset,
         oracle::Safety,
+        preset,
         rules::{Action, FrameMatch, Hold, Match, Rule, Trigger},
         run_record::{PathMix, RunView},
         scenario,

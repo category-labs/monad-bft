@@ -594,10 +594,9 @@ fn joiner_finalizes_the_orphans(scenario: Scenario) -> Scenario {
 
 const CACHED: Range<u64> = 20..30;
 const STALE_BY: u64 = 10;
-const DISPERSAL_LEAD: Duration = Duration::from_millis(500);
 
 fn stale_from(slot: Slot) -> Offset {
-    Offset::deadline(slot.0 + STALE_BY) - DISPERSAL_LEAD
+    Offset::deadline(slot.0 + STALE_BY) - preset::PROPOSE_LEAD
 }
 
 type Frames = Arc<Mutex<BTreeSet<Bytes>>>;

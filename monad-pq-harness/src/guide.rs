@@ -13,10 +13,18 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path, time::Duration};
+
+use crate::preset;
 
 const CITATION: &str = "excerpt of ";
 const ELIDED: &str = "// ...";
+const PRESET: [(&str, Duration); 4] = [
+    ("DELTA", preset::DELTA),
+    ("SLOT_INTERVAL", preset::SLOT_INTERVAL),
+    ("PROPOSE_LEAD", preset::PROPOSE_LEAD),
+    ("GENESIS", preset::GENESIS),
+];
 
 fn crate_file(path: &str) -> String {
     let full = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
@@ -113,5 +121,41 @@ fn every_guide_excerpt_cites_a_function_whose_file_holds_its_lines() {
                 excerpt.path
             );
         }
+    }
+}
+
+fn named_millis(text: &str) -> Vec<(&str, u64)> {
+    text.match_indices("` (")
+        .filter_map(|(at, _)| {
+            let name = text[..at].rsplit_once('`')?.1;
+            let millis = text[at + 3..].split_once(" ms)")?.0.parse().ok()?;
+            name.chars()
+                .all(|c| c.is_ascii_uppercase() || c == '_')
+                .then_some((name, millis))
+        })
+        .collect()
+}
+
+#[test]
+fn the_protocol_facts_state_the_preset_numbers_their_consts_hold() {
+    let guide = crate_file("GUIDE.md");
+    let (_, facts) = guide
+        .split_once("### Protocol facts")
+        .expect("a Protocol facts section");
+    let facts = facts.split_once("\n## ").map_or(facts, |(facts, _)| facts);
+    let stated = named_millis(facts);
+    let named: BTreeSet<&str> = stated.iter().map(|(name, _)| *name).collect();
+    let consts: BTreeSet<&str> = PRESET.iter().map(|(name, _)| *name).collect();
+    assert_eq!(named, consts, "{stated:?}");
+    for (name, millis) in stated {
+        let (_, value) = PRESET
+            .iter()
+            .find(|(preset, _)| *preset == name)
+            .expect("named");
+        assert_eq!(
+            Duration::from_millis(millis),
+            *value,
+            "GUIDE.md says `{name}` ({millis} ms)"
+        );
     }
 }

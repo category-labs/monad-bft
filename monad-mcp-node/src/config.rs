@@ -240,6 +240,10 @@ pub struct NetworkConfig {
     pub port: u16,
 }
 
+pub const DEFAULT_DELTA: TimestampDelta = TimestampDelta::from_millis(150);
+pub const DEFAULT_SLOT_INTERVAL: TimestampDelta = TimestampDelta::from_millis(100);
+pub const DEFAULT_PROPOSE_BEFORE_DEADLINE: TimestampDelta = TimestampDelta::from_millis(500);
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(default)]
 pub struct CadenceConfig {
@@ -258,8 +262,8 @@ impl Default for CadenceConfig {
     fn default() -> Self {
         Self {
             // todo: set proper default parameters
-            delta: TimestampDelta::from_millis(150),
-            slot_interval: TimestampDelta::from_millis(100),
+            delta: DEFAULT_DELTA,
+            slot_interval: DEFAULT_SLOT_INTERVAL,
             slots_per_window: NonZeroU64::new(100).expect("nonzero"),
             sync_boundary_slots: NonZeroU64::new(80).expect("nonzero"),
             lag_threshold: NonZeroU64::new(20).expect("nonzero"),
@@ -460,7 +464,7 @@ impl Default for ProposalConfig {
             num_lanes: 5,
             source: SourceKind::Random,
             max_payload_bytes: None,
-            propose_before_deadline: TimestampDelta::from_millis(500),
+            propose_before_deadline: DEFAULT_PROPOSE_BEFORE_DEADLINE,
             withhold_before_deadline: TimestampDelta::ZERO,
             encoding_scheme: Scheme::D33Secp,
         }

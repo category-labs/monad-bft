@@ -101,7 +101,7 @@ in that pass. Every `PQ_*` variable but `PQ_HARNESS_*` is echoed in the header;
 | `.scheme(scheme: Scheme)` | **required**: `D33LeanSig` (signed headers fragment), `D33Secp`; `D33HollowLeanSig`/`D33HollowSecp` with the `hollow` feature, refused on UDP |
 | `.seed(seed: u64)` | default 0; drives the sim, the config and every per-transmission draw |
 | `.outcome(outcome: Outcome)` | `Assert` (default), `ExpectViolation(Some(Safety::X))` or `ExpectViolation(None)`, `Characterize` |
-| `.timing(timing: TimingPreset)` | `Sim` (default: Δ 150 ms, slots 100 ms apart) or `Wan { delta_ms }`; `TimingPreset::Sim.delta()` gives Δ at build time (`needs.delta()` only in checks) |
+| `.timing(timing: TimingPreset)` | `Sim` (default: Δ is `preset::DELTA`, slots `preset::SLOT_INTERVAL` apart) or `Wan { delta_ms }`; a scenario reads the `Sim` timing from `preset` at build time (`needs.delta()` in checks) |
 | `.repeater(interval: Duration, backoff_limit: Duration)` | `[pq]` repeater; whole ms, limit ≥ interval; refused at a limit ≥ 5Δ wherever the floor judges a recovery; each repeat is one more `Sent` in `sends()`, a wire-dropped one too, byte-identical to its original; under the `Sim` preset a clean run of four caps every slot before even a 50 ms interval and repeats nothing (`replay_attacks.rs` pins it), so a scenario about repeats needs a stall (there: `.late_votes` on two of four) |
 | `.source(source: Source)` | every node's proposal source: `Random` (default), `Fixed`, `Mempool` |
 | `.node_source(node: u64, source: Source)` | one node's source |
@@ -125,14 +125,15 @@ in that pass. Every `PQ_*` variable but `PQ_HARNESS_*` is echoed in the header;
 ## 4. Ops
 
 Ops are backend-neutral unless the catalog (section 7) says otherwise. Slots in typed
-ops act at that slot's deadline (`Offset::deadline(slot)`: genesis 200 ms plus 100 ms
-per slot). Windows are `Range<Slot>` and match by **send time**, from the deadline of
-the first slot to the deadline of the last. Times are `Offset` (signed nanoseconds from
-node time zero), built by `Offset::deadline(s)`, `Offset::end_of(slots)` (10 slot
-intervals past `deadline(slots)`), `from_millis`, `from_nanos`, `ZERO` and `offset ±
-duration`, ordered, and read by `as_nanos()` (`i128`), `magnitude()` (the absolute value
-as a `Duration`) and `slot()` (whole slot intervals since genesis). There is no
-`Offset - Offset`: subtract `as_nanos()`, as `lag_ms` in section 6 does.
+ops act at that slot's deadline (`Offset::deadline(slot)`: `preset::GENESIS` plus
+`preset::SLOT_INTERVAL` per slot). Windows are `Range<Slot>` and match by **send time**,
+from the deadline of the first slot to the deadline of the last. Times are `Offset`
+(signed nanoseconds from node time zero), built by `Offset::deadline(s)`,
+`Offset::end_of(slots)` (10 slot intervals past `deadline(slots)`), `from_millis`,
+`from_nanos`, `ZERO` and `offset ± duration`, ordered, and read by `as_nanos()`
+(`i128`), `magnitude()` (the absolute value as a `Duration`) and `slot()` (whole slot
+intervals since genesis). There is no `Offset - Offset`: subtract `as_nanos()`, as
+`lag_ms` in section 6 does.
 
 ### Lifecycle
 
@@ -389,7 +390,9 @@ leaves its sender's wire rules, so a rule delay of `d` lands it `d + LATENCY` af
 ### Protocol facts
 
 What the node does that scenarios lean on; a file named after a fact exercises it.
-Under `Sim`, D is `deadline(s)` for slot s.
+Under `Sim`, D is `deadline(s)` for slot s. The `Sim` timing is `preset` in the prelude:
+`DELTA` (150 ms), `SLOT_INTERVAL` (100 ms) and `PROPOSE_LEAD` (500 ms) are the node's
+provisional defaults; `GENESIS` (200 ms), the first deadline, is the harness's own.
 
 **DA dispersal**
 
@@ -422,7 +425,7 @@ let scenario = scenario.sim_observe(node, move |now, effect| {
 
 **Slot timers**
 
-- A proposer disperses slot s 500 ms (the `ProposalConfig` default) before D.
+- A proposer disperses slot s `PROPOSE_LEAD` before D.
 - A node votes on slot s at D, or earlier once every occupied lane is positive at it: it holds the lane's header and its own chunks of it (or has decoded it). A lane not positive by D gets a ⊥ vote. Votes usually go out early, about 470 ms before D, so a `.late_votes` or `.delay` on votes changes a path vote only if it exceeds that lead plus Δ (`gadget_attacks.rs` uses 1 s).
 - It path-votes at D+Δ once a quorum has voted, or as soon as every lane has a matching quorum of votes, except that a lane whose root has f+1 positive votes but is not decoded here waits for DA until the data deadline D+3Δ, then takes `Fallback(⊥)` if f+1 voted against the root, otherwise it keeps waiting. Under `Sim`, D+Δ falls half a slot interval past a slot boundary.
 - A path vote at D+Δ is fast on a lane only if the votes it holds by then match on it: delaying votes that all match only postpones the fast path; it is lost when votes cast at D disagree without the late one (`timing_attacks.rs` forces votes at D with a header that lands after it).

@@ -29,7 +29,7 @@ use crate::{
         Attacked, base, committed, da_events, da_logs, decoded_at, epoch, failed_to_decode,
         header_at, large, pulls, voted,
     },
-    rules::{delta, epoch_of, ids, lane_of, wait_until, with_node},
+    rules::{epoch_of, ids, lane_of, wait_until, with_node},
 };
 
 const PROPOSER: u64 = 0;
@@ -363,9 +363,9 @@ fn pull_blackhole(blackholed: bool) -> Scenario {
             if blackholed {
                 assert!(decoded > healed, "{slot:?}: {decoded:?}");
             } else {
-                let first_pull = deadline + delta();
+                let first_pull = deadline + preset::DELTA;
                 assert!(
-                    decoded > first_pull && decoded < deadline + delta() * 3,
+                    decoded > first_pull && decoded < deadline + preset::DELTA * 3,
                     "{slot:?}"
                 );
             }
