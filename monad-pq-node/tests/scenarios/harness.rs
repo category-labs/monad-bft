@@ -429,6 +429,18 @@ pub fn mute(config: impl Fn() -> Config + Send + 'static) -> Factory {
     })
 }
 
+// What a node does first at an instant at which messages arrive and a timer
+// is due.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TieOrder {
+    // whichever step the simulation created first
+    #[default]
+    Created,
+    // the model of the paper
+    MessagesFirst,
+    TimersFirst,
+}
+
 pub struct SimNode {
     id: NodeId,
     factory: Factory,
@@ -485,6 +497,11 @@ pub struct SimNode {
     down: bool,
     incarnation: u32,
     due_alarm: Option<(Time, CancelToken)>,
+    tie_order: TieOrder,
+    // the last time a timer fired, and the messages that arrived at the very
+    // instant of a timer
+    last_due: Option<Time>,
+    ties: u64,
     me: Option<Handle<Self>>,
     net: Option<Handle<Net<NodeId, SimMessage>>>,
 }
@@ -526,9 +543,22 @@ impl SimNode {
             down: false,
             incarnation: 0,
             due_alarm: None,
+            tie_order: TieOrder::default(),
+            last_due: None,
+            ties: 0,
             me: None,
             net: None,
         }
+    }
+
+    pub fn with_tie_order(mut self, order: TieOrder) -> Self {
+        self.tie_order = order;
+        self
+    }
+
+    // the messages that arrived at the very instant of a timer
+    pub fn ties(&self) -> u64 {
+        self.ties
     }
 
     // the node's clock runs `offset` ahead of sim time (behind if negative)
@@ -703,6 +733,7 @@ impl SimNode {
         if self.down {
             return;
         }
+        self.last_due = Some(ctx.now());
         let now = self.local_now(ctx);
         self.node_mut().handle_due(now);
         self.process(ctx);
@@ -951,9 +982,10 @@ impl SimNode {
             token.cancel();
         }
         if let Some(at) = at {
-            let token = ctx.schedule(me, at, StepLabel::source("due"), |node, ctx| {
-                node.handle_due(ctx)
-            });
+            // a delivery has the priority 0
+            let priority = u32::from(self.tie_order == TieOrder::MessagesFirst);
+            let label = StepLabel::source("due").priority(priority);
+            let token = ctx.schedule(me, at, label, |node, ctx| node.handle_due(ctx));
             self.due_alarm = Some((at, token));
         }
     }
@@ -1034,6 +1066,23 @@ impl SimClient for SimNode {
             return;
         }
         traffic.delivered.add(&message.message);
+        let armed = self
+            .due_alarm
+            .as_ref()
+            .is_some_and(|(at, _)| *at == ctx.now());
+        if armed || self.last_due == Some(ctx.now()) {
+            self.ties += 1;
+        }
+        if armed && self.tie_order == TieOrder::TimersFirst {
+            if let Some((_, token)) = self.due_alarm.take() {
+                token.cancel();
+            }
+            self.handle_due(ctx);
+            // a crash trigger may have fired
+            if self.down {
+                return;
+            }
+        }
         self.record_delivery(ctx.now(), sender, &message.message);
         self.record_received(sender, &message);
         let inbound = WireInbound {

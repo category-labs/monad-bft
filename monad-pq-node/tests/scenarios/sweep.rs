@@ -173,10 +173,10 @@ struct Case {
 }
 
 // splitmix64: a stream that is a function of the seed alone
-struct Draw(u64);
+pub struct Draw(pub u64);
 
 impl Draw {
-    fn next(&mut self) -> u64 {
+    pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -185,11 +185,11 @@ impl Draw {
     }
 
     // uniform in [from, to)
-    fn within(&mut self, range: Range<u64>) -> u64 {
+    pub fn within(&mut self, range: Range<u64>) -> u64 {
         range.start + self.next() % (range.end - range.start)
     }
 
-    fn one_in(&mut self, k: u64) -> bool {
+    pub fn one_in(&mut self, k: u64) -> bool {
         self.next().is_multiple_of(k)
     }
 }
@@ -629,7 +629,7 @@ fn stuck(swarm: &Swarm<SimNode>, unpromised: &BTreeSet<NodeId>) -> Vec<(NodeId, 
         .collect()
 }
 
-fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+pub fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
     if let Some(text) = panic.downcast_ref::<String>() {
         text.clone()
     } else if let Some(text) = panic.downcast_ref::<&str>() {

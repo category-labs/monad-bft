@@ -15,17 +15,22 @@
 
 //! Whole-validator scenarios on the deterministic simulator.
 
+mod campaign;
 mod catchup;
 mod coda;
+mod colluder;
 mod equivocation;
 mod equivocator;
 mod fast;
+mod findings;
 mod harness;
 mod loss;
+mod mutation;
 mod partition;
 mod restart;
 mod skew;
 mod spoofing;
 mod statesync;
 mod sweep;
+mod verdict;
 mod wan;
