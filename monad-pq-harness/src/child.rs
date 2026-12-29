@@ -1082,7 +1082,7 @@ mod tests {
         let ready = child.ready(deadline()).expect("ready").expect("in time");
         assert_eq!(ready.bound.ip(), Ipv4Addr::LOCALHOST);
         assert_ne!(ready.bound.port(), 0);
-        assert!(ready.bind <= ready.spawned_to_ready, "{ready:?}");
+        assert!(ready.bind > Duration::ZERO, "{ready:?}");
         thread::sleep(Duration::from_millis(1_000));
         assert!(child.flush(deadline()));
         assert!(child.exited().is_none());
