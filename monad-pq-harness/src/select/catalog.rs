@@ -411,6 +411,9 @@ fn typed_rows() -> Vec<Row> {
     rows.push(Row::new("`.link_latency(..)`, `.jitter(..)`", |backend| {
         backend.link_label().to_string()
     }));
+    rows.push(Row::new("`.geo_network(..)`", |backend| {
+        backend.geo_label().to_string()
+    }));
     rows.push(Row::new("`.clock_offset(..)`", |backend| {
         backend.clock_label().to_string()
     }));

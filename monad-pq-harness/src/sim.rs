@@ -72,7 +72,7 @@ pub use self::{
     },
 };
 pub(crate) use self::{
-    network::jittered_over,
+    network::{jittered_over, network_of},
     wire::{SLOTTED_KINDS, WIRE_KINDS, cadence_kind, cadence_slot_of},
 };
 pub use crate::recorder::{VoteKey, cadence_of};

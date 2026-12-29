@@ -34,9 +34,9 @@ use crate::{
     oracle::{CATCH_UP_K, IN_FLIGHT, Incarnations, RECOVERY_ALLOWANCE, Safety, Scope, Until},
     rules::{Action, Hold, Rule, Trigger},
     scenario::{
-        ClockOffset, DoubleVoteOp, Hatch, Inject, InjectFragment, LinkLatency, Op, OpKind, Outcome,
-        Persist, Question, Repeater, Scenario, Source, Step, Storage, Stores, Target, TimingPreset,
-        Txs, WireAction, WireScope, boots, f, millis, serialize_scheme, some_micros,
+        ClockOffset, DoubleVoteOp, GeoNet, Hatch, Inject, InjectFragment, LinkLatency, Op, OpKind,
+        Outcome, Persist, Question, Repeater, Scenario, Source, Step, Storage, Stores, Target,
+        TimingPreset, Txs, WireAction, WireScope, boots, f, millis, serialize_scheme, some_micros,
     },
     select::{Backend, Refusal},
     sim::LATENCY,
@@ -225,6 +225,7 @@ impl Scenario {
                 ));
             }
         }
+        reasons.extend(self.geo_network_errors());
         reasons.extend(self.link_errors());
         reasons.extend(self.clock_errors());
         let mut schedule = self.schedule.clone();
@@ -274,6 +275,7 @@ impl Scenario {
                 links: self.sorted_links(),
                 wire_rules: self.wire_scopes().cloned().collect(),
                 jitter: self.jitter,
+                geo_network: self.geo_networks.first().copied(),
                 clock_offsets: self.sorted_clock_offsets(),
                 clock_tail,
                 injects: injects.into_iter().flatten().collect(),
@@ -862,6 +864,40 @@ impl Scenario {
             generator.node_config(node, Arc::clone(tweak))
         });
         Some(generator.node(node).node.proposal.source)
+    }
+
+    fn geo_network_errors(&self) -> Vec<String> {
+        let Some(net) = self.geo_networks.first() else {
+            return Vec::new();
+        };
+        let mut errors = Vec::new();
+        if self.geo_networks.len() > 1 {
+            errors.push(format!(
+                ".geo_network(..) is given {} times: a run has one network, so give one",
+                self.geo_networks.len()
+            ));
+        }
+        if net.uplink_bps == 0 {
+            errors.push(format!("{net}: an uplink of 0 bit/s carries nothing"));
+        }
+        if self.sim.network.is_some() {
+            errors.push(format!(
+                "{net} sets the base network and would replace .sim_network(..)'s: give one of \
+                 them"
+            ));
+        }
+        if let Some(max) = self.jitter {
+            errors.push(format!(
+                "{net} sets the base network and would replace .jitter({max:?})'s: give the \
+                 jitter in the GeoNet"
+            ));
+        }
+        for link in &self.links {
+            errors.push(format!(
+                "{link} sets the network at its slots and would replace {net}: give one of them"
+            ));
+        }
+        errors
     }
 
     fn sorted_links(&self) -> Vec<LinkLatency> {
@@ -1484,6 +1520,8 @@ pub struct Needs {
     pub(crate) wire_rules: Vec<WireScope>,
     #[serde(serialize_with = "some_micros", rename = "jitter_us")]
     pub(crate) jitter: Option<Duration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) geo_network: Option<GeoNet>,
     pub(crate) clock_offsets: Vec<ClockOffset>,
     pub(crate) clock_tail: Option<ClockTail>,
     pub(crate) injects: Vec<Inject>,

@@ -22,7 +22,8 @@ use monad_sim::Time;
 use monad_sim_swarm::{Geo, Link, Links, Network, Placer, RegionTable, default_last_mile};
 use rapidhash::v3::rapidhash_v3;
 
-use super::{LATENCY, SimMessage, da_scope, sim_wire_size};
+use super::{LATENCY, SimMessage, da_scope, ml_dsa_44_surcharge, sim_wire_size};
+use crate::scenario::{GeoNet, GeoTable, VoteSize};
 
 pub fn reliable() -> Network<NodeId, SimMessage> {
     Network::reliable(LATENCY)
@@ -58,6 +59,26 @@ pub fn wan_links(jitter_max: Duration) -> Links {
         uplink_bps: Some(GBIT),
         priority_depth: Some(1),
         loss: 0.0,
+    }
+}
+
+pub(crate) fn network_of(net: &GeoNet, validators: u64, seed: u64) -> Network<NodeId, SimMessage> {
+    let table = match net.table {
+        GeoTable::PublicInternetEuNaHeavy => RegionTable::public_internet_eu_na_heavy(),
+        GeoTable::McpTestnet => RegionTable::mcp_testnet(),
+    };
+    let geo = geo(&table, validators, seed);
+    let links = Links {
+        uplink_bps: Some(net.uplink_bps),
+        ..wan_links(net.jitter)
+    };
+    match net.vote_size {
+        VoteSize::Wire => geo_network(&geo, &links),
+        VoteSize::MlDsa44 => geo.network(
+            &links,
+            |message: &SimMessage| sim_wire_size(message) + ml_dsa_44_surcharge(message.kind),
+            priority_class,
+        ),
     }
 }
 

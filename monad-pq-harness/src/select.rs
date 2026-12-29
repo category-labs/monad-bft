@@ -256,6 +256,15 @@ impl Backend {
         }
     }
 
+    fn geo_label(self) -> Label {
+        match self {
+            Self::Sim => Label::Native,
+            Self::InProcess | Self::Udp => Label::Unsupported(
+                "a geographic network with a bounded uplink is the sim's network model",
+            ),
+        }
+    }
+
     fn clock_label(self) -> Label {
         match self {
             Self::Sim => Label::Native,
@@ -439,6 +448,9 @@ impl Backend {
             .collect();
         if let Some(max) = needs.jitter {
             labels.push(named(&format!(".jitter({max:?})"), self.link_label()));
+        }
+        if let Some(net) = &needs.geo_network {
+            labels.push(named(net, self.geo_label()));
         }
         labels.extend(
             needs
@@ -871,6 +883,15 @@ fn preconditions(backend: Backend, needs: &Needs) -> Vec<String> {
             "network: every link {LATENCY:?} plus up to {max:?} of jitter hashed from the link \
              and send time, under any .link_latency delay too (.jitter({max:?})); the network \
              model, so it scopes nothing"
+        ));
+    }
+    if let Some(net) = &needs.geo_network
+        && backend == Backend::Sim
+    {
+        preconditions.push(format!(
+            "network: the validators placed over {:?}, up to {:?} of jitter, a {} bit/s uplink \
+             with priority classes, {:?} vote sizes; the network model, so it scopes nothing",
+            net.table, net.jitter, net.uplink_bps, net.vote_size
         ));
     }
     if !needs.clock_offsets.is_empty() {
@@ -2928,6 +2949,72 @@ mod tests {
             [
                 ".jitter(500ns): jitter is drawn in whole microseconds, so under 1µs it changes nothing"
             ]
+        );
+    }
+
+    #[test]
+    fn a_geo_network_is_the_network_model_labelled_and_refused_beside_other_networks() {
+        use crate::scenario::{GeoNet, GeoTable, VoteSize};
+        let net = GeoNet {
+            table: GeoTable::McpTestnet,
+            jitter: std::time::Duration::from_millis(3),
+            uplink_bps: 16_000_000,
+            vote_size: VoteSize::Wire,
+        };
+        let selection = plan(&plain(4).geo_network(net), Env::default()).expect("selected");
+        assert!(selection.needs.scopes.is_empty());
+        assert!(
+            selection.preconditions.contains(
+                &"network: the validators placed over McpTestnet, up to 3ms of jitter, a 16000000 \
+                  bit/s uplink with priority classes, Wire vote sizes; the network model, so it \
+                  scopes nothing"
+                    .to_owned()
+            ),
+            "{selection}"
+        );
+        for backend in [Backend::InProcess, Backend::Udp] {
+            let refusal =
+                plan(&plain(4).geo_network(net).pin(backend), Env::default()).expect_err("refused");
+            assert!(
+                unmet(&refusal, backend).contains(&format!(
+                    "{net} is unsupported: a geographic network with a bounded uplink is the \
+                     sim's network model"
+                )),
+                "{refusal}"
+            );
+        }
+        let beside = refused(
+            plain(4)
+                .geo_network(net)
+                .geo_network(net)
+                .jitter(std::time::Duration::from_millis(1))
+                .link_latency(Slot(10), Slot(20), std::time::Duration::from_millis(500))
+                .sim_network(|_| crate::sim::reliable()),
+        );
+        let geo = format!("{net}");
+        let beside: Vec<&String> = beside
+            .iter()
+            .filter(|reason| reason.contains(".geo_network("))
+            .collect();
+        assert_eq!(
+            beside,
+            [
+                ".geo_network(..) is given 2 times: a run has one network, so give one".to_owned(),
+                format!(
+                    "{geo} sets the base network and would replace .sim_network(..)'s: give one \
+                     of them"
+                ),
+                format!(
+                    "{geo} sets the base network and would replace .jitter(1ms)'s: give the \
+                     jitter in the GeoNet"
+                ),
+                format!(
+                    ".link_latency(Slot(10), Slot(20), 500ms) sets the network at its slots and \
+                     would replace {geo}: give one of them"
+                ),
+            ]
+            .iter()
+            .collect::<Vec<_>>()
         );
     }
 

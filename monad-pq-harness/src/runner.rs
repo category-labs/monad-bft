@@ -49,9 +49,9 @@ use crate::{
     select::{Backend, Env, Refusal, Selection, select},
     sim::{
         LATENCY, NodeSpec, Observer, SimMessage, SimNode, at_deadline, clock_diff, crash_at,
-        inject_at, inject_fragment_at, jittered_over, parallel_check_threads, restart_at,
-        restart_lost_at, restart_torn_at, restart_without_ledger_at, run_digest, start_swarm,
-        time_at,
+        inject_at, inject_fragment_at, jittered_over, network_of, parallel_check_threads,
+        restart_at, restart_lost_at, restart_torn_at, restart_without_ledger_at, run_digest,
+        start_swarm, time_at,
     },
     udp,
 };
@@ -269,9 +269,10 @@ fn wire_rules(
 }
 
 fn base_network(needs: &Needs, latency: Duration) -> Network<NodeId, SimMessage> {
-    match needs.jitter {
-        Some(max) => jittered_over(latency, max),
-        None => Network::reliable(latency),
+    match (&needs.geo_network, needs.jitter) {
+        (Some(net), _) => network_of(net, needs.nodes, needs.seed),
+        (None, Some(max)) => jittered_over(latency, max),
+        (None, None) => Network::reliable(latency),
     }
 }
 

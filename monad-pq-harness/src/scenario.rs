@@ -94,6 +94,10 @@ pub(crate) fn millis<S: Serializer>(delay: &Duration, serializer: S) -> Result<S
     serializer.serialize_u128(delay.as_millis())
 }
 
+fn micros<S: Serializer>(delay: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u128(delay.as_micros())
+}
+
 pub(crate) fn some_micros<S: Serializer>(
     delay: &Option<Duration>,
     serializer: S,
@@ -684,6 +688,35 @@ impl fmt::Display for LinkLatency {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeoTable {
+    PublicInternetEuNaHeavy,
+    McpTestnet,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoteSize {
+    Wire,
+    MlDsa44,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct GeoNet {
+    pub table: GeoTable,
+    #[serde(serialize_with = "micros", rename = "jitter_us")]
+    pub jitter: Duration,
+    pub uplink_bps: u64,
+    pub vote_size: VoteSize,
+}
+
+impl fmt::Display for GeoNet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, ".geo_network({self:?})")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Repeater {
     #[serde(serialize_with = "millis", rename = "interval_ms")]
     pub interval: Duration,
@@ -971,6 +1004,7 @@ pub struct Scenario {
     pub(crate) schedule: Vec<Step>,
     pub(crate) links: Vec<LinkLatency>,
     pub(crate) jitter: Option<Duration>,
+    pub(crate) geo_networks: Vec<GeoNet>,
     pub(crate) clock_offsets: Vec<ClockOffset>,
     pub(crate) injections: Vec<Vec<Injection>>,
     pub(crate) fragment_injects: Vec<InjectFragment>,
@@ -1009,6 +1043,7 @@ impl Scenario {
             schedule: Vec::new(),
             links: Vec::new(),
             jitter: None,
+            geo_networks: Vec::new(),
             clock_offsets: Vec::new(),
             injections: Vec::new(),
             fragment_injects: Vec::new(),
@@ -1098,6 +1133,11 @@ impl Scenario {
 
     pub fn jitter(mut self, max: Duration) -> Self {
         self.jitter = Some(max);
+        self
+    }
+
+    pub fn geo_network(mut self, net: GeoNet) -> Self {
+        self.geo_networks.push(net);
         self
     }
 

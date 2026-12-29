@@ -18,7 +18,7 @@
 
 use monad_pq_harness::{
     prelude::*,
-    sim::{geo, geo_network, ml_dsa_44_surcharge, priority_class, wan_links},
+    sim::{geo, geo_network, wan_links},
 };
 use monad_sim::ClockDiff;
 use monad_sim_swarm::{Geo, Links, RegionTable, normal_clock_offsets};
@@ -139,36 +139,19 @@ const STALL_FROM: u64 = 50;
 const STALL: u64 = 300;
 const AFTER: u64 = 300;
 
-// 30 s after the heal every validator has emitted every slot but the last
-// second's
-fn stall_with_large_votes(name: &'static str, uplink_bps: u64) -> Scenario {
-    let validators = 4;
-    Scenario::new(Question::Protocol, validators)
+fn stall_with_large_votes(uplink_bps: u64) -> Scenario {
+    Scenario::new(Question::Protocol, 4)
         .seed(SEED)
         .slots(STALL_FROM + STALL + AFTER)
         .scheme(Scheme::D33LeanSig)
         .timing(TimingPreset::Wan { delta_ms: 200 })
-        .sim_network(move |_| {
-            let geo = geo(
-                &RegionTable::public_internet_eu_na_heavy(),
-                validators,
-                SEED,
-            );
-            let links = Links {
-                uplink_bps: Some(uplink_bps),
-                ..wan_links(JITTER)
-            };
-            let size =
-                |message: &SimMessage| sim_wire_size(message) + ml_dsa_44_surcharge(message.kind);
-            let window = at_deadline(STALL_FROM)..at_deadline(STALL_FROM + STALL);
-            let halves = [[0, 1], [2, 3]].map(|half| half.map(NodeId::dummy));
-            geo.network(&links, size, priority_class)
-                .partition(window, halves)
+        .geo_network(GeoNet {
+            table: GeoTable::PublicInternetEuNaHeavy,
+            jitter: JITTER,
+            uplink_bps,
+            vote_size: VoteSize::MlDsa44,
         })
-        .sim_check(move |swarm, _| {
-            println!("{}", summarize(name, swarm));
-            assert_blocks_agree(swarm, Slot(STALL_FROM + STALL + AFTER - 10));
-        })
+        .partition(Slot(STALL_FROM)..Slot(STALL_FROM + STALL), [[0, 1], [2, 3]])
 }
 
 scenario! {
@@ -208,7 +191,7 @@ scenario! {
     // with 40 Mbit/s the backlog of the stall clears and the validators are back
     // on the slot clock
     fn a_long_stall_with_large_votes_recovers_on_a_wide_uplink() {
-        stall_with_large_votes("stall, large votes, 40 Mbit/s", 40_000_000)
+        stall_with_large_votes(40_000_000)
     }
 
     // with 16 Mbit/s, four times the steady load, they never are: after the heal
@@ -217,6 +200,21 @@ scenario! {
     // and the window stays full
     #[ignore = "F-repeat-overload: after a long stall the repeats of a full window of open slots exceed a narrow uplink, and the validators never return to the slot clock"]
     fn a_long_stall_with_large_votes_recovers_on_a_narrow_uplink() {
-        stall_with_large_votes("stall, large votes, 16 Mbit/s", 16_000_000)
+        stall_with_large_votes(16_000_000)
+    }
+
+    fn a_long_stall_with_large_votes_never_recovers_on_a_narrow_uplink_today() {
+        stall_with_large_votes(16_000_000)
+            .outcome(Outcome::Characterize)
+            .sim_check(|swarm, _| {
+                let summary = summarize("stall, large votes, 16 Mbit/s today", swarm);
+                for id in swarm.node_ids() {
+                    let last = swarm.with_node(&id, |node| node.blocks().keys().next_back().copied());
+                    assert!(
+                        last < Some(Slot(STALL_FROM + STALL + 50)),
+                        "{id:?} at {last:?}\n{summary}"
+                    );
+                }
+            })
     }
 }

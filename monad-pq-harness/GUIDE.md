@@ -379,6 +379,7 @@ mempools(4, SLOTS)
 |---|---|
 | `.link_latency(from: Slot, to: Slot, delay: Duration)` | every link takes `delay` (> 10 ms) between the two deadlines; no overlap, no `.sim_network`, no `.sim_at` before `to` |
 | `.jitter(max: Duration)` | the base network becomes 10 ms plus up to `max` hashed per link and send time; a precondition, scopes nothing |
+| `.geo_network(GeoNet { table, jitter, uplink_bps, vote_size })` | the base network becomes the validators placed over a `GeoTable` with jitter and a bounded uplink with the nodes' priority classes, Vote and PathVote sized `VoteSize::Wire` or `VoteSize::MlDsa44`; at most once, no `.sim_network`, `.jitter` or `.link_latency`; a precondition, scopes nothing |
 | `.clock_offset(node: u64, offset: Offset)` | the node's clock runs ahead (negative: behind); scopes nothing; if a quorum's clocks are behind, the run is extended by the lag + 3Δ |
 
 Prefer `.link` (every backend) to `.link_latency` and `.jitter`. The default sim network
@@ -610,6 +611,7 @@ with `.allow_emulated(OpKind::..)`, `unsupported` refuses that backend.
 | `.mtu(..)` | native | native | native |
 | `.hold_until(..)` | native | native | emulated: the mux sends a fired hold's datagrams one at a time, so a large release can go out late; each run gates its own release lateness |
 | `.link_latency(..)`, `.jitter(..)` | native | unsupported: a whole-network latency or jitter is the sim's network model; a .link delay of at least the timer resolution runs on every backend | unsupported: a whole-network latency or jitter is the sim's network model; a .link delay of at least the timer resolution runs on every backend |
+| `.geo_network(..)` | native | unsupported: a geographic network with a bounded uplink is the sim's network model | unsupported: a geographic network with a bounded uplink is the sim's network model |
 | `.clock_offset(..)` | native | unsupported: a skewed clock needs a clock seam this backend does not have yet | unsupported: a skewed clock needs a clock seam this backend does not have yet |
 | `.inject(..)` | native | native | native |
 | `.inject(..)` with a message over the transport's largest | native | unsupported: a message over the transport's largest message cannot be framed on this backend | unsupported: a message over the transport's largest message cannot be framed on this backend |
@@ -734,7 +736,7 @@ sim: the cheapest backend for a protocol question on which every op runs
 | `.link_latency(a, b, ..)` | every node, a .. b+10 |
 | `.sim_at(s, ..)` | **every node, s .. end** |
 | `.sim_network(..)` | **every node, whole run** |
-| `.sim_observe`, `.sim_probe`, `.jitter`, `.clock_offset`, `.double_vote`, `.node_config`, `.txs`, checks | nothing |
+| `.sim_observe`, `.sim_probe`, `.jitter`, `.geo_network`, `.clock_offset`, `.double_vote`, `.node_config`, `.txs`, checks | nothing |
 
 A windowed op (a typed wire op, a `_during` hatch, `.inject`, `.inject_fragment`,
 `.link_latency`) whose last slot (a hold: its release) plus the 10-slot recovery allowance

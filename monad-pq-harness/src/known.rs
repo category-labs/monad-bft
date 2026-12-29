@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     needs::{CatchUp, behind, catch_up},
     oracle::{CATCH_UP_K, RECOVERY_ALLOWANCE, Safety, Violation},
-    scenario::{Needs, Op, Persist, Stores, f},
+    scenario::{Needs, Op, Persist, Stores, VoteSize, f},
 };
 
 pub(crate) struct Failure<'a> {
@@ -80,7 +80,25 @@ const KNOWN: &[KnownIssue] = &[
                     .is_subset(&unchained_restarts(failure.needs))
         },
     },
+    KnownIssue {
+        id: "F-repeat-overload",
+        summary: "after a long stall the repeats of a full window of open slots exceed a narrow \
+                  uplink, and the validators never return to the slot clock",
+        pinned_test: "wan::a_long_stall_with_large_votes_never_recovers_on_a_narrow_uplink_today",
+        matches: |failure| {
+            failure.violated.is_empty()
+                && failure.floor
+                && failure.missing.len() as u64 == failure.needs.nodes
+                && longest_partition(failure.needs) >= OVERLOAD_STALL
+                && failure.needs.geo_network.is_some_and(|net| {
+                    net.vote_size == VoteSize::MlDsa44 && net.uplink_bps < OVERLOADED_UPLINK_BPS
+                })
+        },
+    },
 ];
+
+const OVERLOAD_STALL: u64 = 200;
+const OVERLOADED_UPLINK_BPS: u64 = 24_000_000;
 
 const UNSIGNED: [&str; 4] = ["finalized", "coda-vote1", "coda-vote2", "coda-echo"];
 
@@ -140,6 +158,16 @@ fn unchained_restarts(needs: &Needs) -> BTreeSet<u64> {
         .collect()
 }
 
+fn longest_partition(needs: &Needs) -> u64 {
+    needs
+        .wire_rules
+        .iter()
+        .filter(|scope| !scope.hatch && scope.rule.starts_with(".partition("))
+        .filter_map(|scope| scope.window.map(|(from, to)| to - from))
+        .max()
+        .unwrap_or(0)
+}
+
 fn only_targets_dissent(disagreements: &[Violation], targets: &BTreeSet<u64>) -> bool {
     !disagreements.is_empty()
         && disagreements.iter().all(|violation| {
@@ -168,6 +196,8 @@ pub(crate) fn issue(id: &str) -> Option<&'static KnownIssue> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use monad_pq_api::{
         Entry, Lane, Lanes, Slot,
         chain_sync::{ChainHash, ChainSyncMessage, ChainVote},
@@ -182,7 +212,7 @@ mod tests {
         configgen::SyncProfile,
         offset::Offset,
         oracle::Final,
-        scenario::{Injection, Loses, Question, Scenario},
+        scenario::{GeoNet, GeoTable, Injection, Loses, Question, Scenario},
         sim::{cadence_message, chain_sync_message},
     };
 
@@ -477,6 +507,51 @@ mod tests {
             .needs()
             .expect("needs");
         assert_eq!(stalled(&state_synced, &[], &[3]), None);
+    }
+
+    fn stall(uplink_bps: Option<u64>, slots: u64) -> Needs {
+        stall_with(uplink_bps, slots, VoteSize::MlDsa44)
+    }
+
+    fn stall_with(uplink_bps: Option<u64>, slots: u64, vote_size: VoteSize) -> Needs {
+        let scenario = late_scenario()
+            .slots(650)
+            .partition(Slot(50)..Slot(50 + slots), [[0, 1], [2, 3]]);
+        let scenario = match uplink_bps {
+            Some(uplink_bps) => scenario.geo_network(GeoNet {
+                table: GeoTable::PublicInternetEuNaHeavy,
+                jitter: Duration::from_millis(3),
+                uplink_bps,
+                vote_size,
+            }),
+            None => scenario,
+        };
+        scenario.needs().expect("needs")
+    }
+
+    #[test]
+    fn a_long_stall_on_a_narrow_uplink_that_never_recovers_is_repeat_overload() {
+        let needs = stall(Some(16_000_000), 300);
+        assert_eq!(
+            stalled(&needs, &[], &[0, 1, 2, 3]),
+            Some("F-repeat-overload")
+        );
+        assert_eq!(stalled(&needs, &[Safety::Agreement], &[0, 1, 2, 3]), None);
+    }
+
+    #[test]
+    fn a_wide_uplink_a_short_stall_or_no_uplink_is_not_repeat_overload() {
+        let floor_failed = |needs: &Needs| stalled(needs, &[], &[0, 1, 2, 3]);
+        assert_eq!(floor_failed(&stall(Some(40_000_000), 300)), None);
+        assert_eq!(floor_failed(&stall(Some(16_000_000), 100)), None);
+        assert_eq!(floor_failed(&stall(None, 300)), None);
+        assert_eq!(
+            floor_failed(&stall_with(Some(16_000_000), 300, VoteSize::Wire)),
+            None
+        );
+        let narrow = stall(Some(16_000_000), 300);
+        assert_eq!(stalled(&narrow, &[], &[0, 1, 2]), None);
+        assert_eq!(stalled(&narrow, &[], &[3]), None);
     }
 
     #[test]

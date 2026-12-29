@@ -70,9 +70,9 @@ pub mod prelude {
         run_record::{PathMix, RunView},
         scenario,
         scenario::{
-            FragmentAttack, Injection, LinkFault, Loses, Needs, OpKind, Outcome, Persist,
-            PersistLog, Question, Scenario, Source, Storage, Stores, Target, TimingPreset, Txs,
-            WireAction, f,
+            FragmentAttack, GeoNet, GeoTable, Injection, LinkFault, Loses, Needs, OpKind, Outcome,
+            Persist, PersistLog, Question, Scenario, Source, Storage, Stores, Target, TimingPreset,
+            Txs, VoteSize, WireAction, f,
         },
         select::Backend,
         sim::{
