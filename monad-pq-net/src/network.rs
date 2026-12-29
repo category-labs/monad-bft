@@ -69,9 +69,11 @@ impl<C, W> Network<C, W> {
             return;
         };
 
-        // deviation(F-repeat-supersede): only a Cadence message has a key
+        // deviation(F-repeat-supersede): Cadence's range messages and Chain
+        // Sync's chain votes have a key
         let key = match &message {
             AppMessage::Cadence(cadence) => cadence.repeat_key(),
+            AppMessage::ChainSync(chain_sync) => chain_sync.repeat_key(),
             _ => None,
         };
         if !to.is_empty() {
@@ -515,6 +517,52 @@ mod tests {
         assert_eq!(repeated(&mut network), vec![message(5)]);
         network.handle_due(at(6_000));
         assert_eq!(repeated(&mut network), vec![message(207)]);
+    }
+
+    // deviation(F-cs-cumulative): a chain vote covers the chain below its
+    // cap, so the vote for a higher cap is the only one of them repeated;
+    // a Cadence message under the same slot is left alone
+    #[test]
+    fn a_chain_vote_replaces_the_earlier_ones() {
+        use monad_pq_api::chain_sync::{ChainHash, ChainSyncMessage, ChainVote};
+
+        let vote = |cap: u64| {
+            AppMessage::ChainSync(ChainSyncMessage::ChainVote(ChainVote {
+                cap: Slot(cap),
+                chain_hash: ChainHash([cap as u8; 32]),
+            }))
+        };
+        let mut network: Typed = network();
+        for (at_ms, cap) in [(0, 5), (1_000, 6), (2_000, 40)] {
+            let send = Outbound {
+                to: validators(&[1, 2]),
+                message: vote(cap),
+                qos: Qos::default(),
+            };
+            let until = RepeatUntil::CapAdvanced(Slot(cap - 1));
+            network.handle(at(at_ms), NetworkInput::Send(send.repeat_until(until)));
+        }
+        let until = RepeatUntil::CapAdvanced(Slot(39));
+        let cadence = outbound(validators(&[1, 2]), 5).repeat_until(until);
+        network.handle(at(2_000), NetworkInput::Send(cadence));
+        outputs(&mut network);
+
+        let repeated = |network: &mut Typed| -> Vec<Msg> {
+            let wires = outputs(network).into_iter().map(|output| match output {
+                NetworkOutput::ToWire(outbound) => outbound.message,
+                NetworkOutput::Received(_) => panic!("a repeat is not a loopback"),
+            });
+            wires.collect()
+        };
+        network.handle_due(at(5_000));
+        assert!(repeated(&mut network).is_empty());
+        network.handle_due(at(7_000));
+        assert_eq!(repeated(&mut network), vec![vote(40), message(5)]);
+        // the cap past the vote's ends its repeats
+        let cap = SlotLifecycle::CapAgreed { cap: Slot(40) };
+        network.handle(at(8_000), NetworkInput::Lifecycle(cap));
+        network.handle_due(at(12_000));
+        assert!(repeated(&mut network).is_empty());
     }
 
     #[test]

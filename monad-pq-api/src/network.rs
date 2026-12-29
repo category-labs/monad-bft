@@ -28,8 +28,9 @@ use crate::{
 // For a message that covers the slots from its key's `from` to the slot it
 // is filed under, the second clause names the messages of the kind that lie
 // inside it. The later message must say everything a replaced one did.
-// Cadence keys its range messages, whose runs only grow, at the end, at the
-// start or by merging; a per-slot message has no key and replaces nothing.
+// A message of Cadence has no key and replaces nothing.
+// Chain Sync keys its chain votes, each of which covers the chain from the
+// first slot on (F-cs-cumulative).
 // The page's qos has no way to end or replace a repeat.
 pub trait Superseding {
     fn repeat_key(&self) -> Option<RepeatKey>;

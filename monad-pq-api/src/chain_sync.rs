@@ -21,6 +21,7 @@ use bytes::Bytes;
 use crate::{
     EpochHandle, Inbound, Lanes, Metablock, NodeId, Outbound, ProposalId, ProposalScope,
     SignedProposalHeader, Slot, SlotLifecycle, ValidatorSet,
+    network::{RepeatKey, Superseding},
 };
 
 // R_s := H(R_{s-1} || H(entries_s)), R_{-1} = [0; 32]
@@ -69,6 +70,8 @@ pub struct BlockEntry {
 
 // "Every slot strictly below cap is finalized at the sender, and the chain
 // up to cap - 1 hashes to chain_hash." The paper's FinalizedUpTo (§6).
+// Cumulative: the hash fixes the chain below every lower cap too, so the
+// vote is its sender's vote for each of them (F-cs-cumulative).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, RlpEncodable, RlpDecodable)]
 pub struct ChainVote {
     pub cap: Slot,
@@ -82,6 +85,22 @@ pub struct ChainVote {
 pub struct ChainCert {
     pub vote: ChainVote,
     pub signers: ValidatorSet,
+}
+
+// deviation(F-cs-cumulative): the repeat kind of a chain vote. Cadence
+// numbers the kinds of its range messages from 0.
+pub const CHAIN_VOTE_REPEAT_KIND: u8 = 0x80;
+
+// A chain vote covers the chain from the first slot to its cap, so a later
+// vote of the sender replaces the earlier one in the repeater. The sender
+// asks for repeats only of a vote above every earlier one of its own.
+impl Superseding for ChainSyncMessage {
+    fn repeat_key(&self) -> Option<RepeatKey> {
+        matches!(self, Self::ChainVote(_)).then_some(RepeatKey {
+            kind: CHAIN_VOTE_REPEAT_KIND,
+            from: Slot::FIRST,
+        })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

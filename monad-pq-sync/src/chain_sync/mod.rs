@@ -27,6 +27,69 @@
 //! metablock serving; the emit tip (every slot below is emitted) also waits
 //! for proposals. deviation(F-cs-vote-point): votes follow the metablock tip,
 //! not the emitted BlockEntry.
+//!
+//! # Chain votes are cumulative (F-cs-cumulative)
+//!
+//! A chain vote `(cap, R_{cap-1})` says that its sender finalized every slot
+//! below `cap` with the metablocks the hash fixes. R chains the metablock
+//! hashes, so the vote fixes the chain below every lower cap too: it is its
+//! sender's vote for each of them. Finalizing and chaining slot s implies
+//! the same for every slot below s. The rules that follow from it:
+//!
+//! - **One vote per poll.** The tip vote is cast when the outputs are
+//!   polled, for the tip reached by every input handled until then. A run of
+//!   slots that chains in one step of the node (the slots above a gap that
+//!   closes, or the open slots of a window when a stall heals) costs one
+//!   vote, not one per slot. In
+//!   steady state the tip moves one slot per step: one vote per slot.
+//! - **A vote on our chain counts for every cap up to its own.** Per
+//!   validator the node keeps the highest cap at which a vote of it equals
+//!   the hash of our own chain (`Support`). A `ChainCert` forms at the
+//!   highest cap of our chain that validators with a quorum of the stake
+//!   are counted at or beyond, with our hash at that cap. A vote above our
+//!   tip cannot be compared; it counts once our chain reaches its cap.
+//! - **A quorum for one cap and hash still certifies it**, also above our
+//!   tip, as before: a lagging node jumps on it.
+//! - **Pulled chains are checked the same way.** The pull aims at the
+//!   highest cap within reach that f+1 vote at or beyond. Pulled metablocks
+//!   are accepted below the highest cap that f+1 validators vote at or
+//!   beyond, each with a vote that the chain through the pulled metablocks
+//!   hashes to at the vote's own cap. A responder's span runs to its own
+//!   vote (at most `span_tail` past the target), since that is the chain
+//!   its vote is compared with.
+//! - **Only the highest own vote repeats**, and it replaces the earlier
+//!   ones in the repeater (`ChainSyncMessage::repeat_key`): what they said
+//!   lies inside it. The `vote_refresh` timer resends it when no new vote
+//!   follows.
+//! - **A repeated vote is answered.** A validator whose tip is below ours
+//!   cannot compare our latest vote. If it repeats its vote (its repeater or
+//!   its refresh: it has no cert for it), and we are past its cap on the
+//!   same chain, it gets our vote at its cap, alone, at most once per
+//!   `vote_refresh`. It counts that as any vote for that cap.
+//!
+//! Safety. A cert at cap c has, by either rule, validators with a quorum of
+//! the stake whose votes fix the chain below c to the certified hash: for
+//! the cumulative rule each counted vote `(c', h')`, c' >= c, was compared
+//! with our own R at c', and equal R at c' means an equal chain below c',
+//! hence below c (collision resistance of the hash, as for a single cap).
+//! So the cert is a quorum of matching `Finalized` for every slot below c,
+//! which is what it was before; no vote counts that the node did not
+//! compare, and a vote for another chain or for a cap we do not hold counts
+//! for nothing. Acceptance of pulled metablocks needs f+1 by stake of such
+//! votes, one of them a correct validator's, whose finalized chain below
+//! its cap the accepted prefix therefore equals (P-cs-f1 unchanged). An
+//! answer is a vote of ours for a cap and hash of our own chain, never a
+//! second vote at a cap where an echo of ours named another hash. Votes
+//! are unsigned, as before (F-cs-echo-forged).
+//!
+//! Liveness. Validators whose tips differ each vote their own tip. The
+//! validators at or beyond the highest cap c that a quorum reached certify
+//! c when they hold the votes; a validator below c certifies its own tip
+//! from the answers, and c once its chain reaches it. A lagging node sees
+//! f+1 latest votes at or beyond some cap, pulls from one of the voters up
+//! to that voter's own vote and accepts up to the highest cap that f+1 of
+//! the votes it holds reach on the pulled chain. Every correct validator's
+//! latest vote stays on the wire (repeater until its cert, then refresh).
 
 pub mod hash;
 mod record;
@@ -44,7 +107,7 @@ use monad_mcp_common::spec::ProposalHeader as _;
 use monad_pq_api::{
     Component, Entry, EpochHandle, Inbound, Lane, Lanes, Metablock, NodeId, Outbound,
     PersistCommand, ProposalId, ProposalScope, Qos, Recipients, RepeatUntil, SignedProposalHeader,
-    Slot, SlotLifecycle, Timestamp, TimestampDelta, ValidatorSet,
+    Slot, SlotLifecycle, Timestamp, TimestampDelta, ValidatorIndex, ValidatorSet,
     chain_sync::{
         BlockEntry, ChainCert, ChainHash, ChainSyncInput, ChainSyncMessage, ChainSyncOutput,
         ChainVote,
@@ -53,7 +116,7 @@ use monad_pq_api::{
 use monad_pq_da::{ProposalCheck, check_proposal, header_authentic};
 
 use self::hash::chain_hash;
-use super::quorum::{Electorate, VoteTally, same_validators};
+use super::quorum::{Electorate, Support, VoteTally, same_validators};
 
 #[derive(Clone, Debug)]
 pub struct ChainSyncConfig {
@@ -77,6 +140,8 @@ pub struct ChainSyncConfig {
     pub proposal_window: u64,
     // the latest own vote is resent once this long after the last send,
     // the paper's cumulative FinalizedUpTo (§6). deviation(F-cs-repeat)
+    // Also the least time between two answers to one validator's repeated
+    // votes (F-cs-cumulative)
     pub vote_refresh: TimestampDelta,
     // emitted slots kept (and persisted) below the emit tip, for serving;
     // also the most metablocks held above the emit tip. Memory: lanes ×
@@ -85,6 +150,12 @@ pub struct ChainSyncConfig {
     // votes kept below the latest certificate's cap
     pub vote_window: u64,
     pub max_votes_per_validator: usize,
+    // A pull responder's span runs past the pull target to the responder's
+    // own vote, by at most this many slots. At least the slots a correct
+    // vote can lie past the cap that f+1 vote at or beyond (under two of
+    // Cadence's windows); a vote further out is not followed.
+    // deviation(F-cs-cumulative)
+    pub span_tail: u64,
 }
 
 impl Default for ChainSyncConfig {
@@ -105,6 +176,7 @@ impl Default for ChainSyncConfig {
             retention: 4_000,
             vote_window: 64,
             max_votes_per_validator: 128,
+            span_tail: 1_024,
         }
     }
 }
@@ -172,20 +244,23 @@ struct Accepted {
 // stay open, so late answers still count
 const MAX_OUTSTANDING: usize = 4;
 
-// One responder serves one validation span (the tip to the voted cap at its
-// selection), so a mismatch blames exactly it. Its tenure ends when the
-// span is validated, on a mismatch, after `responder_timeout` without
-// progress, past a deadline proportional to the span, or once it falls
-// further behind the target than at its selection.
+// One responder serves one validation span (the tip to the pull target at
+// its selection or, if higher, to its own vote), so a mismatch blames
+// exactly it. Its tenure ends when the span is validated, on a mismatch,
+// after `responder_timeout` without progress, past a deadline proportional
+// to the span, or once it falls further behind the target than at its
+// selection.
 struct Pull {
-    target: ChainVote,
+    // the highest cap within reach that f+1 validators vote at or beyond
+    target: Slot,
     // rotates the choice of a new responder
     attempt: usize,
     next_due: Timestamp,
     responder: Option<NodeId>,
     // the last progress from the responder, or its selection
     since: Timestamp,
-    // the responder's span ends below this cap
+    // the responder's span ends below this cap: the target or, if higher,
+    // the responder's own highest vote within reach at its selection
     span_end: Slot,
     // responder_timeout per batch of its span, from its selection
     deadline: Timestamp,
@@ -230,9 +305,17 @@ pub struct ChainSync {
     emitted: BTreeMap<Slot, Lanes<Emitted>>,
 
     votes: VoteTally<ChainHash>,
+    // per validator, the highest cap at which a vote of it is on our chain
+    support: Support,
     own_votes: BTreeMap<Slot, ChainHash>,
     latest_vote: Option<ChainVote>,
     last_vote_at: Option<Timestamp>,
+    // the tip may have moved since the last poll: vote for it at the next
+    tip_vote_due: bool,
+    // per validator, when a repeated vote of it was last answered
+    answered: BTreeMap<ValidatorIndex, Timestamp>,
+    // the time of the last call
+    clock: Timestamp,
     // the cap of the latest certificate; FIRST: none yet
     latest_cert: Slot,
 
@@ -262,9 +345,13 @@ impl ChainSync {
             next_emit: Slot::FIRST,
             emitted: BTreeMap::new(),
             votes,
+            support: Support::default(),
             own_votes: BTreeMap::new(),
             latest_vote: None,
             last_vote_at: None,
+            tip_vote_due: false,
+            answered: BTreeMap::new(),
+            clock: Timestamp::MIN,
             latest_cert: Slot::FIRST,
             dirty: BTreeSet::new(),
             forgotten_below: Slot::FIRST,
@@ -289,15 +376,40 @@ impl ChainSync {
         self.accepted.get(&slot).map(|accepted| accepted.via_sync)
     }
 
-    // deviation(F-cs-reach): the f+1 chain vote this node cannot pull up to,
-    // since it lies past `reach()`. State Sync takes over past its
-    // `live_to_statesync` and brings the node back with an Anchor (F-cs-jump)
-    pub fn out_of_reach(&self) -> Option<ChainVote> {
+    // deviation(F-cs-reach): the cap f+1 validators vote at or beyond that
+    // this node cannot pull up to, since it lies past `reach()`. State Sync
+    // takes over past its `live_to_statesync` and brings the node back with
+    // an Anchor (F-cs-jump)
+    pub fn out_of_reach(&self) -> Option<Slot> {
+        let cap = self.claimed(Slot::MAX_CAP)?;
+        (cap > self.reach()).then_some(cap)
+    }
+
+    // The highest cap up to `limit` that validators with more than 1/3 of
+    // the stake vote at or beyond, each with its highest vote up to `limit`:
+    // a correct validator finalized the chain below it. The votes may name
+    // different caps, so no hash goes with it. deviation(F-cs-cumulative)
+    fn claimed(&self, limit: Slot) -> Option<Slot> {
         let electorate = self.electorate(self.meta_tip)?;
-        let (cap, chain_hash) = self
-            .votes
-            .highest_matching(|voters| electorate.is_small(voters), Slot::MAX_CAP)?;
-        (cap > self.reach()).then_some(ChainVote { cap, chain_hash })
+        let mut voters = ValidatorSet::default();
+        for (voter, cap) in self.votes.claims(limit) {
+            voters.insert(voter);
+            if electorate.is_small(&voters) {
+                return Some(cap);
+            }
+        }
+        None
+    }
+
+    // R_{cap-1} of our chain, if retained
+    fn hash_at(&self, cap: Slot) -> Option<ChainHash> {
+        if !self.anchored || cap > self.meta_tip {
+            return None;
+        }
+        if cap == self.meta_tip {
+            return Some(self.tip_hash);
+        }
+        self.hashes.get(&Self::vote_slot(cap)?).copied()
     }
 
     // The highest slot (exclusive) this node pulls metablocks for: within
@@ -401,6 +513,8 @@ impl ChainSync {
         // Cadence commits at or above the anchor chain next
         self.accepted = self.accepted.split_off(&start);
         self.hashes.clear();
+        // what was checked against the chain we held does not stand
+        self.recheck_votes();
         self.emitted.clear();
         // unvalidated, and attributed to a pull that ends here
         self.pulled.clear();
@@ -548,13 +662,117 @@ impl ChainSync {
         let Some(voter) = electorate.index_of(&sender) else {
             return;
         };
+        if self.votes.has(voter, vote.cap, vote.chain_hash) {
+            return self.answer(now, sender, voter, vote, &electorate);
+        }
         let Some(voters) = self.votes.insert(voter, vote.cap, vote.chain_hash) else {
             return;
         };
         self.check_cert(vote, voters, &electorate);
+        self.check_vote(voter, vote);
         if electorate.is_small(&voters) {
             self.echo(now, vote, &electorate);
         }
+    }
+
+    // deviation(F-cs-cumulative): a vote on our chain counts its voter for
+    // every cap up to its own
+    fn check_vote(&mut self, voter: ValidatorIndex, vote: ChainVote) {
+        if self.hash_at(vote.cap) == Some(vote.chain_hash) && self.support.raise(voter, vote.cap) {
+            self.check_support();
+        }
+    }
+
+    // the votes at the caps the tip passed since `from`, now checkable
+    fn check_votes_from(&mut self, from: Slot) {
+        if from >= self.meta_tip {
+            return;
+        }
+        let caps = Self::next(from)..=self.meta_tip;
+        let mut raised = false;
+        for (cap, chain_hash, voters) in self.votes.voted_in(caps) {
+            if self.hash_at(cap) != Some(chain_hash) {
+                continue;
+            }
+            for voter in voters.iter() {
+                raised |= self.support.raise(voter, cap);
+            }
+        }
+        if raised {
+            self.check_support();
+        }
+    }
+
+    // after the chain or the validator table changed under the votes
+    fn recheck_votes(&mut self) {
+        self.support.clear();
+        for (cap, chain_hash, voters) in self.votes.voted_in(..=self.meta_tip) {
+            if self.hash_at(cap) != Some(chain_hash) {
+                continue;
+            }
+            for voter in voters.iter() {
+                self.support.raise(voter, cap);
+            }
+        }
+        self.check_support();
+    }
+
+    // deviation(F-cs-cumulative): a cert at the highest cap of our chain
+    // that validators with a quorum of the stake vote at or beyond, each
+    // with a vote on our chain
+    fn check_support(&mut self) {
+        let quorum = |cap: Slot, voters: &ValidatorSet| {
+            let electorate = Self::vote_slot(cap).and_then(|slot| self.electorate(slot));
+            electorate.is_some_and(|electorate| electorate.is_quorum(voters))
+        };
+        let Some((cap, signers)) = self.support.highest_reached(Some(self.latest_cert), quorum)
+        else {
+            return;
+        };
+        // None: pruned from the retained chain since it was checked
+        if let Some(chain_hash) = self.hash_at(cap) {
+            self.certify(ChainVote { cap, chain_hash }, signers);
+        }
+    }
+
+    // deviation(F-cs-cumulative): a validator that repeats a vote has no
+    // cert for it. We are past its cap on the same chain and our latest
+    // vote, the only one we repeat, names another cap, which the validator
+    // cannot check while its tip is below it. So it gets our vote at its
+    // cap, alone and at most once per `vote_refresh`: a vote for a vote,
+    // nothing for a first one, and nothing once it votes beyond that cap
+    fn answer(
+        &mut self,
+        now: Timestamp,
+        sender: NodeId,
+        voter: ValidatorIndex,
+        vote: ChainVote,
+        electorate: &Electorate,
+    ) {
+        if electorate.me.is_none() || sender == self.me {
+            return;
+        }
+        let past = self.latest_vote.is_some_and(|latest| latest.cap > vote.cap);
+        let stays = self.votes.highest_of(voter, Slot::MAX_CAP) == Some(vote.cap);
+        if !past || !stays || self.hash_at(vote.cap) != Some(vote.chain_hash) {
+            return;
+        }
+        // never a second, different vote of ours at a cap (an echo above
+        // the tip that our chain then missed)
+        let own = self.own_votes.get(&vote.cap);
+        if own.is_some_and(|own| *own != vote.chain_hash) {
+            return;
+        }
+        let last = self.answered.get(&voter);
+        if last.is_some_and(|last| now < *last + self.config.vote_refresh) {
+            return;
+        }
+        self.answered.insert(voter, now);
+        self.outbox.push_back(ChainSyncOutput::Send(Outbound {
+            to: Recipients::Node(sender),
+            message: ChainSyncMessage::ChainVote(vote),
+            qos: Qos::default(),
+        }));
     }
 
     // page: "echo on f+1", unless it contradicts our own chain at that cap
@@ -583,12 +801,17 @@ impl ChainSync {
         };
         let slot = Self::vote_slot(vote.cap).expect("cap above zero");
         self.own_votes.insert(vote.cap, vote.chain_hash);
-        if self.latest_vote.is_none_or(|latest| latest.cap < vote.cap) {
+        // Only our highest vote repeats: it replaces the earlier ones in the
+        // repeater (`ChainSyncMessage::repeat_key`), which it covers. A vote
+        // below it (an echo, or the tip below an echoed cap) is sent once,
+        // or it would replace the higher one. deviation(F-cs-cumulative)
+        let highest = self.latest_vote.is_none_or(|latest| latest.cap < vote.cap);
+        if highest {
             self.latest_vote = Some(vote);
         }
         self.last_vote_at = Some(now);
         let qos = Qos {
-            repeat_until: Some(RepeatUntil::CapAdvanced(slot)),
+            repeat_until: highest.then_some(RepeatUntil::CapAdvanced(slot)),
             ..Qos::default()
         };
         self.outbox.push_back(ChainSyncOutput::Send(Outbound {
@@ -598,11 +821,19 @@ impl ChainSync {
         }));
         if let Some(voters) = self.votes.insert(me, vote.cap, vote.chain_hash) {
             self.check_cert(vote, voters, electorate);
+            self.check_vote(me, vote);
         }
     }
 
+    // a quorum of votes for this very cap and hash, also above our tip
     fn check_cert(&mut self, vote: ChainVote, signers: ValidatorSet, electorate: &Electorate) {
-        if !electorate.is_quorum(&signers) || vote.cap <= self.latest_cert {
+        if electorate.is_quorum(&signers) {
+            self.certify(vote, signers);
+        }
+    }
+
+    fn certify(&mut self, vote: ChainVote, signers: ValidatorSet) {
+        if vote.cap <= self.latest_cert {
             return;
         }
         self.latest_cert = vote.cap;
@@ -644,11 +875,15 @@ impl ChainSync {
                 self.votes.insert(me, cap, chain_hash);
             }
         }
+        self.answered.clear();
+        self.recheck_votes();
     }
 
-    // a vote for the metablock tip, once per tip
+    // A vote for the metablock tip, once per tip and once per poll: the tip
+    // may pass any number of slots between two polls, and the vote for the
+    // last one attests them all. deviation(F-cs-cumulative)
     fn vote_tip(&mut self, now: Timestamp) {
-        if !self.anchored {
+        if !std::mem::take(&mut self.tip_vote_due) || !self.anchored {
             return;
         }
         let Some(slot) = Self::vote_slot(self.meta_tip) else {
@@ -872,15 +1107,19 @@ impl ChainSync {
         self.pulled = self.pulled.split_off(&self.meta_tip);
     }
 
-    // accept the pulled slots below the highest cap where the chain through
-    // them matches f+1 votes; paper §6 finalizes on f+1, deviation(P-cs-f1)
+    // Accept the pulled slots below the highest cap that f+1 validators
+    // vote at or beyond, each with a vote that the chain through the pulled
+    // slots hashes to at the vote's cap: such a vote attests the chain
+    // below every cap up to its own. Paper §6 finalizes on f+1,
+    // deviation(P-cs-f1, F-cs-cumulative)
     fn accept_pulled(&mut self) -> bool {
         if self.pulled.is_empty() || !self.anchored {
             return false;
         }
         let mut hash = self.tip_hash;
         let mut slot = self.meta_tip;
-        let mut accept_below = None;
+        // the caps of the walk with votes for its hash, ascending
+        let mut matched: Vec<(Slot, ValidatorSet)> = Vec::new();
         let mut mismatch = None;
         loop {
             let metablock = match self.accepted.get(&slot) {
@@ -895,20 +1134,31 @@ impl ChainSync {
             let Some(electorate) = self.electorate(slot) else {
                 break;
             };
-            match self
+            let voted = self
                 .votes
-                .matching(cap, |voters| electorate.is_small(voters))
-            {
-                Some(voted) if voted == hash => accept_below = Some(cap),
-                Some(_) => {
-                    mismatch = Some(cap);
-                    break;
-                }
-                None => {}
+                .matching(cap, |voters| electorate.is_small(voters));
+            if voted.is_some_and(|voted| voted != hash) {
+                mismatch = Some(cap);
+                break;
+            }
+            let voters = self.votes.voters(cap, hash);
+            if !voters.is_empty() {
+                matched.push((cap, voters));
             }
             slot = cap;
         }
-        // the prefix through the last matching vote stands
+        // from the highest matched cap down, the voters at and beyond a cap
+        let mut voters = ValidatorSet::default();
+        let mut accept_below = None;
+        for (cap, at_cap) in matched.iter().rev() {
+            voters = voters.union(at_cap);
+            let electorate = Self::vote_slot(*cap).and_then(|slot| self.electorate(slot));
+            if electorate.is_some_and(|electorate| electorate.is_small(&voters)) {
+                accept_below = Some(*cap);
+                break;
+            }
+        }
+        // the prefix through the highest cap with f+1 matching votes stands
         let validated_below = accept_below.unwrap_or(self.meta_tip);
         let rest = self.pulled.split_off(&validated_below);
         let validated = std::mem::replace(&mut self.pulled, rest);
@@ -927,19 +1177,18 @@ impl ChainSync {
     fn check_pull(&mut self, now: Timestamp) {
         // a target past the reach could never be validated or served
         // deviation(F-cs-anchor): aim at the highest one within it
-        let reach = self.reach();
-        let target = self.electorate(self.meta_tip).and_then(|electorate| {
-            self.votes
-                .highest_matching(|voters| electorate.is_small(voters), reach)
-                .map(|(cap, chain_hash)| ChainVote { cap, chain_hash })
-        });
+        let target = self.claimed(self.reach());
         let lag = self.config.lag_threshold;
         let active = target.is_some_and(|target| {
-            let far = target.cap.get() > self.meta_tip.get().saturating_add(lag);
-            far || (self.pull.is_some() && target.cap > self.meta_tip)
+            let far = target.get() > self.meta_tip.get().saturating_add(lag);
+            far || (self.pull.is_some() && target > self.meta_tip)
         });
         let Some(target) = target.filter(|_| active) else {
-            self.pull = None;
+            // what a responder sent past the validated prefix goes with it:
+            // the next pull's responder answers only for its own
+            if self.pull.take().is_some() {
+                self.pulled.clear();
+            }
             return;
         };
         let pull = self.pull.get_or_insert(Pull {
@@ -948,7 +1197,7 @@ impl ChainSync {
             next_due: now,
             responder: None,
             since: now,
-            span_end: target.cap,
+            span_end: target,
             deadline: now,
             selected_at: now,
             gap: 0,
@@ -968,11 +1217,12 @@ impl ChainSync {
         };
         pull.next_due = now + self.config.pull_retry;
         let (target, attempt) = (pull.target, pull.attempt);
-        let slot = Self::vote_slot(target.cap).expect("cap above zero");
+        let slot = Self::vote_slot(target).expect("cap above zero");
         let Some(electorate) = self.electorate(slot) else {
             return;
         };
-        let mut voters = self.votes.voters_from(target.cap);
+        let reach = self.reach();
+        let mut voters = self.votes.voters_from(target);
         if let Some(me) = electorate.me {
             voters.remove(me);
         }
@@ -1001,7 +1251,7 @@ impl ChainSync {
         // the votes at the span's cap were pruned after all: aim at the
         // current target, same responder and turn
         if pull.responder.is_some() && pull.span_end < self.votes.floor() {
-            pull.span_end = target.cap;
+            pull.span_end = target;
         }
         let frontier = {
             let known =
@@ -1012,7 +1262,7 @@ impl ChainSync {
             }
             frontier
         };
-        let gap_now = target.cap.get().saturating_sub(frontier.get());
+        let gap_now = target.get().saturating_sub(frontier.get());
         let falling_behind = gap_now > pull.gap && now >= pull.selected_at + timeout;
         let tenure_over = self.meta_tip >= pull.span_end || now >= pull.deadline || falling_behind;
         let keep = pull.responder.filter(|responder| {
@@ -1027,12 +1277,26 @@ impl ChainSync {
                 if pull.responder.is_some() {
                     self.pulled.clear();
                 }
-                let span = target.cap.get().saturating_sub(self.meta_tip.get());
-                let batches = span.div_ceil(self.config.metablock_batch.max(1)).max(1);
+                // The span runs to the responder's own highest vote within
+                // reach, if past the target, by at most `span_tail`: its
+                // vote says it holds that chain, and the chain through its
+                // cap is what its vote is checked against. The tail is
+                // owed at the rate of a pipeline of batches per timeout.
+                // deviation(F-cs-cumulative)
+                let tail_end = target.checked_add(self.config.span_tail);
+                let tail_end = tail_end.unwrap_or(Slot::MAX).min(reach).max(target);
+                let own = electorate.index_of(&responder);
+                let own = own.and_then(|own| self.votes.highest_of(own, tail_end));
+                let span_end = own.map_or(target, |own| own.max(target));
+                let batch = self.config.metablock_batch.max(1);
+                let span = target.get().saturating_sub(self.meta_tip.get());
+                let tail = span_end.get().saturating_sub(target.get());
+                let tail_batches = tail.div_ceil(batch).div_ceil(MAX_OUTSTANDING as u64);
+                let batches = (span.div_ceil(batch) + tail_batches).max(1);
                 pull.responder = Some(responder);
                 pull.since = now;
                 pull.selected_at = now;
-                pull.span_end = target.cap;
+                pull.span_end = span_end;
                 pull.deadline = now + timeout * batches as usize;
                 pull.gap = span;
                 pull.outstanding.clear();
@@ -1040,8 +1304,8 @@ impl ChainSync {
             }
         };
         let resend_open = !std::mem::take(&mut pull.progressed);
-        // span_end <= target.cap <= reach (check_pull): a full buffer has met it
-        let limit = pull.span_end.min(target.cap);
+        // span_end <= reach: a full buffer has met it
+        let limit = pull.span_end;
         let known =
             |slot: &Slot| self.accepted.contains_key(slot) || self.pulled.contains_key(slot);
         // up to MAX_OUTSTANDING batches of missing slots, in flight at once
@@ -1208,13 +1472,17 @@ impl ChainSync {
     }
 
     fn progress(&mut self, now: Timestamp) {
+        self.clock = now;
+        let tip = self.meta_tip;
         loop {
             self.chain_accepted();
             if !self.accept_pulled() {
                 break;
             }
         }
-        self.vote_tip(now);
+        self.check_votes_from(tip);
+        // cast at the next poll, after every input handled until then
+        self.tip_vote_due = true;
         self.arm_proposal_requests(now);
         self.emit_ready();
         self.check_pull(now);
@@ -1267,6 +1535,7 @@ impl Component for ChainSync {
     }
 
     fn poll(&mut self) -> Option<ChainSyncOutput> {
+        self.vote_tip(self.clock);
         self.outbox.pop_front()
     }
 

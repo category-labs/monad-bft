@@ -234,6 +234,13 @@ impl Config {
         set(&mut config.proposal_window, section.proposal_window);
         set_ms(&mut config.vote_refresh, section.vote_refresh_ms);
         set(&mut config.retention, section.retention);
+        // A correct validator's tip lies in its highest open window, and
+        // that window opened after a correct validator completed the one
+        // before it past its sync boundary, with a quorum of `Finalized`
+        // for each of those slots: a correct vote is less than two windows
+        // past the cap that f+1 validators come to vote at or beyond.
+        let windows = self.node.cadence.slots_per_window.get().saturating_mul(2);
+        config.span_tail = config.span_tail.max(windows);
         config
     }
 
