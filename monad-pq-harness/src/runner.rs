@@ -48,7 +48,7 @@ use crate::{
         SimObserver, Storage, WireScope, boots,
     },
     select::{Backend, Env, Refusal, Selection, select},
-    settle::{Distortion, Runs},
+    settle::{Attempted, Distortion, Runs},
     sim::{
         LATENCY, NodeSpec, Observer, SimMessage, SimNode, at_deadline, clock_diff, crash_at,
         inject_at, inject_fragment_at, jittered_over, network_of, parallel_check_threads,
@@ -121,15 +121,17 @@ pub fn run(make: impl Fn() -> Scenario) {
         admission: &admission,
         distortion: &DISTORTION,
     };
-    let settled = runs.settle(&mut |scenario, selection, _| backend(scenario, selection, &test));
+    let settled = runs.settle(&mut |scenario, selection, tried| {
+        backend(scenario, selection, &test, tried.attempt)
+    });
     assert!(settled.passed(), "{test}: {settled}");
 }
 
-fn backend(scenario: &mut Scenario, selection: &Selection, test: &str) -> Verdict {
+fn backend(scenario: &mut Scenario, selection: &Selection, test: &str, attempt: u32) -> Attempted {
     match selection.backend {
-        Backend::Sim => run_sim(scenario, selection),
-        Backend::InProcess => inprocess::run(scenario, selection),
-        Backend::Udp => udp::run(scenario, selection, test),
+        Backend::Sim => run_sim(scenario, selection).into(),
+        Backend::InProcess => inprocess::run(scenario, selection, attempt),
+        Backend::Udp => udp::run(scenario, selection, test, attempt),
     }
 }
 
@@ -139,9 +141,13 @@ pub(crate) fn judge_and_check(
     records: &RunRecords,
 ) -> Verdict {
     let verdict = judge(records, selection);
-    println!("{}", verdict.judged());
-    run_checks(scenario.take_checks(), records, &selection.needs);
+    report_and_check(scenario, &verdict, records);
     verdict
+}
+
+pub(crate) fn report_and_check(scenario: &mut Scenario, verdict: &Verdict, records: &RunRecords) {
+    println!("{}", verdict.judged());
+    run_checks(scenario.take_checks(), records, &verdict.selection.needs);
 }
 
 fn run_checks(checks: Vec<Check>, records: &RunRecords, needs: &Needs) {
@@ -1353,7 +1359,7 @@ mod tests {
             tries.push(tried);
             let mut verdict = run_sim(scenario, selection);
             verdict.selection.backend = Backend::InProcess;
-            verdict
+            verdict.into()
         });
         let [rep] = &settled.reps[..] else {
             panic!("{settled}");
@@ -1373,7 +1379,7 @@ mod tests {
         let mut tries = Vec::new();
         let settled = settled_by(&make, 3, &mut |scenario, selection, tried| {
             tries.push((tried, selection.needs.seed));
-            run_sim(scenario, selection)
+            run_sim(scenario, selection).into()
         });
         assert!(settled.passed(), "{settled}");
         assert_eq!(settled.tally(), "3/3 pass");

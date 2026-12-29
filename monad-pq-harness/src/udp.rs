@@ -15,6 +15,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
     ops::Range,
     thread,
     time::{Duration, Instant},
@@ -28,21 +29,20 @@ use crate::{
     child::{self, ChildFaults, Event, Exit, Hosted, Ready, Spec},
     configgen::SLOT_INTERVAL,
     files::RunDir,
-    host::{self, SendOp},
+    host::{self, BindMargin, SendOp},
     mux::{Forger, Mux, MuxReport, Reused, udp_drops},
     observe,
     offset::{Offset, WallClock},
-    oracle::Verdict,
     recorder::Recorder,
     rules::{arm_ops, release_gate, summed},
     run_record::{InjectCount, NodeFailure, ReleaseLag, RunRecords, late_unmeasured},
     runner::judge_and_check,
     scenario::{Change, Injection, Lifecycle, Needs, Persist, Scenario},
     select::Selection,
+    settle::Attempted,
     tap::finality,
 };
 
-const SPAWN_LEAD: Duration = Duration::from_millis(300);
 pub(crate) const POLL: Duration = Duration::from_millis(20);
 const READY_GRACE: Duration = Duration::from_secs(5);
 const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -50,7 +50,6 @@ const FLUSH_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct Faults {
-    lead: Option<Duration>,
     children: BTreeMap<u64, ChildFaults>,
 }
 
@@ -143,9 +142,11 @@ impl Node {
                     self.ended = true;
                     Ok(())
                 }
-                Event::Ready { .. } | Event::Flushed | Event::Stopping | Event::Refused { .. } => {
-                    Ok(())
-                }
+                Event::Prepared { .. }
+                | Event::Ready { .. }
+                | Event::Flushed
+                | Event::Stopping
+                | Event::Refused { .. } => Ok(()),
             };
             if let Err(error) = recorded {
                 self.failed(NodeFailure::Host(format!(
@@ -214,54 +215,80 @@ impl Node {
     }
 }
 
-struct Supervisor<'a> {
+struct Spawner<'a> {
     test: &'a str,
     needs: &'a Needs,
     dir: &'a RunDir,
-    clock: WallClock,
-    mux: &'a Mux,
-    faults: &'a Faults,
-    proposals_open: Offset,
+    addresses: Vec<SocketAddr>,
+    faults: BTreeMap<u64, ChildFaults>,
 }
 
-impl Supervisor<'_> {
-    fn spawn(&self, node: u64, state: &mut Node, ready_by: Instant) {
+impl Spawner<'_> {
+    fn spawn(&self, node: u64, state: &mut Node) -> bool {
         let mut spec = Spec::new(
             self.test,
             self.needs,
             node,
             state.incarnation,
             self.dir.path().to_path_buf(),
-            &self.clock,
-            self.mux.addresses().to_vec(),
+            self.addresses.clone(),
         );
-        spec.faults = self.faults.children.get(&node).cloned().unwrap_or_default();
+        spec.faults = self.faults.get(&node).cloned().unwrap_or_default();
         state.ready = None;
         match Hosted::spawn(&spec) {
             Ok(child) => {
                 state.child = Some(child);
-                state.ready_by = Some(ready_by);
+                true
             }
             Err(error) => {
                 state.gone = true;
                 state.failed(NodeFailure::Host(format!(
                     "its hosted child did not spawn: {error}"
                 )));
+                false
             }
         }
     }
 
+    fn prepare(state: &mut Node, by: Instant) {
+        let Some(child) = &mut state.child else {
+            return;
+        };
+        match child.prepared(by) {
+            Ok(Some(_)) => {}
+            Ok(None) => state.unready(format!(
+                "its hosted child was not prepared {READY_GRACE:?} after it spawned"
+            )),
+            Err(error) => {
+                state.unready(format!("its hosted child failed before prepared: {error}"))
+            }
+        }
+    }
+
+    fn genesis(state: &mut Node, clock: &WallClock, ready_by: Instant) {
+        let Some(child) = &mut state.child else {
+            return;
+        };
+        match child.genesis(clock) {
+            Ok(()) => state.ready_by = Some(ready_by),
+            Err(error) => state.unready(format!("its hosted child took no genesis: {error}")),
+        }
+    }
+}
+
+struct Supervisor<'a> {
+    spawner: &'a Spawner<'a>,
+    clock: WallClock,
+    mux: &'a Mux,
+}
+
+impl Supervisor<'_> {
     fn ready(&self, node: u64, state: &mut Node, ready: Ready) {
         let at = self.clock.now() - ready.received.elapsed();
         self.mux.up(node, state.incarnation, ready.bound);
         state.recorder.booted(state.incarnation, at);
         state.boots.push((state.incarnation, at));
         state.ready = Some(ready);
-        if state.incarnation == 0
-            && let Some(failure) = host::late_for_genesis("ready", at, self.proposals_open)
-        {
-            state.failed(failure);
-        }
     }
 
     fn await_ready(&self, node: u64, state: &mut Node, by: Instant) {
@@ -318,11 +345,13 @@ impl Supervisor<'_> {
 
     fn restart(&self, node: u64, state: &mut Node, persist: Persist) {
         assert!(state.child.is_none(), "node {node} restarted while up");
-        let dir = self.dir.node(node);
+        let dir = self.spawner.dir.node(node);
         let next = state.incarnation + 1;
         host::restart(&dir, persist, next, &mut state.recorder);
         state.incarnation = next;
-        self.spawn(node, state, Instant::now() + READY_GRACE);
+        if self.spawner.spawn(node, state) {
+            Spawner::genesis(state, &self.clock, Instant::now() + READY_GRACE);
+        }
     }
 
     fn due(&self, node: u64, state: &mut Node) {
@@ -450,8 +479,13 @@ fn accepted(
         .collect()
 }
 
-pub(crate) fn run(scenario: &mut Scenario, selection: &Selection, test: &str) -> Verdict {
-    run_with(scenario, selection, test, &Faults::default())
+pub(crate) fn run(
+    scenario: &mut Scenario,
+    selection: &Selection,
+    test: &str,
+    attempt: u32,
+) -> Attempted {
+    run_with(scenario, selection, test, &Faults::default(), attempt)
 }
 
 fn run_with(
@@ -459,49 +493,21 @@ fn run_with(
     selection: &Selection,
     test: &str,
     faults: &Faults,
-) -> Verdict {
+    attempt: u32,
+) -> Attempted {
     let needs = &selection.needs;
-    print!("{selection}");
     let started = Instant::now();
     let dir = RunDir::new();
-    let host::Genesis {
-        proposing,
-        proposals_open,
-        clock,
-        end,
-    } = host::genesis(needs, faults.lead, SPAWN_LEAD);
-    let mut armed = Vec::new();
-    let spans = arm_ops(&mut armed, scenario.wire_ops());
-    let delaying = needs.delaying();
-    let mux = Mux::start(
-        needs.nodes,
-        end,
-        move || clock.now(),
-        armed.into(),
-        delaying,
-        needs.seed,
-        release_gate(needs.delta()),
-    )
-    .unwrap_or_else(|error| panic!("the mux: {error}"));
-    let board = mux.board();
-    let forger = mux
-        .forger()
-        .unwrap_or_else(|error| panic!("the harness socket: {error}"));
-    let scheduled = schedule(scenario, needs, clock);
-    let injecting = !scheduled.is_empty();
-    let supervisor = Supervisor {
+    let bound = Mux::bind(needs.nodes).unwrap_or_else(|error| panic!("the mux: {error}"));
+    let spawner = Spawner {
         test,
         needs,
         dir: &dir,
-        clock,
-        mux: &mux,
-        faults,
-        proposals_open,
+        addresses: bound.addresses().to_vec(),
+        faults: (faults.children.iter())
+            .map(|(node, faults)| (*node, faults.of_attempt(attempt)))
+            .collect(),
     };
-    let ready_by = clock
-        .instant_of(proposals_open)
-        .unwrap_or_else(Instant::now)
-        + READY_GRACE;
     let mut nodes: Vec<Node> = (0..needs.nodes)
         .map(|node| {
             let life = Lifecycle::of(&needs.schedule, node);
@@ -511,11 +517,50 @@ fn run_with(
                 ..Node::default()
             };
             if !life.unborn {
-                supervisor.spawn(node, &mut state, ready_by);
+                spawner.spawn(node, &mut state);
             }
             state
         })
         .collect();
+    let prepare_by = Instant::now() + READY_GRACE;
+    for state in &mut nodes {
+        Spawner::prepare(state, prepare_by);
+    }
+    let host::Genesis {
+        proposing,
+        proposals_open,
+        clock,
+        end,
+    } = host::genesis(needs);
+    let ready_by = clock
+        .instant_of(proposals_open)
+        .unwrap_or_else(Instant::now)
+        + READY_GRACE;
+    for state in &mut nodes {
+        Spawner::genesis(state, &clock, ready_by);
+    }
+    let mut armed = Vec::new();
+    let spans = arm_ops(&mut armed, scenario.wire_ops());
+    let delaying = needs.delaying();
+    let mux = bound
+        .start(
+            end,
+            move || clock.now(),
+            armed.into(),
+            delaying,
+            needs.seed,
+            release_gate(needs.delta()),
+        )
+        .unwrap_or_else(|error| panic!("the mux: {error}"));
+    let board = mux.board();
+    let forger = mux
+        .forger()
+        .unwrap_or_else(|error| panic!("the harness socket: {error}"));
+    let supervisor = Supervisor {
+        spawner: &spawner,
+        clock,
+        mux: &mux,
+    };
     for node in 0..needs.nodes {
         mux.down(node);
     }
@@ -525,6 +570,21 @@ fn run_with(
             supervisor.await_ready(node, state, by);
         }
     }
+    let boots = nodes.iter().map(|state| &state.boots[..]);
+    let margin = BindMargin::of_boots(boots, proposals_open);
+    if let BindMargin::Missed(by) = margin {
+        for state in &mut nodes {
+            if let Some(child) = state.child.take() {
+                child.kill();
+            }
+        }
+        mux.stop();
+        return Attempted::MarginMissed(by);
+    }
+    let selection = &margin.judged(selection);
+    print!("{selection}");
+    let scheduled = schedule(scenario, needs, clock);
+    let injecting = !scheduled.is_empty();
     let sent = thread::scope(|scope| {
         let injector = thread::Builder::new()
             .name("pq-injector".to_owned())
@@ -648,7 +708,7 @@ fn run_with(
     if injecting {
         println!("  injections and txs ran late by at most {:?}", sent.late);
     }
-    verdict
+    verdict.into()
 }
 
 fn possibly_missed(scenario: &Scenario, spans: &[Range<usize>], missed: &[u64]) -> Vec<String> {
@@ -849,11 +909,13 @@ fn print_host(nodes: &[Node], report: &MuxReport, proposing: Duration, wall: Dur
             })
             .collect();
         println!(
-            "  node {node}: {}; changes ran late by {:?}; last ready {:?} after spawn ({:?} in \
-             the child), cpu {:?} (incarnations measured at a crash or at the end), \
-             forwarded {} delivered {}, votes: mux {} tap {} ({tap_only} only on the tap)",
+            "  node {node}: {}; changes ran late by {:?}; last prepared {:?} and ready {:?} after \
+             spawn (bound {:?} after genesis in the child), cpu {:?} (incarnations measured at \
+             a crash or at the end), forwarded {} delivered {}, votes: mux {} tap {} ({tap_only} \
+             only on the tap)",
             boots.join("; "),
             state.changes.late(),
+            ready.spawned_to_prepared,
             ready.spawned_to_ready,
             ready.bind,
             state.cpu,
@@ -880,10 +942,10 @@ mod tests {
         admission::{Admission, AdmissionDir},
         host::Unreleased,
         mux::{Counts, SentVote, ToDown},
-        oracle::Final,
+        oracle::{Final, Verdict},
         scenario::{Loses, Question},
         select::{Backend, Env, select},
-        settle::{Distortion, Runs, rep_seed},
+        settle::{Distortion, Runs, Settled, Tried, rep_seed, retried},
     };
 
     const HOSTED: &str = "udp::tests::hosted";
@@ -891,6 +953,7 @@ mod tests {
     const HOSTED_RESTARTS: &str = "udp::tests::hosted_restarts";
     const HOSTED_REPEATED: &str = "udp::tests::hosted_repeated";
     const SLOW_READY_MS: u64 = 1500;
+    const LATE_BIND_MS: u64 = 600;
 
     fn hosted_scenario() -> Scenario {
         Scenario::new(Question::Runtime, 4)
@@ -933,7 +996,13 @@ mod tests {
         let mut tries = Vec::new();
         let settled = runs.settle(&mut |scenario, selection, tried| {
             tries.push((tried.rep, tried.rerun, selection.needs.seed));
-            run_with(scenario, selection, HOSTED_REPEATED, &Faults::default())
+            run_with(
+                scenario,
+                selection,
+                HOSTED_REPEATED,
+                &Faults::default(),
+                tried.attempt,
+            )
         });
         assert!(settled.passed(), "{settled}");
         assert_eq!(tries, [(0, false, 0x0D9), (1, false, rep_seed(0x0D9, 1))]);
@@ -978,7 +1047,7 @@ mod tests {
 
     fn faulted_run(mut scenario: Scenario, test: &str, faults: &Faults) -> Verdict {
         let selection = select(scenario.needs().expect("needs"), Env::default()).expect("udp");
-        run_with(&mut scenario, &selection, test, faults)
+        retried(|attempt| run_with(&mut scenario, &selection, test, faults, attempt))
     }
 
     fn of_node(verdict: &Verdict, node: u64) -> Vec<String> {
@@ -995,7 +1064,6 @@ mod tests {
     fn child(node: u64, faults: ChildFaults) -> Faults {
         Faults {
             children: BTreeMap::from([(node, faults)]),
-            ..Faults::default()
         }
     }
 
@@ -1106,20 +1174,80 @@ mod tests {
         assert!(failures(&gone).is_empty());
     }
 
-    #[test]
-    fn a_short_lead_is_a_host_failure() {
-        let verdict = faulted(&Faults {
-            lead: Some(Duration::ZERO),
-            ..Faults::default()
+    fn settled_with(faults: &Faults) -> (Settled, Vec<Tried>) {
+        let dir = tempfile::tempdir().expect("dir");
+        let admission = Admission::new(AdmissionDir::owned(dir.path().join("leases")), 8);
+        let selection =
+            select(hosted_scenario().needs().expect("needs"), Env::default()).expect("udp");
+        let runs = Runs {
+            make: &hosted_scenario,
+            reps: 1,
+            base: &selection,
+            test: HOSTED,
+            admission: &admission,
+            distortion: &Distortion::new(),
+        };
+        let mut tries = Vec::new();
+        let settled = runs.settle(&mut |scenario, selection, tried| {
+            tries.push(tried);
+            run_with(scenario, selection, HOSTED, faults, tried.attempt)
         });
-        for node in 0..4 {
-            assert!(
-                of_node(&verdict, node)
-                    .iter()
-                    .any(|cause| cause.contains("the genesis lead is too short")),
-                "{verdict}"
-            );
-        }
+        (settled, tries)
+    }
+
+    fn late_bind(attempt: Option<u32>) -> Faults {
+        child(
+            2,
+            ChildFaults {
+                boot_delay_ms: Some(LATE_BIND_MS),
+                attempt,
+                ..ChildFaults::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_bind_past_the_margin_in_attempt_1_restarts_the_run_and_passes() {
+        let (settled, tries) = settled_with(&late_bind(Some(1)));
+        assert!(settled.passed(), "{settled}");
+        assert!(!settled.reps[0].restarts.is_empty(), "{settled}");
+        assert!(
+            settled
+                .to_string()
+                .starts_with("pass [restarted: genesis bind margin missed by "),
+            "{settled}"
+        );
+        assert_eq!(tries[0].attempt, 1);
+    }
+
+    #[test]
+    fn a_bind_past_the_margin_on_every_attempt_solo_included_is_a_host_failure() {
+        let (settled, tries) = settled_with(&late_bind(None));
+        assert!(!settled.passed(), "{settled}");
+        let Final::Fail { causes, .. } = &settled.reps[0].result else {
+            panic!("not a failure: {settled}");
+        };
+        assert!(
+            causes[0] == "host: the solo rerun missed the genesis bind margin on every attempt",
+            "{causes:?}"
+        );
+        assert_eq!(tries.len(), 6);
+    }
+
+    #[test]
+    fn a_judged_run_records_its_bind_margin_as_a_precondition() {
+        let verdict = faulted(&Faults::default());
+        assert!(
+            verdict
+                .selection
+                .preconditions
+                .iter()
+                .any(
+                    |precondition| precondition.starts_with("genesis bind margin ")
+                        && !precondition.contains("unmeasured")
+                ),
+            "{verdict}"
+        );
     }
 
     fn up(exit: Exit) -> Node {
@@ -1128,6 +1256,7 @@ mod tests {
             ready: Some(Ready {
                 bound: "127.0.0.1:1".parse().expect("an address"),
                 bind: Duration::ZERO,
+                spawned_to_prepared: None,
                 spawned_to_ready: Duration::ZERO,
                 received: Instant::now(),
             }),

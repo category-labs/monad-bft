@@ -40,6 +40,7 @@ use crate::{
     rules::{Action, LiveBoard},
     run_record::{NodeFailure, never_ran, ran_late},
     scenario::{Change, Needs, Persist, PersistLog, Scenario},
+    select::Selection,
     tap::{Observer, Tap},
 };
 
@@ -188,6 +189,15 @@ pub(crate) fn print_fires(scenario: &Scenario, board: &LiveBoard, source: &str, 
     }
 }
 
+pub(crate) const GENESIS_RESTARTS: u32 = 2;
+const MARGIN_BASE: Duration = Duration::from_millis(200);
+const MARGIN_PER_NODE: Duration = Duration::from_millis(5);
+const REQUIRED_BIND_MARGIN: Duration = Duration::from_millis(50);
+
+pub(crate) fn genesis_margin(nodes: u64) -> Duration {
+    MARGIN_BASE + MARGIN_PER_NODE.saturating_mul(u32::try_from(nodes).unwrap_or(u32::MAX))
+}
+
 pub(crate) struct Genesis {
     pub proposing: Duration,
     pub proposals_open: Offset,
@@ -195,9 +205,10 @@ pub(crate) struct Genesis {
     pub end: Instant,
 }
 
-pub(crate) fn genesis(needs: &Needs, lead: Option<Duration>, margin: Duration) -> Genesis {
+pub(crate) fn genesis(needs: &Needs) -> Genesis {
     let proposing = needs.timing.timing().propose_before_deadline.as_duration();
-    let clock = WallClock::genesis_after(Clock::start(), lead.unwrap_or(proposing + margin));
+    let lead = proposing + genesis_margin(needs.nodes);
+    let clock = WallClock::genesis_after(Clock::start(), lead);
     let end = clock
         .instant_of(needs.run_end())
         .expect("the run ends after its genesis lead");
@@ -209,17 +220,57 @@ pub(crate) fn genesis(needs: &Needs, lead: Option<Duration>, margin: Duration) -
     }
 }
 
-pub(crate) fn late_for_genesis(
-    what: &str,
-    at: Offset,
-    proposals_open: Offset,
-) -> Option<NodeFailure> {
-    (at > proposals_open).then(|| {
-        NodeFailure::Host(format!(
-            "{what} at {at:?}, after slot 0's proposals opened at {proposals_open:?}: the genesis \
-             lead is too short"
-        ))
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BindMargin {
+    Held(Duration),
+    Unmeasured,
+    Missed(Duration),
+}
+
+impl BindMargin {
+    pub(crate) fn of_boots<'a>(
+        boots: impl IntoIterator<Item = &'a [(u32, Offset)]>,
+        proposals_open: Offset,
+    ) -> Self {
+        let at_genesis = boots.into_iter().filter_map(|boots| {
+            let first = boots.iter().find(|(incarnation, _)| *incarnation == 0);
+            first.map(|(_, at)| *at)
+        });
+        let slack = at_genesis
+            .map(|at| proposals_open.as_nanos() - at.as_nanos())
+            .min();
+        let required = i128::try_from(REQUIRED_BIND_MARGIN.as_nanos()).expect("in range");
+        let nanos = |nanos: i128| Duration::from_nanos_u128(nanos.unsigned_abs());
+        match slack {
+            None => Self::Unmeasured,
+            Some(slack) if slack < required => Self::Missed(nanos(required - slack)),
+            Some(slack) => Self::Held(nanos(slack)),
+        }
+    }
+
+    pub(crate) fn precondition(self, nodes: u64) -> String {
+        let margin = match self {
+            Self::Held(margin) => format!("genesis bind margin {margin:?}"),
+            Self::Unmeasured => {
+                "genesis bind margin unmeasured (no node bound at genesis)".to_owned()
+            }
+            Self::Missed(by) => format!("genesis bind margin missed by {by:?}"),
+        };
+        format!(
+            "{margin}: the least time between a node binding and slot 0's proposals opening, \
+             over the nodes up at genesis (required {REQUIRED_BIND_MARGIN:?}, genesis lead \
+             margin {:?}; {})",
+            genesis_margin(nodes),
+            crate::admission::PROVISIONAL
+        )
+    }
+
+    pub(crate) fn judged(self, selection: &Selection) -> Selection {
+        let mut judged = selection.clone();
+        let precondition = self.precondition(selection.needs.nodes);
+        judged.preconditions.push(precondition);
+        judged
+    }
 }
 
 #[derive(Default)]

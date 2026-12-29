@@ -1042,6 +1042,10 @@ impl Verdict {
         !violated(&self.selection.needs, &self.safety).is_empty()
     }
 
+    pub(crate) fn failed_beyond_the_floor(&self) -> bool {
+        matches!(self.result, Final::Fail { .. }) && !self.floor_only()
+    }
+
     pub(crate) fn floor_only(&self) -> bool {
         matches!(&self.result, Final::Fail { causes, .. } if causes.len() == 1)
             && self.floor.status == FloorStatus::Failed

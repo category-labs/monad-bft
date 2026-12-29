@@ -22,6 +22,7 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -39,31 +40,31 @@ use crate::{
     configgen::{ConfigGen, SLOT_INTERVAL, synthetic_address},
     files::RunDir,
     fragment_attack::Poisoned,
-    host::{self, SendOp},
+    host::{self, BindMargin, SendOp},
     lock,
     mover::Counters,
     observe::{self, Panicked, RunLog, harness_code, harness_future},
     offset::{Offset, WallClock},
-    oracle::Verdict,
+    oracle::judge,
     recorder::Recorder,
     rules::{Armed, Count, Trigger, arm_ops, release_gate, summed},
     run_record::{
         FragmentCount, HubCounts, InjectCount, InjectCounters, NodeFailure, ReleaseLag, RunRecords,
         delivered_flags, late_unmeasured, never_ran,
     },
-    runner::judge_and_check,
+    runner::report_and_check,
     scenario::{Change, Lifecycle, Needs, Scenario},
     select::Selection,
+    settle::Attempted,
     tap::{Observer, Record, finality},
 };
 
 pub(crate) const INBOUND_QUEUE: usize = 4096;
-const BOOT_MARGIN: Duration = Duration::from_millis(300);
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Faults {
-    lead: Option<Duration>,
+    attempt: Option<u32>,
     boot_panic: Option<u64>,
     boot_delay: Option<(u64, Duration)>,
     reboot_delay: Option<(u64, Duration)>,
@@ -78,6 +79,13 @@ struct Faults {
 }
 
 impl Faults {
+    fn of_attempt(&self, attempt: u32) -> Self {
+        match self.attempt {
+            Some(scoped) if scoped != attempt => Self::default(),
+            _ => self.clone(),
+        }
+    }
+
     fn at<T>(fault: Option<(u64, T)>, node: u64) -> Option<T> {
         fault
             .filter(|(faulted, _)| *faulted == node)
@@ -170,45 +178,73 @@ impl Drop for Unattached {
     }
 }
 
-pub(crate) fn run(scenario: &mut Scenario, selection: &Selection) -> Verdict {
-    run_with(scenario, selection, &Faults::default())
+pub(crate) fn run(scenario: &mut Scenario, selection: &Selection, attempt: u32) -> Attempted {
+    run_with(scenario, selection, &Faults::default(), attempt)
 }
 
-fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> Verdict {
+fn run_with(
+    scenario: &mut Scenario,
+    selection: &Selection,
+    faults: &Faults,
+    attempt: u32,
+) -> Attempted {
     assert!(
         observe::install(),
         "the in-process backend needs the harness's tracing layer as the global subscriber"
     );
     observe::install_panic_hook();
+    let faults = faults.of_attempt(attempt);
     let needs = &selection.needs;
     print!("{selection}");
     let started = Instant::now();
     let mut dir = RunDir::new();
     let stop_grace = faults.stop_grace.unwrap_or(STOP_GRACE);
-    let host::Genesis {
-        proposing,
-        proposals_open,
-        clock,
-        end,
-    } = host::genesis(needs, faults.lead, BOOT_MARGIN);
-    let generator = scenario
+    let (prepared, preparing) = mpsc::channel();
+    let (starts, threads): (Vec<_>, Vec<_>) = (0..needs.nodes)
+        .map(|node| {
+            let (start, started) = mpsc::channel();
+            let prepared = prepared.clone();
+            let thread = thread::Builder::new()
+                .name(format!("node-{node}"))
+                .spawn(move || node_thread(node, prepared, &started))
+                .unwrap_or_else(|error| panic!("node {node}'s thread: {error}"));
+            (start, thread)
+        })
+        .unzip();
+    drop(prepared);
+    let configs = scenario
         .config_gen(needs)
         .synthetic_addresses()
-        .persist_under(dir.path())
-        .genesis_deadline(clock.genesis_deadline());
+        .persist_under(dir.path());
     for node in 0..needs.nodes {
         assert_eq!(
-            generator.node(node).node.cadence.slot_interval,
+            configs.node(node).node.cadence.slot_interval,
             SLOT_INTERVAL,
             "run offsets assume the preset's slot interval"
         );
     }
     let run = Arc::new(RunLog::register(needs.nodes));
     let addresses: Vec<_> = (0..needs.nodes).map(synthetic_address).collect();
-    let hub = Hub::new(&addresses, INBOUND_QUEUE, end, clock);
     let mut armed = Vec::new();
     let spans = arm_ops(&mut armed, scenario.wire_ops());
     let rules: Arc<[Armed<()>]> = armed.into();
+    let recorders: Vec<Arc<Mutex<Recorder>>> = (0..needs.nodes).map(|_| Arc::default()).collect();
+    let lowerings: Vec<_> = (0..needs.nodes)
+        .map(|node| behavior::of_node(&scenario.behaviors, needs, node))
+        .collect();
+    for _ in 0..needs.nodes {
+        if preparing.recv().is_err() {
+            break;
+        }
+    }
+    let host::Genesis {
+        proposing,
+        proposals_open,
+        clock,
+        end,
+    } = host::genesis(needs);
+    let generator = configs.genesis_deadline(clock.genesis_deadline());
+    let hub = Hub::new(&addresses, INBOUND_QUEUE, end, clock);
     let release = needs.delaying().then(|| {
         let hub = Arc::clone(&hub);
         thread::Builder::new()
@@ -216,10 +252,6 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
             .spawn(move || hub.release())
             .expect("the hub's release thread")
     });
-    let recorders: Vec<Arc<Mutex<Recorder>>> = (0..needs.nodes).map(|_| Arc::default()).collect();
-    let lowerings: Vec<_> = (0..needs.nodes)
-        .map(|node| behavior::of_node(&scenario.behaviors, needs, node))
-        .collect();
     let instant = |at: Offset| {
         clock
             .instant_of(at)
@@ -277,42 +309,39 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
             hub.down(node);
         }
     }
-    let threads: Vec<_> = (0..)
+    for ((((node, recorder), life), injections), start) in (0..)
         .zip(&recorders)
         .zip(lives)
         .zip(&injections)
-        .map(|(((node, recorder), life), injections)| {
-            let run = NodeRun {
-                node,
-                generator: generator.clone(),
-                dir: dir.node(node),
-                life,
-                hub: Arc::clone(&hub),
-                log: Arc::clone(&run),
-                recorder: Arc::clone(recorder),
-                clock,
-                end,
-                end_at: needs.run_end(),
-                panic_at: Faults::at(faults.router_panic, node),
-                boot_panics: faults.boot_panic == Some(node),
-                boot_delay: Faults::at(faults.boot_delay, node),
-                reboot_delay: Faults::at(faults.reboot_delay, node),
-                pends_at_end: faults.pend_at_end == Some(node),
-                blocks_at_end: Faults::at(faults.block_at_end, node),
-                stop_grace,
-                port_fault: faults.port(node, &clock),
-                behavior: lowerings[node as usize].0.clone(),
-                injections: Arc::clone(injections),
-                rules: Arc::clone(&rules),
-                seed: needs.seed,
-                gate: release_gate(needs.delta()),
-            };
-            thread::Builder::new()
-                .name(format!("node-{node}"))
-                .spawn(move || node_thread(run))
-                .unwrap_or_else(|error| panic!("node {node}'s thread: {error}"))
-        })
-        .collect();
+        .zip(starts)
+    {
+        let run = NodeRun {
+            node,
+            generator: generator.clone(),
+            dir: dir.node(node),
+            life,
+            hub: Arc::clone(&hub),
+            log: Arc::clone(&run),
+            recorder: Arc::clone(recorder),
+            clock,
+            end,
+            end_at: needs.run_end(),
+            panic_at: Faults::at(faults.router_panic, node),
+            boot_panics: faults.boot_panic == Some(node),
+            boot_delay: Faults::at(faults.boot_delay, node),
+            reboot_delay: Faults::at(faults.reboot_delay, node),
+            pends_at_end: faults.pend_at_end == Some(node),
+            blocks_at_end: Faults::at(faults.block_at_end, node),
+            stop_grace,
+            port_fault: faults.port(node, &clock),
+            behavior: lowerings[node as usize].0.clone(),
+            injections: Arc::clone(injections),
+            rules: Arc::clone(&rules),
+            seed: needs.seed,
+            gate: release_gate(needs.delta()),
+        };
+        let _ = start.send(run);
+    }
     let mut joined = join_by(threads, end + stop_grace);
     if joined.iter().any(|joined| {
         matches!(
@@ -334,6 +363,16 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
         })
         .collect();
     let releases = release.map(|thread| thread.join());
+    let boots = joined.iter().filter_map(|joined| match joined {
+        Joined::Ended(end) => Some(&end.boots[..]),
+        Joined::Panicked | Joined::Stuck => None,
+    });
+    let margin = BindMargin::of_boots(boots, proposals_open);
+    println!("  precondition: {}", margin.precondition(needs.nodes));
+    let selection = &margin.judged(selection);
+    let harness_broke = joined
+        .iter()
+        .any(|joined| matches!(joined, Joined::Panicked | Joined::Stuck));
     let mut per_node: Vec<Vec<Count>> = carried
         .iter()
         .map(|carried| match carried {
@@ -347,6 +386,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     let expiry = hub.timestamp_at(end) + REASSEMBLY_TIMEOUT;
     let (fragments, drops) = fragment_counts(needs, carried, expiry, &run);
     let mut panics = run.take_panics();
+    let broke = harness_broke || panics.iter().any(|panicked| panicked.harness);
     let mut settled = Vec::new();
     let mut nodes = Vec::new();
     for ((node, recorder), joined) in (0..).zip(&recorders).zip(joined) {
@@ -357,7 +397,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
             .partition(|panicked| panicked.node == node);
         panics = rest;
         let stuck = matches!(joined, Joined::Stuck);
-        let (end, down) = settle(&mut recorder, joined, node_panics, proposals_open);
+        let (end, down) = settle(&mut recorder, joined, node_panics);
         if stuck {
             recorder.failed(NodeFailure::Host(format!(
                 "its node thread did not stop within {stop_grace:?} of the run's end; its files \
@@ -412,7 +452,14 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
         double_votes: behavior::double_votes(&lowerings, needs.double_votes.len()),
         unmeasured,
     };
-    let verdict = judge_and_check(scenario, selection, &records);
+    let verdict = judge(&records, selection);
+    if let BindMargin::Missed(by) = margin
+        && !broke
+        && !verdict.failed_beyond_the_floor()
+    {
+        return Attempted::MarginMissed(by);
+    }
+    report_and_check(scenario, &verdict, &records);
     print_host(&settled, proposing, started.elapsed());
     if let Some(lag) = lag {
         lag.print("hub");
@@ -429,7 +476,7 @@ fn run_with(scenario: &mut Scenario, selection: &Selection, faults: &Faults) -> 
     for (node, drops) in drops {
         print_drops(node, drops);
     }
-    verdict
+    verdict.into()
 }
 
 fn fragment_counts(
@@ -509,7 +556,6 @@ fn settle(
     recorder: &mut Recorder,
     joined: Joined,
     panics: Vec<Panicked>,
-    proposals_open: Offset,
 ) -> (Option<NodeEnd>, bool) {
     let panicked = !panics.is_empty();
     let up = recorder.up();
@@ -518,14 +564,6 @@ fn settle(
     }
     match joined {
         Joined::Ended(end) => {
-            if let Some(failure) = end
-                .boots
-                .first()
-                .filter(|(incarnation, _)| *incarnation == 0)
-                .and_then(|(_, booted)| host::late_for_genesis("booted", *booted, proposals_open))
-            {
-                recorder.failed(failure);
-            }
             if !panicked {
                 for failure in &end.failures {
                     recorder.failed(failure.clone());
@@ -570,13 +608,18 @@ fn hub_failures(recorder: &mut Recorder, counts: HubCounts, down: bool) {
     }
 }
 
-fn node_thread(run: NodeRun) -> NodeEnd {
-    let _run = run.log.span().entered();
-    run.log.claim_thread();
+fn node_thread(node: u64, prepared: mpsc::Sender<()>, start: &mpsc::Receiver<NodeRun>) -> NodeEnd {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap_or_else(|error| panic!("node {}'s runtime: {error}", run.node));
+        .unwrap_or_else(|error| panic!("node {node}'s runtime: {error}"));
+    let _ = prepared.send(());
+    drop(prepared);
+    let Ok(run) = start.recv() else {
+        return NodeEnd::default();
+    };
+    let _run = run.log.span().entered();
+    run.log.claim_thread();
     let cancel_after = run.stop_grace / 2;
     let cancel_at = run.end + cancel_after;
     let files = run.dir.clone();
@@ -876,19 +919,25 @@ mod tests {
     use super::*;
     use crate::{
         admission::{Admission, AdmissionDir},
-        oracle::{Final, Safety},
+        oracle::{Final, Safety, Verdict},
         rules::{Hold, Match},
         scenario::{Loses, Outcome, Persist, Question, Stores},
         select::{Env, select},
-        settle::{Distortion, Note, Runs, Settled, Tried, Warned},
+        settle::{Distortion, Note, Runs, Settled, Tried, Warned, retried},
     };
+
+    const LATE_BIND: Duration = Duration::from_millis(600);
 
     fn faulted(faults: &Faults) -> Vec<String> {
         causes(&faulted_verdict(faults))
     }
 
     fn causes(verdict: &Verdict) -> Vec<String> {
-        match &verdict.result {
+        causes_of(&verdict.result)
+    }
+
+    fn causes_of(result: &Final) -> Vec<String> {
+        match result {
             Final::Fail { causes, .. } => causes.clone(),
             result => panic!("not a failure: {result}"),
         }
@@ -908,7 +957,7 @@ mod tests {
     fn faulted_run(scenario: &mut Scenario, faults: &Faults) -> Verdict {
         let needs = scenario.needs().expect("needs");
         let selection = select(needs, Env::default()).expect("in-process");
-        run_with(scenario, &selection, faults)
+        retried(|attempt| run_with(scenario, &selection, faults, attempt))
     }
 
     fn of_node(causes: &[String], node: u64) -> Vec<String> {
@@ -920,20 +969,138 @@ mod tests {
     }
 
     #[test]
-    fn a_genesis_lead_shorter_than_the_proposal_lead_fails_every_node() {
-        let causes = faulted(&Faults {
-            lead: Some(Duration::ZERO),
+    fn a_bind_past_the_margin_in_attempt_1_restarts_the_run_and_passes() {
+        let (_dir, admission) = lease_dir();
+        let (settled, tries) = settled(&faulted_scenario, &admission, |_| Faults {
+            attempt: Some(1),
+            boot_delay: Some((1, LATE_BIND)),
             ..Faults::default()
         });
-        for node in 0..4 {
-            let failures = of_node(&causes, node);
-            assert!(
-                failures
-                    .iter()
-                    .any(|failure| failure.ends_with("the genesis lead is too short")),
-                "{causes:?}"
-            );
-        }
+        assert!(settled.passed(), "{settled}");
+        assert!(!settled.reps[0].restarts.is_empty(), "{settled}");
+        assert!(
+            settled
+                .to_string()
+                .starts_with("pass [restarted: genesis bind margin missed by "),
+            "{settled}"
+        );
+        assert_eq!(tries[0].attempt, 1);
+    }
+
+    #[test]
+    fn a_safety_violation_beside_a_missed_margin_is_judged_red_not_restarted() {
+        let (_dir, admission) = lease_dir();
+        let make = || {
+            faulted_scenario()
+                .slots(20)
+                .double_vote(1, Slot(4))
+                .outcome(Outcome::ExpectViolation(Some(Safety::Agreement)))
+        };
+        let (settled, tries) = settled(&make, &admission, |_| Faults {
+            attempt: Some(1),
+            boot_delay: Some((2, LATE_BIND)),
+            ..Faults::default()
+        });
+        assert!(!settled.passed(), "{settled}");
+        assert!(settled.reps[0].restarts.is_empty(), "{settled}");
+        assert!(
+            causes_of(&settled.reps[0].result)
+                .iter()
+                .any(|cause| cause.starts_with("no-equivocation violated")),
+            "{settled}"
+        );
+        assert_eq!(tries.len(), 1);
+    }
+
+    #[test]
+    fn a_node_panic_beside_a_missed_margin_is_judged_not_restarted() {
+        let (_dir, admission) = lease_dir();
+        let (settled, tries) = settled(&faulted_scenario, &admission, |_| Faults {
+            attempt: Some(1),
+            boot_delay: Some((2, LATE_BIND)),
+            router_panic: Some((1, Offset::deadline(4))),
+            ..Faults::default()
+        });
+        assert!(!settled.passed(), "{settled}");
+        assert!(settled.reps[0].restarts.is_empty(), "{settled}");
+        assert!(
+            causes_of(&settled.reps[0].result)
+                .iter()
+                .any(|cause| cause.starts_with("node 1 failed: panicked")),
+            "{settled}"
+        );
+        let reruns: Vec<bool> = tries.iter().map(|tried| tried.rerun).collect();
+        assert_eq!(reruns, [false, true]);
+    }
+
+    #[test]
+    fn every_attempt_missing_the_margin_then_an_inconclusive_solo_warns() {
+        let (_dir, admission) = lease_dir();
+        let (settled, _) = settled(&faulted_scenario, &admission, |tried| Faults {
+            boot_delay: (!tried.rerun).then_some((1, LATE_BIND)),
+            unmeasured: tried.rerun.then_some(UNMEASURED),
+            ..Faults::default()
+        });
+        assert!(settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].note, Some(Note::Warned(Warned::AfterRerun)));
+        assert_eq!(
+            warnings(&admission)[0]["warning"],
+            "inconclusive after a solo rerun"
+        );
+    }
+
+    #[test]
+    fn a_bind_past_the_margin_on_every_attempt_solo_included_is_a_host_failure() {
+        let (_dir, admission) = lease_dir();
+        let (settled, tries) = settled(&faulted_scenario, &admission, |_| Faults {
+            boot_delay: Some((1, LATE_BIND)),
+            ..Faults::default()
+        });
+        assert!(!settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].restarts.len(), 6);
+        let causes = causes_of(&settled.reps[0].result);
+        assert!(
+            causes[0] == "host: the solo rerun missed the genesis bind margin on every attempt",
+            "{causes:?}"
+        );
+        let reruns: Vec<bool> = tries.iter().map(|tried| tried.rerun).collect();
+        assert_eq!(reruns, [false, false, false, true, true, true]);
+    }
+
+    #[test]
+    fn a_bind_past_the_margin_until_the_solo_rerun_warns_bind_margin_and_passes() {
+        let (_dir, admission) = lease_dir();
+        let (settled, tries) = settled(&faulted_scenario, &admission, |tried| Faults {
+            boot_delay: (!tried.rerun).then_some((1, LATE_BIND)),
+            ..Faults::default()
+        });
+        assert!(settled.passed(), "{settled}");
+        assert_eq!(settled.reps[0].note, Some(Note::Warned(Warned::BindMargin)));
+        assert!(tries.iter().any(|tried| tried.rerun), "{tries:?}");
+        let warnings = warnings(&admission);
+        assert_eq!(warnings[0]["warning"], "inconclusive (bind margin)");
+        assert!(
+            warnings[0]["reasons"][0]
+                .as_str()
+                .is_some_and(|why| why.starts_with("restarted: genesis bind margin missed by ")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_judged_run_records_its_bind_margin_as_a_precondition() {
+        let verdict = faulted_verdict(&Faults::default());
+        assert!(
+            verdict
+                .selection
+                .preconditions
+                .iter()
+                .any(
+                    |precondition| precondition.starts_with("genesis bind margin ")
+                        && !precondition.contains("unmeasured")
+                ),
+            "{verdict}"
+        );
     }
 
     #[test]
@@ -980,11 +1147,13 @@ mod tests {
     fn a_crash_past_due_when_its_node_boots_ran_late() {
         let mut scenario = faulted_scenario()
             .slots(30)
-            .crash(Slot(2), 1, Loses::Memory);
+            .crash(Slot(1), 1, Loses::Memory)
+            .restart(Slot(2), 1, Persist::Kept)
+            .crash(Slot(4), 1, Loses::Memory);
         let causes = causes(&faulted_run(
             &mut scenario,
             &Faults {
-                boot_delay: Some((1, Duration::from_millis(1_500))),
+                reboot_delay: Some((1, Duration::from_millis(1_500))),
                 ..Faults::default()
             },
         ));
@@ -999,11 +1168,15 @@ mod tests {
 
     #[test]
     fn a_crash_due_before_the_run_end_but_reached_after_it_never_ran() {
-        let mut scenario = faulted_scenario().crash(Slot(2), 1, Loses::Memory);
+        let mut scenario = faulted_scenario()
+            .slots(23)
+            .crash(Slot(1), 1, Loses::Memory)
+            .restart(Slot(2), 1, Persist::Kept)
+            .crash(Slot(4), 1, Loses::Memory);
         let causes = causes(&faulted_run(
             &mut scenario,
             &Faults {
-                boot_delay: Some((1, Duration::from_secs(3))),
+                reboot_delay: Some((1, Duration::from_secs(4))),
                 stop_grace: Some(Duration::from_secs(10)),
                 ..Faults::default()
             },
@@ -1012,7 +1185,7 @@ mod tests {
             of_node(&causes, 1)
                 .iter()
                 .any(|failure| *failure
-                    == never_ran(&Change::Crash, Offset::deadline(2)).to_string()),
+                    == never_ran(&Change::Crash, Offset::deadline(4)).to_string()),
             "{causes:?}"
         );
     }
@@ -1236,12 +1409,12 @@ mod tests {
         let mut tries = Vec::new();
         let settled = runs.settle(&mut |scenario, selection, tried| {
             tries.push(tried);
-            let mut verdict = run_with(scenario, selection, &faults(tried));
-            if let Some(nodes) = nodes {
+            let mut attempted = run_with(scenario, selection, &faults(tried), tried.attempt);
+            if let (Some(nodes), Attempted::Judged(verdict)) = (nodes, &mut attempted) {
                 verdict.selection.needs.nodes = nodes;
                 assert!(verdict.selection.host_bound());
             }
-            verdict
+            attempted
         });
         (settled, tries)
     }

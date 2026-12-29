@@ -67,8 +67,8 @@ use crate::{
     tap::{Observer, Record},
 };
 
-const PROTO: u32 = 4;
-const SPEC_VERSION: u32 = 3;
+const PROTO: u32 = 5;
+const SPEC_VERSION: u32 = 4;
 const MARKER: &str = "@pq-child@ ";
 const TAIL: usize = 64;
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
@@ -82,6 +82,19 @@ pub(crate) struct ChildFaults {
     pub boot_panic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_ready_delay_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_delay_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+}
+
+impl ChildFaults {
+    pub(crate) fn of_attempt(&self, attempt: u32) -> Self {
+        match self.attempt {
+            Some(scoped) if scoped != attempt => Self::default(),
+            _ => self.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,8 +143,6 @@ pub(crate) struct Spec {
     pub node: u64,
     pub incarnation: u32,
     pub dir: PathBuf,
-    pub genesis_deadline_ns: u64,
-    pub clock: ClockSample,
     pub addresses: Vec<SocketAddr>,
     pub seed: u64,
     pub needs: u64,
@@ -147,7 +158,6 @@ impl Spec {
         node: u64,
         incarnation: u32,
         dir: PathBuf,
-        clock: &WallClock,
         addresses: Vec<SocketAddr>,
     ) -> Self {
         Self {
@@ -156,9 +166,6 @@ impl Spec {
             node,
             incarnation,
             dir,
-            genesis_deadline_ns: u64::try_from(clock.genesis_deadline().as_nanos())
-                .expect("a genesis deadline in u64 nanoseconds"),
-            clock: ClockSample::take(&clock.node_clock()),
             addresses,
             seed: needs.seed,
             needs: digest(needs),
@@ -238,9 +245,11 @@ fn nanos(at: Offset) -> i64 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub(crate) enum Event {
-    Ready {
+    Prepared {
         proto: u32,
         spec_version: u32,
+    },
+    Ready {
         bound: SocketAddr,
         bind_ms: f64,
     },
@@ -291,6 +300,10 @@ pub(crate) enum Event {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum Command {
+    Genesis {
+        deadline_ns: u64,
+        clock: ClockSample,
+    },
     Flush,
     Stop,
 }
@@ -299,6 +312,7 @@ enum Command {
 pub(crate) struct Ready {
     pub bound: SocketAddr,
     pub bind: Duration,
+    pub spawned_to_prepared: Option<Duration>,
     pub spawned_to_ready: Duration,
     pub received: Instant,
 }
@@ -324,6 +338,7 @@ pub(crate) struct Hosted {
     tail: VecDeque<String>,
     early: Vec<Event>,
     spawned: Instant,
+    prepared: Option<Instant>,
 }
 
 impl Hosted {
@@ -370,6 +385,7 @@ impl Hosted {
             tail: VecDeque::new(),
             early: Vec::new(),
             spawned,
+            prepared: None,
         })
     }
 
@@ -412,14 +428,19 @@ impl Hosted {
         events
     }
 
-    pub(crate) fn ready(&mut self, mut by: Instant) -> Result<Option<Ready>, String> {
+    fn handshake<T>(
+        &mut self,
+        what: &str,
+        mut by: Instant,
+        mut answer: impl FnMut(&mut Self, Event, Instant) -> Option<Result<T, String>>,
+    ) -> Result<Option<T>, String> {
         let mut drained = false;
         loop {
             let Some((event, received)) = self.next(by) else {
                 match self.exited() {
                     Some(status) if drained => {
                         return Err(format!(
-                            "exited with {status} before ready; its output ended with:\n{}",
+                            "exited with {status} before {what}; its output ended with:\n{}",
                             self.tail()
                         ));
                     }
@@ -431,31 +452,60 @@ impl Hosted {
                     None => return Ok(None),
                 }
             };
-            match event {
-                Event::Ready {
-                    proto,
-                    spec_version,
-                    bound,
-                    bind_ms,
-                } => {
-                    if (proto, spec_version) != (PROTO, SPEC_VERSION) {
-                        return Err(format!(
-                            "speaks child protocol {proto} with spec version {spec_version}; \
-                             this harness speaks {PROTO} with spec version {SPEC_VERSION}"
-                        ));
-                    }
-                    let ready = Ready {
-                        bound,
-                        bind: Duration::from_secs_f64(bind_ms / 1e3),
-                        spawned_to_ready: received - self.spawned,
-                        received,
-                    };
-                    return Ok(Some(ready));
-                }
-                Event::Refused { reason } => return Err(format!("refused: {reason}")),
-                event => self.early.push(event),
+            if let Event::Refused { reason } = event {
+                return Err(format!("refused: {reason}"));
+            }
+            if let Some(answered) = answer(self, event, received) {
+                return answered.map(Some);
             }
         }
+    }
+
+    pub(crate) fn prepared(&mut self, by: Instant) -> Result<Option<Duration>, String> {
+        self.handshake("prepared", by, |hosted, event, received| match event {
+            Event::Prepared {
+                proto,
+                spec_version,
+            } if (proto, spec_version) != (PROTO, SPEC_VERSION) => Some(Err(format!(
+                "speaks child protocol {proto} with spec version {spec_version}; this harness \
+                 speaks {PROTO} with spec version {SPEC_VERSION}"
+            ))),
+            Event::Prepared { .. } => {
+                hosted.prepared = Some(received);
+                Some(Ok(received - hosted.spawned))
+            }
+            Event::Ready { .. } => Some(Err(format!(
+                "reported ready before prepared: it speaks a child protocol before {PROTO}"
+            ))),
+            event => {
+                hosted.early.push(event);
+                None
+            }
+        })
+    }
+
+    pub(crate) fn genesis(&mut self, clock: &WallClock) -> io::Result<()> {
+        self.command(Command::Genesis {
+            deadline_ns: u64::try_from(clock.genesis_deadline().as_nanos())
+                .expect("a genesis deadline in u64 nanoseconds"),
+            clock: ClockSample::take(&clock.node_clock()),
+        })
+    }
+
+    pub(crate) fn ready(&mut self, by: Instant) -> Result<Option<Ready>, String> {
+        self.handshake("ready", by, |hosted, event, received| match event {
+            Event::Ready { bound, bind_ms } => Some(Ok(Ready {
+                bound,
+                bind: Duration::from_secs_f64(bind_ms / 1e3),
+                spawned_to_prepared: hosted.prepared.map(|prepared| prepared - hosted.spawned),
+                spawned_to_ready: received - hosted.spawned,
+                received,
+            })),
+            event => {
+                hosted.early.push(event);
+                None
+            }
+        })
     }
 
     fn command(&mut self, command: Command) -> io::Result<()> {
@@ -830,6 +880,22 @@ fn watch_parent(parent: i32) {
     }
 }
 
+fn await_genesis(node_clock: &Clock) -> (Timestamp, Instant) {
+    let mut line = String::new();
+    let read = io::stdin().lock().read_line(&mut line);
+    let received = Instant::now();
+    match read.map(|_| serde_json::from_str::<Command>(&line)) {
+        Ok(Ok(Command::Genesis { deadline_ns, clock })) => (
+            in_child_frame(deadline_ns, clock, ClockSample::take(node_clock)),
+            received,
+        ),
+        Ok(Ok(command)) => refuse(format!("{command:?} before the genesis command")),
+        Ok(Err(_)) if line.is_empty() => process::exit(0),
+        Ok(Err(error)) => refuse(format!("an undecodable genesis command ({error}): {line}")),
+        Err(error) => refuse(format!("stdin before genesis: {error}")),
+    }
+}
+
 fn serve_commands(stream: &Stream, stop: oneshot::Sender<()>) {
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else {
@@ -844,6 +910,9 @@ fn serve_commands(stream: &Stream, stop: oneshot::Sender<()>) {
                 stream.event(Event::Stopping);
                 break;
             }
+            Ok(Command::Genesis { .. }) => stream.event(Event::Host {
+                failure: "a second genesis command".to_owned(),
+            }),
             Err(error) => stream.event(Event::Host {
                 failure: format!("an undecodable command ({error}): {line}"),
             }),
@@ -853,7 +922,6 @@ fn serve_commands(stream: &Stream, stop: oneshot::Sender<()>) {
 }
 
 pub(crate) fn host(mut scenario: Scenario, test: &str, spec: &OsStr) -> ! {
-    let started = Instant::now();
     observe::install_panic_hook();
     observe::abort_on_panic();
     let recorded = panic::take_hook();
@@ -904,12 +972,17 @@ pub(crate) fn host(mut scenario: Scenario, test: &str, spec: &OsStr) -> ! {
     let (behaved, double_vote) = behavior::of_node(&scenario.behaviors, &needs, spec.node);
     let stream = Arc::new(Stream::new(spec.node, Arc::clone(&run), double_vote));
     let _ = streamed.set(Arc::clone(&stream));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(WORKERS)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|error| refuse(format!("the runtime: {error}")));
+    stream.event(Event::Prepared {
+        proto: PROTO,
+        spec_version: SPEC_VERSION,
+    });
     let node_clock = Clock::start();
-    let genesis = in_child_frame(
-        spec.genesis_deadline_ns,
-        spec.clock,
-        ClockSample::take(&node_clock),
-    );
+    let (genesis, genesis_received) = await_genesis(&node_clock);
     let clock = WallClock::at_genesis(node_clock, genesis);
     if let Some(at) = spec.faults.exit_at_ns {
         let at = clock.instant_of(Offset::from_nanos(at.into()));
@@ -943,11 +1016,6 @@ pub(crate) fn host(mut scenario: Scenario, test: &str, spec: &OsStr) -> ! {
             .panic_at_ns
             .map(|at| Offset::from_nanos(at.into())),
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(WORKERS)
-        .enable_all()
-        .build()
-        .unwrap_or_else(|error| refuse(format!("the runtime: {error}")));
     let served = Arc::clone(&stream);
     let (stop, stopped) = oneshot::channel();
     let injected = injected_to(&scenario, spec.node);
@@ -968,8 +1036,16 @@ pub(crate) fn host(mut scenario: Scenario, test: &str, spec: &OsStr) -> ! {
         .restart_ready_delay_ms
         .filter(|_| spec.incarnation > 0)
         .map(Duration::from_millis);
+    let boot_delay = spec
+        .faults
+        .boot_delay_ms
+        .filter(|_| spec.incarnation == 0)
+        .map(Duration::from_millis);
     let node = async move {
         assert!(!boot_panic, "a test fault in node {id}'s boot");
+        if let Some(delay) = boot_delay {
+            tokio::time::sleep(delay).await;
+        }
         let harnessed = run_node_with(config, options)
             .await
             .unwrap_or_else(|error| refuse(format!("boot failed: {error}")));
@@ -983,10 +1059,8 @@ pub(crate) fn host(mut scenario: Scenario, test: &str, spec: &OsStr) -> ! {
             tokio::time::sleep(delay).await;
         }
         served.event(Event::Ready {
-            proto: PROTO,
-            spec_version: SPEC_VERSION,
             bound,
-            bind_ms: started.elapsed().as_secs_f64() * 1e3,
+            bind_ms: genesis_received.elapsed().as_secs_f64() * 1e3,
         });
         thread::spawn(move || observe::harness_code(|| serve_commands(&served, stop)));
         let _writer_crash = harnessed.writer_crash;
@@ -1032,6 +1106,20 @@ mod tests {
         _dir: RunDir,
         _peers: Vec<UdpSocket>,
         spec: Spec,
+        lead: Duration,
+    }
+
+    impl Harness {
+        fn launch(&self) -> Hosted {
+            let mut child = Hosted::spawn(&self.spec).expect("spawned");
+            child
+                .prepared(deadline())
+                .expect("prepared")
+                .expect("in time");
+            let clock = WallClock::genesis_after(Clock::start(), self.lead);
+            child.genesis(&clock).expect("genesis sent");
+            child
+        }
     }
 
     fn harness(lead: Duration) -> Harness {
@@ -1044,20 +1132,12 @@ mod tests {
             .map(|peer| peer.local_addr().expect("an address"))
             .collect();
         let needs = hosted_scenario().needs().expect("needs");
-        let clock = WallClock::genesis_after(Clock::start(), lead);
-        let spec = Spec::new(
-            HOSTED,
-            &needs,
-            0,
-            0,
-            dir.path().to_path_buf(),
-            &clock,
-            addresses,
-        );
+        let spec = Spec::new(HOSTED, &needs, 0, 0, dir.path().to_path_buf(), addresses);
         Harness {
             _dir: dir,
             _peers: peers,
             spec,
+            lead,
         }
     }
 
@@ -1081,11 +1161,17 @@ mod tests {
     #[test]
     fn a_hosted_child_reports_ready_flushes_and_stops_cleanly() {
         let harness = harness(Duration::from_millis(300));
-        let mut child = Hosted::spawn(&harness.spec).expect("spawned");
+        let mut child = harness.launch();
         let ready = child.ready(deadline()).expect("ready").expect("in time");
         assert_eq!(ready.bound.ip(), Ipv4Addr::LOCALHOST);
         assert_ne!(ready.bound.port(), 0);
         assert!(ready.bind > Duration::ZERO, "{ready:?}");
+        assert!(
+            ready
+                .spawned_to_prepared
+                .is_some_and(|prepared| prepared < ready.spawned_to_ready),
+            "{ready:?}"
+        );
         thread::sleep(Duration::from_millis(1_000));
         assert!(child.flush(deadline()));
         assert!(child.exited().is_none());
@@ -1102,7 +1188,7 @@ mod tests {
     fn a_hosted_child_that_exits_before_stop_ends_early() {
         let mut harness = harness(Duration::from_millis(300));
         harness.spec.faults.exit_at_ns = Some(nanos(Offset::deadline(2)));
-        let mut child = Hosted::spawn(&harness.spec).expect("spawned");
+        let mut child = harness.launch();
         child.ready(deadline()).expect("ready").expect("in time");
         wait_exit(&mut child);
         let (exit, _) = child.stop(deadline());
@@ -1113,7 +1199,7 @@ mod tests {
     fn a_hosted_child_panic_is_reported_then_aborts() {
         let mut harness = harness(Duration::from_millis(300));
         harness.spec.faults.panic_at_ns = Some(nanos(Offset::deadline(2)));
-        let mut child = Hosted::spawn(&harness.spec).expect("spawned");
+        let mut child = harness.launch();
         child.ready(deadline()).expect("ready").expect("in time");
         wait_exit(&mut child);
         let (exit, events) = child.stop(deadline());
@@ -1147,7 +1233,7 @@ mod tests {
         let mut harness = harness(Duration::from_secs(1));
         harness.spec.spec_version = SPEC_VERSION + 1;
         let mut child = Hosted::spawn(&harness.spec).expect("spawned");
-        let error = child.ready(deadline()).expect_err("refused");
+        let error = child.prepared(deadline()).expect_err("refused");
         assert!(
             error.contains(&format!(
                 "spec version {} from the harness",
@@ -1158,14 +1244,14 @@ mod tests {
         let mut harness = self::harness(Duration::from_secs(1));
         harness.spec.needs ^= 1;
         let mut child = Hosted::spawn(&harness.spec).expect("spawned");
-        let error = child.ready(deadline()).expect_err("refused");
+        let error = child.prepared(deadline()).expect_err("refused");
         assert!(error.contains("rebuilt to other needs"), "{error}");
     }
 
     #[test]
     fn a_hosted_child_exits_when_its_stdin_closes() {
         let harness = harness(Duration::from_secs(1));
-        let mut child = Hosted::spawn(&harness.spec).expect("spawned");
+        let mut child = harness.launch();
         child.ready(deadline()).expect("ready").expect("in time");
         child.stdin = None;
         wait_exit(&mut child);
@@ -1173,12 +1259,12 @@ mod tests {
     }
 
     #[test]
-    fn another_protocol_in_ready_is_refused_by_the_harness() {
+    fn another_protocol_in_prepared_is_refused_by_the_harness() {
         let mut child = fake(
-            "echo '@pq-child@ {\"event\":\"ready\",\"proto\":9,\"spec_version\":1,\
-             \"bound\":\"127.0.0.1:1\",\"bind_ms\":0.5}'; exec sleep 30",
+            "echo '@pq-child@ {\"event\":\"prepared\",\"proto\":9,\"spec_version\":1}'; \
+             exec sleep 30",
         );
-        let error = child.ready(deadline()).expect_err("refused");
+        let error = child.prepared(deadline()).expect_err("refused");
         assert_eq!(
             error,
             format!(
@@ -1186,6 +1272,34 @@ mod tests {
                  spec version {SPEC_VERSION}"
             )
         );
+    }
+
+    #[test]
+    fn a_protocol_4_child_that_binds_before_genesis_is_refused() {
+        let mut child = fake(
+            "echo '@pq-child@ {\"event\":\"ready\",\"proto\":4,\"spec_version\":3,\
+             \"bound\":\"127.0.0.1:1\",\"bind_ms\":0.5}'; exec sleep 30",
+        );
+        let error = child.prepared(deadline()).expect_err("refused");
+        assert_eq!(
+            error,
+            format!("reported ready before prepared: it speaks a child protocol before {PROTO}")
+        );
+    }
+
+    #[test]
+    fn a_child_waits_for_genesis_before_it_binds() {
+        let harness = harness(Duration::from_millis(300));
+        let mut child = Hosted::spawn(&harness.spec).expect("spawned");
+        child
+            .prepared(deadline())
+            .expect("prepared")
+            .expect("in time");
+        let by = Instant::now() + Duration::from_millis(500);
+        assert_eq!(child.ready(by), Ok(None));
+        let clock = WallClock::genesis_after(Clock::start(), harness.lead);
+        child.genesis(&clock).expect("genesis sent");
+        child.ready(deadline()).expect("ready").expect("in time");
     }
 
     #[test]
@@ -1199,10 +1313,10 @@ mod tests {
 
     #[test]
     fn a_ready_line_still_in_flight_when_the_child_exits_is_ready() {
-        let mut child = fake(&format!(
-            "(sleep 0.3; echo '@pq-child@ {{\"event\":\"ready\",\"proto\":{PROTO},\
-             \"spec_version\":{SPEC_VERSION},\"bound\":\"127.0.0.1:1\",\"bind_ms\":0.5}}') & exit 0"
-        ));
+        let mut child = fake(
+            "(sleep 0.3; echo '@pq-child@ {\"event\":\"ready\",\"bound\":\"127.0.0.1:1\",\
+             \"bind_ms\":0.5}') & exit 0",
+        );
         wait_exit(&mut child);
         let ready = child
             .ready(Instant::now())
@@ -1295,16 +1409,11 @@ mod tests {
     #[test]
     fn the_protocol_lines_are_stable() {
         let spec = Spec {
-            spec_version: 3,
+            spec_version: 4,
             test: "a::test".to_owned(),
             node: 2,
             incarnation: 1,
             dir: PathBuf::from("/run/dir"),
-            genesis_deadline_ns: 7,
-            clock: ClockSample {
-                now_ns: 5,
-                monotonic_ns: 11,
-            },
             addresses: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 9))],
             seed: 13,
             needs: 3,
@@ -1313,22 +1422,25 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&spec).expect("serialized"),
-            "{\"spec_version\":3,\"test\":\"a::test\",\"node\":2,\"incarnation\":1,\
-             \"dir\":\"/run/dir\",\"genesis_deadline_ns\":7,\"clock\":{\"now_ns\":5,\
-             \"monotonic_ns\":11},\"addresses\":[\"127.0.0.1:9\"],\"seed\":13,\
+            "{\"spec_version\":4,\"test\":\"a::test\",\"node\":2,\"incarnation\":1,\
+             \"dir\":\"/run/dir\",\"addresses\":[\"127.0.0.1:9\"],\"seed\":13,\
              \"needs\":3,\"parent\":42,\"faults\":{\"panic_at_ns\":null,\"exit_at_ns\":null,\
              \"boot_panic\":false}}"
         );
         let lines = [
             (
+                Event::Prepared {
+                    proto: 5,
+                    spec_version: 4,
+                },
+                "{\"event\":\"prepared\",\"proto\":5,\"spec_version\":4}",
+            ),
+            (
                 Event::Ready {
-                    proto: 1,
-                    spec_version: 1,
                     bound: SocketAddr::from((Ipv4Addr::LOCALHOST, 9)),
                     bind_ms: 0.5,
                 },
-                "{\"event\":\"ready\",\"proto\":1,\"spec_version\":1,\"bound\":\"127.0.0.1:9\",\
-                 \"bind_ms\":0.5}",
+                "{\"event\":\"ready\",\"bound\":\"127.0.0.1:9\",\"bind_ms\":0.5}",
             ),
             (
                 Event::Commit {
@@ -1365,6 +1477,18 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Command::Flush).expect("serialized"),
             "{\"command\":\"flush\"}"
+        );
+        let genesis = Command::Genesis {
+            deadline_ns: 7,
+            clock: ClockSample {
+                now_ns: 5,
+                monotonic_ns: 11,
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&genesis).expect("serialized"),
+            "{\"command\":\"genesis\",\"deadline_ns\":7,\"clock\":{\"now_ns\":5,\
+             \"monotonic_ns\":11}}"
         );
     }
 

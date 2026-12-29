@@ -713,33 +713,33 @@ pub struct Mux {
     release: Option<ReleaseThread>,
 }
 
-impl Mux {
+pub(crate) struct BoundMux {
+    runtime: tokio::runtime::Runtime,
+    sockets: Vec<Arc<UdpSocket>>,
+    senders: Vec<StdUdpSocket>,
+    addresses: Vec<SocketAddr>,
+}
+
+impl BoundMux {
+    pub(crate) fn addresses(&self) -> &[SocketAddr] {
+        &self.addresses
+    }
+
     pub(crate) fn start(
-        validators: u64,
+        self,
         end: Instant,
         now: impl Fn() -> Offset + Send + Sync + 'static,
         rules: MuxRules,
         delaying: bool,
         seed: u64,
         gate: Duration,
-    ) -> io::Result<Self> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()?;
-        let mut sockets = Vec::new();
-        let mut senders = Vec::new();
-        for _ in 0..validators {
-            let socket = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-            socket.set_nonblocking(true)?;
-            senders.push(socket.try_clone()?);
-            let _entered = runtime.enter();
-            sockets.push(Arc::new(UdpSocket::from_std(socket)?));
-        }
-        let addresses = sockets
-            .iter()
-            .map(|socket| socket.local_addr())
-            .collect::<io::Result<_>>()?;
+    ) -> io::Result<Mux> {
+        let Self {
+            runtime,
+            sockets,
+            senders,
+            addresses,
+        } = self;
         let release_senders = senders
             .iter()
             .map(StdUdpSocket::try_clone)
@@ -796,7 +796,7 @@ impl Mux {
             }
             false => None,
         };
-        Ok(Self {
+        Ok(Mux {
             addresses,
             state,
             board,
@@ -805,7 +805,49 @@ impl Mux {
             release,
         })
     }
+}
 
+impl Mux {
+    pub(crate) fn bind(validators: u64) -> io::Result<BoundMux> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()?;
+        let mut sockets = Vec::new();
+        let mut senders = Vec::new();
+        for _ in 0..validators {
+            let socket = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+            socket.set_nonblocking(true)?;
+            senders.push(socket.try_clone()?);
+            let _entered = runtime.enter();
+            sockets.push(Arc::new(UdpSocket::from_std(socket)?));
+        }
+        let addresses = sockets
+            .iter()
+            .map(|socket| socket.local_addr())
+            .collect::<io::Result<_>>()?;
+        Ok(BoundMux {
+            runtime,
+            sockets,
+            senders,
+            addresses,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start(
+        validators: u64,
+        end: Instant,
+        now: impl Fn() -> Offset + Send + Sync + 'static,
+        rules: MuxRules,
+        delaying: bool,
+        seed: u64,
+        gate: Duration,
+    ) -> io::Result<Self> {
+        Self::bind(validators)?.start(end, now, rules, delaying, seed, gate)
+    }
+
+    #[cfg(test)]
     pub fn addresses(&self) -> &[SocketAddr] {
         &self.addresses
     }

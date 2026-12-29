@@ -17,6 +17,7 @@ use std::{
     env, fmt,
     io::{self, Write},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::Duration,
 };
 
 use rapidhash::v3::rapidhash_v3;
@@ -25,6 +26,7 @@ use serde::Serialize;
 
 use crate::{
     admission::{self, Admission, Lane},
+    host::GENESIS_RESTARTS,
     known,
     oracle::{Final, Verdict},
     scenario::Scenario,
@@ -37,11 +39,37 @@ const DISTORTED_SUMMARY: u64 = 5;
 pub(crate) struct Tried {
     pub rep: u64,
     pub rerun: bool,
+    pub attempt: u32,
+}
+
+#[derive(Debug)]
+pub(crate) enum Attempted {
+    Judged(Verdict),
+    MarginMissed(Duration),
+}
+
+#[cfg(test)]
+pub(crate) fn retried(mut attempt: impl FnMut(u32) -> Attempted) -> Verdict {
+    let mut missed = Vec::new();
+    for tried in 1..=GENESIS_RESTARTS + 1 {
+        match attempt(tried) {
+            Attempted::Judged(verdict) => return verdict,
+            Attempted::MarginMissed(by) => missed.push(by),
+        }
+    }
+    panic!("every attempt missed the genesis bind margin, by {missed:?}")
+}
+
+impl From<Verdict> for Attempted {
+    fn from(verdict: Verdict) -> Self {
+        Self::Judged(verdict)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Warned {
     AfterRerun,
+    BindMargin,
     HostBound,
 }
 
@@ -49,6 +77,7 @@ impl fmt::Display for Warned {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::AfterRerun => "inconclusive after a solo rerun",
+            Self::BindMargin => "inconclusive (bind margin)",
             Self::HostBound => "inconclusive (host-bound)",
         })
     }
@@ -62,6 +91,8 @@ pub(crate) enum Note {
     Reproduced,
     RerunWas(&'static str),
     AfterInconclusive,
+    AfterMarginMissed,
+    RerunMarginMissed,
 }
 
 impl fmt::Display for Note {
@@ -73,6 +104,10 @@ impl fmt::Display for Note {
             Self::Reproduced => f.write_str("reproduced 2/2"),
             Self::RerunWas(kind) => write!(f, "rerun {kind}"),
             Self::AfterInconclusive => f.write_str("on a solo rerun after an inconclusive attempt"),
+            Self::RerunMarginMissed => f.write_str("rerun margin-missed"),
+            Self::AfterMarginMissed => {
+                f.write_str("on a solo rerun after every attempt missed the genesis bind margin")
+            }
         }
     }
 }
@@ -82,6 +117,7 @@ pub(crate) struct Rep {
     pub seed: u64,
     pub result: Final,
     pub note: Option<Note>,
+    pub restarts: Vec<Duration>,
     first_inconclusive: bool,
     floor_only: bool,
 }
@@ -107,6 +143,9 @@ impl Rep {
 
     fn reasons(&self) -> Vec<String> {
         let mut reasons = self.result.reasons();
+        if matches!(self.note, Some(Note::Warned(_))) && !self.restarts.is_empty() {
+            reasons.push(self.restarted());
+        }
         if let Some(issue) = self.known().and_then(known::issue) {
             reasons.push(format!(
                 "known {} — {}; pinned by {}",
@@ -115,17 +154,29 @@ impl Rep {
         }
         reasons
     }
+
+    fn restarted(&self) -> String {
+        let missed: Vec<String> = self.restarts.iter().map(|by| format!("{by:?}")).collect();
+        format!(
+            "restarted: genesis bind margin missed by {}",
+            missed.join(", ")
+        )
+    }
 }
 
 impl fmt::Display for Rep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.note {
             Some(Note::Warned(warned)) => {
-                write!(f, "{warned}, warned: {}", self.reasons().join("; "))
+                return write!(f, "{warned}, warned: {}", self.reasons().join("; "));
             }
-            Some(note) => write!(f, "{} [{note}]", self.result),
-            None => write!(f, "{}", self.result),
+            Some(note) => write!(f, "{} [{note}]", self.result)?,
+            None => write!(f, "{}", self.result)?,
         }
+        if !self.restarts.is_empty() {
+            write!(f, " [{}]", self.restarted())?;
+        }
+        Ok(())
     }
 }
 
@@ -200,7 +251,22 @@ pub(crate) fn rep_seed(base: u64, rep: u64) -> u64 {
     }
 }
 
-pub(crate) type Attempt<'a> = dyn FnMut(&mut Scenario, &Selection, Tried) -> Verdict + 'a;
+#[derive(Default)]
+struct Tries {
+    attempts: u32,
+    restarts: Vec<Duration>,
+}
+
+fn margin_missed() -> Final {
+    Final::Fail {
+        causes: vec![
+            "host: the solo rerun missed the genesis bind margin on every attempt".to_owned(),
+        ],
+        known: None,
+    }
+}
+
+pub(crate) type Attempt<'a> = dyn FnMut(&mut Scenario, &Selection, Tried) -> Attempted + 'a;
 
 pub(crate) struct Runs<'a> {
     pub make: &'a dyn Fn() -> Scenario,
@@ -212,78 +278,136 @@ pub(crate) struct Runs<'a> {
 }
 
 impl Runs<'_> {
-    fn attempt(&self, seed: u64, tried: Tried, backend: &mut Attempt<'_>) -> Verdict {
+    fn attempt(
+        &self,
+        seed: u64,
+        rep: u64,
+        rerun: bool,
+        tries: &mut Tries,
+        backend: &mut Attempt<'_>,
+    ) -> Option<Verdict> {
         let test = self.test;
-        let mut scenario = (self.make)();
-        scenario.seed = seed;
-        let needs = scenario
-            .needs()
-            .unwrap_or_else(|refusal| panic!("{test}: seed {seed}: {refusal}"));
-        let selection = select(needs, self.base.env.clone())
-            .unwrap_or_else(|refusal| panic!("{test}: seed {seed}: {refusal}"));
-        let mut label = String::new();
-        if self.reps > 1 {
-            label.push_str(&format!(", rep {}/{}", tried.rep + 1, self.reps));
+        let mut lease = None;
+        for restart in 0..=GENESIS_RESTARTS {
+            tries.attempts += 1;
+            let tried = Tried {
+                rep,
+                rerun,
+                attempt: tries.attempts,
+            };
+            let mut scenario = (self.make)();
+            scenario.seed = seed;
+            let needs = scenario
+                .needs()
+                .unwrap_or_else(|refusal| panic!("{test}: seed {seed}: {refusal}"));
+            let selection = select(needs, self.base.env.clone())
+                .unwrap_or_else(|refusal| panic!("{test}: seed {seed}: {refusal}"));
+            let mut label = String::new();
+            if self.reps > 1 {
+                label.push_str(&format!(", rep {}/{}", rep + 1, self.reps));
+            }
+            if rerun {
+                label.push_str(", solo rerun");
+            }
+            if restart > 0 {
+                label.push_str(&format!(", restart {restart}/{GENESIS_RESTARTS}"));
+            }
+            println!("{test}: on {}, seed {seed}{label}", selection.variant());
+            let lane = match rerun {
+                true => Lane::Solo,
+                false => admission::lane(&selection),
+            };
+            match &lease {
+                Some(_) => print!("{test}: {lane}, lease held"),
+                None => {
+                    let admitted = self.admission.admit(test, lane);
+                    print!("{test}: {lane}, admitted after {:?}", admitted.waited);
+                    if !admitted.beside.is_empty() {
+                        print!(" beside {}", admitted.beside.join(", "));
+                    }
+                    lease = Some(admitted);
+                }
+            }
+            if selection.backend != Backend::Sim {
+                let gated = self.admission.start_gate(selection.needs.nodes);
+                print!(
+                    "; run start gated {gated:?} (stagger {:?})",
+                    admission::stagger(selection.needs.nodes)
+                );
+            }
+            println!();
+            match backend(&mut scenario, &selection, tried) {
+                Attempted::Judged(verdict) => return Some(verdict),
+                Attempted::MarginMissed(by) => {
+                    println!("{test}: restarted: genesis bind margin missed by {by:?}");
+                    tries.restarts.push(by);
+                }
+            }
         }
-        if tried.rerun {
-            label.push_str(", solo rerun");
-        }
-        println!("{test}: on {}, seed {seed}{label}", selection.variant());
-        let lane = match tried.rerun {
-            true => Lane::Solo,
-            false => admission::lane(&selection),
-        };
-        let lease = self.admission.admit(test, lane);
-        print!("{test}: {lane}, admitted after {:?}", lease.waited);
-        if !lease.beside.is_empty() {
-            print!(" beside {}", lease.beside.join(", "));
-        }
-        if selection.backend != Backend::Sim {
-            let gated = self.admission.start_gate(selection.needs.nodes);
-            print!(
-                "; run start gated {gated:?} (stagger {:?})",
-                admission::stagger(selection.needs.nodes)
-            );
-        }
-        println!();
-        backend(&mut scenario, &selection, tried)
+        None
     }
 
     fn rep(&self, rep: u64, backend: &mut Attempt<'_>) -> Rep {
         let seed = rep_seed(self.base.needs.seed, rep);
-        let first = self.attempt(seed, Tried { rep, rerun: false }, backend);
+        let mut tries = Tries::default();
+        let Some(first) = self.attempt(seed, rep, false, &mut tries, backend) else {
+            let solo = self.attempt(seed, rep, true, &mut tries, backend);
+            let (result, note) = match solo.map(|solo| solo.result) {
+                None => (margin_missed(), None),
+                Some(solo) if solo.passed() => (solo, Some(Note::Warned(Warned::BindMargin))),
+                Some(solo @ Final::Inconclusive { .. }) => {
+                    (solo, Some(Note::Warned(Warned::AfterRerun)))
+                }
+                Some(solo) => (solo, Some(Note::AfterMarginMissed)),
+            };
+            return Rep {
+                seed,
+                result,
+                note,
+                restarts: tries.restarts,
+                first_inconclusive: false,
+                floor_only: false,
+            };
+        };
         let runtime = first.selection.backend != Backend::Sim;
-        let settled = |result: Final, note| Rep {
+        let first_inconclusive = runtime && matches!(first.result, Final::Inconclusive { .. });
+        let floor_only = first.floor_only();
+        let settled = |result: Final, note, restarts| Rep {
             seed,
             result,
             note,
-            first_inconclusive: runtime && matches!(first.result, Final::Inconclusive { .. }),
-            floor_only: first.floor_only(),
+            restarts,
+            first_inconclusive,
+            floor_only,
         };
-        let rerun = match &first.result {
-            result if result.passed() || !runtime => return settled(first.result.clone(), None),
-            Final::Vacuous { .. } => return settled(first.result.clone(), None),
+        match &first.result {
+            result if result.passed() || !runtime => {
+                return settled(first.result.clone(), None, tries.restarts);
+            }
+            Final::Vacuous { .. } => return settled(first.result.clone(), None, tries.restarts),
             Final::Fail { .. } if first.safety_violated() => {
-                return settled(first.result.clone(), None);
+                return settled(first.result.clone(), None, tries.restarts);
             }
             Final::Inconclusive { .. } if first.selection.host_bound() => {
                 let note = Some(Note::Warned(Warned::HostBound));
-                return settled(first.result.clone(), note);
+                return settled(first.result.clone(), note, tries.restarts);
             }
-            _ => Tried { rep, rerun: true },
-        };
-        let second = self.attempt(seed, rerun, backend).result;
-        let (result, note) = match (&first.result, second) {
-            (Final::Inconclusive { .. }, second) if second.passed() => (second, Note::Rerun),
-            (Final::Inconclusive { .. }, second @ Final::Inconclusive { .. }) => {
+            _ => {}
+        }
+        let second = self.attempt(seed, rep, true, &mut tries, backend);
+        let (result, note) = match (&first.result, second.map(|second| second.result)) {
+            (Final::Inconclusive { .. }, None) => (margin_missed(), Note::AfterInconclusive),
+            (failed, None) => (failed.clone(), Note::RerunMarginMissed),
+            (Final::Inconclusive { .. }, Some(second)) if second.passed() => (second, Note::Rerun),
+            (Final::Inconclusive { .. }, Some(second @ Final::Inconclusive { .. })) => {
                 (second, Note::Warned(Warned::AfterRerun))
             }
-            (Final::Inconclusive { .. }, second) => (second, Note::AfterInconclusive),
-            (failed, Final::Fail { .. }) => (failed.clone(), Note::Reproduced),
-            (failed, second) if second.passed() => (failed.clone(), Note::Intermittent),
-            (failed, second) => (failed.clone(), Note::RerunWas(second.kind())),
+            (Final::Inconclusive { .. }, Some(second)) => (second, Note::AfterInconclusive),
+            (failed, Some(Final::Fail { .. })) => (failed.clone(), Note::Reproduced),
+            (failed, Some(second)) if second.passed() => (failed.clone(), Note::Intermittent),
+            (failed, Some(second)) => (failed.clone(), Note::RerunWas(second.kind())),
         };
-        settled(result, Some(note))
+        settled(result, Some(note), tries.restarts)
     }
 
     fn log(&self, index: u64, rep: &Rep, what: &str) {
@@ -331,8 +455,8 @@ impl Runs<'_> {
             let rep = self.rep(index, backend);
             self.report(index, &rep);
             match (self.reps, rep.note) {
-                (1, None) => {}
-                (1, Some(_)) => println!("{test}: settled: {rep}"),
+                (1, None) if rep.restarts.is_empty() => {}
+                (1, _) => println!("{test}: settled: {rep}"),
                 (reps, _) => println!("{test}: rep {}/{reps}: {rep}", index + 1),
             }
             settled.reps.push(rep);
@@ -425,6 +549,7 @@ mod tests {
                 known: Some("F-sender-auth"),
             },
             note: Some(Note::Intermittent),
+            restarts: Vec::new(),
             first_inconclusive: false,
             floor_only: true,
         };

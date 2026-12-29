@@ -104,11 +104,31 @@ hold, a crash, restart or join, or txs, takes the timing lane: at most 2 at once
 queue order, never beside bulk, and a waiting timing run holds back new bulk ones.
 `PQ_HARNESS_SOLO=1` makes every run hold the host alone. A runtime run then waits on a
 host-wide start gate that spaces run starts (not the node spawns within a run, nor
-mid-run restarts) by a stagger growing with n. The run's deadlines start after both. The
-output's admission line shows the lane, the wait and the runs beside it; the header's
-TMPDIR line marks the k, stagger and costs provisional (one host). Lib tests that call a
-backend directly bypass admission. nextest has no host-wide solo of its own: tests of
-other crates take no lease. The describe pass adds `lane` and `cost` to each line.
+mid-run restarts) by a stagger growing with n. The run's deadlines start after both.
+
+Genesis is a verified lead. Every node first prepares (the UDP child parses its spec and
+builds its runtime; an in-process node thread builds its runtime); only once all are
+prepared does the runner fix genesis, at now + the proposal lead + a margin growing with
+n, and send it (UDP: a `genesis` command on the child's stdin). The node then builds
+everything genesis-dependent, opens and fsyncs its persist logs, and binds. Every node up
+at genesis must bind at least `REQUIRED_BIND_MARGIN` before slot 0's proposals open; the
+least such margin is printed as the `genesis bind margin` precondition. UDP checks it as
+soon as every node is up; in-process judges it at the end of the run. A run that misses
+it is thrown away and started afresh (a new run dir, mux or hub, and scenario value), at
+most twice; the verdict then says `[restarted: genesis bind margin missed by ..]`. An
+in-process run that missed it but saw a harness panic, a stuck node thread or a failure
+other than the liveness floor (a correct node's panic is one) is judged instead, with the
+miss as a precondition.
+If all three attempts miss, the run is retried under a solo lease: missing there too is a
+host failure (red); passing solo warns `inconclusive (bind margin)` and passes;
+inconclusive solo warns `inconclusive after a solo rerun`. Mid-run restarts take genesis
+at once and are not checked against the margin. Both margins are provisional.
+
+The output's admission line shows the lane, the wait and the runs beside it; the
+header's TMPDIR line marks the k, stagger and costs provisional (one host). Lib tests
+that call a backend directly bypass admission. nextest has no host-wide solo of its own:
+tests of other crates take no lease. The describe pass adds `lane`, `cost` and `repeat`
+(the `.repeat(n)` reps) to each line.
 
 ## 3. The value
 
@@ -786,7 +806,8 @@ duplicating `.link` and `.hold_until`.
   on the sim; at runtime it reruns (below).
 - `fail: <causes>`: an oracle fired unexpectedly, the floor failed ("liveness floor:
   no block node 3 at slot 12..=39"), the expected violation was not observed (with
-  hints), or a host failure (a node panic, a late boot, hub or mux loss). A failure that
+  hints), or a host failure (a node panic, a node not up in time, hub or mux loss, or a
+  genesis bind margin missed on every attempt). A failure that
   matches a known issue says so: `fail (known F-sender-auth — ..; pinned by ..)`.
 
 Fail outranks vacuous, which outranks inconclusive, which outranks pass; an observed
@@ -805,10 +826,11 @@ released; the output labels it `solo rerun`:
 
 | first run | action |
 |---|---|
+| missed the genesis bind margin on all three attempts | solo rerun (three attempts again): pass ⇒ warn `inconclusive (bind margin)`; inconclusive ⇒ warn `inconclusive after a solo rerun`; missed again ⇒ red host failure; otherwise red, labelled |
 | vacuous, or a fail with a safety oracle violated (`tx-committed` too) | red, no rerun |
 | inconclusive, above the timing-faithful n | warn `inconclusive (host-bound)` and pass, no rerun |
 | inconclusive | rerun: pass ⇒ `pass [rerun]`; inconclusive again ⇒ warn `inconclusive after a solo rerun` and pass; otherwise red |
-| any other fail, the liveness floor alone included | rerun for the label, red: `[intermittent 1/2]` if the rerun passes, `[reproduced 2/2]` if it fails, else `[rerun vacuous]` or `[rerun inconclusive]` |
+| any other fail, the liveness floor alone included | rerun for the label, red: `[intermittent 1/2]` if the rerun passes, `[reproduced 2/2]` if it fails, else `[rerun vacuous]`, `[rerun inconclusive]` or `[rerun margin-missed]` |
 
 A warning goes to stderr as `::warning title=pq-harness::<test> ..` (a GitHub annotation
 in CI) and as a JSON line in `warnings.jsonl` in the admission dir, keyed by
