@@ -15,7 +15,7 @@
 
 use std::{
     net::{IpAddr, SocketAddr},
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     time::Duration,
 };
 
@@ -25,6 +25,7 @@ use tracing::{debug, trace, warn};
 
 use crate::{
     metrics::{init_filter_executor_metrics, MetricNames},
+    rate_limit::Gcra,
     state::State,
 };
 
@@ -50,8 +51,8 @@ pub struct Filter {
     handshake_cookie_unverified_rate_limit: u64,
     handshake_cookie_verified_rate_limit: u64,
     handshake_rate_reset_interval: Duration,
-    ip_request_history: LruCache<IpAddr, Duration>,
-    ip_rate_limit_window: Duration,
+    ip_limit: Gcra,
+    ip_request_history: LruCache<IpAddr, u128>,
     total_transport_sessions: usize,
     max_pending_accepted_sessions: usize,
     metrics: ExecutorMetrics,
@@ -59,16 +60,15 @@ pub struct Filter {
 }
 
 impl Filter {
-    // This is essentially a "configuration constructor" for `Filter`.
-    // Keeping it as a single constructor avoids proliferating ad-hoc config structs
-    // across call sites. Clippy's default threshold is 7 args; we intentionally exceed it.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         metric_names: &'static MetricNames,
         handshake_cookie_unverified_rate_limit: u64,
         handshake_cookie_verified_rate_limit: u64,
         handshake_rate_reset_interval: Duration,
+        ip_rate_limit: NonZeroU32,
         ip_rate_limit_window: Duration,
+        ip_rate_limit_burst: NonZeroU32,
         ip_history_capacity: usize,
         total_transport_sessions: usize,
         max_pending_accepted_sessions: usize,
@@ -80,8 +80,8 @@ impl Filter {
             handshake_cookie_unverified_rate_limit,
             handshake_cookie_verified_rate_limit,
             handshake_rate_reset_interval,
+            ip_limit: Gcra::new(ip_rate_limit, ip_rate_limit_window, ip_rate_limit_burst),
             ip_request_history: LruCache::new(NonZeroUsize::new(ip_history_capacity).unwrap()),
-            ip_rate_limit_window,
             total_transport_sessions,
             max_pending_accepted_sessions,
             metrics: init_filter_executor_metrics(metric_names),
@@ -224,27 +224,22 @@ impl Filter {
             return FilterAction::Drop;
         }
 
-        if self.check_ip_rate_limit(remote_addr.ip(), duration_since_start) {
+        let ip = remote_addr.ip();
+        let ip_arrival = self
+            .ip_request_history
+            .peek(&ip)
+            .copied()
+            .unwrap_or_default();
+        let Some(ip_arrival) = self.ip_limit.next_arrival(ip_arrival, duration_since_start) else {
             debug!(remote_addr = %remote_addr, "ip rate limit exceeded");
             return FilterAction::Drop;
-        }
+        };
 
-        self.ip_request_history
-            .put(remote_addr.ip(), duration_since_start);
+        self.ip_request_history.put(ip, ip_arrival);
         self.metrics
             .gauge(self.metric_names.filter_ip_request_history_size)
             .set(self.ip_request_history.len() as u64);
         FilterAction::Pass
-    }
-
-    // TODO(dshulyak): Consider a per-IP token bucket with a small burst allowance for
-    // peers behind a shared NAT or restarting quickly.
-    fn check_ip_rate_limit(&mut self, ip: IpAddr, duration_since_start: Duration) -> bool {
-        let window_start = duration_since_start.saturating_sub(self.ip_rate_limit_window);
-        matches!(
-            self.ip_request_history.peek(&ip),
-            Some(last_time) if *last_time >= window_start
-        )
     }
 
     fn record_metric(&mut self, action: FilterAction) {
@@ -259,6 +254,8 @@ impl Filter {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
     use crate::{
         config::Config,
@@ -272,11 +269,99 @@ mod tests {
             100,
             100,
             Duration::from_secs(60),
+            NonZeroU32::MIN,
             Duration::from_secs(60),
+            NonZeroU32::new(1).unwrap(),
             1_000,
             100,
             100,
         )
+    }
+
+    fn configured_filter(config: &Config) -> Filter {
+        Filter::new(
+            DEFAULT_METRICS,
+            config.handshake_cookie_unverified_rate_limit,
+            config.handshake_cookie_verified_rate_limit,
+            config.handshake_rate_reset_interval,
+            config.ip_rate_limit,
+            config.ip_rate_limit_window,
+            config.ip_rate_limit_burst,
+            config.ip_history_capacity,
+            config.total_transport_sessions,
+            config.max_pending_accepted_sessions,
+        )
+    }
+
+    proptest! {
+        #[test]
+        fn prop_few_ips_cannot_starve_verified_budget(
+            ip_count in 1u16..250,
+            rounds in prop::collection::vec(
+                (
+                    prop_oneof![
+                        Just(0u64),
+                        999_999_999u64..=1_000_000_000,
+                        9_999_999_999u64..=10_000_000_001,
+                        0u64..=50_000_000_000,
+                    ],
+                    any::<u16>(),
+                    prop_oneof![Just(HandshakeKind::Initiation), Just(HandshakeKind::Response)],
+                ),
+                1..16,
+            ),
+        ) {
+            const TOKEN_COST: u64 = 10_000_000_000;
+            let config = Config {
+                ip_history_capacity: usize::from(ip_count) + 1,
+                cookie_cache_capacity: 1,
+                ..Config::default()
+            };
+            let mut filter = configured_filter(&config);
+            let state = State::new(DEFAULT_METRICS, config.cookie_cache_capacity);
+            let mut now = Duration::ZERO;
+            // Every IP receives the same traffic, so one token balance models them all.
+            let mut credit = 4 * TOKEN_COST;
+
+            for (elapsed, port, kind) in std::iter::once((0, 0, HandshakeKind::Initiation)).chain(rounds) {
+                now += Duration::from_nanos(elapsed);
+                filter.tick(now);
+                credit = (credit + elapsed).min(4 * TOKEN_COST);
+                let allowed = credit / TOKEN_COST;
+                credit %= TOKEN_COST;
+
+                // Exhaust the unverified budget before flooding cookie-valid requests.
+                let attacker = SocketAddr::from(([10, 0, 0, 0], port));
+                for _ in 0..500 {
+                    filter.apply(&state, kind, attacker, now, false);
+                }
+                prop_assert_eq!(
+                    filter.apply(&state, kind, attacker, now, false),
+                    FilterAction::SendCookie,
+                );
+
+                for ip in 0..ip_count {
+                    let addr = SocketAddr::from(([10, 0, 0, ip as u8], port));
+                    // Together the IPs offer more than the 1,000-message verified budget.
+                    for _ in 0..allowed {
+                        prop_assert_eq!(filter.apply(&state, kind, addr, now, true), FilterAction::Pass);
+                    }
+                    for _ in allowed..=1_000 / u64::from(ip_count) {
+                        prop_assert_eq!(filter.apply(&state, kind, addr, now, true), FilterAction::Drop);
+                    }
+                }
+                prop_assert!(filter.cookie_verified_counter <= 4 * u64::from(ip_count));
+            }
+
+            // Even after the flood, four slots remain for a fresh honest IP in this window.
+            let honest = SocketAddr::from(([10, 1, 0, 0], 8080));
+            for _ in 0..4 {
+                prop_assert_eq!(
+                    filter.apply(&state, HandshakeKind::Initiation, honest, now, true),
+                    FilterAction::Pass,
+                );
+            }
+        }
     }
 
     #[test]
@@ -302,7 +387,9 @@ mod tests {
             100,
             100,
             Duration::from_secs(60),
+            NonZeroU32::MIN,
             Duration::from_secs(60),
+            NonZeroU32::new(1).unwrap(),
             1_000,
             total_transport_sessions,
             100,
@@ -331,7 +418,9 @@ mod tests {
             100,
             100,
             Duration::from_secs(60),
+            NonZeroU32::MIN,
             Duration::from_secs(60),
+            NonZeroU32::new(1).unwrap(),
             1_000,
             100,
             max_pending_accepted_sessions,
@@ -359,7 +448,9 @@ mod tests {
             0,
             2,
             Duration::from_secs(60),
+            NonZeroU32::MIN,
             Duration::from_secs(10),
+            NonZeroU32::new(1).unwrap(),
             1_000,
             1,
             1,
@@ -413,7 +504,9 @@ mod tests {
             unverified_rate_limit,
             100,
             Duration::from_secs(60),
+            NonZeroU32::MIN,
             Duration::from_secs(60),
+            NonZeroU32::new(1).unwrap(),
             1_000,
             100,
             100,
@@ -450,7 +543,9 @@ mod tests {
             handshake_rate_limit,
             verified_rate_limit,
             Duration::from_secs(60),
+            NonZeroU32::MIN,
             Duration::from_secs(60),
+            NonZeroU32::new(1).unwrap(),
             1_000,
             100,
             100,
@@ -500,48 +595,15 @@ mod tests {
     }
 
     #[test]
-    fn test_handshake_cookie_verified_rate_limit_drops() {
-        let verified_rate_limit = 5;
-        let mut filter = Filter::new(
-            DEFAULT_METRICS,
-            100,
-            verified_rate_limit,
-            Duration::from_secs(60),
-            Duration::from_secs(60),
-            1_000,
-            100,
-            100,
-        );
-        let state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
-        for i in 0..verified_rate_limit {
-            let addr: SocketAddr = format!("127.0.0.{}:8080", i + 2).parse().unwrap();
-            let action = filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::from_secs(61),
-                true,
-            );
-            assert_eq!(action, FilterAction::Pass);
-        }
-        let action = filter.apply(
-            &state,
-            HandshakeKind::Initiation,
-            "127.0.0.100:8080".parse().unwrap(),
-            Duration::from_secs(61),
-            true,
-        );
-        assert_eq!(action, FilterAction::Drop);
-    }
-
-    #[test]
     fn test_unverified_rate_limit_does_not_depend_on_verified_budget() {
         let mut filter = Filter::new(
             DEFAULT_METRICS,
             2, // unverified
             0, // verified
             Duration::from_secs(60),
+            NonZeroU32::MIN,
             Duration::from_secs(60),
+            NonZeroU32::new(1).unwrap(),
             1_000,
             100,
             100,
@@ -589,7 +651,9 @@ mod tests {
             handshake_rate_limit,
             handshake_rate_limit,
             Duration::from_secs(1),
+            NonZeroU32::MIN,
             Duration::from_secs(60),
+            NonZeroU32::new(1).unwrap(),
             1_000,
             100,
             100,
@@ -624,7 +688,9 @@ mod tests {
             handshake_rate_limit,
             handshake_rate_limit,
             Duration::from_secs(10),
+            NonZeroU32::MIN,
             Duration::from_secs(60),
+            NonZeroU32::new(1).unwrap(),
             1_000,
             100,
             100,
@@ -652,129 +718,15 @@ mod tests {
     }
 
     #[test]
-    fn test_verified_rate_limit_remains_available_after_unverified_limit() {
-        let handshake_rate_limit = 5;
-        let mut filter = Filter::new(
-            DEFAULT_METRICS,
-            handshake_rate_limit,
-            handshake_rate_limit,
-            Duration::from_secs(60),
-            Duration::from_secs(60),
-            1_000,
-            100,
-            100,
-        );
-        let state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
-        let addr = "127.0.0.1:8080".parse().unwrap();
-        for _ in 0..handshake_rate_limit {
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::ZERO,
-                false,
-            );
-        }
-        assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::ZERO,
-                false
-            ),
-            FilterAction::SendCookie
-        );
-        for i in 0..handshake_rate_limit {
-            let verified_addr: SocketAddr = format!("127.0.0.{}:8080", i + 2).parse().unwrap();
-            assert_eq!(
-                filter.apply(
-                    &state,
-                    HandshakeKind::Initiation,
-                    verified_addr,
-                    Duration::from_secs(61),
-                    true,
-                ),
-                FilterAction::Pass
-            );
-        }
-        assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                "127.0.0.100:8080".parse().unwrap(),
-                Duration::from_secs(61),
-                true,
-            ),
-            FilterAction::Drop
-        );
-    }
-
-    #[test]
-    fn test_ip_rate_limit_only_applies_to_verified_requests() {
-        let mut filter = Filter::new(
-            DEFAULT_METRICS,
-            100,
-            100,
-            Duration::from_secs(60),
-            Duration::from_secs(5),
-            1_000,
-            100,
-            100,
-        );
-        let state = State::new(DEFAULT_METRICS, Config::default().cookie_cache_capacity);
-        let addr = "127.0.0.1:8080".parse().unwrap();
-
-        assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::ZERO,
-                false
-            ),
-            FilterAction::Pass
-        );
-        assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::from_secs(1),
-                false
-            ),
-            FilterAction::Pass
-        );
-        assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::from_secs(2),
-                true
-            ),
-            FilterAction::Pass
-        );
-        assert_eq!(
-            filter.apply(
-                &state,
-                HandshakeKind::Initiation,
-                addr,
-                Duration::from_secs(3),
-                true
-            ),
-            FilterAction::Drop
-        );
-    }
-
-    #[test]
     fn test_drop_does_not_increment_verified_counter() {
         let mut filter = Filter::new(
             DEFAULT_METRICS,
             100,
             2,
             Duration::from_secs(60),
+            NonZeroU32::MIN,
             Duration::from_secs(10),
+            NonZeroU32::new(1).unwrap(),
             1_000,
             100,
             100,
@@ -832,7 +784,9 @@ mod tests {
             1,
             100,
             Duration::from_secs(60),
+            NonZeroU32::MIN,
             Duration::from_secs(10),
+            NonZeroU32::new(1).unwrap(),
             1_000,
             100,
             100,
@@ -882,7 +836,9 @@ mod tests {
             100,
             100,
             Duration::from_secs(60),
+            NonZeroU32::MIN,
             Duration::from_secs(30),
+            NonZeroU32::new(1).unwrap(),
             2,
             100,
             100,

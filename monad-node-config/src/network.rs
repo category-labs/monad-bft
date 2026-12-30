@@ -13,7 +13,10 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::net::Ipv4Addr;
+use std::{
+    net::Ipv4Addr,
+    num::{NonZeroU32, NonZeroU64},
+};
 
 use monad_types::DEFAULT_MTU;
 use serde::Deserialize;
@@ -57,6 +60,30 @@ pub struct NodeNetworkConfig {
 
     #[serde(default = "default_tcp_rate_limit_burst")]
     pub tcp_rate_limit_burst: u32,
+
+    /// Cookie-unverified WireAuth handshake quota per fixed window per UDP socket.
+    #[serde(default = "default_udp_unverified_handshake_budget")]
+    pub udp_unverified_handshake_budget: u64,
+
+    /// Cookie-verified WireAuth handshake quota per fixed window per UDP socket.
+    #[serde(default = "default_udp_verified_handshake_budget")]
+    pub udp_verified_handshake_budget: u64,
+
+    /// Fixed window for both global WireAuth handshake quotas in milliseconds.
+    #[serde(default = "default_udp_handshake_rate_window_ms")]
+    pub udp_handshake_rate_window_ms: NonZeroU64,
+
+    /// Cookie-verified WireAuth handshake quota per remote IP per window.
+    #[serde(default = "default_udp_per_ip_handshake_limit")]
+    pub udp_per_ip_handshake_limit: NonZeroU32,
+
+    /// Cookie-verified WireAuth handshake burst per remote IP.
+    #[serde(default = "default_udp_per_ip_handshake_burst")]
+    pub udp_per_ip_handshake_burst: NonZeroU32,
+
+    /// Per-IP WireAuth handshake window in milliseconds. Zero disables the per-IP limit.
+    #[serde(default = "default_udp_per_ip_handshake_window_ms")]
+    pub udp_per_ip_handshake_window_ms: u64,
 
     #[serde(default = "default_signature_verifications_per_second")]
     pub signature_verifications_per_second: u32,
@@ -104,6 +131,30 @@ fn default_tcp_rate_limit_rps() -> u32 {
 
 fn default_tcp_rate_limit_burst() -> u32 {
     200
+}
+
+fn default_udp_unverified_handshake_budget() -> u64 {
+    500
+}
+
+fn default_udp_verified_handshake_budget() -> u64 {
+    1_000
+}
+
+fn default_udp_handshake_rate_window_ms() -> NonZeroU64 {
+    NonZeroU64::new(1_000).unwrap()
+}
+
+fn default_udp_per_ip_handshake_limit() -> NonZeroU32 {
+    NonZeroU32::MIN
+}
+
+fn default_udp_per_ip_handshake_burst() -> NonZeroU32 {
+    NonZeroU32::new(4).unwrap()
+}
+
+fn default_udp_per_ip_handshake_window_ms() -> u64 {
+    10_000
 }
 
 fn default_signature_verifications_per_second() -> u32 {
