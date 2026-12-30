@@ -32,31 +32,46 @@ use monad_mcp_common::{
 };
 use monad_mcp_da::stub::{
     self as mcp_da, DAConfig, DAMessage, DAOutbound, DARuntime, FirstHopDissemination,
-    validate_header,
+    InvalidEncoding, validate_header,
 };
 use monad_pq_api::{
     ChorusDAEvent, Component, EpochHandle, Inbound, Lane, Proposal, ProposalDAEvent, ProposalId,
-    ProposalScope, SignedProposalHeader, Slot, Timestamp, WirePriority,
+    ProposalScope, SignedProposalHeader, Slot, Timestamp, TimestampDelta, WirePriority,
     da::{DAInput, DAOutput},
 };
+
+// A ProposalResp of Chain Sync carries one whole proposal and must fit the
+// leanudp limit of 512 KiB, so a larger proposal is invalid (F-proposal-size).
+pub const MAX_PROPOSAL_LEN: usize = 400 << 10;
+
+// The slots past CapAgreed that DA keeps, for the pulls of peers just behind.
+// After that Chain Sync serves the proposal (F-da-keep).
+const KEEP_AFTER_CAP: u64 = 10;
 
 pub struct Da {
     runtime: DARuntime,
     credential: NodeCredential,
     epoch_handle: EpochHandle,
-    retention: u64,
     // the headers DA reported (HeaderReceived), kept while DA keeps the slot
     headers: BTreeMap<Slot, Vec<(Lane, SignedProposalHeader)>>,
     outbox: VecDeque<DAOutput>,
 }
 
 impl Da {
-    pub fn new(config: DAConfig, credential: NodeCredential, epoch_handle: EpochHandle) -> Self {
+    pub fn new(
+        delta: TimestampDelta,
+        credential: NodeCredential,
+        epoch_handle: EpochHandle,
+    ) -> Self {
+        // deviation(F-da-keep): a constant, not [da].completed_slot_retention
+        let config = DAConfig {
+            completed_slot_retention: KEEP_AFTER_CAP,
+            delta,
+        };
         Self {
             runtime: DARuntime::new(config, credential.node_id, epoch_handle.clone()),
             credential,
             epoch_handle,
-            retention: config.completed_slot_retention,
             headers: BTreeMap::new(),
             outbox: VecDeque::new(),
         }
@@ -114,7 +129,7 @@ impl Da {
         self.runtime.handle_slot_lifecycle(event);
         if let McpSlotLifecycle::CapAdvance { cap } = event {
             // as the runtime's close_slots
-            let kept = cap.checked_sub(self.retention).unwrap_or(Slot::MIN);
+            let kept = cap.checked_sub(KEEP_AFTER_CAP).unwrap_or(Slot::MIN);
             self.headers.retain(|&slot, _| slot >= kept);
         }
     }
@@ -132,8 +147,11 @@ impl Da {
 
     // Resolved precedes the Consensus event, as mcp-node routes the message
     // to finalization before the event to Cadence.
-    fn event(&mut self, slot: Slot, event: ChorusDAEvent) {
+    fn event(&mut self, slot: Slot, mut event: ChorusDAEvent) {
         let lane = event.j;
+        if let ProposalDAEvent::Resolved(_, resolved) = &mut event.event {
+            reject_oversized(resolved);
+        }
         match &event.event {
             ProposalDAEvent::HeaderReceived(header) => {
                 self.headers
@@ -161,6 +179,15 @@ impl Da {
     }
 }
 
+fn reject_oversized(resolved: &mut Result<Bytes, InvalidEncoding>) {
+    let oversized = resolved
+        .as_ref()
+        .is_ok_and(|bytes| bytes.len() > MAX_PROPOSAL_LEN);
+    if oversized {
+        *resolved = Err(InvalidEncoding);
+    }
+}
+
 impl Component for Da {
     type Input = DAInput;
     type Output = DAOutput;
@@ -173,7 +200,7 @@ impl Component for Da {
                 self.runtime.ingest(message, &sender, now)
             }
             DAInput::Lifecycle(event) => {
-                if let Some(event) = event.to_mcp_for_da() {
+                if let Some(event) = event.to_mcp() {
                     self.handle_lifecycle(event);
                 }
             }
@@ -238,6 +265,9 @@ pub fn check_proposal(
         return ProposalCheck::Mismatch;
     };
     if header.scope() != scope || !validate_header(header, &validators, &proposer) {
+        return ProposalCheck::Mismatch;
+    }
+    if bytes.len() > MAX_PROPOSAL_LEN {
         return ProposalCheck::Mismatch;
     }
     let scheme = header.header.scheme;

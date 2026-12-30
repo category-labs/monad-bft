@@ -407,7 +407,7 @@ The following properties come from the rules by argument, not from a check in th
 
 1. The slot puts its record in front of the outputs of the call (`save`, `chorus.rs:566`). The Conductor hands out the windows record before its other outputs (`poll`, `conductor.rs:369`).
 2. Cadence holds back all outputs of a call until its records are taken (`collect`, `cadence.rs:126`; `poll_persists`, `cadence.rs:220`).
-3. The node appends the records to the store after each call, and syncs the store once before it releases its own outputs (`monad-pq-node/src/node.rs:144`, `node.rs:358`; `monad-pq-node/src/persist.rs:222`). A failed write or sync stops the process.
+3. The node appends the records to the store after each call, and syncs the store once before it releases its own outputs (`monad-pq-node/src/node.rs:144`, `node.rs:361`; `monad-pq-node/src/persist.rs:222`). A failed write or sync stops the process.
 
 **What a restart does.** CODA-41 to CODA-46, CODA-54 and CODA-64. A crash before the write loses the whole call, and nothing of it was sent. A crash after the write repeats the recorded messages. Own messages of views that were left or skipped are no longer in the record, so they are not repeated after a restart, although the network repeated them before it.
 
@@ -420,7 +420,7 @@ Every row was checked against the code. The identifiers are from `docs/pq-node-a
 | Id | Limit | Where |
 |---|---|---|
 | F-instant-order | The network node picks between a received message and a due timer in no fixed order, so CODA-38 can go either way. A leader's SAFE that arrives exactly at entry + 2Δ may come too late. The finding itself is about votes in Quantum Chorus; the same loop drives Coda. | `tokio::select!`, `monad-pq-node/src/async_node.rs:70` |
-| F-coda-repeat-interval, F-repeat-after-cut | By default the first repeat of a lost message comes 2Δ after its send. That is as long as the 2Δ timers, so one lost message can cost a view. Later gaps grow to 8Δ, and up to 9Δ with the offset, so a message lost in a long cut comes again late. The configuration warns only when the first gap is above the 5Δ view timeout. | `monad-pq-node/src/config.rs:139-150`, `monad-pq-net/src/repeater.rs:29-30` |
+| F-coda-repeat-interval, F-repeat-after-cut | By default the first repeat of a lost message comes 2Δ after its send. That is as long as the 2Δ timers, so one lost message can cost a view. Later gaps grow to 8Δ, and up to 9Δ with the offset, so a message lost in a long cut comes again late. The configuration warns only when the first gap is above the 5Δ view timeout. | `monad-pq-node/src/config.rs:141-152`, `monad-pq-net/src/repeater.rs:29-30` |
 | F-coda-leader-count | Leaders rotate by index, not by stake. Many light faulty validators can lead most views, which costs time. | `coda.rs:47` |
 | F-coda-view-hidden | A commit through Coda does not say which view decided. | `chorus.rs:300` |
 | F-cadence-unsigned, F-spoofing | Coda, `Finalized` and window messages are unsigned. Whoever can speak as a weak set of validators can make a validator finalize a well-formed metablock or a window deadline of its choice, and can steer Coda. | `wire: message.rs:155`, `window.rs:211` |

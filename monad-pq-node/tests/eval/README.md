@@ -89,15 +89,17 @@ A variable that is unset adds nothing to a record: `params.payload_bytes`,
 
 `EVAL_PAYLOAD_BYTES` switches every validator to the node's fixed source:
 random bytes, every proposal exactly this long, so a slot carries 5 times
-that. The bound is the node's (`proposal.max_payload_bytes` at most 1 MiB,
-the largest message d33 encodes); the suite rejects 0 and anything above.
+that. The bound is the largest valid proposal, 400 KiB
+(`monad_pq_da::MAX_PROPOSAL_LEN`, F-proposal-size); the suite rejects 0 and
+anything above.
 Below the bound the limit is the uplink: the DA sends a multiple of every
 proposal, about 1 Mbit/s per validator and KB of proposal at n = 8 and 16
 (`traffic.sent_mbps_per_node`, a mean over the whole run with its start-up
 and tail, so the steady rate is higher: 16 000 bytes 19 / 21 Mbit/s over 150
 slots, 256 000 bytes 258 / 276 Mbit/s over 60 slots, every slot on time).
-At 1 MiB the 1 Gbit/s uplink is overloaded: 99 / 79 of 186 lanes of correct
-proposers were lost in 60 slots and latencies grow through the run.
+Before that bound, at 1 MiB, the 1 Gbit/s uplink was overloaded: 99 / 79 of
+186 lanes of correct proposers were lost in 60 slots and latencies grew
+through the run.
 Check `lanes.lost_correct`
 and `traffic.sent_mbps_per_node` before reading anything else from a run
 with large proposals, and expect memory to grow with the size (the hollow

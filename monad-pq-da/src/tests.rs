@@ -21,17 +21,17 @@ use monad_mcp_common::{
     spec::ProposalHeader as _,
     stub::{NodeId, Scheme},
 };
-use monad_mcp_da::stub::{
-    DAConfig, DAMessage, DAOutbound, FirstHopDissemination, InvalidEncoding, taint,
-};
+use monad_mcp_da::stub::{DAMessage, DAOutbound, FirstHopDissemination, InvalidEncoding, taint};
 use monad_pq_api::{
     ChorusDACommand, Component, EpochHandle, Inbound, Lane, Proposal, ProposalDAEvent,
     ProposalScope, SignedProposalHeader, Slot, SlotLifecycle, Timestamp, WirePriority,
+    chain_sync::ChainSyncMessage,
     da::{DAInput, DAOutput},
 };
+use monad_pq_net::wire::{Fits as _, WireMessage};
 use monad_pq_test_util::{SCHEME, credential, epoch_of, header, header_by};
 
-use super::{Da, ProposalCheck, check_proposal};
+use super::{Da, KEEP_AFTER_CAP, MAX_PROPOSAL_LEN, ProposalCheck, check_proposal};
 
 const N: u64 = 4;
 const SLOT: Slot = Slot(5);
@@ -47,11 +47,7 @@ fn payload() -> Bytes {
 }
 
 fn da(validator: u64, epoch: &EpochHandle) -> Da {
-    let config = DAConfig {
-        completed_slot_retention: 1,
-        delta: DELTA,
-    };
-    Da::new(config, credential(NodeId::dummy(validator)), epoch.clone())
+    Da::new(DELTA, credential(NodeId::dummy(validator)), epoch.clone())
 }
 
 fn open(da: &mut Da, slot: Slot, deadline: Timestamp) {
@@ -478,14 +474,16 @@ fn headers_are_dropped_with_the_slots_the_runtime_closes() {
     let cached = |da: &Da| da.headers.keys().copied().collect::<Vec<_>>();
     assert_eq!(cached(&peer), [Slot(5), Slot(6), Slot(7)]);
 
-    // DA keeps slots past CapAgreed, for lagging peers' pulls
-    let agreed = SlotLifecycle::CapAgreed { cap: Slot(7) };
-    peer.handle(Timestamp::GENESIS, DAInput::Lifecycle(agreed));
-    assert_eq!(cached(&peer), [Slot(5), Slot(6), Slot(7)]);
-
-    // cap 7 with a retention of one keeps slot 6
+    // execution does not bear on what DA keeps
     let executed = SlotLifecycle::ExecAgreed { cap: Slot(7) };
     peer.handle(Timestamp::GENESIS, DAInput::Lifecycle(executed));
+    assert_eq!(cached(&peer), [Slot(5), Slot(6), Slot(7)]);
+
+    // a cap more than KEEP_AFTER_CAP past slot 5 drops it, and keeps slot 6
+    let agreed = SlotLifecycle::CapAgreed {
+        cap: Slot(6 + KEEP_AFTER_CAP),
+    };
+    peer.handle(Timestamp::GENESIS, DAInput::Lifecycle(agreed));
     assert_eq!(cached(&peer), [Slot(6), Slot(7)]);
     outputs(&mut peer);
 
@@ -606,6 +604,66 @@ fn a_hollow_header_matches_only_its_bytes() {
     other[0] ^= 1;
     assert_eq!(
         check_proposal(&epoch, SCOPE, &hollow, &Bytes::from(other)),
+        ProposalCheck::Mismatch
+    );
+}
+
+fn payload_of(len: usize) -> Bytes {
+    (0..len).map(|i| (i * 31 % 251) as u8).collect()
+}
+
+// what the proposer's own DA reports for its proposal: to Chain Sync, to Cadence
+fn own_verdicts(len: usize) -> (Option<bool>, Option<bool>) {
+    let epoch = epoch_of(N);
+    let mut proposer = da(PROPOSER, &epoch);
+    open(&mut proposer, SLOT, Timestamp::GENESIS);
+    propose(&mut proposer, Timestamp::GENESIS, payload_of(len));
+    let mut to_chain_sync = None;
+    let mut to_cadence = None;
+    for output in outputs(&mut proposer) {
+        match output {
+            DAOutput::Resolved { message, .. } => to_chain_sync = Some(message.is_some()),
+            DAOutput::Consensus(_, event) => {
+                if let ProposalDAEvent::Resolved(_, resolved) = event.event {
+                    to_cadence = Some(resolved.is_ok());
+                }
+            }
+            _ => {}
+        }
+    }
+    (to_chain_sync, to_cadence)
+}
+
+#[test]
+fn a_proposal_over_the_size_limit_is_invalid() {
+    assert_eq!(own_verdicts(MAX_PROPOSAL_LEN), (Some(true), Some(true)));
+    assert_eq!(
+        own_verdicts(MAX_PROPOSAL_LEN + 1),
+        (Some(false), Some(false))
+    );
+}
+
+// the reason for the limit: Chain Sync serves a proposal in one message
+#[test]
+fn a_proposal_response_at_the_size_limit_fits_the_transport() {
+    let epoch = epoch_of(N);
+    let largest = payload_of(MAX_PROPOSAL_LEN);
+    let response = ChainSyncMessage::ProposalResp {
+        scope: SCOPE,
+        header: header(&epoch, SCOPE, &largest),
+        bytes: largest,
+    };
+    let wire = WireMessage::ChainSync(alloy_rlp::encode(&response).into());
+    assert!(wire.fits());
+}
+
+#[test]
+fn a_pulled_proposal_over_the_size_limit_does_not_match() {
+    let epoch = epoch_of(N);
+    let large = payload_of(MAX_PROPOSAL_LEN + 1);
+    let header = header(&epoch, SCOPE, &large);
+    assert_eq!(
+        check_proposal(&epoch, SCOPE, &header, &large),
         ProposalCheck::Mismatch
     );
 }

@@ -59,7 +59,7 @@ Cadence acts on `CapAgreed` only, and does not check its cap. It ignores the oth
 | Windows past the completion cap's window whose messages are accepted | | `WINDOWS_AHEAD`, a constant | 2 |
 
 The first four are in the `[cadence]` table of the node's configuration file; G is at the top level (`monad-mcp-node/src/config.rs:62-67, 256-283`).
-The field `lag_threshold` of that table is not used (`monad-pq-node/src/config.rs:170-178`).
+The field `lag_threshold` of that table is not used (`monad-pq-node/src/config.rs:181-189`).
 
 Checks:
 
@@ -111,7 +111,7 @@ The sender is the node id that the transport reports.
 
 **Repeats.** A window message for window v is sent with `SlotStage::CapAgreed(last slot of window v + 1)` (`conductor.rs:493-498`).
 The network repeats it until it gets `CapAgreed` with a cap above that slot (`monad-pq-net/src/repeater.rs:159-165`). The halt of the agreement on v does not end it.
-The first repeat comes 2 Delta after the send. Each later gap is twice the one before, up to 8 Delta, and gets an offset of at most an eighth of the gap (`monad-pq-node/src/config.rs:183-187`, `repeater.rs:29-30, 59-78`). Nothing sets a gap back, also not a message of a peer.
+The first repeat comes 2 Delta after the send. Each later gap is twice the one before, up to 8 Delta, and gets an offset of at most an eighth of the gap (`monad-pq-node/src/config.rs:194-198`, `repeater.rs:29-30, 59-78`). Nothing sets a gap back, also not a message of a peer.
 Test: `a_window_is_kept_until_the_cap_passes_the_next_one`.
 
 The repeater sends a message for a slot below the highest cap that it was told once and does not keep it (`repeater.rs:118-121`). This cannot happen to a window message: the last slot of v + 1 is never below the agreed cap while v is live.
@@ -159,7 +159,7 @@ Test: `on_time_every_window_has_its_natural_deadline`.
 
 **COND-2.** Cadence starts at the driver's call to `recovered`, or at the first input other than a new epoch handle or a lifecycle event other than `CapAgreed`, or at the first `handle_due`.
 Code: `cadence.rs:95-101, 179-218, 241-244`.
-The node calls `recovered` before anything else (`node.rs:305-325`).
+The node calls `recovered` before anything else (`node.rs:308-328`).
 
 ### Input to the agreement on the next window
 
@@ -477,7 +477,7 @@ The node does not check that its own parameters satisfy such a relation.
 Coda's record is described in its specification. It contains the own messages, whether the input was given, and the first votes behind an own CANDIDATE or VOTE-2.
 The stored formats are RLP lists (`persist.rs:209-322`).
 
-**Order.** All records of a call are handed over before any output of that call is released (`cadence.rs:167-169, 220-223`). The node then syncs its stores to disk before anything leaves the node (`monad-pq-node/src/node.rs:356-363`). Components inside the node can see an output before that sync.
+**Order.** All records of a call are handed over before any output of that call is released (`cadence.rs:167-169, 220-223`). The node then syncs its stores to disk before anything leaves the node (`monad-pq-node/src/node.rs:359-366`). Components inside the node can see an output before that sync.
 A new input, vote, deadline or halt of a window is therefore on disk before the message that reveals it is sent.
 
 **Agreed cap.** The commands come in this order: the agreed cap, the list of windows if one was dropped or changed, and the removal of slot records below the cap (`runtime.rs:136-142, 274-289`). A crash after the first leaves old windows in the store; they are skipped at start (COND-36).
@@ -496,7 +496,7 @@ Tests: `an_agreed_cap_is_written_before_the_windows_it_drops` (`runtime.rs`), `a
 - messages that had arrived for windows without a record.
 
 Without a store, or with an empty one, the validator starts at window 0 with agreed cap 0.
-Without `[pq].persist_dir` the binary runs only if `[pq].ephemeral = true` is set (`monad-pq-node/src/config.rs:100-112`).
+Without `[pq].persist_dir` the binary runs only if `[pq].ephemeral = true` is set (`monad-pq-node/src/config.rs:102-114`).
 
 ## 9. Known limits and defects
 

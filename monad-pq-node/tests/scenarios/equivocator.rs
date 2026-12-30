@@ -187,11 +187,7 @@ pub fn equivocator(
         let config = config();
         let node: Node = Node::new(&config, stores).expect("config builds");
         let delta = config.node.cadence.delta;
-        let twin = Da::new(
-            config.node.da.runtime(delta),
-            config.node.credential(),
-            node.epoch_handle().clone(),
-        );
+        let twin = Da::new(delta, config.node.credential(), node.epoch_handle().clone());
         let router = Equivocator {
             inner: NodeRouter::new(config.node.proposal.encoding_scheme),
             scheme: config.node.proposal.encoding_scheme,

@@ -48,7 +48,8 @@ What DA does with its inputs (in this list, paths are in `monad-mcp-da/src/` unl
 - Without any pin, DA pulls signed headers while the lane keeps no proposal. Once the chunks of one proposal came from validators with more than one third of the stake, DA asks up to three of these senders for the signed header, and again after 2 Delta. This has no lower time limit, so a header that the proposer did not deliver can still arrive before D and make the proposal a vote target (`proposer_rc/mod.rs:150-153`, `328-333`, `proposer_rc/unverified.rs:118-149`).
 - After a `Pin`, DA pulls the missing header and chunks from the named holders and from the proposer, which DA adds itself. It pulls no earlier than D + Delta and in rounds 2 Delta apart. A round asks every holder for the missing chunks that this holder owns, and the next three holders in turn also for the header and this node's own chunks. A holder that was not asked yet, whether from the first pin or a later one, is asked for all of this at once: when the pin arrives, or, for a pin before D + Delta, at the first DA pass or pin of the lane from then on. So the first pull goes to all holders of the first pin, not only to three. Pins add up; none removes an earlier one (DA's own `runtime.rs:48-56`, `slot_rc.rs:100-109`, `proposer_rc/mod.rs:97`, `302-319`, `proposer_rc/recovery.rs:28`, `78-108`, `144-159`).
 - After `Halt` DA drops the lane's other pins but keeps and serves what it holds (`proposer_rc/mod.rs:323-325`).
-- DA ignores `Halted`, is not told `CapAgreed`, and drops a slot when `ExecAgreed` passes it by a configured number of slots, 50 by default (DA's own `runtime.rs:145-190`, `monad-pq-api/src/lifecycle.rs:57-65`).
+- DA ignores `Halted` and `ExecAgreed`. It drops a slot once `CapAgreed` is more than 10 slots above it (`KEEP_AFTER_CAP`), so that peers just behind can still pull its chunks. After that Chain Sync serves the proposal (F-da-keep; DA's own `runtime.rs:145-190`, `monad-pq-da/src/lib.rs:47-49, 128-135`, `monad-pq-api/src/lifecycle.rs:52-64`).
+- A decoded proposal longer than 400 KiB (`MAX_PROPOSAL_LEN`) is reported as invalid, to Chorus and to Chain Sync alike (F-proposal-size; `monad-pq-da/src/lib.rs:43-45, 150-154, 182-189`).
 
 From Coda two terms are used: a **view** is one numbered attempt to agree, starting with view 0; **EMPTY** is a decision for no input at all.
 
@@ -61,7 +62,7 @@ From Coda two terms are used: a **view** is one numbered attempt to agree, start
 | Validators | `MAX_VALIDATORS` | at most 300 (`monad-mcp-common/src/lib.rs:286`) |
 | Headers, and separately own-chunk reports, kept per lane for the vote | `MAX_TRACKED` | 8 (`slot/availability.rs:25`) |
 | Failed signature checks remembered per sender id | `MAX_FORGERIES` | 8 (`slot/chorus.rs:50`) |
-| Time from a send to the first repeat | `[pq].repeater_first_gap_ms` | default 2 Delta (`monad-pq-net/src/repeater.rs:29`, `monad-pq-node/src/config.rs:183-187`) |
+| Time from a send to the first repeat | `[pq].repeater_first_gap_ms` | default 2 Delta (`monad-pq-net/src/repeater.rs:29`, `monad-pq-node/src/config.rs:194-198`) |
 | Longest gap between two repeats, without the offset | `[pq].repeater_max_gap_ms` | default 8 Delta (`monad-pq-net/src/repeater.rs:30`) |
 
 All thresholds weigh stake, never the number of validators.

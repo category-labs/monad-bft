@@ -44,7 +44,7 @@ use monad_pq_cadence::{
     Cadence, CadenceWireMsg,
     persist::{PersistKey, PersistValue},
 };
-use monad_pq_da::Da;
+use monad_pq_da::{Da, MAX_PROPOSAL_LEN};
 use monad_pq_discovery::PeerDiscovery;
 use monad_pq_epoch::Epoch;
 use monad_pq_ledger::Ledger;
@@ -201,11 +201,14 @@ impl<W> Node<NodeRouter, W> {
             .cadence()
             .map_err(|_| "cadence.sync_boundary_slots exceeds slots_per_window")?;
         let cadence = Cadence::new(cadence_config, epoch_handle.clone());
-        let da_config = node_config.da.runtime(node_config.cadence.delta);
-        let da = Da::new(da_config, credential, epoch_handle.clone());
+        let da = Da::new(node_config.cadence.delta, credential, epoch_handle.clone());
 
         let planner = node_config.planner(epoch_handle.clone());
-        let limit = node_config.proposal.proposal_size_limit();
+        // the mcp default of a random source is 1 MiB; an explicit larger value fails validate
+        let limit = node_config
+            .proposal
+            .proposal_size_limit()
+            .min(MAX_PROPOSAL_LEN);
         let proposing = match node_config.proposal.source {
             SourceKind::Random => {
                 Proposing::random(planner, RandomSource::log_uniform(limit, node_config.rng()))

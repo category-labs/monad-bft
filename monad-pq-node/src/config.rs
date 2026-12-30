@@ -20,7 +20,8 @@
 //!
 //! deviation(F-config-unused): of the mcp tables, `cadence.lag_threshold`
 //! (no peer-trusted CapAdvance, F-conductor-cap) and
-//! `repeater.certificate_retention` (no certificates, F-repeat) are unused.
+//! `repeater.certificate_retention` (no certificates, F-repeat) and
+//! `da.completed_slot_retention` (a constant, F-da-keep) are unused.
 
 use std::{
     fs,
@@ -40,6 +41,7 @@ use monad_pq_cadence::{
     conductor::{ConductorConfig, InvalidConductorConfig},
 };
 use monad_pq_coda::VIEW_TIMEOUT;
+use monad_pq_da::MAX_PROPOSAL_LEN;
 use monad_pq_net::{
     network::RepeaterConfig,
     transport::{NetworkConfig, dataplane::DataplaneVariant},
@@ -147,6 +149,15 @@ impl Config {
                 first_gap_ms = repeater.first_gap.as_millis(),
                 "[pq].repeater_first_gap_ms exceeds Coda's view timeout"
             );
+        }
+        if let Some(bytes) = self.node.proposal.max_payload_bytes
+            && bytes > MAX_PROPOSAL_LEN
+        {
+            return Err(format!(
+                "proposal.max_payload_bytes {bytes} exceeds the largest valid proposal \
+                 ({MAX_PROPOSAL_LEN}, F-proposal-size)"
+            )
+            .into());
         }
         Ok(())
     }
@@ -470,6 +481,20 @@ vote_refresh_ms = 700
         assert!(load("repeater_max_gap_ms = 1").is_err());
         // above the default max gap of 8 delta
         assert!(load("repeater_first_gap_ms = 100000").is_err());
+    }
+
+    // a ProposalResp carries one whole proposal (F-proposal-size)
+    #[test]
+    fn a_payload_limit_above_the_largest_valid_proposal_is_refused() {
+        let without = CONFIG.split("[pq]").next().expect("a prefix");
+        let load = |bytes: usize| {
+            let proposal = format!("[proposal]\nmax_payload_bytes = {bytes}");
+            let config =
+                Config::from_toml(&format!("{without}\n{proposal}\n[pq]\nephemeral = true\n"))?;
+            config.validate().map(|()| config)
+        };
+        assert!(load(MAX_PROPOSAL_LEN).is_ok());
+        assert!(load(MAX_PROPOSAL_LEN + 1).is_err());
     }
 
     #[test]

@@ -57,6 +57,7 @@ The router (`monad-pq-node/src/router.rs`) connects them:
 - DA's `Resolved` reaches Chain Sync only for a valid proposal (293-303). Test: `only_a_valid_resolved_proposal_reaches_chain_sync` (`router.rs`).
 
 **Who serves what.** Chain Sync serves metablocks and proposals from its log. State Sync serves only execution state.
+DA keeps the chunks of a slot until `CapAgreed` is more than 10 slots above it. After that only Chain Sync serves the proposal (F-da-keep, `monad-pq-da/src/lib.rs:47-49`).
 State Sync downloads a state while the executed cap of the Ledger is below the floor of Chain Sync. It targets the highest state that a weak quorum voted once that state covers the floor, asks the voters in turn, and gives the Ledger the most advanced received state that a strong quorum voted exactly and that covers the floor (`monad-pq-sync/src/state_sync.rs:341-414`).
 The Ledger keeps every block entry at or above its executed cap. It takes a state only if the state is ahead of that cap, then drops the kept entries below the new cap and executes the kept entries above it (`monad-pq-ledger/src/lib.rs:59-99`).
 
@@ -72,9 +73,10 @@ The Ledger keeps every block entry at or above its executed cap. It takes a stat
 | Most proposal asks open at once | `max_proposal_requests` | 16 | `max_proposal_requests` |
 
 Delta is `[cadence].delta`, 150 ms by default, so the defaults are 300 ms and 1.5 s.
-Code: `monad-pq-api/src/chain_sync.rs:124-151`, `monad-pq-node/src/config.rs:190-203, 290-300`. An unknown key in the section is an error. `[cadence].lag_threshold` is a different, unused parameter. Only `keep` and the refresh interval come from the design. The others are guesses for a simulation to tune (F-cs-defaults).
+Code: `monad-pq-api/src/chain_sync.rs:124-151`, `monad-pq-node/src/config.rs:201-214, 301-311`. An unknown key in the section is an error. `[cadence].lag_threshold` is a different, unused parameter. Only `keep` and the refresh interval come from the design. The others are guesses for a simulation to tune (F-cs-defaults).
 
-**Checks at the start of the binary** (`Config::validate`, `monad-pq-node/src/config.rs:120-138`; test `the_chain_sync_bounds_are_checked` there). A zero `keep`, `recent_votes`, `max_proposal_requests` or duration is refused. Tests that build a node directly skip the checks.
+**Checks at the start of the binary** (`Config::validate`, `monad-pq-node/src/config.rs:122-140`; test `the_chain_sync_bounds_are_checked` there). A zero `keep`, `recent_votes`, `max_proposal_requests` or duration is refused. A `[proposal].max_payload_bytes` above 400 KiB is refused too (`config.rs:153-161`; test `a_payload_limit_above_the_largest_valid_proposal_is_refused`). Tests that build a node directly skip the checks.
+The node limits its own proposals to 400 KiB (`monad-pq-node/src/node.rs:206-211`), and DA treats a larger proposal as invalid (F-proposal-size).
 Not checked: whether `recent_votes` is large enough for the Conductor's window parameters (F-cs-vote-limit).
 
 Formulas:
@@ -140,7 +142,7 @@ Code: `monad-pq-api/src/chain_sync.rs:34-53`. Tests: `a_prefix_extends_by_the_ha
 
 **CS-2.** When Chain Sync is built, then its log is empty at the start prefix that the node gives it, and its first output is `BlockFloor(start cap)`. The node gives it the prefix of genesis.
 Entry i of the log is slot floor + i. Each entry has the metablock, the proposal with its header for exactly each included lane, and the prefix through the slot.
-Code: `mod.rs:101-122`, `log.rs:41-135`, `monad-pq-node/src/node.rs:234`. Test: `a_node_starts_with_a_floor_at_its_start`.
+Code: `mod.rs:101-122`, `log.rs:41-135`, `monad-pq-node/src/node.rs:237`. Test: `a_node_starts_with_a_floor_at_its_start`.
 
 ### Inputs
 
@@ -242,9 +244,9 @@ Code: `asking.rs:56-71`, `mod.rs:281-291`. Tests: `a_metablock_request_fails_whe
 **CS-22.** When a call ends, then the pending slots are visited in slot order. A slot qualifies if it was pulled or is overdue, and if it has a holder or is the log end. For each included lane of a qualifying slot that has no kept proposal with its id and no open ask, a holder of the slot is chosen at random among those that did not fail for that lane, and asked with `ProposalReq { scope, pid }`. At most `max_proposal_requests` asks are open at once. If no holder is left for a lane, its ask ends and its failed holders are forgotten.
 Code: `mod.rs:602-667`. Tests: `a_slot_proposal_from_a_peer_is_pulled_once_overdue`, `pulled_metablocks_and_proposals_become_block_entries`.
 
-**CS-23.** When a `ProposalResp { scope, header, bytes }` arrives, from any sender, then it is used only if a pending slot needs a proposal id at that lane that is not kept. It is accepted if the header hashes to that id and `check_proposal` matches: the header names this slot and lane and carries a valid signature of the lane's proposer, the header has the length of the bytes, and encoding the bytes again gives the same proposal id. The encoding is repeated with a placeholder key derived from the proposer's node id. Only the ids are compared, so the new signature does not matter. This holds for the simulation-only hollow schemes too.
+**CS-23.** When a `ProposalResp { scope, header, bytes }` arrives, from any sender, then it is used only if a pending slot needs a proposal id at that lane that is not kept. It is accepted if the header hashes to that id and `check_proposal` matches: the header names this slot and lane and carries a valid signature of the lane's proposer, the bytes are at most 400 KiB (`MAX_PROPOSAL_LEN`), the header has the length of the bytes, and encoding the bytes again gives the same proposal id. The encoding is repeated with a placeholder key derived from the proposer's node id. Only the ids are compared, so the new signature does not matter. This holds for the simulation-only hollow schemes too.
 If it is accepted, the proposal is kept and the ask of the lane ends (CS-4). If it is not, the sender fails, if it is the holder asked for that lane.
-Code: `mod.rs:373-411`, `monad-pq-da/src/lib.rs:229-254`. Tests: `a_proposal_response_with_another_header_fails_its_sender`, `a_proposal_response_whose_bytes_do_not_re_encode_fails_its_sender`, `an_unasked_response_counts_only_if_it_is_valid_and_needed`; `a_hollow_header_matches_only_its_bytes` (`monad-pq-da/src/tests.rs`).
+Code: `mod.rs:373-411`, `monad-pq-da/src/lib.rs:256-284`. Tests: `a_proposal_response_with_another_header_fails_its_sender`, `a_proposal_response_whose_bytes_do_not_re_encode_fails_its_sender`, `an_unasked_response_counts_only_if_it_is_valid_and_needed`; `a_hollow_header_matches_only_its_bytes`, `a_pulled_proposal_over_the_size_limit_does_not_match` (`monad-pq-da/src/tests.rs`).
 
 ### Restart
 
@@ -302,7 +304,7 @@ Code: `mod.rs:124-127, 257-263`.
 - the vote is cast when the epoch handle arrives, which in the node comes after every component recovered.
 
 With an empty store the log starts at the start prefix (CS-2).
-Code: `mod.rs:741-759`, `log.rs:90-109`, `monad-pq-node/src/node.rs:305-325`. Tests: `a_restart_recovers_the_stored_log_and_votes_its_end`, `the_store_holds_the_log_and_a_restart_leaves_the_floor_alone`, `the_recovered_log_ends_at_a_record_that_does_not_chain` (`log.rs`); scenarios `restart::a_crashed_validator_recovers_from_its_stores`, `restart::a_validator_crashing_before_its_first_chained_slot_catches_up`.
+Code: `mod.rs:741-759`, `log.rs:90-109`, `monad-pq-node/src/node.rs:308-328`. Tests: `a_restart_recovers_the_stored_log_and_votes_its_end`, `the_store_holds_the_log_and_a_restart_leaves_the_floor_alone`, `the_recovered_log_ends_at_a_record_that_does_not_chain` (`log.rs`); scenarios `restart::a_crashed_validator_recovers_from_its_stores`, `restart::a_validator_crashing_before_its_first_chained_slot_catches_up`.
 
 ### Pseudocode
 
@@ -388,7 +390,7 @@ Decoding fails if the proposals do not fit the metablock, by count or by proposa
 
 **When.** A record is written when an entry is appended (CS-6). A raised floor writes `Forget { below: floor }`, and a record of the floor alone if the log is then empty (CS-24, CS-27).
 
-**Order with outputs.** The node hands the records of a call to the store before it takes an output of that call, and it syncs the stores to disk before anything leaves the node (`monad-pq-node/src/node.rs:110-149, 356-363`). Components inside the node can see an output before that sync.
+**Order with outputs.** The node hands the records of a call to the store before it takes an output of that call, and it syncs the stores to disk before anything leaves the node (`monad-pq-node/src/node.rs:110-149, 359-366`). Components inside the node can see an output before that sync.
 A vote therefore leaves only after the entries up to its log end, or the record of its floor, are on disk.
 No vote is stored.
 
@@ -415,7 +417,6 @@ Ids refer to `docs/pq-node-api/findings.md`. Each entry was checked against the 
 | F-cs-vote-limit | Each validator keeps the last 32 prefixes of each other validator, not the highest. A validator whose log end moved more than 32 times since a prefix that it shares with another holder has pushed that prefix out, and a laggard that hears both agrees no prefix. At W = 100 and p = 60 that is 140 moves. Ignored test: `a_vote_per_open_slot_does_not_evict_the_one_at_the_lower_cap`. With 142 recent votes it passes: `recent_votes_over_the_open_slots_keep_the_one_at_the_lower_cap`. The configuration does not check `recent_votes` against the window. |
 | F-cs-serial-pull | One holder is asked at a time, and each silent one costs `request_timeout`, 1.5 s by default. Asks for proposals are the same for each lane. Ignored scenario: `findings::a_pull_does_not_wait_for_every_silent_voter`. |
 | F-cs-range | One response carries the whole range of a pull. About 3000 full metablocks fit the 512 KiB of the transport. With the default `keep` of 4000, a node between about 3100 and 4000 slots behind, with full metablocks, gets no answer. Every holder it asks fails, and it restarts once validators with two-thirds of the stake show that they do not hold its log end. |
-| F-cs-frame | A `ProposalResp` longer than the transport's 512 KiB is dropped, so a proposal that large cannot be pulled. The random proposal source of the node makes proposals of up to 1 MiB by default. |
 | F-cs-epoch | Every count uses the validator table at the log end (CS-30). A node far behind weighs the votes with an old table. Nothing changes while the epoch is static. |
 | F-ss-floor | `ExecAgreed` comes from a state certificate that waits for the node's own execution, so a node trims its log no further than it executed (CS-27). The log of a slow node grows. |
 | F-transport-auth, F-sender-auth | The transport drops messages of nodes outside the peer table (CS-25). But the session key of a node is derived from its public node number, so anyone can compute it, and the sender is not really authenticated yet (`monad-pq-net/src/transport/sessions.rs:300-306`). |
@@ -435,6 +436,7 @@ These ids mark deliberate choices that the rules above already describe:
 | F-cs-anchor, F-path-sync | A response carries its prior and must lead to the target or to an agreed prefix. | CS-19 |
 | F-cs-same-responder, F-cs-stale-pull, F-cs-repeated-progress | A random holder that did not fail, the failures of one pull, and the check of each answer as a whole. | CS-17 to CS-21 |
 | F-cs-proposal-check, F-cs-hollow, F-cs-none, F-cs-invalid | How a pulled proposal is checked. Only valid proposals reach Chain Sync. | CS-4, CS-23 |
+| F-cs-frame, F-proposal-size | A proposal above 400 KiB is invalid, so every `ProposalResp` of a valid proposal fits the 512 KiB of the transport. | section 2, CS-23 |
 | F-cs-jump | The restart at the agreed head replaces the anchor of State Sync. | CS-24 |
 | F-cert-local | A cert is a stub that no component sends. | CS-14 |
 | F-cs-path | How others learn that a slot came from a pull. | section 1 |

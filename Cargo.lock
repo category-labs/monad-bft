@@ -6156,10 +6156,12 @@ dependencies = [
 name = "monad-pq-da"
 version = "0.1.0"
 dependencies = [
+ "alloy-rlp",
  "bytes",
  "monad-mcp-common",
  "monad-mcp-da",
  "monad-pq-api",
+ "monad-pq-net",
  "monad-pq-test-util",
  "tracing",
 ]

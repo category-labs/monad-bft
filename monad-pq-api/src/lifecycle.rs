@@ -51,19 +51,8 @@ impl SlotStage {
 
 impl SlotLifecycle {
     // The event for a reused mcp component, which knows a single cap
-    // (`CapAdvance`). deviation(F-lifecycle-map): DA prunes at ExecAgreed so
-    // lagging peers can still pull chunks after CapAgreed; Proposing and
-    // Epoch stop at CapAgreed.
-    pub fn to_mcp_for_da(self) -> Option<monad_mcp_common::SlotLifecycle> {
-        use monad_mcp_common::SlotLifecycle as Mcp;
-        match self {
-            Self::Opened { slot, deadline } => Some(Mcp::Opened { slot, deadline }),
-            Self::Halted { slot } => Some(Mcp::Completed { slot }),
-            Self::CapAgreed { .. } => None,
-            Self::ExecAgreed { cap } => Some(Mcp::CapAdvance { cap }),
-        }
-    }
-
+    // (`CapAdvance`). deviation(F-lifecycle-map): DA, Proposing and Epoch
+    // stop at CapAgreed. DA keeps a slot a few slots longer (F-da-keep).
     pub fn to_mcp(self) -> Option<monad_mcp_common::SlotLifecycle> {
         use monad_mcp_common::SlotLifecycle as Mcp;
         match self {

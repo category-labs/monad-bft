@@ -159,7 +159,7 @@ pub enum DAOutput { Consensus(Slot, ChorusDAEvent),
                     Resolved { scope, header: SignedProposalHeader, message: Option<Bytes> },  // Err(InvalidEncoding) → None (F-da-adapter); header: F-cs-proposal-check
                     Send(DAOutbound /* Outbound<DAMessage, Vec<NodeId>> */) /* F-da-v2 */ }
 ```
-- `to_mcp_for_da` maps ExecAgreed → mcp CapAdvance and drops CapAgreed (`monad-pq-api/src/lifecycle.rs:40-48`; `monad_pq_da::check_proposal` (`monad-pq-da/src/lib.rs:151`) checks a pulled proposal against its header: `Matches` | `Mismatch` | `Unverifiable`; test `da_prunes_at_exec_agreed_not_cap_agreed`).
+- DA maps the lifecycle with `to_mcp`, as the other mcp components do: CapAgreed becomes mcp CapAdvance, and DA keeps a slot until the cap is more than 10 past it (F-da-keep; `monad-pq-api/src/lifecycle.rs:56`). `monad_pq_da::check_proposal` (`monad-pq-da/src/lib.rs:244`) checks a pulled proposal against its header: `Matches` | `Mismatch` | `Unverifiable`; test `headers_are_dropped_with_the_slots_the_runtime_closes`).
 - **Missing:**
   - `Epoch` (`monad-pq-da/src/lib.rs:56-58`). By code reading, the `expect`s at `monad-mcp-da/src/runtime.rs:219-225` would panic at the next epoch (F-epoch-inputs).
   - A `Decodable` signal and a re-query command (F-da-wait, F-da-cap).
@@ -257,7 +257,7 @@ pub struct StateVote { pub cap: Slot, pub state_root: StateRoot }        // F-st
   - `RepeatUntil::Commit` has no PQ meaning (F-repeat).
   - `CapAgreed` is not replayed after a restart (F-cap-not-replayed).
 - **Chose:**
-  - Cadence is the only origin of all four events. Each consumer maps them itself (`to_mcp`, `to_mcp_for_da`).
+  - Cadence is the only origin of all four events. Each consumer maps them itself (`to_mcp`).
   - The repeater, Proposing and Epoch use `CapAgreed`.
   - DA prunes at `ExecAgreed`, so laggards can still pull chunks after `CapAgreed` (F-lifecycle-map).
 - **API should say:**

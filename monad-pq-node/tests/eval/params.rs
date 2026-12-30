@@ -123,9 +123,7 @@ impl Cutoff {
     }
 }
 
-// the largest proposal the DA scheme encodes (the node's
-// `ProposalConfig::MAX_PROPOSAL_SIZE_LIMIT`)
-pub const MAX_PAYLOAD_BYTES: usize = 1 << 20;
+pub const MAX_PAYLOAD_BYTES: usize = monad_pq_da::MAX_PROPOSAL_LEN;
 
 // without MCP_SIM_THREADS, runs of this many validators or more use the
 // parallel engine
