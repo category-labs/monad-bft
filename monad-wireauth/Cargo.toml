@@ -34,5 +34,9 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 name = "manager_bench"
 harness = false
 
+[[bench]]
+name = "timestamp_bench"
+harness = false
+
 [[example]]
 name = "demo"
