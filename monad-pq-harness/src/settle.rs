@@ -28,12 +28,13 @@ use crate::{
     admission::{self, Admission, Lane},
     host::GENESIS_RESTARTS,
     known,
-    oracle::{Final, Verdict},
+    oracle::{Axes, Final, Verdict},
     scenario::Scenario,
-    select::{Backend, Selection, select},
+    select::{Backend, Selection},
 };
 
 const DISTORTED_SUMMARY: u64 = 5;
+const DISTORTED_RUNS: &str = "distorted runs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Tried {
@@ -120,12 +121,27 @@ pub(crate) struct Rep {
     pub result: Final,
     pub note: Option<Note>,
     pub restarts: Vec<Duration>,
+    pub axes: Option<Axes>,
     distorted: bool,
     floor_only: bool,
     known: Option<&'static str>,
 }
 
 impl Rep {
+    #[cfg(test)]
+    pub(crate) fn judged(verdict: &Verdict, note: Option<Note>) -> Self {
+        Self {
+            seed: verdict.selection.needs.seed,
+            result: verdict.result.clone(),
+            note,
+            restarts: Vec::new(),
+            axes: Some(verdict.axes()),
+            distorted: false,
+            floor_only: false,
+            known: None,
+        }
+    }
+
     pub(crate) fn passed(&self) -> bool {
         self.result.passed() || matches!(self.note, Some(Note::Warned(_)))
     }
@@ -243,12 +259,8 @@ impl Distortion {
 
     fn distorted(&self) -> Option<String> {
         let count = self.count.fetch_add(1, Ordering::Relaxed) + 1;
-        (count >= DISTORTED_SUMMARY && !self.summarized.swap(true, Ordering::Relaxed)).then(|| {
-            format!(
-                "::warning title=pq-harness::{count} timing runs distorted: host likely outside \
-                 envelope"
-            )
-        })
+        (count >= DISTORTED_SUMMARY && !self.summarized.swap(true, Ordering::Relaxed))
+            .then(|| format!("{count} runtime runs distorted: host likely outside envelope"))
     }
 }
 
@@ -312,7 +324,9 @@ impl Runs<'_> {
             let needs = scenario
                 .needs()
                 .unwrap_or_else(|refusal| panic!("{test}: seed {seed}: {refusal}"));
-            let selection = select(needs, self.base.env.clone())
+            let selection = self
+                .base
+                .reselect(needs)
                 .unwrap_or_else(|refusal| panic!("{test}: seed {seed}: {refusal}"));
             let mut label = String::new();
             if self.reps > 1 {
@@ -379,6 +393,7 @@ impl Runs<'_> {
                 result,
                 note,
                 restarts: tries.restarts,
+                axes: solo.as_ref().map(Verdict::axes),
                 distorted: solo.as_ref().is_some_and(Verdict::distorted),
                 floor_only: false,
                 known: solo.as_ref().and_then(Verdict::known),
@@ -389,30 +404,39 @@ impl Runs<'_> {
         let distorted_floor = first.distorted_floor();
         let floor_only = first.floor_only();
         let known = first.known();
-        let settled = |result: Final, note, restarts| Rep {
+        let settled = |result: Final, note, restarts, axes| Rep {
             seed,
             result,
             note,
             restarts,
+            axes,
             distorted,
             floor_only,
             known,
         };
+        let as_first =
+            |note, restarts| settled(first.result.clone(), note, restarts, Some(first.axes()));
         match &first.result {
             result if result.passed() || !runtime => {
-                return settled(first.result.clone(), None, tries.restarts);
+                return as_first(None, tries.restarts);
             }
-            Final::Vacuous { .. } => return settled(first.result.clone(), None, tries.restarts),
+            Final::Vacuous { .. } => return as_first(None, tries.restarts),
             Final::Fail { .. } if first.safety_violated() => {
-                return settled(first.result.clone(), None, tries.restarts);
+                return as_first(None, tries.restarts);
             }
             Final::Inconclusive { .. } if first.selection.host_bound() && !distorted_floor => {
                 let note = Some(Note::Warned(Warned::HostBound));
-                return settled(first.result.clone(), note, tries.restarts);
+                return as_first(note, tries.restarts);
             }
             _ => {}
         }
         let second = self.attempt(seed, rep, true, &mut tries, backend);
+        let axes_of = |result: &Final| {
+            let mut verdicts = [Some(&first), second.as_ref()].into_iter().flatten();
+            verdicts
+                .find(|verdict| verdict.result == *result)
+                .map(Verdict::axes)
+        };
         if distorted_floor && let Some(second) = &second {
             let (result, note) = match &second.result {
                 solo if solo.passed() => (first.result.clone(), Note::Warned(Warned::Distorted)),
@@ -422,7 +446,8 @@ impl Runs<'_> {
                 }
                 solo => (solo.clone(), Note::AfterInconclusive),
             };
-            return settled(result, Some(note), tries.restarts);
+            let axes = axes_of(&result);
+            return settled(result, Some(note), tries.restarts, axes);
         }
         let (result, note) = match (&first.result, &second) {
             (Final::Inconclusive { .. }, None) => (margin_missed(), Note::AfterInconclusive),
@@ -442,23 +467,20 @@ impl Runs<'_> {
                 rerun => (failed.clone(), Note::RerunWas(rerun.kind())),
             },
         };
-        settled(result, Some(note), tries.restarts)
+        let axes = axes_of(&result);
+        settled(result, Some(note), tries.restarts, axes)
     }
 
     fn log(&self, index: u64, rep: &Rep, what: &str) {
+        let variant = self.base.variant();
         let line = LogLine {
-            run: run_key(),
-            test: self.test,
-            rep: index,
-            seed: rep.seed,
-            warning: what,
-            reasons: rep.reasons(),
+            rep: Some(index + 1),
+            seed: Some(rep.seed),
             known: rep.known(),
+            backend: self.base.crossed.then_some(variant.as_str()),
+            ..LogLine::new(self.test, what, rep.reasons())
         };
-        let line = serde_json::to_string(&line).expect("a warning serializes");
-        if let Err(error) = self.admission.warn(&line) {
-            eprintln!("{}: {error}", self.admission.warnings().display());
-        }
+        line.append(self.admission);
     }
 
     fn report(&self, index: u64, rep: &Rep) {
@@ -479,7 +501,8 @@ impl Runs<'_> {
         if rep.distorted
             && let Some(summary) = self.distortion.distorted()
         {
-            let _ = writeln!(io::stderr(), "{summary}");
+            let _ = writeln!(io::stderr(), "::warning title=pq-harness::{summary}");
+            LogLine::new(self.test, DISTORTED_RUNS, vec![summary]).append(self.admission);
         }
     }
 
@@ -504,15 +527,44 @@ impl Runs<'_> {
 }
 
 #[derive(Serialize)]
-struct LogLine<'a> {
-    run: String,
-    test: &'a str,
-    rep: u64,
-    seed: u64,
-    warning: &'a str,
-    reasons: Vec<String>,
+pub(crate) struct LogLine<'a> {
+    pub run: String,
+    pub test: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    known: Option<&'static str>,
+    pub rep: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    pub warning: &'a str,
+    pub reasons: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cross_backend: Option<&'static str>,
+}
+
+impl<'a> LogLine<'a> {
+    pub(crate) fn new(test: &'a str, warning: &'a str, reasons: Vec<String>) -> Self {
+        Self {
+            run: run_key(),
+            test,
+            rep: None,
+            seed: None,
+            warning,
+            reasons,
+            known: None,
+            backend: None,
+            cross_backend: None,
+        }
+    }
+
+    pub(crate) fn append(&self, admission: &Admission) {
+        let line = serde_json::to_string(self).expect("a warning serializes");
+        if let Err(error) = admission.warn(&line) {
+            eprintln!("{}: {error}", admission.warnings().display());
+        }
+    }
 }
 
 fn escaped(text: &str) -> String {
@@ -546,7 +598,14 @@ fn run_key() -> String {
 
 #[cfg(test)]
 mod tests {
+    use monad_pq_api::da::Scheme;
+
     use super::*;
+    use crate::{
+        admission::AdmissionDir,
+        scenario::Question,
+        select::{Env, select},
+    };
 
     #[test]
     fn rep_zero_keeps_the_base_seed_and_later_reps_differ() {
@@ -569,9 +628,50 @@ mod tests {
         assert_eq!(printed, [DISTORTED_SUMMARY as usize - 1]);
         assert_eq!(
             lines[printed[0]].as_deref(),
-            Some(
-                "::warning title=pq-harness::5 timing runs distorted: host likely outside envelope"
-            )
+            Some("5 runtime runs distorted: host likely outside envelope")
+        );
+    }
+
+    #[test]
+    fn the_distortion_summary_also_goes_to_the_warnings_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        let admission = Admission::new(AdmissionDir::owned(dir.path().join("leases")), 1);
+        let distortion = Distortion::new();
+        for _ in 1..DISTORTED_SUMMARY {
+            distortion.distorted();
+        }
+        let make = || {
+            Scenario::new(Question::Runtime, 4)
+                .slots(8)
+                .scheme(Scheme::D33Secp)
+        };
+        let base = select(make().needs().expect("needs"), Env::default()).expect("selected");
+        let runs = Runs {
+            make: &make,
+            reps: 1,
+            base: &base,
+            test: "settle::tests::summary",
+            admission: &admission,
+            distortion: &distortion,
+        };
+        let rep = Rep {
+            seed: 1,
+            result: Final::Pass,
+            note: None,
+            restarts: Vec::new(),
+            axes: None,
+            distorted: true,
+            floor_only: false,
+            known: None,
+        };
+        runs.report(0, &rep);
+        let text = std::fs::read_to_string(admission.warnings()).expect("a warnings file");
+        let line: serde_json::Value = serde_json::from_str(text.trim()).expect("one JSON line");
+        assert_eq!(line["test"], "settle::tests::summary");
+        assert_eq!(line["warning"], DISTORTED_RUNS);
+        assert_eq!(
+            line["reasons"][0],
+            "5 runtime runs distorted: host likely outside envelope"
         );
     }
 
@@ -584,6 +684,7 @@ mod tests {
             },
             note: Some(Note::Warned(Warned::Distorted)),
             restarts: Vec::new(),
+            axes: None,
             distorted: true,
             floor_only: false,
             known: Some("F-sender-auth"),
@@ -608,6 +709,7 @@ mod tests {
             },
             note: Some(Note::Intermittent),
             restarts: Vec::new(),
+            axes: None,
             distorted: false,
             floor_only: true,
             known: None,

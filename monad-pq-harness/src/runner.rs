@@ -20,6 +20,7 @@ use std::{
     fs::OpenOptions,
     io::Write,
     ops::Range,
+    panic::{self, AssertUnwindSafe},
     sync::{Arc, Mutex, atomic::Ordering},
     thread,
     time::Duration,
@@ -35,20 +36,21 @@ use crate::{
     admission::{self, Admission, LaneKind},
     behavior, child,
     configgen::ConfigGen,
+    cross,
     files::{self, RunDir},
     inprocess,
     offset::Offset,
     oracle::{Verdict, judge},
     rules::{Action, Armed, Board, Boots, Count, View, arm_ops, release_gate, summed},
     run_record::{
-        FragmentCount, InjectCount, InjectCounters, RunRecords, RunView, delivered_flags,
+        self, FragmentCount, InjectCount, InjectCounters, RunRecords, RunView, delivered_flags,
     },
     scenario::{
-        Change, Check, Needs, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild,
-        SimObserver, Storage, WireScope, boots,
+        Change, Needs, Persist, Scenario, SimAct, SimCheck, SimHatches, SimNodeBuild, SimObserver,
+        Storage, WireScope, boots,
     },
-    select::{Backend, Env, Refusal, Selection, select},
-    settle::{Attempted, Distortion, Runs},
+    select::{Backend, Env, Refusal, Selection, crossable, select},
+    settle::{Attempt, Attempted, Distortion, Runs, Tried},
     sim::{
         LATENCY, NodeSpec, Observer, SimMessage, SimNode, at_deadline, clock_diff, crash_at,
         inject_at, inject_fragment_at, jittered_over, network_of, parallel_check_threads,
@@ -72,6 +74,7 @@ struct Description<'a> {
     lane: Option<LaneKind>,
     cost: Option<u64>,
     repeat: u64,
+    crossable: Vec<Backend>,
     env: &'a Env,
 }
 
@@ -97,6 +100,10 @@ pub fn run(make: impl Fn() -> Scenario) {
                 .map(|selection| admission::lane(selection).kind()),
             cost: planned.as_ref().ok().map(admission::cost),
             repeat: scenario.repeat,
+            crossable: planned.as_ref().map_or(Vec::new(), |selection| {
+                let others = crossable(selection);
+                others.iter().map(|other| other.backend).collect()
+            }),
             env: &env,
         };
         describe(&path, &description);
@@ -121,13 +128,34 @@ pub fn run(make: impl Fn() -> Scenario) {
         admission: &admission,
         distortion: &DISTORTION,
     };
-    let settled = runs.settle(&mut |scenario, selection, tried| {
+    let mut attempt = |scenario: &mut Scenario, selection: &Selection, tried: Tried| {
         backend(scenario, selection, &test, tried.attempt)
-    });
-    assert!(settled.passed(), "{test}: {settled}");
+    };
+    if let Err(failed) = settle_and_cross(&runs, &mut attempt) {
+        panic!("{test}: {failed}");
+    }
 }
 
-fn backend(scenario: &mut Scenario, selection: &Selection, test: &str, attempt: u32) -> Attempted {
+fn settle_and_cross(runs: &Runs<'_>, attempt: &mut Attempt<'_>) -> Result<(), String> {
+    let settled = runs.settle(attempt);
+    if !settled.passed() {
+        return Err(settled.to_string());
+    }
+    if runs.base.env.cross_backend() {
+        let compared = cross::rerun(runs, settled, &crossable(runs.base), attempt);
+        if !compared.passed() {
+            return Err(compared.to_string());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn backend(
+    scenario: &mut Scenario,
+    selection: &Selection,
+    test: &str,
+    attempt: u32,
+) -> Attempted {
     match selection.backend {
         Backend::Sim => run_sim(scenario, selection).into(),
         Backend::InProcess => inprocess::run(scenario, selection, attempt),
@@ -140,20 +168,39 @@ pub(crate) fn judge_and_check(
     selection: &Selection,
     records: &RunRecords,
 ) -> Verdict {
-    let verdict = judge(records, selection);
-    report_and_check(scenario, &verdict, records);
+    let mut verdict = judge(records, selection);
+    report_and_check(scenario, &mut verdict, records);
     verdict
 }
 
-pub(crate) fn report_and_check(scenario: &mut Scenario, verdict: &Verdict, records: &RunRecords) {
+pub(crate) fn report_and_check(
+    scenario: &mut Scenario,
+    verdict: &mut Verdict,
+    records: &RunRecords,
+) {
     println!("{}", verdict.judged());
-    run_checks(scenario.take_checks(), records, &verdict.selection.needs);
-}
-
-fn run_checks(checks: Vec<Check>, records: &RunRecords, needs: &Needs) {
+    let checks = scenario.take_checks();
+    let needs = &verdict.selection.needs;
     let view = RunView::new(records, &needs.wire_rules);
     for check in checks {
-        check(&view, needs);
+        if !verdict.selection.crossed {
+            check(&view, needs);
+            continue;
+        }
+        let checked = panic::catch_unwind(AssertUnwindSafe(|| check(&view, needs)));
+        if let Err(panicked) = checked {
+            if run_record::view_panicked() {
+                panic::resume_unwind(panicked);
+            }
+            let message = match panicked.downcast_ref::<String>() {
+                Some(message) => message.clone(),
+                None => panicked
+                    .downcast_ref::<&str>()
+                    .map_or("Box<dyn Any>".to_owned(), |message| (*message).to_owned()),
+            };
+            println!("  a .check panicked on this crossed backend: {message}");
+            verdict.check_panics.push(message);
+        }
     }
 }
 
@@ -644,7 +691,7 @@ mod tests {
         offset::Offset,
         oracle::Final,
         scenario::{FragmentAttack, Loses, Outcome, Question, Source, Stores},
-        settle::{Tried, rep_seed},
+        settle::rep_seed,
         sim::{
             ConfigSource as _, DropRule, Mute, Sent, cadence_of, drop_any, factory, message_slot,
             reliable, wire_kind,
@@ -1341,6 +1388,53 @@ mod tests {
             distortion: &Distortion::new(),
         };
         runs.settle(backend)
+    }
+
+    fn crossing(env: Env, vacuous: bool) -> (Result<(), String>, Vec<Backend>) {
+        let make = || short();
+        let selection = select(make().needs().expect("needs"), env).expect("the sim");
+        let dir = tempfile::tempdir().expect("dir");
+        let admission = Admission::new(admission::AdmissionDir::owned(dir.path().join("l")), 8);
+        let runs = Runs {
+            make: &make,
+            reps: 1,
+            base: &selection,
+            test: "runner::tests::crossing",
+            admission: &admission,
+            distortion: &Distortion::new(),
+        };
+        let mut tried = Vec::new();
+        let outcome = settle_and_cross(&runs, &mut |scenario, selection, _| {
+            tried.push(selection.backend);
+            let on_sim = Selection {
+                backend: Backend::Sim,
+                ..selection.clone()
+            };
+            let mut verdict = run_sim(scenario, &on_sim);
+            if vacuous && selection.backend == Backend::Sim {
+                verdict.result = Final::Vacuous {
+                    reasons: vec!["planted".to_owned()],
+                };
+            }
+            verdict.into()
+        });
+        (outcome, tried)
+    }
+
+    #[test]
+    fn the_cross_backend_env_reruns_only_after_a_passing_primary() {
+        let env = |value: &str| Env::from_vars([(cross::CROSS_ENV.into(), value.into())]);
+        assert!(!env("0").cross_backend());
+        let (outcome, tried) = crossing(Env::default(), false);
+        assert_eq!((outcome, tried), (Ok(()), vec![Backend::Sim]));
+        let (outcome, tried) = crossing(env("1"), false);
+        assert_eq!(outcome, Ok(()));
+        let runtime = [Backend::InProcess; 3].into_iter().chain([Backend::Udp; 3]);
+        let expected: Vec<Backend> = [Backend::Sim].into_iter().chain(runtime).collect();
+        assert_eq!(tried, expected);
+        let (outcome, tried) = crossing(env("1"), true);
+        assert_eq!(outcome, Err("vacuous: planted".to_owned()));
+        assert_eq!(tried, [Backend::Sim]);
     }
 
     #[test]

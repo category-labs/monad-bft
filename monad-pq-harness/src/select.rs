@@ -30,6 +30,7 @@ use serde::Serialize;
 use crate::{
     admission::{self, AdmissionDir},
     configgen::{SIM_SCHEME_ENV, needs_hollow, parse_scheme, scheme_name, scheme_spellings},
+    cross::CROSS_ENV,
     inprocess::INBOUND_QUEUE,
     mux::FRAGMENTED_KINDS,
     needs::{CLOCK_TAIL_DELTAS, outages},
@@ -776,7 +777,11 @@ impl Env {
         self.host.as_ref().is_some_and(|host| host.solo)
     }
 
-    fn from_vars(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+    pub(crate) fn cross_backend(&self) -> bool {
+        self.vars.get(CROSS_ENV).is_some_and(|cross| cross == "1")
+    }
+
+    pub(crate) fn from_vars(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
         let vars = vars.into_iter().filter_map(|(name, value)| {
             let name = name.into_string().ok()?;
             let ours = name.starts_with("PQ_") && !name.starts_with("PQ_HARNESS_");
@@ -826,9 +831,18 @@ pub(crate) struct Selection {
     pub env: Env,
     #[serde(skip)]
     pub needs: Needs,
+    #[serde(skip)]
+    pub crossed: bool,
 }
 
 impl Selection {
+    pub(crate) fn reselect(&self, needs: Needs) -> Result<Selection, Refusal> {
+        match self.crossed {
+            true => crossing(self.backend, needs, self.env.clone()),
+            false => select(needs, self.env.clone()),
+        }
+    }
+
     pub(crate) fn host_bound(&self) -> bool {
         self.backend.limits().is_some_and(|limits| {
             self.needs.timing == TimingPreset::Sim
@@ -1382,6 +1396,7 @@ pub(crate) fn select(needs: Needs, env: Env) -> Result<Selection, Refusal> {
                 preconditions: preconditions(backend, &needs),
                 env,
                 needs,
+                crossed: false,
             });
         }
         backends.push((backend, unmet));
@@ -1400,6 +1415,46 @@ pub(crate) fn select(needs: Needs, env: Env) -> Result<Selection, Refusal> {
             )
         });
     Err(Refusal::NoBackend { backends, hint })
+}
+
+pub(crate) fn crossing(backend: Backend, needs: Needs, env: Env) -> Result<Selection, Refusal> {
+    let labels = backend.labels(&needs);
+    let mut unmet = backend.unmet(&Needs {
+        pin: None,
+        ..needs.clone()
+    });
+    unmet.extend(
+        labels
+            .iter()
+            .filter(|named| matches!(named.label, Label::Emulated(_)))
+            .map(|named| format!("{} runs {}", named.op, named.label)),
+    );
+    if !unmet.is_empty() {
+        return Err(Refusal::NoBackend {
+            backends: vec![(backend, unmet)],
+            hint: None,
+        });
+    }
+    Ok(Selection {
+        backend,
+        reason: format!("a cross-backend rerun ({CROSS_ENV}=1): every op is native here"),
+        labels,
+        preconditions: preconditions(backend, &needs),
+        env,
+        needs,
+        crossed: true,
+    })
+}
+
+pub(crate) fn crossable(selection: &Selection) -> Vec<Selection> {
+    let others = Backend::CHEAPEST_FIRST
+        .into_iter()
+        .filter(|backend| *backend != selection.backend);
+    others
+        .filter_map(|backend| {
+            crossing(backend, selection.needs.clone(), selection.env.clone()).ok()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2734,6 +2789,64 @@ mod tests {
                 ".sim_delay_during(Slot(20), Slot(10), [5], ..): the window must be non-empty and \
                  end by slot 100",
             ]
+        );
+    }
+
+    #[test]
+    fn crossing_ignores_the_pin_refuses_emulated_rows_even_allowed_and_keeps_the_cap() {
+        let cross = |scenario: &Scenario, backend| {
+            crossing(backend, scenario.needs().expect("needs"), Env::default())
+        };
+        let refused = |scenario: &Scenario, backend| match cross(scenario, backend) {
+            Ok(selection) => panic!("crossed: {selection}"),
+            Err(refusal) => unmet(&refusal, backend),
+        };
+        let pinned = cross(&plain(4).pin(Backend::InProcess), Backend::Udp).expect("crossed");
+        assert!(pinned.crossed);
+        assert_eq!(pinned.needs.pin, Some(Backend::InProcess));
+        let crashed = plain(4)
+            .crash(Slot(10), 1, Loses::QueuedWrites)
+            .restart(Slot(20), 1, Persist::Kept)
+            .allow_emulated(OpKind::Crash);
+        assert_eq!(
+            refused(&crashed, Backend::InProcess),
+            [
+                ".crash(Slot(10), 1, Loses::QueuedWrites) runs emulated: the ledger writer \
+              finishes the block in hand"
+            ]
+        );
+        cross(&crashed, Backend::Udp).expect("native on udp");
+        let held = Hold {
+            until: Trigger::Booted {
+                node: 2,
+                incarnation: 1,
+            },
+            after: std::time::Duration::from_millis(5),
+            cap: Offset::deadline(19),
+        };
+        let holding = plain(4)
+            .crash(Slot(11), 2, Loses::Memory)
+            .restart(Slot(12), 2, Persist::Kept)
+            .hold_until(
+                Slot(10)..Slot(20),
+                Match::any().from([0]).to([1]).kinds(["vote"]),
+                held,
+            )
+            .allow_emulated(OpKind::Hold);
+        assert!(
+            refused(&holding, Backend::Udp)
+                .iter()
+                .any(|why| why.ends_with(&format!("runs emulated: {UDP_HOLD}"))),
+            "{:?}",
+            refused(&holding, Backend::Udp)
+        );
+        cross(&holding, Backend::InProcess).expect("native in-process");
+        assert!(
+            refused(&plain(41), Backend::Udp)
+                .iter()
+                .any(|why| why.starts_with("n = 41 is above the udp ceiling of 40")),
+            "{:?}",
+            refused(&plain(41), Backend::Udp)
         );
     }
 

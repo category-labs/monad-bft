@@ -475,14 +475,14 @@ fn run_with(
             .collect(),
         host_probe,
     };
-    let verdict = judge(&records, selection);
+    let mut verdict = judge(&records, selection);
     if let BindMargin::Missed(by) = margin
         && !broke
         && !verdict.failed_beyond_the_floor()
     {
         return Attempted::MarginMissed(by);
     }
-    report_and_check(scenario, &verdict, &records);
+    report_and_check(scenario, &mut verdict, &records);
     print_host(&settled, proposing, started.elapsed());
     if let Some(lag) = lag {
         lag.print("hub");
@@ -953,10 +953,12 @@ mod tests {
     use super::*;
     use crate::{
         admission::{Admission, AdmissionDir},
+        cross::{self, Compared},
         oracle::{Final, Safety, Verdict},
         rules::{Hold, Match},
-        scenario::{Loses, Outcome, Persist, Question, Stores},
-        select::{Env, select},
+        runner,
+        scenario::{Loses, Outcome, Persist, Question, Stores, WireAction},
+        select::{Backend, Env, crossable, select},
         settle::{Distortion, Note, Runs, Settled, Tried, Warned, retried},
         telemetry::PROBE_LIMIT,
     };
@@ -1965,5 +1967,172 @@ mod tests {
         assert_eq!(settled.reps[1].note, Some(Note::Reproduced));
         let reps: Vec<(u64, bool)> = tries.iter().map(|tried| (tried.rep, tried.rerun)).collect();
         assert_eq!(reps, [(0, false), (1, false), (1, true), (2, false)]);
+    }
+
+    fn crossed(faults: impl Fn(Tried) -> Faults) -> Compared {
+        crossed_as(&cross_scenario, faults)
+    }
+
+    fn cross_scenario() -> Scenario {
+        Scenario::new(Question::Protocol, 4)
+            .seed(0x7E57)
+            .slots(8)
+            .scheme(Scheme::D33Secp)
+    }
+
+    fn crossed_as(make: &dyn Fn() -> Scenario, faults: impl Fn(Tried) -> Faults) -> Compared {
+        let (_dir, admission) = lease_dir();
+        crossed_into(make, faults, &admission)
+    }
+
+    fn crossed_into(
+        make: &dyn Fn() -> Scenario,
+        faults: impl Fn(Tried) -> Faults,
+        admission: &Admission,
+    ) -> Compared {
+        let selection = select(make().needs().expect("needs"), Env::default()).expect("the sim");
+        assert_eq!(selection.backend, Backend::Sim);
+        let runs = Runs {
+            make,
+            reps: 1,
+            base: &selection,
+            test: SETTLED,
+            admission,
+            distortion: &Distortion::new(),
+        };
+        let mut attempt = |scenario: &mut Scenario, selection: &Selection, tried: Tried| {
+            match selection.backend {
+                Backend::InProcess => run_with(scenario, selection, &faults(tried), tried.attempt),
+                _ => runner::backend(scenario, selection, SETTLED, tried.attempt),
+            }
+        };
+        let primary = runs.settle(&mut attempt);
+        assert!(primary.passed(), "{primary}");
+        let in_process: Vec<Selection> = crossable(&selection)
+            .into_iter()
+            .filter(|other| other.backend == Backend::InProcess)
+            .collect();
+        assert_eq!(in_process.len(), 1);
+        cross::rerun(&runs, primary, &in_process, &mut attempt)
+    }
+
+    #[test]
+    fn a_clean_n4_run_agrees_on_the_sim_and_in_process() {
+        let compared = crossed(|_| Faults::default());
+        assert!(compared.passed(), "{compared}");
+        assert!(compared.notes.is_empty(), "{compared}");
+        assert_eq!(
+            compared.to_string(),
+            "cross-backend: sim 1/1 pass; in-process 3/3 pass"
+        );
+    }
+
+    #[test]
+    fn a_failure_planted_in_process_only_is_red_across_backends() {
+        let compared = crossed(|tried| Faults {
+            router_panic: (tried.rep == 0).then_some((1, Offset::deadline(4))),
+            ..Faults::default()
+        });
+        assert!(!compared.passed(), "{compared}");
+        assert_eq!(compared.red.len(), 1, "{compared}");
+        assert!(
+            compared.red[0].to_string().starts_with(
+                "in-process rep 1 (seed 32343): fails on its own: node 1 failed: panicked on \
+                 thread node-1"
+            ),
+            "{compared}"
+        );
+        assert_eq!(compared.legs[0].settled.tally(), "1/1 pass");
+    }
+
+    #[test]
+    fn crossed_warnings_carry_the_backend_and_a_red_is_marked_cross_backend() {
+        let (_dir, admission) = lease_dir();
+        let compared = crossed_into(
+            &cross_scenario,
+            |tried| Faults {
+                unmeasured: (tried.rep == 0).then_some(UNMEASURED),
+                router_panic: (tried.rep == 1).then_some((1, Offset::deadline(4))),
+                ..Faults::default()
+            },
+            &admission,
+        );
+        assert!(!compared.passed(), "{compared}");
+        let warnings = warnings(&admission);
+        let line = |warning: &str| {
+            let found = warnings.iter().find(|line| line["warning"] == warning);
+            found.unwrap_or_else(|| panic!("no {warning:?} line: {warnings:?}"))
+        };
+        let own = line("inconclusive after a solo rerun");
+        assert_eq!(own["backend"], "in-process", "{own}");
+        assert_eq!(own["rep"], 1, "{own}");
+        assert!(own.get("cross_backend").is_none(), "{own}");
+        let red = line("fails on its own");
+        assert_eq!(red["backend"], "in-process", "{red}");
+        assert_eq!(red["cross_backend"], "red", "{red}");
+        assert_eq!(red["rep"], 2, "{red}");
+        assert!(
+            warnings.iter().all(|line| line["run"] == own["run"]),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_check_panicking_only_in_process_is_a_note_and_the_test_passes() {
+        static CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let make = || {
+            cross_scenario().check(|_, _| {
+                let checked = CHECKED.fetch_add(1, Ordering::Relaxed);
+                assert!(checked == 0, "only the primary sim run passes this check");
+            })
+        };
+        let compared = crossed_as(&make, |_| Faults::default());
+        assert!(compared.passed(), "{compared}");
+        assert!(compared.red.is_empty(), "{compared}");
+        assert_eq!(compared.notes.len(), 3, "{compared}");
+        assert!(
+            compared.notes[0].to_string()
+                == "in-process rep 1 (seed 32343): a .check panicked: only the primary sim run \
+                    passes this check",
+            "{compared}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "no wire op 5; the scenario wrote 0")]
+    fn a_harness_panic_in_a_crossed_check_stays_a_panic() {
+        static CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let make = || {
+            cross_scenario().check(|run, _| {
+                if CHECKED.fetch_add(1, Ordering::Relaxed) > 0 {
+                    run.acted(5, WireAction::Drop);
+                }
+            })
+        };
+        crossed_as(&make, |_| Faults::default());
+    }
+
+    #[test]
+    fn a_distorted_floor_failure_reproduced_on_a_crossed_backend_is_a_note() {
+        let make = || cross_scenario().slots(40);
+        let compared = crossed_as(&make, |tried| match tried.rep {
+            0 => floor_miss(probe_stalled(THIRD_OF_DELTA)),
+            _ => Faults::default(),
+        });
+        assert!(compared.passed(), "{compared}");
+        let rep = &compared.legs[1].settled.reps[0];
+        assert_eq!(rep.note, Some(Note::Reproduced), "{compared}");
+        assert!(
+            matches!(rep.result, Final::Inconclusive { .. }),
+            "{compared}"
+        );
+        assert_eq!(
+            compared
+                .notes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["the liveness floor differs: sim held 1/1; in-process failed 1/3, held 2/3"]
+        );
     }
 }

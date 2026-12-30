@@ -59,7 +59,9 @@ fn fast_path(validators: u64) -> Scenario {
   sim readers. Message parts from other crates are listed under Injection (section 4).
 - `scenario! { fn name() { <expr returning Scenario> } ... }` makes each fn a `#[test]`
   and passes attributes through (`#[should_panic(..)]`, `#[ignore = ".."]`). The body
-  only builds the value (`fast_path(4).repeater(..)`): no I/O, no setup. Shared builders, constants and check fns go
+  only builds the value (`fast_path(4).repeater(..)`): no I/O, no setup. The runner builds
+  it many times (planning, every attempt, restart, rep, solo rerun and cross-backend leg),
+  so a builder keeps no state across builds. Shared builders, constants and check fns go
   outside the macro as ordinary fns.
 - Files go in `tests/scenarios/<theme>.rs`, one theme per file, with `mod <theme>;` in
   `tests/scenarios/main.rs`. That binary holds **only** scenarios: the describe pass
@@ -114,9 +116,9 @@ n, and send it (UDP: a `genesis` command on the child's stdin). The node then bu
 everything genesis-dependent, opens and fsyncs its persist logs, and binds. Every node up
 at genesis must bind at least `REQUIRED_BIND_MARGIN` before slot 0's proposals open; the
 least such margin is printed as the `genesis bind margin` precondition. UDP checks it as
-soon as every node is up; in-process judges it at the end of the run. A run that misses
-it is thrown away and started afresh (a new run dir, mux or hub, and scenario value), at
-most twice; the verdict then says `[restarted: genesis bind margin missed by ..]`. An
+soon as every node is up; in-process judges it at the end of the run. A run that misses it
+is thrown away and started afresh (a new run dir, mux or hub, and scenario value), at most
+twice; the verdict then says `[restarted: genesis bind margin missed by ..]`. An
 in-process run that missed it but saw a harness panic, a stuck node thread or a failure
 other than the liveness floor (a correct node's panic is one) is judged instead, with the
 miss as a precondition.
@@ -876,12 +878,44 @@ released; the output labels it `solo rerun`:
 | any other fail, the liveness floor alone in an undistorted run included | rerun for the label, red: `[intermittent 1/2]` if the rerun passes, `[reproduced 2/2]` if it fails, else `[rerun vacuous]`, `[rerun inconclusive]` or `[rerun margin-missed]` |
 
 A warning goes to stderr as `::warning title=pq-harness::<test> ..` (a GitHub annotation
-in CI) and as a JSON line in `warnings.jsonl` in the admission dir, keyed by
-`GITHUB_RUN_ID-GITHUB_RUN_ATTEMPT-GITHUB_JOB` or else the parent pid and its start time,
-with the failure's known issue if it matches one. An intermittent fail on the liveness
-floor alone also writes a triage line there, and stays red. After 5 runtime runs in one
-process were distorted on their first try, one more warning says the host is likely
-outside the envelope. Under `.repeat(n)` each rep follows this on its own.
+in CI) and as a JSON line in `warnings.jsonl` in the admission dir. A line has `run`
+(`GITHUB_RUN_ID-GITHUB_RUN_ATTEMPT-GITHUB_JOB`, or else the parent pid and its start time,
+`<pid>@<starttime>`), `test`, `warning` and `reasons`, and where they apply `rep` (1-based,
+as printed), `seed`, `known` (the known issue the failure matches), `backend` (the
+backend, on cross-backend lines and on a crossed backend's own warnings) and
+`cross_backend`. An intermittent fail on the liveness floor alone also writes a triage line
+there, and stays red. After 5 runtime runs in one process were distorted on their first
+judged try, one more warning (`distorted runs`, also a line there) says the host is likely
+outside the envelope; under nextest, one process per test, it rarely fires. Under
+`.repeat(n)` each rep follows this on its own.
+
+**Cross-backend reruns.** With `PQ_CROSS_BACKEND=1` (echoed in the header), a scenario
+whose run passed reruns on every other backend that serves its question, whose node cap
+covers n and on which every catalog row is native (an emulated row, even an allowed one,
+leaves that backend out), ignoring `.pin`. The sim reruns with the scenario's reps, a
+runtime backend with at least 3. Each backend's run settles on its own as above (its own
+leases, reruns and warnings; a crossed backend's warnings carry its `backend`), then the
+backends are compared:
+
+- red: a rep on some backend fails on its own, a cause other than the liveness floor, an
+  expected violation not observed or a distortion (a safety oracle fired under Assert, a
+  node or host failure, an inconclusive runtime rep that was not warned);
+- fidelity note, not red: an inconclusive rep on a crossed sim; the expected violation
+  observed on one backend and not on another; the liveness floor held, failed, skipped or
+  reported differently; vacuity on one backend and not on another; or a `.check` that
+  panicked on a crossed backend, which carries the panic message (author checks often
+  assert sim-exact timing), while on the selected backend a panicking check still fails
+  the test as usual. A panic inside the run view the check reads (`acted` on a missing
+  wire op) stays a panic.
+
+The output prints one line `<test>: cross-backend: sim 1/1 pass; in-process 3/3 pass`
+with each red and note under it. Reds and notes also go to `warnings.jsonl`, with
+`"cross_backend": "red" | "fidelity note"`. The describe pass lists the backends a
+scenario would cross to as `crossable`. `scripts/nightly.sh [libtest args]` runs the
+scenarios binary this way under the `harness` profile, keeps its log under
+`target/nightly-logs/`, and appends its exit, its failed tests and the `warnings.jsonl`
+lines whose `run` is its own to `target/pq-harness-nightly-summary.txt`
+(`PQ_HARNESS_NIGHTLY_SUMMARY` moves it).
 
 **Refusals** panic with `<test>: refused before genesis:` and one reason per line, or
 `refused: no backend meets the scenario's needs` with one `sim: ..`, `in-process: ..`,

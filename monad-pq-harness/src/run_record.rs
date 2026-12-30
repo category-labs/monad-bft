@@ -14,6 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fmt,
     ops::Range,
@@ -21,6 +22,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    thread,
     time::Duration,
 };
 
@@ -408,6 +410,24 @@ pub struct RunView<'a> {
     wire_rules: &'a [WireScope],
 }
 
+thread_local! {
+    static VIEW_PANICKED: Cell<bool> = const { Cell::new(false) };
+}
+
+struct InView;
+
+impl Drop for InView {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            VIEW_PANICKED.set(true);
+        }
+    }
+}
+
+pub(crate) fn view_panicked() -> bool {
+    VIEW_PANICKED.replace(false)
+}
+
 impl<'a> RunView<'a> {
     pub(crate) fn new(records: &'a RunRecords, wire_rules: &'a [WireScope]) -> Self {
         Self {
@@ -417,36 +437,44 @@ impl<'a> RunView<'a> {
     }
 
     pub fn nodes(&self) -> u64 {
+        let _in_view = InView;
         self.records.nodes.len() as u64
     }
 
     pub fn committed_txs(&self, node: u64) -> &'a [(Slot, Hash)] {
+        let _in_view = InView;
         &self.records.node(node).txs
     }
 
     pub fn delivered(&self, op: usize) -> u64 {
+        let _in_view = InView;
         self.records.injected[op].delivered
     }
 
     pub fn accepted(&self, op: usize) -> Option<u64> {
+        let _in_view = InView;
         self.records.injected[op].accepted
     }
 
     pub fn commits(&self, node: u64) -> impl Iterator<Item = (Slot, Offset)> + 'a {
+        let _in_view = InView;
         let decided = self.records.node(node).decided.iter();
         decided.map(|(slot, at, _)| (*slot, *at))
     }
 
     pub fn commit_paths(&self, node: u64) -> impl Iterator<Item = (Slot, CommitPath)> + 'a {
+        let _in_view = InView;
         let decided = self.records.node(node).decided.iter();
         decided.map(|(slot, _, path)| (*slot, *path))
     }
 
     pub fn acted(&self, op: usize, action: WireAction) -> u64 {
+        let _in_view = InView;
         self.wire_count(op, action).acted
     }
 
     pub fn overtakes(&self, op: usize) -> u64 {
+        let _in_view = InView;
         self.wire_count(op, WireAction::Delay).overtakes
     }
 
@@ -474,10 +502,12 @@ impl<'a> RunView<'a> {
     }
 
     pub fn copies(&self, node: u64) -> u64 {
+        let _in_view = InView;
         self.records.node(node).copies
     }
 
     pub fn booted(&self, node: u64, incarnation: u32) -> Option<Offset> {
+        let _in_view = InView;
         self.records.node(node).boots.get(&incarnation).copied()
     }
 }

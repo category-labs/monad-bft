@@ -879,7 +879,7 @@ impl FloorNode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FloorStatus {
     Held,
@@ -1039,10 +1039,33 @@ pub(crate) struct Verdict {
     pub telemetry: Option<Telemetry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub downgraded_known: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub check_panics: Vec<String>,
     pub result: Final,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Axes {
+    pub floor: FloorStatus,
+    pub expected_observed: Option<bool>,
+    pub check_panics: Vec<String>,
+}
+
 impl Verdict {
+    pub(crate) fn axes(&self) -> Axes {
+        let needs = &self.selection.needs;
+        let expecting = matches!(needs.outcome, Outcome::ExpectViolation(_));
+        Axes {
+            floor: self.floor.status,
+            expected_observed: expecting.then(|| {
+                expected(needs.outcome)
+                    .into_iter()
+                    .any(|expectation| observed(&self.safety, expectation))
+            }),
+            check_panics: self.check_panics.clone(),
+        }
+    }
+
     pub(crate) fn safety_violated(&self) -> bool {
         !violated(&self.selection.needs, &self.safety).is_empty()
     }
@@ -1974,6 +1997,10 @@ fn open_revotes(needs: &Needs, ops: &[Activation]) -> Vec<String> {
     reasons
 }
 
+pub(crate) const FLOOR_CAUSE: &str = "liveness floor: ";
+pub(crate) const UNOBSERVED_CAUSE: &str = "the expected violation of ";
+pub(crate) const DISTORTED_REASON: &str = "distorted: ";
+
 fn floor_only(causes: &[String], floor: &Floor, needs: &Needs, safety: &[SafetyReport]) -> bool {
     causes.len() == 1 && floor.status == FloorStatus::Failed && violated(needs, safety).is_empty()
 }
@@ -2121,7 +2148,7 @@ fn result(
                 )
             })
             .collect();
-        causes.push(format!("liveness floor: no block {}", nodes.join(", and ")));
+        causes.push(format!("{FLOOR_CAUSE}no block {}", nodes.join(", and ")));
     }
     let observed: Vec<Safety> = expected
         .iter()
@@ -2144,9 +2171,7 @@ fn result(
         } else {
             format!(" ({})", hints.join("; "))
         };
-        causes.push(format!(
-            "the expected violation of {what} was not observed{hints}"
-        ));
+        causes.push(format!("{UNOBSERVED_CAUSE}{what} was not observed{hints}"));
         other = true;
     }
     if !causes.is_empty() {
@@ -2378,7 +2403,7 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
     let telemetry = Telemetry::of(records, needs, selection.backend);
     let distorted = (telemetry.as_ref())
         .and_then(|telemetry| telemetry.distorted.as_ref())
-        .map(|distorted| format!("distorted: {distorted}"));
+        .map(|distorted| format!("{DISTORTED_REASON}{distorted}"));
     let mut downgraded_known = None;
     let result = match (result, distorted) {
         (Final::Fail { causes, known }, Some(distorted))
@@ -2416,6 +2441,7 @@ pub(crate) fn judge(records: &RunRecords, selection: &Selection) -> Verdict {
         unmeasured,
         telemetry,
         downgraded_known,
+        check_panics: Vec::new(),
         result,
     }
 }
