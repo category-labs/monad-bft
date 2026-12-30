@@ -41,6 +41,10 @@ where
     /// Rate limit for signature verifications performed by raptorcast
     pub sig_verification_rate_limit: u32,
 
+    /// Enable Direct UDP sending.
+    /// Receive support remains available when this is false.
+    pub enable_direct_udp: bool,
+
     // The primary instance owns the receive side of the UDP traffic used for
     // raptorcast and hence is mandatory in all configuration cases.
     pub primary_instance: RaptorCastConfigPrimary<ST>,
@@ -63,6 +67,7 @@ where
             mtu: self.mtu,
             udp_message_max_age_ms: self.udp_message_max_age_ms,
             sig_verification_rate_limit: self.sig_verification_rate_limit,
+            enable_direct_udp: self.enable_direct_udp,
             primary_instance: self.primary_instance.clone(),
             secondary_instance: self.secondary_instance.clone(),
         }
