@@ -52,10 +52,6 @@ pub(crate) async fn task(
         match tcp_listener.accept().await {
             Ok((stream, addr)) => match limits.try_acquire(addr.ip()) {
                 Ok(permit) => {
-                    let active_connection = ActiveConnectionGuard::new(
-                        &context.metrics.tcp_inbound_connections_accepted,
-                        &context.metrics.tcp_current_inbound_connections,
-                    );
                     // Register the send queue before receiving any messages, so
                     // replies immediately reuse this accepted connection.
                     if let Some((receiver, registration)) =
@@ -68,10 +64,10 @@ pub(crate) async fn task(
                             receiver,
                             registration,
                             permit,
-                            active_connection,
                         ));
                     } else {
-                        warn!(?addr, "accepted connection for already registered peer");
+                        context.metrics.tcp_inbound_connections_rejected.inc();
+                        debug!(?addr, "accepted connection for already registered peer");
                     }
                 }
                 Err(err) => {
@@ -101,7 +97,6 @@ async fn task_accepted_connection(
     mut msg_receiver: BoundedQueueReceiver,
     registration: ConnectionRegistration,
     permit: Permit,
-    _active_connection: ActiveConnectionGuard,
 ) {
     let conn_id = registration.conn_id;
     let connection = TcpConnectionGuard::new(context.tcp_control_map.clone(), addr, conn_id);
@@ -116,9 +111,17 @@ async fn task_accepted_connection(
         drop_queued_messages(&mut msg_receiver, &context.metrics);
         return;
     }
+    let _active_connection = ActiveConnectionGuard::new(
+        &context.metrics.tcp_inbound_connections_accepted,
+        &context.metrics.tcp_current_inbound_connections,
+    );
     if let Err(err) = task_connection(&context, addr, stream, &mut msg_receiver, &connection).await
     {
-        warn!(conn_id, ?addr, ?err, "error in tcp connection task");
+        context
+            .metrics
+            .tcp_inbound_connections_closed_by_peer_or_error
+            .inc();
+        debug!(conn_id, ?addr, ?err, "closing inbound TCP connection");
     }
     drop_queued_messages(&mut msg_receiver, &context.metrics);
 }
@@ -355,4 +358,77 @@ async fn read_message<'a>(
     metrics.tcp_messages_received.inc();
     metrics.tcp_bytes_received.add(message_length as u64);
     Some((message.freeze(), reading))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{num::NonZeroU32, sync::Arc};
+
+    use monoio::time::Instant as MonoioInstant;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::{
+        addrlist::Addrlist,
+        tcp::{TcpControl, TcpRateLimit},
+        TcpSocketId,
+    };
+
+    #[monoio::test(enable_timer = true)]
+    async fn counts_peer_close_and_late_ban_separately() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let addrlist = Arc::new(Addrlist::new());
+        let limits = Limits::new(addrlist.clone(), 1, 1);
+        let registry = ConnectionRegistry::new();
+        let (tcp_ingress_tx, _ingress) = mpsc::channel(1);
+        let metrics = DataplaneMetrics::new();
+        let context = ConnectionContext {
+            socket_id: TcpSocketId::Raptorcast,
+            rate_limit: TcpRateLimit {
+                rps: NonZeroU32::MIN,
+                rps_burst: NonZeroU32::MIN,
+            },
+            tcp_control_map: TcpControl::new(),
+            tcp_ingress_tx,
+            metrics: metrics.clone(),
+        };
+
+        for late_ban in [false, true] {
+            let peer = TcpStream::connect(listen_addr).await.unwrap();
+            let (stream, addr) = listener.accept().await.unwrap();
+            let permit = limits.try_acquire(addr.ip()).unwrap();
+            let (receiver, registration) = registry.register((context.socket_id, addr)).unwrap();
+            if late_ban {
+                addrlist.ban(&addr.ip(), MonoioInstant::now());
+            }
+            drop(peer);
+            timeout(
+                Duration::from_secs(2),
+                task_accepted_connection(
+                    context.clone(),
+                    addr,
+                    stream,
+                    receiver,
+                    registration,
+                    permit,
+                ),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(metrics.tcp_inbound_connections_accepted.get(), 1);
+            assert_eq!(
+                metrics.tcp_inbound_connections_rejected.get(),
+                u64::from(late_ban)
+            );
+            assert_eq!(metrics.tcp_current_inbound_connections.get(), 0);
+            assert_eq!(
+                metrics
+                    .tcp_inbound_connections_closed_by_peer_or_error
+                    .get(),
+                1
+            );
+        }
+    }
 }
