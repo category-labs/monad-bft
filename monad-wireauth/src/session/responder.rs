@@ -150,9 +150,6 @@ impl ResponderState {
         );
         self.transport
             .common
-            .set_max_session_duration(duration_since_start, config.max_session_duration);
-        self.transport
-            .common
             .reset_gc_deadline(duration_since_start, config.gc_idle_timeout);
 
         let timer = self
@@ -177,9 +174,9 @@ impl ResponderState {
         }
 
         self.clear_session_timeout();
-        let (terminated, rekey) = self.handle_session_timeout();
+        let (terminated, retry) = self.handle_session_timeout();
         let timer = self.get_next_deadline();
-        Some((timer, SessionTimeoutResult { terminated, rekey }))
+        Some((timer, SessionTimeoutResult { terminated, retry }))
     }
 
     pub fn handle_cookie(

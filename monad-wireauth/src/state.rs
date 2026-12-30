@@ -216,19 +216,6 @@ impl<M> State<M> {
         self.initiated_session_by_peer.contains_key(public_key)
     }
 
-    pub fn can_rekey_transport(
-        &self,
-        public_key: &monad_secp::PubKey,
-        session_id: SessionIndex,
-    ) -> bool {
-        !self.has_initiator_session_by_public_key(public_key)
-            && self
-                .last_established_session_by_public_key
-                .get(public_key)
-                .and_then(|sessions| sessions.initiator.current)
-                .is_some_and(|(current, _)| current == session_id)
-    }
-
     pub fn has_initiator_session_by_socket_and_public_key(
         &self,
         socket_addr: &SocketAddr,
@@ -324,8 +311,6 @@ impl<M> State<M> {
         let is_initiator = transport.is_initiator;
 
         // Check both limits before changing session indexes or evicting older transports.
-        // TODO(dshulyak): Allow replacement rekeys at the transport limit when evicting
-        // an old session would keep the transport count unchanged.
         if self.transport_sessions.len() >= self.max_transport_sessions {
             return Err(Error::TooManyTransportSessions {
                 limit: self.max_transport_sessions,
@@ -759,7 +744,7 @@ impl<M> State<M> {
     }
 
     fn can_establish_peer(&self, ip: &IpAddr, public_key: &monad_secp::PubKey) -> bool {
-        // Existing peers may rekey at capacity because:
+        // An established peer can open another session without using another per-IP slot:
         // 1. Each public key has two roles: initiator and responder.
         // 2. Each role retains only current and previous sessions.
         // 3. On a third session, RoleSessions::push returns the oldest for
