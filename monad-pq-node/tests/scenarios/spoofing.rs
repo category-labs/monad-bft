@@ -25,8 +25,7 @@
 //! Byzantine validators change nothing, and a forged vote or path vote fails
 //! its signature whatever sender it claims. A forger of f+1 senders is
 //! outside the fault model and breaks it: f+1 forged `Finalized` make a
-//! validator finalize a metablock nobody decided, and f+1 forged chain votes
-//! at every validator close the chain for good. The tests that state the
+//! validator finalize a metablock nobody decided. The tests that state the
 //! behaviour of an authenticated channel fail today and are ignored; next to
 //! each, a test pins what happens instead.
 
@@ -34,7 +33,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use monad_pq_api::{
     CommitPath, Entry, Lane, Lanes, Metablock, NodeId, Slot, Timestamp,
-    chain_sync::{ChainHash, ChainSyncMessage, ChainVote},
+    chain_sync::{ChainHash, ChainPrefix, ChainSyncMessage, ChainVote},
 };
 use monad_pq_cadence::{CadenceWireMsg, LaneMessage, PathEntry, WindowMessage};
 use monad_pq_coda::{Choice, CodaMessage, DUMMY_VIEW, Step};
@@ -44,9 +43,9 @@ use monad_sim_swarm::Swarm;
 
 use crate::harness::{
     DropRule, SimMessage, SimNode, WindowOutcome, assert_blocks_agree, assert_commits_agree,
-    assert_committed_on, assert_emitted_blocks_agree, assert_no_equivocation, assert_windows_agree,
-    at_deadline, cadence_message, chain_sync_message, coda_statements, deadline_of_slot, drop_any,
-    end_of, factory, node_config, reliable, start_swarm, summarize, validator, window_message,
+    assert_committed_on, assert_no_equivocation, assert_windows_agree, at_deadline,
+    cadence_message, chain_sync_message, coda_statements, deadline_of_slot, drop_any, end_of,
+    factory, node_config, reliable, start_swarm, summarize, validator, window_message,
     with_windows,
 };
 
@@ -69,8 +68,16 @@ fn cadence(message: CadenceWireMsg) -> SimMessage {
     cadence_message(message)
 }
 
-fn chain_vote(vote: ChainVote) -> SimMessage {
-    chain_sync_message(ChainSyncMessage::ChainVote(vote))
+// a vote for a cap far ahead with a hash of no chain
+fn forged_chain_vote() -> SimMessage {
+    let vote = ChainVote {
+        prefix: ChainPrefix {
+            cap: FORGED_CAP,
+            hash: ChainHash([0xF0; 32]),
+        },
+        held_from: Slot::FIRST,
+    };
+    chain_sync_message(ChainSyncMessage::Vote(vote))
 }
 
 // the metablock that excludes every lane: valid in shape, and never what a
@@ -199,14 +206,11 @@ fn forged_votes_and_path_votes_fail_their_signature() {
 }
 
 // f forged chain votes for a cap far ahead, at every validator: below the
-// f+1 that makes a validator echo a chain vote, so no cap moves
+// f+1 that make an agreed head, so nothing moves
 #[test]
 fn chain_votes_forged_from_f_senders_change_nothing() {
     for validators in [4, 7] {
-        let vote = chain_vote(ChainVote {
-            cap: FORGED_CAP,
-            chain_hash: ChainHash([0xF0; 32]),
-        });
+        let vote = forged_chain_vote();
         let senders = f(validators);
         let swarm = run(validators, |swarm| {
             forge_from_validators(swarm, validators, senders, forge_time(), &vote);
@@ -525,50 +529,18 @@ fn finalized_forged_from_f_plus_one_senders_forks_the_target_today() {
 // validators, to every validator
 fn forge_chain_votes_everywhere() -> Swarm<SimNode> {
     let validators = 4;
-    let vote = chain_vote(ChainVote {
-        cap: FORGED_CAP,
-        chain_hash: ChainHash([0xF0; 32]),
-    });
+    let vote = forged_chain_vote();
     run(validators, |swarm| {
         let senders = f(validators) + 1;
         forge_from_validators(swarm, validators, senders, forge_time(), &vote);
     })
 }
 
-// What an authenticated channel gives: the chain goes on. Today the test
-// fails: no validator emits a block past the slots that were final at the
-// forgery (the next test pins the details).
+// No validator echoes a chain vote, so the f+1 forged votes are an agreed
+// head that no holder reaches. A node that had to pull would wait until the
+// forgers' later votes push it out of the recent votes. Here none pulls.
 #[test]
-#[ignore = "F-sender-auth, F-cs-echo-forged: chain votes are unsigned and echoed on f+1 without a chain behind them, so f+1 forged senders at every validator close the chain up to the forged cap"]
 fn chain_votes_forged_from_f_plus_one_senders_change_nothing() {
     let swarm = forge_chain_votes_everywhere();
     assert_untouched("spoofing chain votes f+1", &swarm);
-}
-
-// The same run, pinned as it is today. Each validator sees f+1 matching
-// votes for a cap above its tip and echoes them with a vote of its own, for
-// a chain it does not have (deviation(F-cs-echo-above)). Those real votes
-// are a quorum: every Chain Sync forms the certificate, every Cadence takes
-// the cap as agreed and closes the slots below it. The slots that were not
-// final yet would have to come from Chain Sync, which can pull no chain
-// that hashes to the forged vote: the chain stops at every validator, for
-// good, and safety holds.
-#[test]
-fn chain_votes_forged_from_f_plus_one_senders_stop_the_chain_today() {
-    let swarm = forge_chain_votes_everywhere();
-    let summary = summarize("spoofing chain votes f+1 today", &swarm);
-    assert_emitted_blocks_agree(&swarm);
-    assert_commits_agree(&swarm);
-    for id in swarm.node_ids() {
-        swarm.with_node(&id, |node| {
-            assert_eq!(node.agreed_cap(), FORGED_CAP, "{id:?}\n{summary}");
-            // it echoed the forged vote itself
-            assert!(node.sent("chain-vote") > 0, "{id:?}\n{summary}");
-            let last = node.blocks().keys().next_back().copied();
-            assert!(
-                last < Some(Slot(SLOT.0 + 10)),
-                "{id:?} at {last:?}\n{summary}"
-            );
-        });
-    }
 }

@@ -42,6 +42,7 @@ tempfile = { workspace = true }
 
 # enable_hollow, for scenarios that opt into the hollow scheme
 monad-mcp-node = { path = "../monad-mcp-node", features = ["enable_stub", "enable_hollow"] }
+monad-pq-test-util = { path = "../monad-pq-test-util" }
 monad-sim = { workspace = true }
 monad-sim-swarm = { workspace = true }
 

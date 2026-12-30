@@ -32,14 +32,14 @@ Terms used throughout:
 | Network | messages with the node id of the sender | messages for all validators of the slot. Vote, PathVote and Coda repeat until the slot halts here, Finalized until the cap passes the slot |
 | Coda, one instance per lane | messages to broadcast, a decision, a timer, a record to store | an input entry, messages of peers, the current time |
 | Store | the slot's record, at start | the slot's record, on each change |
-| Proposing | nothing directly | from each `Commit`: for each lane whether a proposal was included, and the path, but no pids (`monad-pq-node/src/router.rs:281-285`) |
-| Chain Sync | nothing directly | from each `Commit`: the metablock, without the path (`monad-pq-node/src/router.rs:286-288`) |
-| The node's recorder | nothing | each `Commit` with metablock and path, and each `SpeculativeCommit`, which no other component gets (`monad-pq-node/src/router.rs:275-280`, `289-291`) |
+| Proposing | nothing directly | from each `Commit`: for each lane whether a proposal was included, and the path, but no pids (`monad-pq-node/src/router.rs:249-253`) |
+| Chain Sync | `CapAgreed`, through the router (CHORUS-4) | from each `Commit`: the metablock, without the path (`monad-pq-node/src/router.rs:254-256`) |
+| The node's recorder | nothing | each `Commit` with metablock and path, and each `SpeculativeCommit`, which no other component gets (`monad-pq-node/src/router.rs:243-248`, `257-259`) |
 
-Cadence, the component around Chorus and the Conductor, sends out four lifecycle events (`monad-pq-api/src/lifecycle.rs:23-33`).
+There are four lifecycle events (`monad-pq-api/src/lifecycle.rs:22-32`). Cadence, the component around Chorus and the Conductor, sends out `Opened`, `Halted` and `ExecAgreed`. Chain Sync sends out `CapAgreed`. The router gives every event to every reader, Cadence included (`monad-pq-node/src/router.rs:265-284`).
 `Opened` and `Halted` mean that a slot was opened or has halted here. A cap that closes an open slot that has not halted also sends `Halted` for it (CHORUS-4).
-`CapAgreed` means that a chain certificate, a strong set of votes on the finalized chain, covers every slot below a cap.
-`ExecAgreed` means that the validators agreed on the execution of every slot below a cap.
+`CapAgreed` means that the latest chain votes of validators with more than two-thirds of the stake reach a cap: their logs of block entries end at or above it (CS-12 in `chain-sync.md`).
+`ExecAgreed` means that the validators agreed on the execution of every slot below a cap. Cadence emits it for a state certificate of State Sync (COND-32 in `conductor.md`).
 
 What DA does with its inputs (in this list, paths are in `monad-mcp-da/src/` unless they are written in full):
 
@@ -48,7 +48,7 @@ What DA does with its inputs (in this list, paths are in `monad-mcp-da/src/` unl
 - Without any pin, DA pulls signed headers while the lane keeps no proposal. Once the chunks of one proposal came from validators with more than one third of the stake, DA asks up to three of these senders for the signed header, and again after 2 Delta. This has no lower time limit, so a header that the proposer did not deliver can still arrive before D and make the proposal a vote target (`proposer_rc/mod.rs:150-153`, `328-333`, `proposer_rc/unverified.rs:118-149`).
 - After a `Pin`, DA pulls the missing header and chunks from the named holders and from the proposer, which DA adds itself. It pulls no earlier than D + Delta and in rounds 2 Delta apart. A round asks every holder for the missing chunks that this holder owns, and the next three holders in turn also for the header and this node's own chunks. A holder that was not asked yet, whether from the first pin or a later one, is asked for all of this at once: when the pin arrives, or, for a pin before D + Delta, at the first DA pass or pin of the lane from then on. So the first pull goes to all holders of the first pin, not only to three. Pins add up; none removes an earlier one (DA's own `runtime.rs:48-56`, `slot_rc.rs:100-109`, `proposer_rc/mod.rs:97`, `302-319`, `proposer_rc/recovery.rs:28`, `78-108`, `144-159`).
 - After `Halt` DA drops the lane's other pins but keeps and serves what it holds (`proposer_rc/mod.rs:323-325`).
-- DA ignores `Halted`, is not told `CapAgreed`, and drops a slot when `ExecAgreed` passes it by a configured number of slots, 50 by default (DA's own `runtime.rs:145-190`, `monad-pq-api/src/lifecycle.rs:58-66`).
+- DA ignores `Halted`, is not told `CapAgreed`, and drops a slot when `ExecAgreed` passes it by a configured number of slots, 50 by default (DA's own `runtime.rs:145-190`, `monad-pq-api/src/lifecycle.rs:57-65`).
 
 From Coda two terms are used: a **view** is one numbered attempt to agree, starting with view 0; **EMPTY** is a decision for no input at all.
 
@@ -61,7 +61,7 @@ From Coda two terms are used: a **view** is one numbered attempt to agree, start
 | Validators | `MAX_VALIDATORS` | at most 300 (`monad-mcp-common/src/lib.rs:286`) |
 | Headers, and separately own-chunk reports, kept per lane for the vote | `MAX_TRACKED` | 8 (`slot/availability.rs:25`) |
 | Failed signature checks remembered per sender id | `MAX_FORGERIES` | 8 (`slot/chorus.rs:50`) |
-| Time from a send to the first repeat | `[pq].repeater_first_gap_ms` | default 2 Delta (`monad-pq-net/src/repeater.rs:29`, `monad-pq-node/src/config.rs:203-207`) |
+| Time from a send to the first repeat | `[pq].repeater_first_gap_ms` | default 2 Delta (`monad-pq-net/src/repeater.rs:29`, `monad-pq-node/src/config.rs:183-187`) |
 | Longest gap between two repeats, without the offset | `[pq].repeater_max_gap_ms` | default 8 Delta (`monad-pq-net/src/repeater.rs:30`) |
 
 All thresholds weigh stake, never the number of validators.
@@ -105,7 +105,7 @@ Vote, PathVote and Finalized have one content each per node and slot. The number
 **No chunks.** No message carries proposal data. A node learns whether a root decodes only from its own DA.
 
 **Encoding.** A message is an RLP list `[tag, slot, fields...]` (RLP is Ethereum's list encoding; `message.rs:269-332`).
-An entry is the 32-byte pid, or the empty string for Excluded (`monad-pq-api/src/codec.rs:36-60`).
+An entry is the 32-byte pid, or the empty string for Excluded (`monad-pq-api/src/codec.rs:35-59`).
 A path entry is the list `[0, entry]` for Fast and `[1, entry]` for Fallback (`message.rs:168-206`).
 A Coda item is `[lane, Coda message]`; its value is Coda's EMPTY or an entry.
 Decoding fails in these cases, and the whole message is then lost, also if only one item of a `Coda` message is bad:
@@ -178,7 +178,7 @@ CHORUS-46 and CHORUS-47 were added after the first version and stand where they 
 
 **CHORUS-3. No instance, no effect.** When a message or DA event arrives for a slot that is not open, is halted, or is below the cap, then it is dropped and not stored for later. Messages come back through the peers' repeats. Chorus does not ask DA for a lost event. (`runtime.rs:117-133`; `slot_manager.rs:71`; the test `window_messages_go_to_the_conductor_and_the_others_to_their_slot` in `runtime.rs` pins the routing to an open slot; no test was found that pins the drop itself)
 
-**CHORUS-4. A cap closes slots.** When a chain certificate raises the agreed cap, then all instances, wakes and waiting records below the cap are dropped, `CapAgreed` is sent out and the stored records below the cap are deleted. A slot closed this way without having finalized gives no `Commit`. For each open slot below the cap that had not halted, `Halted` is sent out after `CapAgreed`. Such a slot sends DA no `Halt` command. (`runtime.rs:136`, `274-286`; `slot_manager.rs:87-96`; test `a_cap_halts_the_open_slots_below_it_that_had_not_halted` in `runtime.rs`; sim `a_chain_cert_closes_slots_and_forgets_their_records`, `a_chain_cert_jumps_a_lagging_node`)
+**CHORUS-4. A cap closes slots.** When `CapAgreed` of Chain Sync raises the agreed cap, then all instances, wakes and waiting records below the cap are dropped and the stored records below the cap are deleted. Cadence does not send `CapAgreed` out again: the other readers get it from Chain Sync. A slot closed this way without having finalized gives no `Commit`. For each open slot below the cap that had not halted, `Halted` is sent out. Such a slot sends DA no `Halt` command. (`cadence.rs:193-195`; `runtime.rs:136`, `274-285`; `slot_manager.rs:87-96`; test `a_cap_halts_the_open_slots_below_it_that_had_not_halted` in `runtime.rs`; sim `an_agreed_cap_closes_slots_and_forgets_their_records`, `an_agreed_cap_jumps_a_lagging_node`)
 
 **CHORUS-5. Epoch change.** When a new epoch handle arrives, then slots opened later use it, and open slots keep their validators and proposers. The recipients of a message are still computed from the newest handle, also for open slots. (`cadence.rs:181-187`; `runtime.rs:107`, `246-252`)
 
@@ -303,9 +303,9 @@ This node is never a holder. (`slot/chorus.rs:484`, `506-514`, `416-419`, `440-4
 
 ### 5.11 Restart
 
-**CHORUS-44. Rebuild.** Cadence starts when the driver calls `recovered`, or without that call at the first input other than an epoch handle, or at the first call for due timers. The node calls `recovered` before anything else. Handing Cadence a stored record after the start panics. When Cadence starts, then records below the stored cap are dropped, and each other record waits until its slot is opened again. Halted slots of open windows are opened as well. The recovered instance sends nothing until all slots opened in that step are announced with `Opened`; then each one resumes. (`cadence.rs:93-124`, `181-187`, `214-217`, `224-243`; `monad-pq-node/src/async_node.rs:66`; `runtime.rs:70-103`, `207-239`; tests `a_record_waits_for_its_window_and_the_slot_resumes_from_it`, `the_records_of_a_complete_window_are_replayed_too` in `runtime.rs`)
+**CHORUS-44. Rebuild.** Cadence starts when the driver calls `recovered`, or without that call at the first input other than an epoch handle or a lifecycle event other than `CapAgreed`, or at the first call for due timers. The node calls `recovered` before anything else. Handing Cadence a stored record after the start panics. When Cadence starts, then records below the stored cap are dropped, and each other record waits until its slot is opened again. Halted slots of open windows are opened as well. The recovered instance sends nothing until all slots opened in that step are announced with `Opened`; then each one resumes. (`cadence.rs:93-124`, `181-187`, `215-218`, `225-244`; `monad-pq-node/src/async_node.rs:66`; `runtime.rs:70-103`, `207-239`; tests `a_record_waits_for_its_window_and_the_slot_resumes_from_it`, `the_records_of_a_complete_window_are_replayed_too` in `runtime.rs`)
 
-**CHORUS-47. A refused slot loses its waiting record.** When a slot with a waiting record is to be opened but refused for lack of an epoch (CHORUS-1), then the record has already been taken from the waiting ones and is dropped from memory. The slot does not run in this process: the Conductor offers the slots of a window once per process, so a later epoch handle does not open it. The slot also never completes here, so the completion cap stops at it until a chain certificate passes it. The record in the store stays, and the next start reads it again. Only the Conductor prevents a second opening. If the slot were offered again in the same process, the runtime would open it with an empty record, and the node could send a second, different Vote. (`runtime.rs:218-222`, with a todo at `105-106`; `conductor.rs:416-426`, `508-527`; no test was found)
+**CHORUS-47. A refused slot loses its waiting record.** When a slot with a waiting record is to be opened but refused for lack of an epoch (CHORUS-1), then the record has already been taken from the waiting ones and is dropped from memory. The slot does not run in this process: the Conductor offers the slots of a window once per process, so a later epoch handle does not open it. The slot also never completes here, so the completion cap stops at it until `CapAgreed` passes it. The record in the store stays, and the next start reads it again. Only the Conductor prevents a second opening. If the slot were offered again in the same process, the runtime would open it with an empty record, and the node could send a second, different Vote. (`runtime.rs:218-222`, with a todo at `105-106`; `conductor.rs:416-426`, `508-527`; no test was found)
 
 **CHORUS-45. Resume.** When a slot that had not halted resumes, then in this order: the recorded Vote is counted and sent, the recorded PathVote is counted and sent, the Coda instances are rebuilt and their recorded messages sent, and for a finalized slot CHORUS-34 is repeated with the recorded path, `Commit` included. Then the wakes at D + Delta and D + 2 Delta are scheduled again and one pass runs.
 When a halted slot resumes, then CHORUS-34 is repeated with the recorded path, `Commit` included, and the halt steps of CHORUS-36 follow. So it sends only its `Finalized` again: no Vote, no PathVote and no Coda message.
@@ -440,11 +440,11 @@ Test: `records_round_trip` in `persist.rs`.
 **When it is written.** In every pass that made the Vote or PathVote, adopted, changed a Coda record, finalized or halted, and at a resume that changed any of these.
 
 **Before what.** Within a call the record comes first (CHORUS-42).
-Cadence then holds back every output of the call, for all slots, until the driver takes the write commands with `poll_persists`. A call without writes releases its outputs at once (`cadence.rs:126-170`, `219-222`).
-The node applies the commands to its store before it reads the outputs (`monad-pq-node/src/node.rs:121-148`).
+Cadence then holds back every output of the call, for all slots, until the driver takes the write commands with `poll_persists`. A call without writes releases its outputs at once (`cadence.rs:126-170`, `220-223`).
+The node applies the commands to its store before it reads the outputs (`monad-pq-node/src/node.rs:122-149`).
 When data reaches the disk is up to the store; Cadence does not wait for a confirmation.
 
-**When it is deleted.** When a chain certificate raises the cap above the slot (CHORUS-4). A halted slot keeps its record until then.
+**When it is deleted.** When `CapAgreed` raises the cap above the slot (CHORUS-4). A halted slot keeps its record until then.
 
 **After a restart:**
 
@@ -458,7 +458,7 @@ When data reaches the disk is up to the store; Cadence does not wait for a confi
 | | whether the slot was speculated on; `SpeculativeCommit` can be given out again |
 
 `Commit`, `Halted` and `Opened` are given out again, so a consumer can see each of them more than once.
-`CapAgreed` is not given out again for the recovered cap.
+Cadence gives out no `CapAgreed`. After a restart Chain Sync gives out `CapAgreed` again once the latest votes of the other validators reach a cap.
 Because verdicts are lost, a restarted node that is not finalized can finish through the fast path only after its DA resolves the roots again. Finalizing through Coda or the halting gadget needs no verdict.
 Tests: sim `a_crash_between_vote_and_path_vote_sends_no_second_vote`, `a_crash_inside_coda_recovers_its_votes`, `a_restart_reopens_from_the_agreed_cap_and_replays_halted_slots`.
 
@@ -489,7 +489,7 @@ The ids are those of `docs/pq-node-api/findings.md`. Each entry was compared wit
 | F-da-cap | Chorus ignores the ninth and later header, and the ninth and later own-chunk report, of a lane, and sets no limit on verdicts. With this DA neither matters: it reports at most two proposals of a lane that are not pinned, and before the own Vote only a finalized root is pinned, so eight cannot be reached before the Vote. The bound on verdicts is in section 4. | CHORUS-14, CHORUS-15; `monad-mcp-da/src/proposer_rc/mod.rs:42`, `211` |
 | F-dedup-first | A second, conflicting vector of a validator is dropped unread, so equivocation leaves no evidence. More than eight different forgeries under one id cause repeated checks. | CHORUS-8, CHORUS-9 |
 | F-recover-replay | `Commit` and `Halted` can be given out more than once. | CHORUS-45 |
-| F-cap-not-replayed | After a restart `CapAgreed` is not sent for the recovered cap. | `cadence.rs:103-124` |
+| F-cap-not-replayed | After a restart nobody sends `CapAgreed` for the cap that Cadence recovered. Chain Sync sends `CapAgreed` again only once the latest votes of the other validators reach a cap. | `cadence.rs:103-124`; ignored scenario `findings::a_restarted_proposer_knows_the_certified_cap` |
 | F-halted-without-pathvote | A node that restarts late can halt a slot without ever sending its PathVote. | CHORUS-37 |
 | F-early-commit | With all proposals early, a slot commits before its deadline. | CHORUS-19, 20, 27 |
 

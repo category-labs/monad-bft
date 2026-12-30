@@ -15,17 +15,16 @@
 
 use crate::{Slot, Timestamp};
 
-// What Cadence does to a slot, as the other components see it (page text).
-// All four originate in Cadence: Opened from its conductor, Halted when the
-// slot consensus stops here (paper §6, or a cap closes the slot), CapAgreed
-// when a ChainCert reaches Cadence, ExecAgreed when a StateCert does.
+// What happens to a slot, as the components see it. Opened and Halted come
+// from Cadence, CapAgreed from Chain Sync, ExecAgreed from Cadence when a
+// StateCert reaches it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SlotLifecycle {
     Opened { slot: Slot, deadline: Timestamp },
     // the slot consensus stopped at this node, on a stake quorum of matching
     // Finalized or on a cap past the slot: it runs no more handlers
     Halted { slot: Slot },
-    // consensus stops for every slot strictly below cap; from a chain cert
+    // more than 2/3 of the stake has block entries for every slot below cap
     CapAgreed { cap: Slot },
     // agreement on execution of every slot strictly below cap (safe to prune
     // data); from a state cert

@@ -84,7 +84,7 @@ use std::{
 
 use monad_pq_api::{
     Entry, Lane, Lanes, Metablock, NodeId, Slot, Timestamp, TimestampDelta,
-    chain_sync::{ChainHash, ChainSyncMessage, ChainVote},
+    chain_sync::{ChainHash, ChainPrefix, ChainSyncMessage, ChainVote},
     da::Scheme,
 };
 use monad_pq_cadence::{CadenceWireMsg, LaneMessage, PathEntry, WindowMessage};
@@ -406,8 +406,11 @@ impl Case {
         let fast_bottom = Lanes::new(lanes, |_| PathEntry::Fast(Entry::Excluded));
         for slot in (FAULTS_FROM..GST_SLOT).map(Slot) {
             let vote = ChainVote {
-                cap: Slot(slot.0 + 30),
-                chain_hash: ChainHash([0xF0; 32]),
+                prefix: ChainPrefix {
+                    cap: Slot(slot.0 + 30),
+                    hash: ChainHash([0xF0; 32]),
+                },
+                held_from: Slot::FIRST,
             };
             let lies = [
                 cadence_message(CadenceWireMsg::signed_vote(slot, bottom.clone(), &key)),
@@ -420,7 +423,7 @@ impl Case {
                     slot,
                     metablock: bottom.clone(),
                 }),
-                chain_sync_message(ChainSyncMessage::ChainVote(vote)),
+                chain_sync_message(ChainSyncMessage::Vote(vote)),
             ];
             let at = at_deadline(slot.0) - LIE_LEAD;
             for to in (0..self.n).filter(|to| *to != liar) {
@@ -833,12 +836,12 @@ fn a_long_randomized_adversarial_sweep() {
     sweep(seeds(0..2000), checks);
 }
 
-// Seeds in which the validator that crashed never emits a block. A seed means
-// something for one version of `Case::of` only: a change there voids the list.
+// Seeds in which the validator that crashed never emitted a block while
+// Chain Sync recovered a log, F-cs-unchained-restart. A seed means something
+// for one version of `Case::of` only: a change there voids the list.
 const UNCHAINED_RESTART_SEEDS: [u64; 3] = [2086, 2983, 8396];
 
 #[test]
-#[ignore = "F-cs-unchained-restart: a validator that crashes before its first chained slot never emits a block"]
 fn the_unchained_restart_runs_are_live() {
     let checks = Checks {
         engines: false,

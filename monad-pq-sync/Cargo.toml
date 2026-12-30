@@ -4,12 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-alloy-rlp = { workspace = true, features = ["derive"] }
+alloy-rlp = { workspace = true }
 bytes = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
 tracing = { workspace = true }
 
 monad-mcp-common = { workspace = true }
-monad-mcp-ledger = { workspace = true }
 monad-pq-api = { path = "../monad-pq-api" }
 monad-pq-da = { path = "../monad-pq-da" }
 

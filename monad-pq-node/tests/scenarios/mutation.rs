@@ -178,8 +178,8 @@ fn corpus() -> BTreeMap<&'static str, Vec<WireMessage>> {
     };
     let messages = [
         ChainSyncMessage::ProposalReq { scope, pid },
-        response(Some(Bytes::from_static(b"some payload"))),
-        response(None),
+        response(Bytes::from_static(b"some payload")),
+        response(Bytes::new()),
     ];
     for message in messages {
         built.push(WireMessage::ChainSync(alloy_rlp::encode(message).into()));

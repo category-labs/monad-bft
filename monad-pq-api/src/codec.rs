@@ -15,18 +15,17 @@
 
 //! RLP of the Chain Sync and State Sync wire messages. A message is a list
 //! `[tag, fields..]`, like `CadenceMessage` in monad-mcp-cadence. Decoding is
-//! strict: trailing bytes, unknown tags and out-of-order map keys are errors.
-//! `ChainCert` and `StateCert` are in no message (F-cert-local: they are
-//! local counts), so they have no codec.
+//! strict: trailing bytes and unknown tags are errors. `ChainCert` and
+//! `StateCert` are in no message, so they have no codec.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::ops::Range;
 
 use alloy_rlp::{Decodable, EMPTY_STRING_CODE, Encodable, Error, Header, Result};
 use bytes::{BufMut, Bytes};
 
 use crate::{
     Entry, Metablock, ProposalId, ProposalScope, SignedProposalHeader, Slot,
-    chain_sync::{ChainSyncMessage, ChainVote},
+    chain_sync::{ChainPrefix, ChainSyncMessage, ChainVote},
     ledger::ExecStateData,
     state_sync::{StateSyncMessage, StateSyncRequest, StateSyncResponse, StateVote},
 };
@@ -92,7 +91,7 @@ fn decode_tagged<T>(buf: &mut &[u8], read: impl FnOnce(u8, &mut &[u8]) -> Result
     Ok(message)
 }
 
-const CHAIN_VOTE: u8 = 1;
+const VOTE: u8 = 1;
 const PROPOSAL_REQ: u8 = 2;
 const PROPOSAL_RESP: u8 = 3;
 const METABLOCK_REQ: u8 = 4;
@@ -102,8 +101,8 @@ impl ChainSyncMessage {
     fn fields(&self) -> Vec<u8> {
         let mut fields = Vec::new();
         match self {
-            Self::ChainVote(vote) => {
-                put(&mut fields, &CHAIN_VOTE);
+            Self::Vote(vote) => {
+                put(&mut fields, &VOTE);
                 put(&mut fields, vote);
             }
             Self::ProposalReq { scope, pid } => {
@@ -119,25 +118,17 @@ impl ChainSyncMessage {
                 put(&mut fields, &PROPOSAL_RESP);
                 put(&mut fields, scope);
                 put(&mut fields, header);
-                // None and Some(empty) differ: an option is a list of 0 or 1
-                let option: Vec<&Bytes> = bytes.iter().collect();
-                put(&mut fields, &option);
+                put(&mut fields, bytes);
             }
             Self::MetablockReq { slots } => {
                 put(&mut fields, &METABLOCK_REQ);
                 put(&mut fields, &slots.start);
                 put(&mut fields, &slots.end);
             }
-            Self::MetablockResp { metablocks } => {
+            Self::MetablockResp { prior, metablocks } => {
                 put(&mut fields, &METABLOCK_RESP);
-                let mut entries = Vec::new();
-                for (slot, metablock) in metablocks {
-                    let mut entry = Vec::new();
-                    put(&mut entry, slot);
-                    put(&mut entry, metablock);
-                    encode_list_of(&entry, &mut entries);
-                }
-                encode_list_of(&entries, &mut fields);
+                put(&mut fields, prior);
+                put(&mut fields, metablocks);
             }
         }
         fields
@@ -158,24 +149,16 @@ impl Decodable for ChainSyncMessage {
     fn decode(buf: &mut &[u8]) -> Result<Self> {
         decode_tagged(buf, |tag, payload| {
             let message = match tag {
-                CHAIN_VOTE => Self::ChainVote(ChainVote::decode(payload)?),
+                VOTE => Self::Vote(ChainVote::decode(payload)?),
                 PROPOSAL_REQ => Self::ProposalReq {
                     scope: ProposalScope::decode(payload)?,
                     pid: ProposalId::decode(payload)?,
                 },
-                PROPOSAL_RESP => {
-                    let scope = ProposalScope::decode(payload)?;
-                    let header = SignedProposalHeader::decode(payload)?;
-                    let mut option = Vec::<Bytes>::decode(payload)?;
-                    if option.len() > 1 {
-                        return Err(Error::Custom("option with several items"));
-                    }
-                    Self::ProposalResp {
-                        scope,
-                        header,
-                        bytes: option.pop(),
-                    }
-                }
+                PROPOSAL_RESP => Self::ProposalResp {
+                    scope: ProposalScope::decode(payload)?,
+                    header: SignedProposalHeader::decode(payload)?,
+                    bytes: Bytes::decode(payload)?,
+                },
                 METABLOCK_REQ => {
                     let start = Slot::decode(payload)?;
                     let end = Slot::decode(payload)?;
@@ -186,25 +169,10 @@ impl Decodable for ChainSyncMessage {
                         slots: Range { start, end },
                     }
                 }
-                METABLOCK_RESP => {
-                    let mut entries = Header::decode_bytes(payload, true)?;
-                    let mut metablocks = BTreeMap::new();
-                    let mut last: Option<Slot> = None;
-                    while !entries.is_empty() {
-                        let mut entry = Header::decode_bytes(&mut entries, true)?;
-                        let slot = Slot::decode(&mut entry)?;
-                        let metablock = Metablock::decode(&mut entry)?;
-                        if !entry.is_empty() {
-                            return Err(Error::UnexpectedLength);
-                        }
-                        if last.is_some_and(|last| slot <= last) {
-                            return Err(Error::Custom("slots not increasing"));
-                        }
-                        last = Some(slot);
-                        metablocks.insert(slot, metablock);
-                    }
-                    Self::MetablockResp { metablocks }
-                }
+                METABLOCK_RESP => Self::MetablockResp {
+                    prior: ChainPrefix::decode(payload)?,
+                    metablocks: Vec::<Metablock>::decode(payload)?,
+                },
                 _ => return Err(Error::Custom("unknown ChainSyncMessage tag")),
             };
             Ok(message)
@@ -342,18 +310,29 @@ mod tests {
         assert!(alloy_rlp::decode_exact::<T>(&longer).is_err());
     }
 
+    fn prefix(cap: u64, byte: u8) -> ChainPrefix {
+        ChainPrefix {
+            cap: Slot(cap),
+            hash: ChainHash([byte; 32]),
+        }
+    }
+
     fn chain_messages() -> Vec<ChainSyncMessage> {
         let vote = ChainVote {
-            cap: Slot(40),
-            chain_hash: ChainHash([7; 32]),
+            prefix: prefix(40, 7),
+            held_from: Slot(12),
         };
-        let metablocks = BTreeMap::from([
-            (Slot(3), metablock(1, 5, &[])),
-            (Slot(4), metablock(9, 5, &[1, 3])),
-            (Slot(7), metablock(0, 1, &[0])),
-        ]);
+        let metablocks = vec![
+            metablock(1, 5, &[]),
+            metablock(9, 5, &[1, 3]),
+            metablock(0, 1, &[0]),
+        ];
         vec![
-            ChainSyncMessage::ChainVote(vote),
+            ChainSyncMessage::Vote(vote),
+            ChainSyncMessage::Vote(ChainVote {
+                prefix: ChainPrefix::GENESIS,
+                held_from: Slot(0),
+            }),
             ChainSyncMessage::ProposalReq {
                 scope: scope(),
                 pid: pid(3),
@@ -361,17 +340,12 @@ mod tests {
             ChainSyncMessage::ProposalResp {
                 scope: scope(),
                 header: header(),
-                bytes: Some(Bytes::from_static(b"proposal")),
+                bytes: Bytes::from_static(b"proposal"),
             },
             ChainSyncMessage::ProposalResp {
                 scope: scope(),
                 header: header(),
-                bytes: Some(Bytes::new()),
-            },
-            ChainSyncMessage::ProposalResp {
-                scope: scope(),
-                header: header(),
-                bytes: None,
+                bytes: Bytes::new(),
             },
             ChainSyncMessage::MetablockReq {
                 slots: Slot(5)..Slot(13),
@@ -379,9 +353,13 @@ mod tests {
             ChainSyncMessage::MetablockReq {
                 slots: Slot(5)..Slot(5),
             },
-            ChainSyncMessage::MetablockResp { metablocks },
             ChainSyncMessage::MetablockResp {
-                metablocks: BTreeMap::new(),
+                prior: prefix(3, 2),
+                metablocks,
+            },
+            ChainSyncMessage::MetablockResp {
+                prior: ChainPrefix::GENESIS,
+                metablocks: Vec::new(),
             },
         ]
     }
@@ -393,19 +371,40 @@ mod tests {
         }
     }
 
+    // the cap is compared first, then the hash
     #[test]
-    fn a_missing_proposal_differs_from_an_empty_one() {
-        let none = ChainSyncMessage::ProposalResp {
-            scope: scope(),
-            header: header(),
-            bytes: None,
-        };
-        let empty = ChainSyncMessage::ProposalResp {
-            scope: scope(),
-            header: header(),
-            bytes: Some(Bytes::new()),
-        };
-        assert_ne!(alloy_rlp::encode(&none), alloy_rlp::encode(&empty));
+    fn a_chain_prefix_orders_by_its_cap_first() {
+        assert!(prefix(4, 9) < prefix(5, 0));
+        assert!(prefix(5, 0) < prefix(5, 1));
+        assert_eq!(ChainPrefix::GENESIS, prefix(0, 0));
+    }
+
+    // R_s = H(R_{s-1} || H(entries_s)) over the metablock's wire RLP
+    #[test]
+    fn a_prefix_extends_by_the_hash_of_the_metablock() {
+        let metablock = metablock(1, 3, &[1]);
+        let extended = ChainPrefix::GENESIS.extend(&metablock);
+        let entries = monad_mcp_ledger::keccak256(&alloy_rlp::encode(&metablock));
+        let hash = monad_mcp_ledger::keccak256(&[[0; 32], entries].concat());
+        assert_eq!(
+            extended,
+            ChainPrefix {
+                cap: Slot(1),
+                hash: ChainHash(hash),
+            }
+        );
+        assert_ne!(extended.extend(&metablock).hash, extended.hash);
+    }
+
+    #[test]
+    fn the_metablock_hash_is_pinned() {
+        let metablock = Lanes::from_vec(vec![Entry::Included(pid(3)), Entry::Included(pid(4))]);
+        let hash = monad_mcp_ledger::keccak256(&alloy_rlp::encode(metablock.unwrap()));
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "3b51ddd67429b0d76f0b7c22872cfb5eaf62d4cdba72f1af0932cef98b74f414"
+        );
     }
 
     // the header a response carries: the signature dominates (2464 B under
@@ -416,12 +415,12 @@ mod tests {
         let sig_len = header.sig.as_bytes().len();
         let header_len = alloy_rlp::encode(&header).len();
         assert!(header_len < sig_len + 128, "{header_len}");
-        let none = ChainSyncMessage::ProposalResp {
+        let empty = ChainSyncMessage::ProposalResp {
             scope: scope(),
             header,
-            bytes: None,
+            bytes: Bytes::new(),
         };
-        assert!(alloy_rlp::encode(&none).len() < header_len + 32);
+        assert!(alloy_rlp::encode(&empty).len() < header_len + 32);
     }
 
     #[test]
@@ -509,34 +508,13 @@ mod tests {
         encode_list_of(&fields, &mut reversed);
         assert!(alloy_rlp::decode_exact::<ChainSyncMessage>(&reversed).is_err());
 
-        // slots not increasing in a response
-        let entry = |slot: u64| {
-            let mut fields = Vec::new();
-            put(&mut fields, &Slot(slot));
-            put(&mut fields, &metablock(1, 1, &[]));
-            let mut out = Vec::new();
-            encode_list_of(&fields, &mut out);
-            out
-        };
-        for slots in [[5, 5], [6, 5]] {
-            let entries = [entry(slots[0]), entry(slots[1])].concat();
-            let mut fields = Vec::new();
-            put(&mut fields, &METABLOCK_RESP);
-            encode_list_of(&entries, &mut fields);
-            let mut out = Vec::new();
-            encode_list_of(&fields, &mut out);
-            assert!(alloy_rlp::decode_exact::<ChainSyncMessage>(&out).is_err());
-        }
-
-        // an option with two items
+        // a response without its prior
         let mut fields = Vec::new();
-        put(&mut fields, &PROPOSAL_RESP);
-        put(&mut fields, &scope());
-        put(&mut fields, &header());
-        put(&mut fields, &vec![Bytes::new(), Bytes::new()]);
-        let mut two = Vec::new();
-        encode_list_of(&fields, &mut two);
-        assert!(alloy_rlp::decode_exact::<ChainSyncMessage>(&two).is_err());
+        put(&mut fields, &METABLOCK_RESP);
+        put(&mut fields, &vec![metablock(1, 1, &[])]);
+        let mut out = Vec::new();
+        encode_list_of(&fields, &mut out);
+        assert!(alloy_rlp::decode_exact::<ChainSyncMessage>(&out).is_err());
     }
 
     #[test]
@@ -572,28 +550,20 @@ mod tests {
         StateVote::from(state())
     }
 
-    // a metablock response must fit one 1472-byte frame (the Transport has no
-    // fragmentation), less its 9-byte header; 1400 leaves room for a sender
-    // that grows the frame
+    // a metablock response is one message of the transport, which fragments
+    // up to 512 KiB (F-cs-range): 3000 full slots fit
     #[test]
-    fn a_metablock_response_of_eight_full_slots_fits_one_datagram() {
-        // the contract caps a metablock at MAX_PROPOSER_SET_SIZE lanes
+    fn a_metablock_response_of_3000_full_slots_fits_one_message() {
         let lanes = MAX_PROPOSER_SET_SIZE;
-        let response = |first: u64| ChainSyncMessage::MetablockResp {
-            metablocks: (0..8)
-                .map(|i| (Slot(first + i), metablock(i as u8, lanes, &[])))
-                .collect(),
+        let response = |slots: usize| ChainSyncMessage::MetablockResp {
+            prior: prefix(u32::MAX as u64, 1),
+            metablocks: (0..slots).map(|i| metablock(i as u8, lanes, &[])).collect(),
         };
-        // slot numbers up to 2^32 take at most 5 bytes
-        let size = |first: u64| alloy_rlp::encode(response(first)).len();
-        assert!(size(0) < 1400, "{}", size(0));
-        assert!(
-            size(u32::MAX as u64 - 8) < 1400,
-            "{}",
-            size(u32::MAX as u64 - 8)
-        );
-        // with 9-byte slot numbers, 8 slots cannot fit: 8 * (9 + 167) > 1400
-        assert!(size(u64::MAX / 2) > 1400);
-        roundtrip(&response(u32::MAX as u64 - 8));
+        let size = |slots: usize| alloy_rlp::encode(response(slots)).len();
+        // a full metablock: 5 pids and its list header
+        assert_eq!(size(3) - size(2), 5 * 33 + 2);
+        assert!(size(3_000) < 512 * 1024, "{}", size(3_000));
+        assert!(size(3_200) > 512 * 1024, "{}", size(3_200));
+        roundtrip(&response(3));
     }
 }

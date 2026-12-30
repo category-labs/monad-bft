@@ -21,7 +21,7 @@
 //! wholly complete, or itself open here and complete past that boundary.
 //! deviation(F-conductor-cap): no CapAdvance message. The mcp conductor
 //! trusts one peer's unsigned CapAdvance >= lag_threshold as a certificate;
-//! here the only jump is `handle_chain_cert`, from a ChainCert of Chain Sync.
+//! here the only jump is `handle_cap_agreed`, from CapAgreed of Chain Sync.
 //! Completion is halting (paper §6), and it never closes a slot.
 
 use std::{
@@ -209,7 +209,7 @@ pub struct Conductor {
     config: ConductorConfig,
     context: ConductorContext,
     completion: CompletionTracker,
-    // the highest ChainCert cap seen; slots below it are closed
+    // the highest CapAgreed cap seen; slots below it are closed
     agreed_cap: Slot,
     // the agreements of windows 1.. that a peer or this node may still need;
     // window 0 is always open
@@ -301,16 +301,16 @@ impl Conductor {
         self.advance(now);
     }
 
-    // A chain certificate: every slot below cap was finalized by some correct
-    // validator. Returns whether the agreed cap advanced.
-    pub fn handle_chain_cert(&mut self, now: Timestamp, cap: Slot) -> bool {
+    // More than 2/3 of the stake has block entries for every slot below cap.
+    // Returns whether the agreed cap advanced.
+    pub fn handle_cap_agreed(&mut self, now: Timestamp, cap: Slot) -> bool {
         if cap <= self.agreed_cap {
             return false;
         }
         self.agreed_cap = cap;
         self.outputs.push_back(ConductorOutput::CloseSlots { cap });
         if cap > self.completion.cap {
-            info!(local_cap = ?self.completion.cap, ?cap, "jumped the completion cap on a chain cert");
+            info!(local_cap = ?self.completion.cap, ?cap, "jumped the completion cap on CapAgreed");
             self.completion.jump_to(cap);
         }
         let live = self.windows.split_off(&self.lowest_window());
@@ -841,7 +841,7 @@ mod tests {
                 return;
             };
             for record in &node.booted_with.windows.windows {
-                // a crash during a chain cert leaves windows below its cap
+                // a crash during an agreed cap leaves windows below its cap
                 if record.window < live.lowest_window() {
                     assert!(!live.windows.contains_key(&record.window));
                 } else if record.halted {
@@ -866,7 +866,7 @@ mod tests {
         fn cert(&mut self, id: u64, cap: u64) {
             let now = self.now;
             self.call(id, |conductor| {
-                conductor.handle_chain_cert(now, Slot(cap));
+                conductor.handle_cap_agreed(now, Slot(cap));
             });
         }
 
@@ -1190,7 +1190,7 @@ mod tests {
     }
 
     // The scenario that keeps D_v on the wire for one more window: validator
-    // 3 misses the agreement on window 1 and jumps on a chain cert to its
+    // 3 misses the agreement on window 1 and jumps on an agreed cap to its
     // end. Validator 0 helped until there and is silent from then on. The
     // inputs of validators 1 and 2 to window 2 differ, so no value has f+1
     // votes on either side without the input of validator 3, which needs D_1.
@@ -1305,7 +1305,7 @@ mod tests {
         let mut conductor = conductor(4, 0, genesis(), at(0));
         drain(&mut conductor);
         assert!(halt(&mut conductor, 2, natural(2)).is_empty());
-        assert!(conductor.handle_chain_cert(at(1), Slot(6)));
+        assert!(conductor.handle_cap_agreed(at(1), Slot(6)));
         assert!(opened(&drain(&mut conductor)).is_empty());
         assert_eq!(
             halt(&mut conductor, 1, natural(1)),
@@ -1320,9 +1320,9 @@ mod tests {
         drain(&mut conductor);
         assert!(halt(&mut conductor, 2, natural(2)).is_empty());
         // all of window 1 but its last slot
-        assert!(conductor.handle_chain_cert(at(1), Slot(7)));
+        assert!(conductor.handle_cap_agreed(at(1), Slot(7)));
         assert!(opened(&drain(&mut conductor)).is_empty());
-        assert!(conductor.handle_chain_cert(at(1), Slot(8)));
+        assert!(conductor.handle_cap_agreed(at(1), Slot(8)));
         assert_eq!(opened(&drain(&mut conductor)), [8, 9, 10, 11]);
         assert!(!conductor.has_opened(Slot(7)), "window 1 is not known");
     }
@@ -1351,7 +1351,7 @@ mod tests {
 
         let mut waiting = conductor(4, 0, progress(Slot::FIRST), at(0));
         assert_eq!(opened(&drain(&mut waiting)), [0, 1, 2, 3]);
-        assert!(waiting.handle_chain_cert(at(1), cap));
+        assert!(waiting.handle_cap_agreed(at(1), cap));
         assert_eq!(opened(&drain(&mut waiting)), [6, 7, 8, 9, 10, 11]);
     }
 
@@ -1408,7 +1408,7 @@ mod tests {
     }
 
     #[test]
-    fn a_crash_at_any_call_between_chain_certs_rejoins() {
+    fn a_crash_at_any_call_between_agreed_caps_rejoins() {
         for when in [
             CrashAt::BeforePersist,
             CrashAt::BetweenPersists,
@@ -1648,15 +1648,15 @@ mod tests {
     }
 
     #[test]
-    fn a_chain_cert_closes_once_and_a_huge_one_opens_nothing() {
+    fn an_agreed_cap_closes_once_and_a_huge_one_opens_nothing() {
         for cap in [Slot(9), Slot(u64::MAX / 2), Slot::MAX, Slot::MAX_CAP] {
             let mut conductor = conductor(4, 0, genesis(), at(0));
             drain(&mut conductor);
-            assert!(conductor.handle_chain_cert(at(1), cap));
+            assert!(conductor.handle_cap_agreed(at(1), cap));
             let outputs = drain(&mut conductor);
             assert_eq!(outputs, vec![ConductorOutput::CloseSlots { cap }]);
-            assert!(!conductor.handle_chain_cert(at(1), cap));
-            assert!(!conductor.handle_chain_cert(at(1), Slot(3)));
+            assert!(!conductor.handle_cap_agreed(at(1), cap));
+            assert!(!conductor.handle_cap_agreed(at(1), Slot(3)));
             assert!(drain(&mut conductor).is_empty());
             for slot in [cap.get(), cap.get() / W * W, u64::MAX] {
                 let finalized = WindowMessage::Finalized(NEVER);
@@ -1679,7 +1679,7 @@ mod tests {
             |output: &ConductorOutput| matches!(output, ConductorOutput::CloseSlots { .. });
         assert!(!outputs.iter().any(closes));
         // a cert below the completed cap still agrees
-        assert!(conductor.handle_chain_cert(at(2), Slot(1)));
+        assert!(conductor.handle_cap_agreed(at(2), Slot(1)));
         assert_eq!(conductor.completion.cap, Slot(2));
     }
 

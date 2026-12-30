@@ -6233,6 +6233,7 @@ dependencies = [
  "monad-pq-net",
  "monad-pq-proposing",
  "monad-pq-sync",
+ "monad-pq-test-util",
  "monad-sim",
  "monad-sim-swarm",
  "rapidhash",
@@ -6265,10 +6266,11 @@ dependencies = [
  "alloy-rlp",
  "bytes",
  "monad-mcp-common",
- "monad-mcp-ledger",
  "monad-pq-api",
  "monad-pq-da",
  "monad-pq-test-util",
+ "rand 0.8.5",
+ "rand_chacha 0.3.1",
  "tracing",
 ]
 

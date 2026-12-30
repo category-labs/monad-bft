@@ -101,7 +101,7 @@ fn an_isolated_minority_catches_up() {
             0,
             "{summary}"
         );
-        // the majority closed the split's slots with chain certs, so no repeat
+        // the majority closed the split's slots with CapAgreed, so no repeat
         // reaches the minority after the heal: it fills the gap by Chain Sync,
         // deviation(F-repeat-minority)
         let pulled = swarm.with_node(&cut, |node| node.blocks_on(CommitPath::ChainSync));

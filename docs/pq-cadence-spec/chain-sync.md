@@ -1,484 +1,408 @@
 # Chain Sync: specification of the code
 
-This describes what the code does, read from the working copy of 2026-12-25.
-On 2026-12-29 one rule was withdrawn from the code (CS-14). Line numbers of `mod.rs` above 580 are therefore one too high here.
+This describes what the code does. It was read from the code of 2026-12-25 and corrected for the changes since.
 It takes nothing from design documents.
-The Conductor, Quantum Chorus (the slot consensus) and Coda have specifications of their own, and State Sync is outside this one; only the interfaces to them are given here.
+The Conductor, Quantum Chorus (the slot consensus) and Coda have specifications of their own, and State Sync is outside this one. Only the interfaces to them are given here.
 
-File references without a folder, such as `mod.rs:465`, are in `monad-pq-sync/src/chain_sync/`. `quorum.rs` is `monad-pq-sync/src/quorum.rs`.
-Test names without a file are in `monad-pq-sync/src/chain_sync/tests.rs`. "Scenario" means a test in `monad-pq-node/tests/scenarios/`. "(probe)" marks a claim that was shown by a throwaway test in a review of this text; no test in the repository covers it.
+File references without a folder, such as `mod.rs:428`, `log.rs`, `votes.rs`, `record.rs` or `asking.rs`, are in `monad-pq-sync/src/chain_sync/`. `quorum.rs`, `recent_votes.rs` and `refresher.rs` are in `monad-pq-sync/src/`, and `codec.rs` is `monad-pq-api/src/codec.rs`.
+Test names without a file are in `monad-pq-sync/src/chain_sync/tests.rs`. "Scenario" means a test in `monad-pq-node/tests/scenarios/`.
 
 ## 1. Purpose and boundary
 
 Every slot ends with one **metablock**: a list with one entry per lane, where a lane is the position of one proposer in the slot. An entry is either the id of an included proposal or "excluded".
-Chain Sync runs inside each validator and does four things:
+Chain Sync runs inside each validator and does five things:
 
-- it links the metablocks of all slots, from slot 0 on, into one hash chain, and votes for the hash of its chain;
-- it counts the votes of all validators and reports a certificate when a strong quorum voted for the same hash;
-- it fetches from other validators the metablocks and proposals that this validator misses;
-- it hands the committed blocks to execution in slot order.
+- it keeps a **log** of block entries: for each slot in order, the metablock, the bytes of each included proposal, and the chain hash;
+- it votes for the end of its log, and from the recent votes of all validators it derives the agreed head, `CapAgreed` and the holders of each slot. It stores none of them;
+- it fetches from holders the metablocks and proposals that this validator misses;
+- it hands each block entry to the Ledger, in slot order;
+- it serves its log to others.
 
 These terms are used throughout:
 
-- **Cap**: a slot number that stands for "every slot strictly below this one". A vote for cap c is about slots 0 to c - 1.
-- **Agreed cap**: the highest cap that Cadence took from a chain certificate. It reaches Chain Sync as `CapAgreed`.
-- **Weak quorum**: validators with more than floor(T/3) of the total stake T. **Strong quorum**: validators with more than floor(2T/3) (`quorum.rs:86-93`, `monad-mcp-common/src/stub.rs:198-205`). With four validators of equal stake these are two and three validators.
-- **Accepted metablock**: one that this validator treats as final, because Cadence committed it or because it was pulled and matched the votes of a weak quorum.
-- **Chained slot**: a slot with an accepted metablock and a known chain hash.
-- **Chain tip** (`meta_tip`): the lowest slot that is not chained. Every slot below it is chained, or was skipped by an anchor. The own chain tip is also a cap.
-- **Emit tip** (`next_emit`): the slot whose block is handed out next. It is not above the chain tip, with one rare exception: after a downward anchor, a partial new chain and a restart, the store has chained records above a gap, and an anchor on one of those moves only the emit tip (probe).
-- **Certified cap** (`latest_cert`): the highest cap for which this process formed a certificate, 0 at start.
-- **Pull**: the state kept while this validator fetches metablocks. **Responder**: the one validator that is asked at a time. **Span**: the slots from the chain tip to the voted cap at the moment the responder was chosen.
-- **Anchor**: a slot and its chain hash from State Sync, from which the chain continues.
-- **Frozen log**: the state after a restart from a store whose first record is above slot 0 and has no chain hash (`anchored == false`, CS-45).
+- **Cap**: a slot number that stands for "every slot strictly below this one".
+- **Chain prefix** (`ChainPrefix { cap, hash }`): the chain below a cap. Its hash is R(cap - 1) (CS-1).
+- **Log**: the block entries that this validator holds, one per slot without a gap, from its floor up to its log end.
+- **Floor** (`held_from`): the first slot of the log. The prefix at the floor is known even when the log is empty.
+- **Log end**: the prefix through the last entry of the log, or the floor prefix if the log is empty.
+- **Pending slot**: a slot at or above the log end with a final metablock, from Cadence or pulled, whose block entry is not in the log yet.
+- **Next**: the first slot after the log end and after the pending slots that follow it without a gap.
+- **Vote**: `ChainVote { prefix, held_from }`, the log end and the floor of a validator. The **latest vote** of a validator is the last vote received from it.
+- **Weak quorum**: validators with more than floor(T/3) of the total stake T. **Strong quorum**: validators with more than floor(2T/3) (`quorum.rs:94-102`). With four validators of equal stake these are two and three validators.
+- **Agreed prefix**: a prefix that a weak quorum has among its recent votes, or the prefix of a cert. **Agreed head**: the highest agreed prefix.
+- **Holder** of a slot range: a validator whose latest vote has a floor at or below the start of the range and a cap at or above its end. **Non-holder** of a slot: a validator whose latest vote does not hold that slot. A validator without a vote is neither.
+- **Overdue slot**: a slot that Cadence never opened here, or whose deadline passed `pull_after` ago.
+- **Pull**: the fetch of the metablocks from a start to an agreed target. **Ask**: one request to one holder.
+- **Restart**: the log becomes empty at the agreed head (CS-24).
 
 | Neighbour | Taken from it | Given to it |
 |---|---|---|
-| Cadence | `Commit(slot, metablock)`; the lifecycle events, of which only `CapAgreed` is used | `ChainCert { vote, signers }` |
-| Data Availability (DA) | `Resolved(scope, header, bytes or None)`: the content of one proposal, or that it is invalid | nothing |
+| Cadence | `Commit(slot, metablock)`, and the lifecycle events `Opened`, the deadline of a slot, and `ExecAgreed`, the bound of the trim. `Halted` is ignored | nothing directly |
+| Every reader of lifecycle events, Cadence included | nothing. Chain Sync gets its own `CapAgreed` back and ignores it | `CapAgreed { cap }` |
+| Data Availability (DA) | `Resolved(scope, header, bytes)`, for valid proposals only | nothing |
 | Network | messages with the sender's node id | messages to send |
-| State Sync | `Anchor { slot, chain_hash, certified }` | nothing directly. It learns the chain hash from executed blocks |
-| Ledger, which translates a block when it executes it | nothing | `BlockEntry { slot, entries, proposals, chain_hash }` |
+| State Sync | nothing | `BlockFloor(slot)`: no block entry below this slot is held or will be fetched |
+| Ledger | nothing | `BlockEntry { slot, entries, proposals, chain_hash }` |
 | Epoch | a handle with the validator table of each slot | nothing |
 | Store | the records, at start | records to write |
 
+The input `Cert(ChainCert { prefix })` exists, but no component of the node sends it (F-cert-local).
+
 The router (`monad-pq-node/src/router.rs`) connects them:
 
-- A `Commit` of Cadence goes to Proposing first, then to Chain Sync (281-292).
-- A `ChainCert` goes to Cadence (354-356). Cadence emits `CapAgreed` if the cap is new (COND-29 in `conductor.md`).
-- Every `BlockEntry` goes to the Ledger. If the slot is above the last one the router settled, it is also recorded, and Proposing is told that the slot is final if no `Commit` was seen for it (118-138, 357-365). The router keeps this last slot in memory only and never lowers it. Within one process a block at or below it is therefore neither recorded nor settled, even if it differs from the first one after a downward anchor (CS-38, CS-39). After a restart the blocks that leave again (CS-44) are recorded again, and settled again if no `Commit` was seen in the new process.
+- A `Commit` of Cadence goes to Proposing first, then to Chain Sync (249-260). The router notes the slot as committed (140-142).
+- `CapAgreed` goes to every reader of lifecycle events, in this order: Network, Cadence, DA, Proposing, Chain Sync itself, State Sync, Epoch and the node's recorder (265-284, 346). Cadence then closes the slots below the cap (COND-29 in `conductor.md`).
+- `BlockFloor` goes to State Sync. The router forgets the committed slots below the floor (151, 348-350).
+- Every `BlockEntry` goes to the Ledger and to the recorder. Proposing is told that the slot is final, with the path `ChainSync`, if no `Commit` was noted for it. The router then forgets the committed slots up to the entry's slot (114-130, 149, 351-357). After a restart the stored entries leave again (CS-32), and are recorded and settled again.
+- DA's `Resolved` reaches Chain Sync only for a valid proposal (293-303). Test: `only_a_valid_resolved_proposal_reaches_chain_sync` (`router.rs`).
 
-**Who serves what.** Chain Sync serves metablocks and proposals. State Sync serves only execution state.
-State Sync takes over when a weak quorum voted for a state more than `live_to_statesync` (3000) slots above the local execution. It applies a state that a strong quorum voted and that is at most `statesync_to_live` (2000) slots behind, and then sends the anchor (`monad-pq-sync/src/state_sync.rs:409-423`).
-State Sync also sends an anchor with `certified: false` for the first state the Ledger reports after boot, unless State Sync applied a state before (`monad-pq-sync/src/state_sync.rs:180-192`). A Ledger with a stored state reports it at start. An empty one reports nothing until it executes slot 0, so every fresh node gets an anchor for slot 0 then.
+**Who serves what.** Chain Sync serves metablocks and proposals from its log. State Sync serves only execution state.
+State Sync downloads a state while the executed cap of the Ledger is below the floor of Chain Sync. It targets the highest state that a weak quorum voted once that state covers the floor, asks the voters in turn, and gives the Ledger the most advanced received state that a strong quorum voted exactly and that covers the floor (`monad-pq-sync/src/state_sync.rs:341-414`).
+The Ledger keeps every block entry at or above its executed cap. It takes a state only if the state is ahead of that cap, then drops the kept entries below the new cap and executes the kept entries above it (`monad-pq-ledger/src/lib.rs:59-99`).
 
 ## 2. Parameters and thresholds
 
-| Meaning | Name in `ChainSyncConfig` | Default | Set in `[pq.chain_sync]` |
+| Meaning | Name in `ChainSyncConfig` | Default | Key in `[pq.chain_sync]` |
 |---|---|---|---|
-| Distance between chain tip and voted cap that is tolerated before a pull starts without a certificate | `lag_threshold` | 4 slots | yes |
-| Most slots in one request, and most metablocks in one response | `metablock_batch` | 6 | yes |
-| How far above the chain tip metablocks are pulled | `max_catch_up` | 3000 slots | yes |
-| Time between two rounds of requests without an answer | `pull_retry` | 200 ms | yes |
-| Time without progress after which a responder is replaced | `responder_timeout` | 1000 ms | no |
-| Time DA gets for the proposals of a chained slot, and the period of the requests after that | `proposal_timeout` | 500 ms | yes |
-| Slots from the emit tip on whose proposals are requested and accepted | `proposal_window` | 64 | yes |
-| Time after the last vote after which votes are sent again | `vote_refresh` | 1000 ms | yes |
-| Emitted slots that are kept in memory and in the store | `retention` | 4000 | yes |
-| Caps below the certified cap whose votes are kept | `vote_window` | 64 | no |
-| Most votes kept per validator | `max_votes_per_validator` | 512 | no |
-| Most ranges asked for in one round; twice as many stay open | `MAX_OUTSTANDING`, a constant (`mod.rs:177`) | 4 | no |
+| Block entries kept below the log end for serving, unless `ExecAgreed` is lower | `keep` | 4000 | `keep` |
+| Time between two sends of the same vote | `vote_refresh` | 2 Delta | `vote_refresh_ms` |
+| Distinct prefixes kept for each validator | `recent_votes` | 32 | `recent_votes` |
+| Time after the deadline of a slot from which it is overdue | `pull_after` | 10 Delta | `pull_after_ms` |
+| Time that an ask waits for its answer | `request_timeout` | 10 Delta | `request_timeout_ms` |
+| Most proposal asks open at once | `max_proposal_requests` | 16 | `max_proposal_requests` |
 
-Code: `mod.rs:58-114`, `monad-pq-node/src/config.rs:210-222, 310-322`. An unknown key in the section is an error. `[cadence].lag_threshold` is a different, unused parameter.
+Delta is `[cadence].delta`, 150 ms by default, so the defaults are 300 ms and 1.5 s.
+Code: `monad-pq-api/src/chain_sync.rs:124-151`, `monad-pq-node/src/config.rs:190-203, 290-300`. An unknown key in the section is an error. `[cadence].lag_threshold` is a different, unused parameter. Only `keep` and the refresh interval come from the design. The others are guesses for a simulation to tune (F-cs-defaults).
 
-**Checks at the start of the binary** (`Config::validate`, `monad-pq-node/src/config.rs:99-172`; test `the_sync_thresholds_are_checked` there). Tests that build a node directly skip them.
-
-- `retention` and `metablock_batch` must be positive.
-- min(`retention`, `max_catch_up`) must be at least `statesync_to_live` + `vote_window`, which is 2064.
-- `retention` must be above `live_to_statesync`.
-- If min(`retention`, `max_catch_up`) is below `live_to_statesync`, there is only a warning.
-
-Not checked: whether a time is zero, whether `proposal_window` is zero (no proposal would ever be requested), and whether `max_votes_per_validator` is large enough for the Conductor's window parameters (section 9, F-cs-vote-limit).
-A limit of 0 votes counts as 1 (`quorum.rs:124`), and a retention of 0 counts as 1 (`mod.rs:1202`).
+**Checks at the start of the binary** (`Config::validate`, `monad-pq-node/src/config.rs:120-138`; test `the_chain_sync_bounds_are_checked` there). A zero `keep`, `recent_votes`, `max_proposal_requests` or duration is refused. Tests that build a node directly skip the checks.
+Not checked: whether `recent_votes` is large enough for the Conductor's window parameters (F-cs-vote-limit).
 
 Formulas:
 
-- **Reach** = min(chain tip + `max_catch_up`, emit tip + `retention`). No voted cap above it is aimed at, and no slot at or above it is taken from a peer (`mod.rs:314-324`).
-- **Vote floor** = cap - `vote_window`, at least 0, and at most the end of the running span (CS-10).
-- **Tenure of a responder** = `responder_timeout` * ceil(span / `metablock_batch`), at least one `responder_timeout`.
+- **Overdue**: slot s is overdue at time t if no deadline of s is known, or t >= deadline(s) + `pull_after` (`mod.rs:155-160`).
+- **Bound of the trim** = min(log end cap - `keep`, the cap of the last `ExecAgreed`), at least 0 (`mod.rs:485-497`).
+- **Reach of slot s** = the highest cap among the latest votes of the holders of s (`votes.rs:116-125`).
 
 ## 3. Messages
 
-All messages are RLP lists whose first item is a tag (`monad-pq-api/src/codec.rs:95-213`). The transport adds the kind byte 5 for Chain Sync (`monad-pq-net/src/wire.rs:46`).
+All messages are RLP lists whose first item is a tag (`codec.rs:94-180`). The transport adds the kind byte 5 for Chain Sync (`monad-pq-net/src/wire.rs:46`).
 
 | Message | Encoding | Recipients | Sent when |
 |---|---|---|---|
-| `ChainVote { cap, chain_hash }` | `[1, [cap, [hash]]]` | all validators of slot cap - 1 | CS-5, CS-6 |
-| `ProposalReq { scope, pid }` | `[2, [slot, lane], pid]` | all other validators of the slot | CS-29 |
-| `ProposalResp { scope, header, bytes }` | `[3, [slot, lane], signed header, option]` | the node that asked | CS-27 |
-| `MetablockReq { slots }` | `[4, start, end]`, end not included | the responder | CS-21 |
-| `MetablockResp { metablocks }` | `[5, [[slot, metablock], ...]]` | the node that asked | CS-26 |
+| `Vote(ChainVote { prefix, held_from })` | `[1, [[cap, [hash]], held_from]]` | all other validators of the table at the log end | CS-7, CS-8 |
+| `ProposalReq { scope, pid }` | `[2, [slot, lane], pid]` | one holder of the slot | CS-22 |
+| `ProposalResp { scope, header, bytes }` | `[3, [slot, lane], signed header, bytes]` | the node that asked | CS-26 |
+| `MetablockReq { slots }` | `[4, start, end]`, end not included | one holder of the range | CS-17 |
+| `MetablockResp { prior, metablocks }` | `[5, [cap, [hash]], [metablock, ...]]` | the node that asked | CS-25 |
 
-- Hashes and proposal ids are 32 bytes. A chain hash is encoded as a list with one item, a proposal id and a root as plain byte strings. For example, a vote for cap 9 starts with the bytes `e5 01 e3 09 e1 a0`, followed by the hash.
-- The option is an empty list for "invalid proposal" and a list of one byte string otherwise, so an empty proposal differs from an invalid one.
+- Hashes and proposal ids are 32 bytes. A chain hash is encoded as a list with one item, a proposal id as a plain byte string.
+- `prior` is the prefix of the sender at the start of the requested range.
 - A metablock is a list of 1 to 5 entries: the proposal id, or the empty string for an excluded lane.
+- `bytes` is the proposal itself. An empty proposal is the empty string. There is no message for an invalid proposal.
 - A signed header is `[[scheme, [slot, lane], length, root], signature]`. The signature is a byte string over the proposal id. The proposal id is blake3(tag P || seed || root), and the seed is blake3(tag S || scheme, 1 byte || slot, 8 bytes || lane, 1 byte || length, 3 bytes), with numbers in little-endian order. The signature is not part of the id. The tags are the constants `PROPOSAL_TAG` and `SEED_TAG` (`monad-mcp-common/src/stub.rs:514-515, 610-756`).
-- Decoding fails for an unknown tag, extra bytes, a request with start above end, slots that do not increase, a lane of 5 or more, slot 2^64 - 1, a metablock with no or more than 5 entries, an option with several items, an unknown scheme, and a proposal length of 0 or of 2^24 and more. The network drops such a message with a debug log line (`monad-pq-net/src/network.rs:116-127`). Tests: `chain_sync_messages_roundtrip`, `malformed_messages_are_rejected` (`codec.rs`).
+- Decoding fails for an unknown tag, extra bytes, a request with start above end, a response without its prior, a lane of 5 or more, slot 2^64 - 1, a metablock with no or more than 5 entries, an unknown scheme, and a proposal length of 0 or of 2^24 and more. The network drops such a message with a debug log line (`monad-pq-net/src/network.rs:116-128`). Tests: `chain_sync_messages_roundtrip`, `malformed_messages_are_rejected` (`codec.rs`).
 - A request with start equal to end decodes, and gets no answer.
-- The transport splits messages of up to 512 KiB and drops longer ones (`monad-pq-net/src/wire.rs:77`).
+- The transport splits messages of up to 512 KiB and drops longer ones (`monad-pq-net/src/wire.rs:77`). A response with about 3000 full metablocks of 5 lanes still fits (codec test `a_metablock_response_of_3000_full_slots_fits_one_message`).
 
 **Signatures.** No message of Chain Sync is signed. The only signature is that of the proposer in the header inside a `ProposalResp`.
 The sender is the node id that the transport reports (see F-transport-auth in section 9).
 
-**Own copy.** The network takes this validator off the recipients and loops the vote back (`monad-pq-net/src/network.rs:58-79`). The looped vote is ignored, because the own vote was counted when it was cast.
+**Own copy.** The vote goes to the other validators only, so the network loops nothing back (`mod.rs:691-698`).
 
-**Repeats.** Only a newly cast vote is repeated. It carries `SlotStage::CapAgreed(cap - 1)`, and the network keeps it under slot cap - 1.
-It is dropped when this validator's Cadence emits `CapAgreed` with that cap or a higher one (`monad-pq-net/src/repeater.rs:114-136, 159-165`). If the agreed cap is already that high, the vote is sent once.
-The first repeat comes 2 Delta after the send. Each later gap is twice the one before, up to 8 Delta, plus an offset of at most an eighth of the gap. Nothing sets a gap back, also not a received message (`monad-pq-net/src/repeater.rs:59-78`).
-Requests, responses and refreshed votes are sent once; Chain Sync itself asks again.
+**Repeats.** No message of Chain Sync is repeated by the network: each one goes out with the default delivery contract, which sends it once. The vote is sent again by the refresh of CS-8. Requests that get no answer are asked again of another holder (CS-17, CS-20, CS-22).
 
 ## 4. State
 
 | State | Content | Bound | Stored |
 |---|---|---|---|
-| `accepted` | accepted metablocks, and whether each came from a pull | `retention` slots below the emit tip. Above it, everything that is accepted | yes |
-| `hashes` | the chain hash of each kept chained slot | as `accepted` | yes |
-| `emitted` | the proposals of each emitted slot, with their headers | `retention` slots | yes |
-| `meta_tip`, `tip_hash`, `next_emit` | the two tips and the hash at the chain tip | | derived from the records |
-| `anchored` | false while the log is frozen | | derived from the records |
-| `pulled` | pulled metablocks not yet matched with votes | slots from the chain tip up to the reach | no |
-| `pull` | the running pull: responder, turns, span, open requests, caught responders | one; at most 8 open ranges | no |
-| `resolved` | known proposals of slots from the emit tip on | none in this component | only once emitted |
-| `answers` | per lane, which validators answered "invalid" or failed a check | one entry per validator and lane, in the proposal window | no |
-| `proposal_due` | the next request time of slots that are not emitted: chained ones, all accepted ones after a restart, and those kept by CS-38 and CS-39 | | no |
-| `votes` | one vote per validator and cap | `max_votes_per_validator` each, and the vote floor | no |
-| `own_votes`, `latest_vote`, `last_vote_at` | the own votes, the one with the highest cap, the time of the last one | the vote floor for `own_votes` | no |
-| `latest_cert` | the certified cap | | no |
+| `log` | the prefix at the floor, and the entries from the floor up to the log end | `keep` entries below the log end, or fewer if `ExecAgreed` is lower | yes |
+| `pending` | the final metablocks of slots at or above the log end, and whether each was pulled | none of its own | no |
+| `proposals` | valid proposals of slots at or above the log end, with their headers. A lane can have several proposal ids | none of its own | only once in the log |
+| `deadlines`, `overdue_at` | the deadlines of opened slots at or above the log end, and the times at which slots become overdue | | no |
+| `votes` | the recent prefixes of each validator, the floor of its last vote, and the highest cert | `recent_votes` prefixes for each validator | no |
+| `exec_agreed` | the cap of the last `ExecAgreed` | | no |
+| `cap_announced` | the cap of the last `CapAgreed` emitted | | no |
+| `refresher` | the last vote sent, and when it was sent | | no |
+| `metablock_pull` | start, target, the open ask and the holders that failed | one | no |
+| `proposal_pulls` | for each lane: the open ask and the holders that failed | `max_proposal_requests` open asks | no |
+| `rng` | the generator that chooses the holder to ask. The node gives it a stream of its own generator | | no |
 
-Commits of Cadence are kept at any distance above the tips, so `accepted` has no upper bound of its own. Test: `cadence_commits_are_kept_past_the_reach`.
-The struct is at `mod.rs:211-250`.
+Commits of Cadence are kept at any distance above the log end, so `pending` has no upper bound of its own.
+The struct is at `mod.rs:71-97`.
 
 ## 5. Rules
 
-### Chain and commits
+### Chain prefixes and the log
 
-**CS-1.** When slot s is chained, then its chain hash is R(s) = keccak256(R(s - 1) || keccak256(RLP(metablock of s))), with R(-1) = 32 zero bytes. A vote for cap c carries R(c - 1).
-Code: `hash.rs:20-27`. Test: `the_metablock_hash_is_pinned`, for the inner hash only. No test has a fixed value for R.
+**CS-1.** When a metablock for slot s extends the prefix (s, h), then the new prefix is (s + 1, keccak256(h || keccak256(RLP(metablock)))). The prefix of genesis is (0, 32 zero bytes), so R(s) is the hash of the prefix with cap s + 1.
+Prefixes compare by cap first and then by the bytes of the hash.
+Code: `monad-pq-api/src/chain_sync.rs:34-53`. Tests: `a_prefix_extends_by_the_hash_of_the_metablock`, `the_metablock_hash_is_pinned`, `a_chain_prefix_orders_by_its_cap_first` (`codec.rs`).
 
-**CS-2.** When Cadence commits a metablock for slot s:
+**CS-2.** When Chain Sync is built, then its log is empty at the start prefix that the node gives it, and its first output is `BlockFloor(start cap)`. The node gives it the prefix of genesis.
+Entry i of the log is slot floor + i. Each entry has the metablock, the proposal with its header for exactly each included lane, and the prefix through the slot.
+Code: `mod.rs:101-122`, `log.rs:41-135`, `monad-pq-node/src/node.rs:234`. Test: `a_node_starts_with_a_floor_at_its_start`.
 
-- if s already has an accepted metablock, nothing changes. If the two differ, an error is logged and the first one stays;
-- otherwise, if s is below the chain tip, it is ignored;
-- otherwise it is accepted, however far above the tip it is. If a different metablock was pulled for s, all pulled metablocks are dropped, but the responder is not blamed.
+### Inputs
 
-Code: `mod.rs:465-491` (`commit`). Test: `cadence_commits_are_kept_past_the_reach`. The two cases with a different metablock have no unit test.
+**CS-3.** When Cadence commits a metablock for slot s:
 
-**CS-3.** When the slot at the chain tip has an accepted metablock and the log is not frozen, then the slot is chained, its proposal timer is set (CS-29), and the chain tip moves up by one. This repeats until a slot is missing. Pulled metablocks below the new tip are dropped.
-Code: `mod.rs:869-883` (`chain_accepted`). Test: `entries_are_emitted_in_slot_order_whatever_the_input_order`.
+- if s is at or above the log end and s is pending, nothing changes. If the two metablocks differ, an error is logged and the first one stays;
+- otherwise, if s is at or above the log end, s becomes pending, however far above the log end it is;
+- otherwise, if the log holds s and its metablock differs, an error is logged. The log does not change.
 
-### Own votes
+Code: `mod.rs:195-219`.
 
-**CS-4.** When a call has moved the chain as far as it can, the chain tip c is above 0, the log is not frozen, and there is no own vote for cap c, then this validator casts a vote for cap c with its own chain hash (CS-5).
-The vote does not wait for proposals. If the tip moved by several slots in one call, only the last cap gets a vote.
-If an own vote with another hash exists for cap c, then an error is logged on each call and nothing is sent. Such a vote can be an echo, or a vote that was cast before an anchor with another hash (CS-39).
-Own votes below the vote floor are forgotten (CS-10). A validator whose tip is below the floor therefore casts the same vote again after each certificate and each `CapAgreed`.
-Code: `mod.rs:656-676` (`vote_tip`). Test: `a_vote_follows_the_metablock_tip`.
+**CS-4.** When DA resolves a valid proposal for a slot at or above the log end, then its header and bytes are kept, whether or not the slot is pending. The first resolution per proposal id stands. If a pending slot needs this proposal id at this lane, then the ask for that lane ends. A resolution below the log end is dropped.
+Code: `mod.rs:221-239`.
 
-**CS-5.** When a vote for cap c is cast, and this node is a validator of slot c - 1, then, in this order:
+**CS-5.** When a lifecycle event arrives, then:
 
-1. it is noted as own vote, and as the latest vote if its cap is the highest so far;
-2. the refresh timer starts again from now;
-3. it is sent to all validators of slot c - 1, with repeats (section 3);
-4. it is counted as a vote of this validator, which can form a certificate (CS-9).
+- `Opened` for a slot at or above the log end keeps the deadline of the slot, and sets a wake for the time at which the slot becomes overdue;
+- `ExecAgreed` raises the cap that bounds the trim (CS-27);
+- `Halted` and `CapAgreed` change nothing.
 
-A node that is not a validator of slot c - 1 does nothing. The message is always queued before the certificate that it completes.
-Code: `mod.rs:589-608` (`cast`).
+Code: `mod.rs:181-193`.
 
-**CS-6.** When `vote_refresh` has passed since the last vote was cast or refreshed, then up to two votes are sent once more, without repeats: the own vote for the certified cap, if there is one and it is not the latest vote, and then the latest vote.
-The latest vote is the one with the highest cap, also if it was an echo.
-The own vote for the certified cap can come from CS-4, CS-12 or CS-13. A validator that was anchored above the certified cap usually has no vote there to send again.
-Code: `mod.rs:1319-1344`. Test: `a_refresh_sends_the_vote_at_the_certified_cap_and_the_latest`.
+### Emission
 
-### Counting
+**CS-6.** When the slot at the log end is pending and every included lane has a kept proposal with the proposal id of the metablock, then the entry is appended to the log, written to the store, and emitted as `BlockEntry`. This repeats until a slot is missing. Then the pending slots, kept proposals, proposal asks and deadlines below the new log end are forgotten.
+A `BlockEntry` has the metablock, the bytes of exactly the included lanes, and the chain hash R(slot).
+Entries leave in slot order without gaps, except where a restart moves the floor (CS-24).
+Code: `mod.rs:428-482`, `log.rs:158-189`. Tests: `entries_are_emitted_in_slot_order_with_the_bytes_of_each_included_lane`, `pulled_metablocks_and_proposals_become_block_entries`.
 
-**CS-7.** When a `ChainVote` arrives, then it is dropped without a log line if its cap is 0, there is no validator table for slot cap - 1, or the sender is not a validator of that slot. Otherwise it is counted (CS-8). Unless CS-8 drops it, the certificate is checked first (CS-9), and then the echo (CS-11). These checks also run, without the new vote, if the new vote was removed at once by the limit of CS-8.
+### Own vote
+
+**CS-7.** When a call ends, an epoch handle is known, and the vote (log end, floor) differs from the last vote sent, then the vote is sent to all other validators of the table at the log end, the refresh timer starts again, and the vote is recorded as this validator's own (CS-9). If the latest prefix of this validator changed, `CapAgreed` is checked (CS-12).
+The vote therefore moves only when an entry is emitted, at a trim, or at a restart. It does not wait for anything else (F-cs-vote-point). A node that is not a validator sends its vote to all validators, and they drop it.
+Code: `mod.rs:669-698`. Test: `the_own_vote_goes_to_the_other_validators_and_is_refreshed`.
+
+**CS-8.** When `vote_refresh` has passed since the last send of the vote, then the same vote is sent again, once, and the refresh timer starts again. Only the latest vote is sent again (F-cs-repeat).
+Code: `refresher.rs:43-59`, `mod.rs:684-689`. Test: `the_latest_position_is_sent_again_each_interval_after_the_last_send` (`refresher.rs`).
+
+### Votes and what they show
+
+**CS-9.** When a `Vote` arrives, then it is dropped without a log line if there is no epoch handle or the sender is not in the validator table at the log end. Otherwise its prefix is recorded among the recent votes of the sender (CS-10), and its floor replaces the floor kept for the sender. Then CS-21 runs. If the latest prefix of the sender changed, `CapAgreed` is checked (CS-12).
 A vote is accepted for any cap, however high.
-Code: `mod.rs:548-565` (`on_vote`).
+Code: `mod.rs:265-277`, `votes.rs:45-48`.
 
-**CS-8.** When a validator's vote is counted, then:
+**CS-10.** When a prefix of a validator is recorded, then:
 
-- a cap below the vote floor is dropped;
-- the first vote per validator and cap stands. A later one is dropped, whether its hash is the same or not;
-- if the validator now has more than `max_votes_per_validator` votes, its votes with the lowest caps are removed. This can be the new vote. A removed cap can be voted again, with any hash.
+- if it is the newest of that validator, nothing changes;
+- if it is one of its kept prefixes, it becomes the newest;
+- otherwise it is added as the newest, and the oldest is dropped if more than `recent_votes` are kept.
 
-A validator can only push out its own votes.
-Votes for a cap are weighed with the validator table of slot cap - 1. Two exceptions are in CS-15.
-Code: `quorum.rs:130-167` (`insert`). Tests: `a_validator_votes_once_per_cap_within_its_bound` (`quorum.rs`), `a_vote_per_open_slot_does_not_evict_the_one_at_the_certified_cap`, `certs_and_echoes_weigh_stake_not_count`.
+The latest vote of a validator is its newest prefix with the last floor received. So the latest vote is the last vote received, also if the network delivered an older vote after a newer one.
+Code: `recent_votes.rs:46-81`. Test: `a_validator_keeps_its_last_depth_votes_and_a_repeat_is_the_newest` (`recent_votes.rs`).
 
-**CS-9.** When a counted vote gives its cap and hash a strong quorum, and the cap is above the certified cap, then the certified cap becomes this cap, `ChainCert` is emitted with the vote and its voters, and old votes are removed (CS-10).
-The certificate does not need an own vote, and it is not compared with the own chain: it also forms for a cap above the chain tip, and for a hash that differs from the own one. The difference is only logged if this vote then goes through CS-13.
-A certificate is a local count without signatures. It is never sent.
-**A certificate does not show that a strong quorum holds the chain.** Validators above their own tip echo a weak quorum unchecked (CS-12), and these echoes count. Example with four validators of equal stake: one correct validator holds slots 0 to 5 and votes for cap 6, and one faulty validator votes the same. The two other validators hold nothing, echo, and certify cap 6 (probe). Cadence then closes the slots, and the two must pull them from the one holder.
-Code: `mod.rs:610-618` (`check_cert`). Tests: `a_chain_cert_forms_once_at_quorum`; `votes_at_the_span_cap_outlive_pruning_during_a_pull` has a validator that certifies caps far above its tip with its own echoes.
+**CS-11.** A prefix is **agreed** when the validators that have it among their recent votes are a weak quorum, or when it is the prefix of the highest cert received. The **agreed head** is the highest agreed prefix.
+Counts weigh the validators of the table at the log end. Hashes are compared exactly.
+Code: `recent_votes.rs:85-116`, `votes.rs:54-61`. Tests: `the_agreed_point_is_the_highest_that_more_than_a_third_voted_exactly`, `stake_not_count_decides` (`recent_votes.rs`), `the_agreed_head_and_cap_agreed_come_from_recent_votes`.
 
-**CS-10.** When a certificate forms or `CapAgreed` arrives, with cap c, then all votes below the vote floor are removed, own votes included. The floor is c - `vote_window`, or the end of the running span if that is lower. The floor for the votes of others never moves down. The latest vote stays.
-No other lifecycle event is used.
-Code: `mod.rs:339-345, 620-630`, `quorum.rs:246-256`. Test: `votes_at_the_span_cap_outlive_pruning_during_a_pull`, for the end of the span only. No unit test of Chain Sync sends `CapAgreed`.
+**CS-12.** When `CapAgreed` is checked, then its cap is the highest cap c such that the validators whose latest vote has a cap of at least c are a strong quorum. The own vote counts. Hashes are not compared. If c is above the cap of the last `CapAgreed` of this process, `CapAgreed { cap: c }` is emitted.
+It is checked when an epoch handle arrives, when the latest vote of a validator changes, and when the own vote changes.
+Code: `recent_votes.rs:120-140`, `votes.rs:76-79`, `mod.rs:506-516`. Tests: `two_thirds_reach_the_point_of_their_lowest_latest_vote` (`recent_votes.rs`), `the_agreed_head_and_cap_agreed_come_from_recent_votes`.
 
-### Echo
+**CS-13.** A validator **holds** the slots from a to b - 1 when its latest vote has a floor at or below a and a cap at or above b. A validator is a **non-holder** of slot s when it has a latest vote and that vote does not hold s. A validator behind s is therefore a non-holder.
+Code: `votes.rs:82-138`.
 
-**CS-11.** When a counted vote gives its cap c and hash h a weak quorum, own vote included, then this validator considers an echo: a vote of its own for (c, h), cast as in CS-5. There is no echo if this node is not a validator of slot c - 1, or if it already has an own vote for c with any hash. Otherwise exactly one of CS-12, CS-13 and CS-14 applies.
-CS-9 ran before, so a vote that completed a strong quorum has already raised the certified cap.
-An echo is also cast by a frozen log.
-Code: `mod.rs:562-564, 568-571` (`echo`).
-
-**CS-12 (cap above the own chain tip).** When c is above the chain tip, then the echo is cast. The hash cannot be checked, since the own chain does not reach that far.
-Code: `mod.rs:572, 586`. Test: `f_plus_one_votes_are_echoed_unless_they_contradict_our_chain`.
-
-**CS-13 (known hash).** When c is at or below the chain tip and R(c - 1) is still kept, then the echo is cast if h is equal to it. If not, an error is logged and there is no echo.
-Code: `mod.rs:575-579`. Tests: `f_plus_one_votes_are_echoed_unless_they_contradict_our_chain`, `below_the_tip_only_a_hash_of_our_chain_is_echoed`.
-
-**CS-14 (unknown hash at or below the tip).** When c is at or below the chain tip and R(c - 1) is not kept, then there is no echo.
-The hash is unknown for slots below an anchor, for slots removed by retention (CS-34) or by a skipped emission (CS-37), and in a frozen log.
-A certificate for a cap below an anchor can therefore lack its last vote (F-cs-echo-anchor, section 9). An uncommitted version of 2026-12-25 echoed here if c was above the certified cap; it was withdrawn.
-Code: `mod.rs:580-582`. Test: `below_the_tip_only_a_hash_of_our_chain_is_echoed`.
+**CS-14.** When a `Cert` arrives, then its prefix is kept if it is higher than the one kept. It counts as agreed (CS-11). No component of the node sends one.
+Code: `mod.rs:727`, `votes.rs:50-52`.
 
 ### Pulling metablocks
 
-**CS-15.** At the end of every call the **target** is computed: the highest cap, not above the reach, where one hash has the votes of a weak quorum. The own vote counts. If two hashes at one cap have a weak quorum, the one that is lower in byte order is used, here and in CS-24.
-All caps are weighed here with the validator table of the slot at the chain tip, not with that of slot cap - 1. The function `out_of_reach` does the same; only tests call it.
-Voted caps above the reach are not pulled. If no lower cap qualifies, nothing is pulled until State Sync takes over.
-Code: `mod.rs:937-945`, `quorum.rs:193-213`. Tests: `a_laggard_catches_up_with_validators_at_two_caps`, `a_node_behind_by_more_than_retention_is_stranded`.
+**CS-15.** When the end of a call checks the pull and a pull runs whose target cap is at or below next, then the pull ends.
+Code: `mod.rs:520-531`.
 
-**CS-16.** When there is a target, then a pull starts, or goes on, if one of these holds:
+**CS-16.** When no pull runs and next is overdue, then the **target** is computed: the highest agreed prefix with a cap above next and at most the reach of next (section 2), or the cert if its cap lies in that interval. Without a holder of next there is no reach. If there is no target, no pull opens. Otherwise a pull opens from next to the target. It keeps its start and target until it ends.
+A slot that Cadence never opened here is overdue at once, so it is pulled at any distance (F-cs-dense, F-cs-short-lag).
+Code: `mod.rs:520-544`, `votes.rs:65-73`. Tests: `a_slot_is_pulled_only_once_it_is_overdue`, `a_pull_targets_the_highest_agreed_prefix_that_a_holder_reaches`, `a_cert_above_the_log_end_is_pulled_once_the_slot_is_overdue`; scenario `findings::a_slot_that_a_certificate_closed_is_pulled`.
 
-- the target is more than `lag_threshold` slots above the chain tip;
-- the target is above the chain tip, and the certified cap is above the chain tip;
-- the target is above the chain tip, and a pull is already running.
+**CS-17.** When a pull runs and no ask is open, then a holder of the slots from the start to the target cap is chosen at random among those that did not fail in this pull, and asked with `MetablockReq { start..target cap }`. Each ask names the same range. A next that moves does not change it. If no holder is left, the pull ends.
+Code: `mod.rs:548-566`, `asking.rs:34-45`. Tests: `a_moving_next_does_not_send_a_second_request`, `colluders_cannot_keep_the_only_holder_from_being_asked`, `a_voter_that_was_away_keeps_its_place`; scenario `campaign::a_new_voter_does_not_give_a_silent_responder_another_turn`.
 
-The first request leaves in the same call. A frozen log also pulls, although it can never accept what it gets.
-Code: `mod.rs:946-978` (`check_pull`). Tests: `a_lagging_node_pulls_metablocks_and_proposals_from_peers`, `a_certificate_above_the_tip_is_pulled_at_any_lag`; scenario `a_slot_that_a_certificate_closed_is_pulled` (`findings.rs`).
+**CS-18.** When a pull ends, then its open ask and its failed holders are forgotten. A pull ends by CS-15, by CS-17 and at a restart (CS-24).
+Code: `mod.rs:523-525, 556-560, 595`. Test: `an_ended_pull_leaves_nothing_to_the_next`.
 
-**CS-17.** When none of these holds, for example because the chain tip has reached the target, then the pull ends. Its pulled metablocks, the open requests, the order of the responders and the list of caught responders are all forgotten. An anchor that resets the log (CS-38, CS-39) ends the pull too.
-Code: `mod.rs:954-959, 413-414`. Test: `an_ended_pull_leaves_nothing_to_the_next`.
+**CS-19.** When a `MetablockResp { prior, metablocks }` arrives, from any sender, then it is accepted if both hold:
 
-**CS-18.** When a pull runs and its request time has come, then the next request time becomes now + `pull_retry` and a round of requests is prepared. The request time is checked at the end of every call, not only when the timer fires.
-**Candidates** are the validators that have any vote, for any hash, at the target's cap or above, without this validator and without the caught ones. If all of them are caught, the list of caught responders is emptied and all are candidates again. Without candidates nothing is sent.
-Code: `mod.rs:976-1016` (`request_metablocks`).
+- `prior` is this validator's own prefix at its cap: from the log, or from the log end through pending slots without a gap;
+- the prefix that results from `prior` and the metablocks (CS-1) is the target of the running pull, or an agreed prefix.
 
-**CS-19.** In such a round the current responder stays if all of these hold. Otherwise it is replaced (CS-20).
+If it is accepted, then each metablock of a slot at or above next becomes pending and is marked as pulled. If it is not, then the sender fails, if it is the holder asked (CS-21). An accepted answer leaves the ask open. If the answer ended short of the target, the ask fails at its timeout.
+Code: `mod.rs:312-351`. Tests: `a_metablock_response_with_a_wrong_prior_fails_its_sender`, `a_metablock_response_that_does_not_fold_to_the_head_fails_its_sender`, `a_late_answer_to_the_first_ask_of_a_pull_is_accepted_after_the_head_moved`, `a_holder_that_repeats_a_headless_answer_is_replaced_at_once`.
 
-- It is still a candidate.
-- Its last progress (CS-23), or its selection, is less than `responder_timeout` ago.
-- The chain tip is below the end of its span.
-- Its tenure (section 2) has not passed since its selection.
-- It keeps up. It does not if at least `responder_timeout` has passed since its selection and there are now more slots between the first missing slot and the target than there were slots from the chain tip to the target at its selection.
+**CS-20.** When `request_timeout` has passed since an ask, metablock or proposal, and it is still open, then the holder asked fails.
+Code: `asking.rs:73-85`, `mod.rs:775-785`. Test: `a_request_without_an_answer_fails_after_the_timeout`.
 
-These limits have no timers. They are read only when a round is prepared, so with the defaults a silent responder is replaced in the round 1000 ms after its selection.
-Before the check, the end of the span moves to the target if it is below the vote floor. This cannot happen in operation, because the floor stays at or below the end of the span while a pull runs (CS-10); the unit test forces it. Votes at the end of the span that are pushed out by the limit of CS-8 do not move the floor, so the span then stays as it is (probe).
-Code: `mod.rs:1017-1036`. Tests: `a_trickling_responder_is_replaced_at_its_span_deadline`, `a_responder_repeating_itself_is_replaced_after_the_timeout`. No unit test was found for the last condition.
+**CS-21.** When a holder fails, then it is not asked again in this pull or for this lane, and the ask is no longer open. A holder fails on a wrong answer (CS-19, CS-23), at the timeout (CS-20), and as soon as a recorded vote shows that its latest vote no longer holds what it was asked: the range of the pull, or the slot of the proposal.
+Code: `asking.rs:56-71`, `mod.rs:281-291`. Tests: `a_metablock_request_fails_when_the_asked_validator_no_longer_holds_its_start`, `a_proposal_request_fails_when_the_asked_validator_no_longer_holds_its_slot`.
 
-**CS-20.** When a responder is chosen, then it is the candidate whose last turn in this pull is longest ago. Candidates without a turn come first, and ties go to the lowest validator index. The same validator is chosen again if it is the only candidate.
-Its span reaches from the chain tip to the target. The open requests are forgotten, and if it replaces a responder that was not blamed, all pulled metablocks are dropped.
-Code: `mod.rs:1037-1061`. Tests: `colluders_cannot_keep_the_only_holder_from_being_asked`, `a_voter_that_was_away_keeps_its_place`; scenario `a_new_voter_does_not_give_a_silent_responder_another_turn` (`campaign.rs`).
+### Pulling proposals
 
-**CS-21.** Then up to 4 ranges are formed: starting at the first slot from the chain tip on that is neither accepted nor pulled, each of at most `metablock_batch` slots, ending at the end of the span or at the target, whichever is lower. Only the start of a range is moved past known slots; a range can contain some.
-If the last round was followed by progress, only ranges that are not open yet are requested. Otherwise all of them are requested, also those that are still open.
-Each range is one `MetablockReq` to the responder. An open range without a missing slot is closed. At most 8 ranges stay open, and the oldest are dropped first.
-Code: `mod.rs:1062-1121`. Test: `a_reply_after_a_retry_is_still_heard`.
+**CS-22.** When a call ends, then the pending slots are visited in slot order. A slot qualifies if it was pulled or is overdue, and if it has a holder or is the log end. For each included lane of a qualifying slot that has no kept proposal with its id and no open ask, a holder of the slot is chosen at random among those that did not fail for that lane, and asked with `ProposalReq { scope, pid }`. At most `max_proposal_requests` asks are open at once. If no holder is left for a lane, its ask ends and its failed holders are forgotten.
+Code: `mod.rs:602-667`. Tests: `a_slot_proposal_from_a_peer_is_pulled_once_overdue`, `pulled_metablocks_and_proposals_become_block_entries`.
 
-**CS-22.** When a `MetablockResp` arrives, then it is dropped if there is no pull, the sender is not the current responder, or none of its slots lies in an open range. Otherwise:
+**CS-23.** When a `ProposalResp { scope, header, bytes }` arrives, from any sender, then it is used only if a pending slot needs a proposal id at that lane that is not kept. It is accepted if the header hashes to that id and `check_proposal` matches: the header names this slot and lane and carries a valid signature of the lane's proposer, the header has the length of the bytes, and encoding the bytes again gives the same proposal id. The encoding is repeated with a placeholder key derived from the proposer's node id. Only the ids are compared, so the new signature does not matter. This holds for the simulation-only hollow schemes too.
+If it is accepted, the proposal is kept and the ask of the lane ends (CS-4). If it is not, the sender fails, if it is the holder asked for that lane.
+Code: `mod.rs:373-411`, `monad-pq-da/src/lib.rs:229-254`. Tests: `a_proposal_response_with_another_header_fails_its_sender`, `a_proposal_response_whose_bytes_do_not_re_encode_fails_its_sender`, `an_unasked_response_counts_only_if_it_is_valid_and_needed`; `a_hollow_header_matches_only_its_bytes` (`monad-pq-da/src/tests.rs`).
 
-- each open range that contains at least one of the slots is closed, even if other slots of it are missing in the response;
-- slots outside the open ranges, below the chain tip, or at or above the reach are skipped;
-- a slot with an accepted metablock is compared. If they differ, the responder is blamed (CS-25) and the whole response is dropped;
-- the others are kept as pulled, not accepted, even if they are more than `metablock_batch`. A new version of a pulled slot replaces the old one.
+### Restart
 
-Code: `mod.rs:807-847` (`on_metablocks`). Test: `only_the_outstanding_responder_is_heard_within_its_range`.
+**CS-24.** A fetch of the log end **failed** in a call when one of these happened:
 
-**CS-23.** When a response brought at least one slot that was not pulled before, then this is progress: the responder's time without progress starts again, and the next round is prepared in the same call.
-Code: `mod.rs:842-853`. Test: `a_responder_repeating_itself_is_replaced_after_the_timeout`.
+- no pull could open while next was the log end;
+- a pull from the log end ended because no holder was left;
+- an ask for a lane of the pending slot at the log end ended because no holder was left.
 
-**CS-24.** When there are pulled metablocks and the log is not frozen, then the chain hash is computed from the chain tip on through accepted and pulled metablocks, up to the first missing slot. At every cap where a hash has a weak quorum the two hashes are compared, not only at the target.
-All pulled metablocks below the highest cap that matched are accepted, marked as pulled, and chained (CS-3). Those above it wait for further slots or votes.
-At the first cap that does not match, the walk ends and the responder is blamed (CS-25). What matched before stays accepted.
-A strong quorum is not needed.
-Code: `mod.rs:887-935` (`accept_pulled`). Tests: `pulled_batches_wait_for_a_voted_cap`, `a_pulled_chain_that_misses_the_votes_is_dropped`.
+A slot without any holder ends its ask at once.
+When a fetch of the log end failed, then the log restarts if all of these hold:
 
-**CS-25.** When a responder is blamed, then all pulled metablocks and open requests are dropped, and it is not asked again in this pull, unless every candidate was caught (CS-18).
-After a mismatch with the votes, another responder is asked in the same call if the response had brought progress. After a conflict with an accepted metablock, the request time does not change, so this can take up to `pull_retry`.
-Code: `mod.rs:858-866` (`blame_responder`). Test: `one_liar_among_the_voters_is_skipped_for_the_whole_span`.
+- the slot at the log end is overdue;
+- there is an agreed head, and its cap is above the log end;
+- the non-holders of the slot at the log end have at least two-thirds of the stake, that is, the others have at most a third.
+
+At a restart the pull ends, the floor becomes the agreed head, every entry is dropped, the store keeps only a record of the floor, and `BlockFloor(head cap)` is emitted. Pending slots at or above the head stay, and are emitted at once if they are complete (CS-6). The slots from the log end up to the head are never emitted here. State Sync must cover them with a state (section 1).
+Validators without a vote block a restart, and holders that answer prevent one. A holder that claims the log end and does not answer delays the restart by one `request_timeout`.
+Code: `mod.rs:413-426, 569-598`, `log.rs:191-208`. Tests: `a_log_end_without_a_holder_restarts_the_log_at_once`, `a_holder_that_does_not_answer_delays_the_restart_by_one_request_timeout`, `a_holder_of_the_log_end_that_answers_prevents_a_restart`, `a_node_that_heard_part_of_the_stake_does_not_restart`, `holders_below_the_head_block_a_restart_and_are_pulled_from`, `a_head_that_no_holder_of_the_log_end_reaches_does_not_restart_the_log`, `a_pending_log_end_that_no_validator_holds_restarts_the_log`.
 
 ### Serving others
 
-**CS-26.** When a `MetablockReq` arrives, then the answer has the first `metablock_batch` accepted metablocks in the range. Gaps are skipped. Commits of Cadence that are not chained yet are included; pulled metablocks that are not accepted are not. If there are none, nothing is sent.
-Chain Sync serves any sender, validator or not, and has no limit on the rate. In the binary, the transport only passes on messages of nodes in the peer table, which is the configured validator list (`monad-pq-net/src/transport/sessions.rs:156-159`, `monad-pq-net/src/transport/mod.rs:174-190`, `monad-pq-node/src/config.rs:260-269`). See F-transport-auth for how little that protects today.
-Code: `mod.rs:783-803` (`serve_metablocks`). Test: `only_held_data_is_served`.
+**CS-25.** When a `MetablockReq` arrives, then the answer has the prior at the start of the range and every metablock of the range, if the log holds all of them. Otherwise, and for an empty range, nothing is sent. Pending slots are not served.
+Chain Sync serves any sender, validator or not, and has no limit on the rate. In the binary, the transport only passes on messages of nodes in the peer table, which is the configured validator list (`monad-pq-net/src/transport/sessions.rs:156-159`, `monad-pq-net/src/transport/mod.rs:174-190`). See F-transport-auth for how little that protects today.
+Code: `mod.rs:293-308`, `log.rs:128-156`. Test: `a_holder_serves_only_what_its_log_holds`.
 
-**CS-27.** When a `ProposalReq` arrives, then the answer has the header and the content of that proposal id at that slot and lane, if it is known: from an emitted slot that is still kept, or from a resolution of a slot that is not emitted yet. "Invalid" is answered only for a proposal that is known to be invalid. If the id is unknown, nothing is sent.
-Senders are treated as in CS-26.
-Code: `mod.rs:680-705` (`serve_proposal`). Test: `only_held_data_is_served`.
+**CS-26.** When a `ProposalReq` arrives, then the answer has the header and the bytes of that proposal id, if the log holds it at that slot and lane. Otherwise nothing is sent. Senders are treated as in CS-25.
+Code: `mod.rs:353-370`. Test: `a_holder_serves_only_what_its_log_holds`.
 
-### Proposals
+### Trim
 
-**CS-28.** When DA resolves a proposal, then its header and content are kept if the slot is not below the emit tip, whether or not a metablock for the slot is known. The first resolution per proposal id stands. One lane can have several ids.
-Code: `mod.rs:504-523` (`resolve`).
-
-**CS-29.** When `proposal_timeout` has passed since a slot was chained, and the slot is below the emit tip + `proposal_window`, then a `ProposalReq` for each included lane without a resolution is sent to all other validators of the slot. This repeats every `proposal_timeout` until the slot is emitted.
-A slot further up waits. If its time has passed when the window reaches it, it is due at once.
-Code: `mod.rs:1124-1147, 1246-1260, 1308-1318`. Test: `a_lagging_node_pulls_metablocks_and_proposals_from_peers`.
-
-**CS-30.** When a `ProposalResp` arrives, then it is used only if the slot is at or above the emit tip and below the emit tip + `proposal_window`, the accepted metablock of the slot includes this id in this lane, the id has no resolution yet, the sender is a validator of the slot, and no earlier answer of this sender for the lane failed a check. The code does not require that this validator asked.
-Code: `mod.rs:709-737` (`on_proposal`).
-
-**CS-31.** When the response has content, then the header must name this slot and lane and carry a valid signature of the lane's proposer, the length must match, and encoding the content again must give the same proposal id. One such response is enough. The encoding is repeated with a placeholder key derived from the proposer's node id; only the ids are compared, so the new signature does not matter. If a check fails, later answers of this sender for this lane are ignored.
-For the simulation-only "hollow" schemes the encoding cannot be repeated. There a weak quorum must send the same content.
-Code: `mod.rs:739-766`, `monad-pq-da/src/lib.rs:233-276`. Tests: `one_response_matching_its_header_resolves_a_proposal`, `a_response_not_matching_its_header_is_dropped_and_another_heard`.
-
-**CS-32.** When the response says "invalid", then the header is checked in the same way. The proposal counts as invalid once a weak quorum has said so.
-Code: `mod.rs:768-780`. Tests: `an_invalid_proposal_needs_f_plus_one_matching_responses`, `a_none_under_a_forged_header_does_not_count`.
-
-### Delivery and retention
-
-**CS-33.** When the slot at the emit tip is chained and every included lane has a resolution, then `BlockEntry` is emitted and the emit tip moves up by one. This repeats until a proposal is missing.
-The entry has the metablock, one proposal per lane, and the chain hash. The proposal is `None` both for an excluded lane and for an invalid proposal; the metablock tells them apart.
-New blocks leave in slot order without gaps, except where an anchor moves the tips.
-A block can leave again: as it was, after CS-36 and CS-44; and for a slot above a downward anchor (CS-38, CS-39), once it is chained anew. After CS-38 its content or chain hash can then differ, and after CS-39 its chain hash, if the anchor carries another hash. The second emission after a downward anchor was shown by a probe. Section 1 says what the router does with such blocks.
-Code: `mod.rs:1150-1196` (`emit_ready`). Test: `entries_are_emitted_in_slot_order_whatever_the_input_order`.
-
-**CS-34.** When the emit tip moves, then slots more than `retention` below it are removed from memory and from the store. While the emission waits for a proposal, nothing is removed.
-Code: `mod.rs:1198-1213` (`prune_log`). Test: `retention_bounds_the_log_and_its_store`.
-
-### Anchors
-
-**CS-35.** When an anchor for slot a with hash h arrives, and the log is not frozen, then h is compared with the own chain. If R(a) is kept, the two must be equal. Otherwise, if R(a + 1) is kept, it is computed from h and must be equal. If neither is kept, the result is "unknown". Exactly one of CS-36 to CS-39 follows. For a frozen log nothing is compared and CS-39 applies.
-The field `certified` changes only the text of a log line.
-Code: `mod.rs:349-386`.
-
-**CS-36 (on the own chain, not above the emission).** When h matches and a + 1 is below the emit tip, then the kept blocks from a + 1 on are emitted again, and nothing else changes. If a + 1 is the emit tip, nothing happens.
-Code: `mod.rs:367-368, 430-441`. Test: `a_stale_anchor_reemits_the_entries_after_it`.
-
-**CS-37 (on the own chain, above the emission).** When h matches and a + 1 is above the emit tip, then the emit tip becomes a + 1. Everything below is removed, from the store too. The chain tip and the pull stay. The blocks that were skipped are never emitted.
-Code: `mod.rs:370, 445-463`. Test: `an_anchor_on_our_chain_fast_forwards_a_stuck_emission`.
-
-**CS-38 (off the own chain).** When h does not match, then an error is logged and the log starts anew. Both tips become a + 1 and the hash at the tip becomes h. All accepted metablocks, hashes and emitted slots, the pulled metablocks and the pull are dropped, and the whole store is cleared. Own votes from cap a + 1 on are withdrawn, also from the count, so these caps can be voted again with another hash.
-In the same call CS-4 votes for cap a + 1 with hash h. At that moment the validator holds no metablock, and its store is empty.
-Proposals that were resolved for slots from a + 1 on stay, and so do the proposal timers of these slots. A slot that is chained later keeps its old timer, so its proposals can be requested before `proposal_timeout` has passed.
-All this also happens for an anchor that is not certified, that is, when the validator's own Ledger disagrees with its log.
-Code: `mod.rs:371-425, 877-879`. Test: `an_anchor_off_our_chain_resets_the_log`, including the vote. The kept proposals and timers were shown by a probe.
-
-**CS-39 (unknown hash, or frozen log).** When the log is not frozen, the result is "unknown", and a + 1 is the emit tip, then nothing happens. The hash is not checked in this case.
-When the result is "unknown" for any other a, or the log is frozen, both tips become a + 1, the hash at the tip becomes h, and the log is no longer frozen. Accepted metablocks from a + 1 on stay and are chained next. Hashes, emitted slots, pulled metablocks and the pull are dropped. Records below a + 1 are removed from the store. Resolved proposals and timers from a + 1 on stay, as in CS-38.
-Own votes stay as well, unlike in CS-38. If there is none for the cap at the chain tip, CS-4 votes in the same call, for cap a + 1 with hash h if nothing was chained on top. No metablock below a + 1 is held or stored then (probe). If there is an own vote for that cap with another hash, for example an echo, the validator cannot vote for the hash of its new chain (probe).
-This rule can also move the tips down, if the anchor is below everything that is kept.
-Code: `mod.rs:383-425`. Tests: `an_anchor_resets_the_log_which_then_emits_from_the_slot_after_it`, `a_stale_anchor_below_the_retained_log_restarts_there`, `the_log_resumes_after_an_anchor`. No unit test was found for "unknown" with a + 1 at the emit tip.
-
-After every anchor the counted votes of others, the vote floor and the certified cap stay as they were.
+**CS-27.** When a call ends and the bound of the trim (section 2) is above the floor, then the floor rises to it: the entries below are dropped, the store forgets the records below, and `BlockFloor(bound)` is emitted. If the log is then empty, the store keeps a record of the floor.
+A validator whose `ExecAgreed` does not move does not trim (F-ss-floor).
+Code: `mod.rs:485-504`, `log.rs:193-208`. Test: `the_log_is_trimmed_below_keep_and_exec_agreed`.
 
 ### Order, time, epoch and restart
 
-**CS-40.** When a new epoch handle arrives, then all collected answers for proposals are dropped. If its validators or stakes differ from those of the old handle, all counted votes are dropped as well and the own votes are counted again, without a check for a certificate. The votes of others come back only when they are sent again. A running pull then usually ends, because there is no target.
-Only the tables of the first slot of the two handles are compared. Without a handle nothing is voted, counted or pulled.
-Code: `mod.rs:632-653`, `quorum.rs:32-46`. Tests: `a_swapped_table_does_not_reweigh_stored_votes`, `an_epoch_update_restarts_the_count_of_invalid_answers`.
+**CS-28.** Every input is handled in this order: the input itself, the emission (CS-6) and the trim (CS-27). With an epoch handle, then the pull of metablocks (CS-15 to CS-17), the asks for proposals (CS-22), the restart if a fetch of the log end failed (CS-24), the own vote (CS-7) and the refresh (CS-8) follow. Outputs leave in the order in which they were made.
+Code: `mod.rs:413-426, 719-731`.
 
-**CS-41.** Every input is handled in this order: the input itself, with certificate and echo for a vote; CS-3 and CS-24 in turn until nothing more is accepted; the vote for the tip (CS-4); the proposal timers of newly chained slots; the emission (CS-33) and CS-34; the pull (CS-15 to CS-21); the records to write. Outputs leave in the order in which they were made.
-Code: `mod.rs:1230-1242, 1269-1287` (`progress`, `handle`).
-
-**CS-42.** When a timer fires, then the due proposal requests go first, in slot order, then the refresh of the votes (CS-6), and then the steps of CS-41 after the input.
-A time that is equal to `now` counts as passed. A responder whose last progress is exactly `responder_timeout` ago is replaced.
+**CS-29.** When a timer fires, then the overdue times up to now are dropped, the asks past their timeout fail (CS-20), and then the steps of CS-28 after the input run.
+A time that is equal to `now` counts as passed.
 If a message and a timer fall on the same instant, their order is not specified by the code. The driver decides (`monad-pq-node/src/async_node.rs:70-82`; the same as COND-35).
-Code: `mod.rs:1293-1346` (`next_due`, `handle_due`).
+Code: `mod.rs:761-785`.
 
-**CS-43.** The time is used only for the timers of section 6 and for the limits in CS-19. No message is accepted or dropped because of the clock, and no message carries a time.
+**CS-30.** When a new epoch handle arrives, then it replaces the old one. Votes are kept by node id, and every count weighs them with the table at the log end, so a new table weighs all stored votes at once. A vote from a node outside that table is dropped when it arrives (F-cs-epoch). Without a handle nothing is voted, counted, pulled or asked. Emission and trim still run.
+Code: `mod.rs:124-127, 257-263`.
 
-**CS-44.** When the validator restarts with stored records, then:
+**CS-31.** The time is used only for the overdue slots, the timeouts of asks and the refresh. No message is accepted or dropped because of the clock, and no message carries a time.
 
-- the chain tip is the first slot, counted from the first record, without a chain hash. The emit tip is the first slot, counted in the same way, without stored proposals. The stored hashes are not computed again;
-- all stored blocks are emitted again, in slot order, also those above a gap;
-- the proposals of all accepted slots from the emit tip on are due for a request at once;
-- the vote for the chain tip is cast when the epoch handle arrives, which in the node is the first input.
+**CS-32.** When the validator restarts with stored records, then:
 
-With an empty store the validator starts at slot 0.
-Code: `mod.rs:1352-1410` (`recover`, `recovered`), `monad-pq-node/src/node.rs:297-317`. Test: `the_log_resumes_after_a_restart`.
+- the log is rebuilt from the lowest record. Its slot and hash are the floor. Then each record, the lowest included, is appended while its slot is the log end, its hash is the hash of the log end, and it holds an entry. Records after the first one that breaks this are ignored;
+- `BlockFloor(floor)` and every rebuilt entry, as `BlockEntry`, leave again in slot order. The Ledger ignores the entries below its executed cap;
+- the vote is cast when the epoch handle arrives, which in the node comes after every component recovered.
 
-**CS-45.** When the first stored record is not slot 0 and has no chain hash, then the log is **frozen**: nothing is chained, accepted from a pull, voted for the tip or emitted until an anchor arrives. Votes are still counted, echoed and certified, and stored metablocks are still served.
-Metablocks are still requested. If the responders are silent, that is every `pull_retry`. If they answer, the whole span is fetched, kept without effect, and fetched again about every `responder_timeout`, when the responder is replaced for lack of progress (probe).
-Proposals of the stored slots are also still requested, every `proposal_timeout`, within the proposal window (CS-44; probe).
-Code: `mod.rs:1385-1390, 1405-1408`. Test: `an_unanchored_log_neither_chains_nor_votes`; scenario `a_crash_right_after_the_anchor_resumes_from_the_kept_stores` (`statesync.rs`).
+With an empty store the log starts at the start prefix (CS-2).
+Code: `mod.rs:741-759`, `log.rs:90-109`, `monad-pq-node/src/node.rs:305-325`. Tests: `a_restart_recovers_the_stored_log_and_votes_its_end`, `the_store_holds_the_log_and_a_restart_leaves_the_floor_alone`, `the_recovered_log_ends_at_a_record_that_does_not_chain` (`log.rs`); scenarios `restart::a_crashed_validator_recovers_from_its_stores`, `restart::a_validator_crashing_before_its_first_chained_slot_catches_up`.
 
 ### Pseudocode
 
 ```text
 handle(now, input):
-    apply(input)                      # CS-2, 7..14, 22, 23, 26..28, 30..32, 35..40
+    apply(input)                       # CS-3, 4, 5, 9, 14, 19, 23, 25, 26, 30
     progress(now)
 
 handle_due(now):
-    for slot in proposal_due, slot < next_emit + proposal_window, due <= now:
-        request_missing_proposals(slot); proposal_due[slot] = now + proposal_timeout
-    if latest_vote exists and last_vote_at + vote_refresh <= now:
-        send own_votes[latest_cert] if present and latest_cert != latest_vote.cap
-        send latest_vote; last_vote_at = now
+    drop overdue times <= now; fail asks older than request_timeout
     progress(now)
 
 progress(now):
-    repeat: chain_accepted() until accept_pulled() accepts nothing
-    vote_tip(); arm new proposal timers; emit_ready(); check_pull(now); write records
+    emit_ready()                       # CS-6
+    trim()                             # CS-27
+    if no epoch handle: return
+    pull_failed = pull_metablocks(now) # CS-15 to CS-17
+    ask_failed = request_proposals(now) # CS-22
+    if pull_failed or ask_failed: restart_if_unheld(now)  # CS-24
+    if (log end, floor) != last vote sent: send it to the others; record it
+    if vote_refresh passed since the last send: send the last vote again
 
-on_vote(sender, cap, hash):
-    if cap == 0 or sender not in table(cap - 1) or not count(sender, cap, hash): return
-    if strong(cap, hash) and cap > latest_cert: latest_cert = cap; emit ChainCert; prune(cap)
-    if weak(cap, hash) and I am a validator and no own vote at cap:
-        if cap > meta_tip:                       cast(cap, hash)          # CS-12
-        else if R(cap - 1) is kept:              cast if equal, else log  # CS-13
+on_vote(sender, vote):
+    if sender not in table(log end): return
+    record vote.prefix among the recent votes of sender; held_from[sender] = vote.held_from
+    fail every open ask whose holder no longer holds what it was asked
+    if the latest prefix of sender changed: announce CapAgreed if it rose
 
-check_pull(now):
-    target = highest (cap, hash) with a weak quorum, cap <= reach
-    if not (target.cap > meta_tip + lag_threshold
-            or target.cap > meta_tip and (latest_cert > meta_tip or pull runs)):
-        forget pulled and pull; return
-    if pull.next_due > now: return
-    pull.next_due = now + pull_retry
-    candidates = voters at or above target.cap, without me and without caught
-                 (if none is left: empty caught, take all)
-    if the responder may not stay (CS-19): choose the one asked longest ago, new span
-    send up to 4 missing ranges: after progress only new ones, else all
+pull_metablocks(now):
+    if pull and next >= pull.target.cap: pull = none
+    if no pull and overdue(next):
+        target = highest agreed prefix in (next, reach(next)], or the cert there
+        if none: return next == log end
+        pull = (next, target)
+    if pull and no open ask:
+        holder = random holder of pull.start..pull.target.cap that did not fail
+        if none: pull = none; return start == log end
+        send MetablockReq(pull.start..pull.target.cap) to holder
+    return false
+
+on_metablocks(prior, metablocks):
+    if my_prefix(prior.cap) == prior
+       and fold(prior, metablocks) in {pull.target} or agreed:
+        add each metablock at or above next as pending, pulled
+    else: fail the sender if it is the holder asked
 ```
 
 ## 6. Timers
 
 | Timer | Starts | Starts again | Stops |
 |---|---|---|---|
-| Proposal request, one per slot | the slot is chained: now + `proposal_timeout`. After a restart: now | each time it fires | the slot is emitted, or an anchor at the slot or above it removes it (CS-37 to CS-39). Timers of slots above the anchor stay |
-| Pull round | a pull starts: now | each round: now + `pull_retry`. Progress: now | the pull ends |
-| Vote refresh | the first own vote: now + `vote_refresh` | each new own vote, echoes included, and each refresh | there is no latest vote (after CS-38) |
+| Overdue time, one per opened slot | `Opened` at or above the log end: deadline + `pull_after` | never | it fires |
+| Ask of the metablock pull | an ask: now + `request_timeout` | each new ask | the holder fails, or the pull ends |
+| Ask of a proposal, one per lane | an ask: now + `request_timeout` | each new ask | the proposal is kept, the holder fails, or the slot is emitted |
+| Vote refresh | the first vote sent: now + `vote_refresh` | each new vote and each refresh | never |
 
-The proposal timers of slots at or above the emit tip + `proposal_window` do not wake the component.
-Not timers, but times that are read when a round of the pull is prepared: the last progress, the selection, and the end of the tenure of the responder.
-The repeats of votes are run by the network (section 3).
+A pull and the asks for proposals are also checked at the end of every call, not only when a timer fires.
 
 ## 7. Guarantees and bounds
 
-"Correct" means a validator that follows this code. The **usual assumptions** are: faulty validators hold at most floor(T/3) of the stake; senders are authenticated; the slot consensus gives all correct validators the same metablock for a slot; every anchor carries the hash of that same chain; a restarted validator gets its stored records back unchanged (the stored hashes are not computed again, CS-44); all correct validators use the same validator table for a slot (F-tally-epoch); and the hash function has no collisions. Today the second one does not hold (F-transport-auth).
+"Correct" means a validator that follows this code. The **usual assumptions** are: faulty validators hold at most floor(T/3) of the stake; senders are authenticated; the slot consensus gives all correct validators the same metablock for a slot; DA gives all of them the same result for one proposal id; a restarted validator gets its stored records back unchanged; all correct validators weigh votes with the same validator table (F-cs-epoch); and the hash function has no collisions. Today the second one does not hold (F-transport-auth).
 
-Under the usual assumptions, all votes of correct validators for one cap carry the same hash. A weak quorum contains a correct vote, so an echo needs an earlier correct vote, and the first correct vote for a hash comes from an own chain. This includes unchecked echoes and votes after a restart. A restart, CS-38, or CS-10, which forgets own votes below the floor, lets a validator vote twice for a cap, but with a different hash only if one of the assumptions has already failed. The limit of CS-8 removes a vote only from the count, not from the memory of own votes.
+Under the usual assumptions, the log of a correct validator is a prefix of one chain. An entry has a metablock that Cadence committed, or a pulled one whose chain led to the target of a pull or to an agreed prefix. An agreed prefix contains the vote of a correct validator, which is a prefix of its own log. A cert is accepted as it is.
 
-**What a certificate shows.** Under these assumptions the hash is the right one, and at least one correct validator had it at its own chain tip. It does not show that a strong quorum, or even a second correct validator, holds the metablocks (CS-9). The first one may not hold them either, if its tip came from an anchor (CS-39).
+**What `CapAgreed` shows.** The latest votes of validators with more than two-thirds of the stake had a log end at or above the cap. Under the usual assumptions, correct validators with more than a third of the stake reached the cap. It does not show that they still hold the slots below it: their floors can be above them.
 
 | Guarantee | Assumption | Where it is used or tested |
 |---|---|---|
-| A pulled metablock is accepted only if a weak quorum voted for the chain through it. It is then the right one | none for the first sentence; the usual assumptions for the second | CS-24 |
-| All correct validators emit the same block for a slot | the usual assumptions, and Data Availability gives all of them the same result for one proposal id (the same content, or "invalid"), which Chain Sync does not check | `assert_blocks_agree` in the scenarios |
-| Two certificates for one cap have the same hash | the usual assumptions | not asserted here |
-| At most one hash is voted per cap, as long as the own vote is remembered | none. CS-38 is the exception | CS-4, CS-11 |
-| `ChainCert` caps strictly rise in a process | none | `a_chain_cert_forms_once_at_quorum` |
-| A lying responder cannot get a wrong metablock accepted, and costs at most one turn per pull while another candidate is left | a weak quorum of votes that is right | `one_liar_among_the_voters_is_skipped_for_the_whole_span` |
-| Any lag below 3000 slots can be pulled | peers kept `retention` slots, and the emit tip is not stuck | `the_sync_thresholds_are_checked`, `a_node_behind_by_more_than_retention_is_stranded`; scenario `a_late_validator_catches_up_by_chain_sync` |
-| The vote at the certified cap is not pushed out by votes for open slots | `max_votes_per_validator` >= 2W - p + 1, with W and p from `conductor.md` | `a_vote_per_open_slot_does_not_evict_the_one_at_the_certified_cap` |
-| The records in the store match the log in memory | the store applies the commands in order, and there was no downward anchor under CS-39. After one, records above it still have the old hashes and proposals that memory has dropped, until they are written again (probe) | `retention_bounds_the_log_and_its_store`, `the_log_resumes_after_an_anchor` |
+| A pulled metablock is accepted only if its chain leads from this validator's own prefix to the target or to an agreed prefix. It is then the right one | none for the first sentence; the usual assumptions for the second | CS-19 |
+| A pulled proposal is the one that its metablock names | none | CS-23 |
+| All correct validators emit the same block entry for a slot | the usual assumptions | `assert_blocks_agree` in the scenarios |
+| `CapAgreed` caps strictly rise in a process | none | CS-12 |
+| A holder that answers wrongly or not at all costs at most one ask per pull, and each holder is asked at most once in a pull | none | `colluders_cannot_keep_the_only_holder_from_being_asked`, `an_ended_pull_leaves_nothing_to_the_next` |
+| The log restarts only at an agreed head, and only if no holder of the log end is left to ask and validators with at least two-thirds of the stake show that they do not hold it | none | CS-24 |
+| Forged votes of f + 1 validators move no cap | the usual assumptions without the second one | scenario `spoofing::chain_votes_forged_from_f_plus_one_senders_change_nothing` |
+| The records in the store match the log in memory | the store applies the commands in order | `the_store_holds_the_log_and_a_restart_leaves_the_floor_alone` |
 
 ## 8. Persistence and recovery
 
-The key is the slot. The value is `LogRecord` (`mod.rs:119-129`), the RLP list `[metablock, via_sync, [chain hash], proposals]`.
-Missing fields at the end are left out. A missing chain hash before present proposals would be the empty string; this component never writes that. A lane of `proposals` is the empty list if excluded, otherwise `[signed header, content]`, with the empty list as content of an invalid proposal.
-Decoding fails if the proposals do not fit the metablock or the encoding is not the canonical one (`record.rs`; tests `log_records_round_trip`, `malformed_log_records_are_rejected`).
+The key is the slot. The value is `LogRecord { prior, entry }` (`record.rs:26-39`): the hash of the log's prefix at the slot, and the metablock and proposals of the slot once the log holds it.
+The RLP is `[prior]` for a floor without an entry and `[prior, metablock, lanes]` for an entry, where `prior` is a list with the 32-byte hash as its one item. A lane is `[signed header, bytes]` if included and the empty list if excluded.
+Decoding fails if the proposals do not fit the metablock, by count or by proposal id, and for extra bytes (`record.rs:76-114`; test `a_stored_record_whose_proposals_do_not_fit_its_metablock_is_refused`).
 
-**When.** A record is written when the metablock is accepted, again when the slot is chained, and again when it is emitted. Several of these in one call give one write.
-In one call the removals come before the writes (`mod.rs:1215-1228`).
+**When.** A record is written when an entry is appended (CS-6). A raised floor writes `Forget { below: floor }`, and a record of the floor alone if the log is then empty (CS-24, CS-27).
 
-**Order with outputs.** The node hands the records of a call to the store before it takes an output of that call, and it syncs the stores to disk before anything leaves the node (`monad-pq-node/src/node.rs:348-355`). Components inside the node can see an output before that sync.
-A vote of CS-4 therefore leaves only after the slots that this validator committed or pulled below the cap are on disk. Slots up to an anchor are not: right after CS-38 or CS-39 the validator votes for cap a + 1 with the hash of the anchor, certified or not, with nothing on disk behind it. The anchor is not stored either. An echo has nothing behind it in any case (CS-12, CS-14).
+**Order with outputs.** The node hands the records of a call to the store before it takes an output of that call, and it syncs the stores to disk before anything leaves the node (`monad-pq-node/src/node.rs:110-149, 356-363`). Components inside the node can see an output before that sync.
+A vote therefore leaves only after the entries up to its log end, or the record of its floor, are on disk.
 No vote is stored.
 
-**File.** The binary uses `<persist_dir>/chain_sync.log`. A damaged end that was never synced is dropped; any other damage stops the start (`monad-pq-node/src/persist.rs:80-150`).
+**File.** The binary uses `<persist_dir>/chain_sync.log`. A damaged end that was never synced is dropped. Any other damage stops the start (`monad-pq-node/src/persist.rs:80-150`).
 
 **Not restored after a restart:**
 
-- all votes, own ones and echoes included, the latest vote, the vote floor and the certified cap. A restarted validator can therefore vote for a cap again. Section 7 says when the hash can differ;
-- pulled metablocks that were not accepted, and the whole pull;
-- resolutions of slots that were not emitted, and the answers of others. DA or a new request must bring them again;
-- the anchor itself. After an anchor the chain can resume only once a slot above it is chained and stored. With only later commits in the store, the log is frozen (CS-45). With nothing stored, it starts at slot 0. In both cases the first state that the Ledger reports sends an anchor;
-- older chained records above a downward anchor (CS-39) stay in the store until they are written again. A restart before that resumes from them.
+- all votes and the cert. The validators send their votes again within `vote_refresh`;
+- the cap of the last `CapAgreed`. So `CapAgreed` is emitted again for any cap above 0, and Cadence ignores a cap that is not above its own (COND-27 in `conductor.md`);
+- the cap of the last `ExecAgreed`. Nothing is trimmed until the next `ExecAgreed`;
+- pending slots and kept proposals. Cadence gives its commits above its agreed cap again. DA gives nothing again (F-da-replay), so the proposals of those slots are pulled;
+- deadlines. Cadence emits `Opened` again for its open windows, and a slot without a known deadline is overdue at once;
+- the pull and the asks;
+- records above the first record that does not chain. They stay in the store until a new entry of their slot is written.
 
 ## 9. Known limits and defects
 
@@ -486,45 +410,39 @@ Ids refer to `docs/pq-node-api/findings.md`. Each entry was checked against the 
 
 | Id | Limit or defect |
 |---|---|
-| F-cs-unchained-restart | A validator that crashes before it chained slot 0, with a later commit already stored, comes back with a frozen log, and its empty Ledger sends no anchor. It waits until State Sync takes over. Ignored scenario: `a_validator_crashing_before_its_first_chained_slot_catches_up` (`restart.rs`). |
-| F-cs-anchor-lost | The same frozen state, for any store whose first record is above slot 0 and not chained. With an empty Ledger only a lag of more than 3000 slots ends it. |
-| F-cs-vote-lost | Votes are not stored. If the validator that voted at the certified cap restarts, a validator that is behind can lack a weak quorum at any single cap, and the chain can stop. Ignored scenario: `the_chain_goes_on_if_the_validator_at_the_higher_cap_restarts` (`findings.rs`). |
-| F-cs-echo-anchor | A validator does not echo a cap below its anchor (CS-14), so a certificate can lack its last vote. Shown on Chain Sync alone; that a whole chain stops on it was reasoned, never run. Ignored test: `validators_around_an_anchor_certify_past_it`. |
-| F-cs-echo-forged | Votes are unsigned and CS-12 echoes without a check. Whoever can send as a weak quorum of validators makes the correct validators vote for a false hash. Their echoes complete a certificate at every validator, every Cadence takes the forged cap as agreed and closes all slots below it, and no chain can be pulled that matches the hash. The chain stops at every validator, and no rule here brings it back. Safety holds in the test. Scenario, pinned as it is today: `chain_votes_forged_from_f_plus_one_senders_stop_the_chain_today` (`spoofing.rs`). |
-| F-transport-auth, F-sender-auth | The transport drops messages of nodes outside the peer table (CS-26). But the session key of a node is derived from its public node number, so anyone can compute it, and the sender is not really authenticated yet (`monad-pq-net/src/transport/sessions.rs:300-306`). |
-| F-cs-serial-pull | One responder is asked at a time, and each silent one costs `responder_timeout`. Validators that only echoed are candidates too, although they may hold nothing. Ignored scenario: `a_pull_does_not_wait_for_every_silent_voter` (`findings.rs`). |
-| F-cs-repeated-progress | Fixed for a responder that repeats the same slots. One that sends one new slot just under every `responder_timeout` still keeps its turn until the end of its tenure. |
-| F-cs-reach | Slots that all peers have removed, or that are above the reach, cannot be pulled. State Sync must take over. With other settings there can be a gap between the two, which is only warned about. |
-| F-cs-vote-limit | The default was raised to 512, so the defect is gone for the default window parameters. The configuration does not check it against 2W - p + 1. |
-| F-tally-epoch | The target of a pull is weighed with one validator table for all caps (CS-15), and a changed table drops the counted votes (CS-40). Neither matters while the epoch is static. |
-| F-cs-frame | A `ProposalResp` longer than the transport's 512 KiB is dropped, so such a proposal cannot be pulled. The finding still describes an older, lower limit. |
-| F-cap-not-replayed | Cadence does not send `CapAgreed` again after a restart. The vote floor then stays at 0 until the next certificate. |
-| F-repeat-minority | A certificate ends the repeats of votes and of `Finalized`, and the halt of a slot ends those of its other messages. A validator that was cut off depends on the refresh of CS-6 and on pulls. |
-| F-da-replay | Resolutions of DA are not stored. Accepted slots that were not emitted before a crash depend on requests to peers. |
-| F-instant-order | The order of a message and a timer at the same instant is not fixed (CS-42). |
+| F-cs-repeat | Only the latest vote is sent again (CS-8). A validator that missed the votes of the moves sees one prefix of each validator. When the correct validators stop at two caps, for example when one alone emitted the last slot, no prefix is agreed. Such a laggard neither pulls nor restarts. With one validator of 4 silent, `CapAgreed` needs it, so the chain stops. Ignored tests: `a_laggard_catches_up_with_validators_at_two_caps`; scenarios `findings::a_validator_one_window_behind_two_caps_catches_up`, `findings::a_validator_windows_behind_two_caps_catches_up`, `findings::the_chain_goes_on_if_the_validator_at_the_lower_cap_restarts`, `findings::a_validator_past_the_state_sync_limit_behind_two_states_catches_up`. |
+| F-cs-vote-lost | After the validator at the higher cap restarts, a validator behind agrees no prefix, and the chain stops. It looks like F-cs-repeat, but it is not traced. Ignored scenario: `findings::the_chain_goes_on_if_the_validator_at_the_higher_cap_restarts`. |
+| F-cs-vote-limit | Each validator keeps the last 32 prefixes of each other validator, not the highest. A validator whose log end moved more than 32 times since a prefix that it shares with another holder has pushed that prefix out, and a laggard that hears both agrees no prefix. At W = 100 and p = 60 that is 140 moves. Ignored test: `a_vote_per_open_slot_does_not_evict_the_one_at_the_lower_cap`. With 142 recent votes it passes: `recent_votes_over_the_open_slots_keep_the_one_at_the_lower_cap`. The configuration does not check `recent_votes` against the window. |
+| F-cs-serial-pull | One holder is asked at a time, and each silent one costs `request_timeout`, 1.5 s by default. Asks for proposals are the same for each lane. Ignored scenario: `findings::a_pull_does_not_wait_for_every_silent_voter`. |
+| F-cs-range | One response carries the whole range of a pull. About 3000 full metablocks fit the 512 KiB of the transport. With the default `keep` of 4000, a node between about 3100 and 4000 slots behind, with full metablocks, gets no answer. Every holder it asks fails, and it restarts once validators with two-thirds of the stake show that they do not hold its log end. |
+| F-cs-frame | A `ProposalResp` longer than the transport's 512 KiB is dropped, so a proposal that large cannot be pulled. The random proposal source of the node makes proposals of up to 1 MiB by default. |
+| F-cs-epoch | Every count uses the validator table at the log end (CS-30). A node far behind weighs the votes with an old table. Nothing changes while the epoch is static. |
+| F-ss-floor | `ExecAgreed` comes from a state certificate that waits for the node's own execution, so a node trims its log no further than it executed (CS-27). The log of a slow node grows. |
+| F-transport-auth, F-sender-auth | The transport drops messages of nodes outside the peer table (CS-25). But the session key of a node is derived from its public node number, so anyone can compute it, and the sender is not really authenticated yet (`monad-pq-net/src/transport/sessions.rs:300-306`). |
+| F-cs-echo-forged | No vote is echoed, so f + 1 forged votes make an agreed head that no holder reaches, and no cap moves. A node that must pull while the forged prefix is among the recent votes waits until later votes of the forgers push it out. If its fetch of the log end fails meanwhile, and validators with two-thirds of the stake show that they do not hold the log end, it restarts at the forged head. |
+| F-cs-settle | The router settles a slot that only Chain Sync emitted when its `BlockEntry` comes (section 1). By then `CapAgreed` has usually moved the mempool past the slot, so the settle has almost no effect. |
+| F-cutoff-gate | `CapAgreed` follows the log ends, which wait for the proposals of a slot (CS-6). The planner of Proposing is silent while the cap is 5 slots behind, so a correct proposer can stay silent in a timely slot after a slow emission. |
+| F-repeat-minority | A cap ends the repeats of `Finalized`, and each halt ends those of the other slot messages. A validator that was cut off depends on pulls. |
+| F-da-replay | Resolutions of DA are not stored. Pending slots that were not emitted before a crash depend on asks to holders. |
+| F-instant-order | The order of a message and a timer at the same instant is not fixed (CS-29). |
 
-These ids mark deliberate choices or fixed defects that the rules above already describe:
+These ids mark deliberate choices that the rules above already describe:
 
-| Id | Choice or fix | Described in |
+| Id | Choice | Described in |
 |---|---|---|
-| F-cs-vote-point | Votes follow the chain tip, not the emitted blocks. | CS-4 |
-| P-cs-f1 | A weak quorum is enough to accept pulled metablocks. | CS-24 |
-| F-cs-lag-trigger, F-cs-short-lag, F-cs-anchor | When a pull starts, and which cap it aims at. | CS-15, CS-16 |
-| F-cs-same-responder, F-cs-stale-pull | The order of the responders, and what an ended pull forgets. | CS-20, CS-17 |
-| F-cs-repeat | Votes are sent again after their repeats ended. | CS-6 |
-| F-cs-echo-above | Echoes without a check. | CS-12 |
-| F-cert-local | A certificate is a local count. | CS-9 |
-| F-cs-proposal-check, F-cs-none | How a pulled proposal is checked. | CS-31, CS-32 |
-| F-cs-dense, F-cs-jump | No slot is skipped, except by an anchor. | CS-33, CS-35 to CS-39 |
-| F-cs-path, F-cs-settle | How others learn that a slot came from a pull. | section 1 |
-| F-cs-lifecycle, F-cs-persist, F-cs-recover-order, F-epoch-static | `CapAgreed` only; the records; recovery before the first input; one epoch. | CS-10, section 8, CS-44, CS-40 |
+| F-cs-vote-point | The vote is the log end. | CS-7 |
+| F-cs-dense, F-cs-short-lag, F-cs-lag-trigger | The log has no gap above its floor, and an overdue slot is pulled at any distance. | CS-6, CS-16 |
+| F-cs-anchor, F-path-sync | A response carries its prior and must lead to the target or to an agreed prefix. | CS-19 |
+| F-cs-same-responder, F-cs-stale-pull, F-cs-repeated-progress | A random holder that did not fail, the failures of one pull, and the check of each answer as a whole. | CS-17 to CS-21 |
+| F-cs-proposal-check, F-cs-hollow, F-cs-none, F-cs-invalid | How a pulled proposal is checked. Only valid proposals reach Chain Sync. | CS-4, CS-23 |
+| F-cs-jump | The restart at the agreed head replaces the anchor of State Sync. | CS-24 |
+| F-cert-local | A cert is a stub that no component sends. | CS-14 |
+| F-cs-path | How others learn that a slot came from a pull. | section 1 |
+| F-cs-lifecycle, F-cs-persist, F-cs-recover-order, F-cs-defaults | `Opened` and `ExecAgreed` in, `CapAgreed` out; the records; recovery before the first epoch handle; the defaults. | CS-5, CS-12, section 8, CS-32, section 2 |
 
 Limits found in the code that have no finding id:
 
-- **A certificate against the own chain.** If a strong quorum votes for a hash that differs from the own one, the certificate is emitted and the own chain is kept (CS-9; probe). If the own vote for that cap is still remembered, not even a log line is written. Cadence still takes the cap. Only an anchor can correct the chain. Under the usual assumptions of section 7 this cannot happen.
-- **Serving without limits.** Any node that the transport lets through (CS-26) gets metablocks and proposals as often as it asks. A small request can cause an answer of up to 512 KiB.
-- **Many copies of a proposal.** A `ProposalReq` goes to all other validators, and each one that has the proposal answers with all of it. This repeats every `proposal_timeout` for up to `proposal_window` slots.
-- **Repeated votes far behind.** A validator whose tip is below the vote floor (section 2) casts its vote for the tip again after each certificate and each `CapAgreed` (CS-4). Each time the refresh timer starts again (probe).
-- **Frozen logs keep asking.** A frozen log requests metablocks that it cannot accept, and proposals that it cannot emit, until an anchor arrives (CS-45).
-- **An echo at a very high cap.** It becomes the latest vote and stays it until an own vote has a higher cap or CS-38 withdraws it. Until then the refresh sends the vote for the own tip only if the tip is the certified cap (probe).
-- **A Ledger that disagrees.** The first state of the own Ledger after boot clears the whole log if its hash does not match, without any vote of others (CS-38).
+- **Votes in the wrong order.** The latest vote of a validator is the last one received (CS-10). A validator that catches up sends several votes within a short time, and the network can deliver an older one last. A holder then seems to no longer hold a range, its ask fails at once (CS-21), and the log can restart although holders exist. `CapAgreed` can come late.
+- **Serving without limits.** Any node that the transport lets through (CS-25) gets metablocks and proposals as often as it asks. A small request can cause an answer of up to 512 KiB.
+- **An included proposal that is never valid.** Chain Sync takes only valid proposals (CS-4), so a committed lane whose proposal DA finds invalid stops the log at that slot. Only a faulty strong quorum can commit such a lane.
+- **Pending slots without a bound.** Commits of Cadence and resolutions of DA are kept at any distance above the log end (CS-3, CS-4).

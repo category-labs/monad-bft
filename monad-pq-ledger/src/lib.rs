@@ -23,9 +23,8 @@ use monad_pq_api::{
     Component, PersistCommand, Slot, Timestamp,
     chain_sync::BlockEntry,
     ledger::{ExecState, ExecStateData, LedgerInput, LedgerOutput, StateRoot},
-    translation::ExecutionBlock,
 };
-use monad_pq_translation::translate;
+use monad_pq_translation::{ExecutionBlock, translate};
 
 /// placeholder: trivial execution. The state is its root, and executing
 /// slot s gives root_s = keccak(root_{s-1} || chain_hash_s), root_{-1} the
@@ -137,8 +136,7 @@ impl Component for Ledger {
         }
     }
 
-    // re-announce the recovered state, for State Sync (which anchors Chain
-    // Sync with it) and the node
+    // re-announce the recovered state, for State Sync and the node
     fn recovered(&mut self, _now: Timestamp) {
         if let Some(state) = self.state {
             self.outbox.push_back(LedgerOutput::Executed(state));

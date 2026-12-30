@@ -24,9 +24,11 @@ use crate::{
 pub enum StateSyncInput {
     // for counting by stake
     Epoch(EpochHandle),
-    // for lagging detection
+    // ExecAgreed prunes the votes
     Lifecycle(SlotLifecycle),
     Executed(ExecState),
+    // from Chain Sync: a state is needed while the executed cap is below it
+    BlockFloor(Slot),
     // deviation(F-statesync-sender): the page's Received(StateSyncMessage)
     // has no sender, so a StateReq could not be answered
     Received(Inbound<StateSyncMessage, NodeId>),
@@ -40,14 +42,6 @@ pub enum StateSyncOutput {
     StateCert(StateCert),
     // to Ledger
     ApplyState(ExecStateData),
-    // to Chain Sync, after ApplyState and for the first Executed since boot.
-    // deviation(F-cs-jump)
-    Anchor {
-        slot: Slot,
-        chain_hash: ChainHash,
-        // after ApplyState; false: the first Executed since boot
-        certified: bool,
-    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -59,7 +53,7 @@ pub enum StateSyncMessage {
 }
 
 // deviation(F-statevote): the sender's ExecState; a quorum certifies (slot,
-// root, R_slot), so a synced node can anchor Chain Sync at it.
+// root, R_slot).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, RlpEncodable, RlpDecodable)]
 pub struct StateVote {
     pub slot: Slot,
@@ -89,8 +83,8 @@ impl From<ExecState> for StateVote {
     }
 }
 
-// a local count of matching state votes of more than 2/3 of the stake; see
-// ChainCert. Cadence's ExecAgreed cap is vote.slot + 1.
+// a local count of matching state votes of more than 2/3 of the stake
+// (F-cert-local). Cadence's ExecAgreed cap is vote.slot + 1.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct StateCert {
     pub vote: StateVote,

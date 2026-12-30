@@ -13,8 +13,10 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! State Sync (F-cs-jump): a validator far behind (empty, or from old
-//! stores) syncs a state, anchors Chain Sync and emits every later slot.
+//! A validator far behind (empty, or from old stores) learns that two-thirds
+//! of the stake do not serve its log end, so Chain Sync restarts at the agreed
+//! head. State Sync then syncs a state above the block floor, and the node
+//! emits every later slot.
 
 use std::time::Duration;
 
@@ -23,9 +25,10 @@ use monad_pq_net::wire::WireMessage;
 use monad_sim_swarm::{Parallel, Swarm};
 
 use crate::harness::{
-    DropRule, SimNode, assert_blocks_agree, assert_blocks_agree_from, assert_no_equivocation,
-    assert_parallel_matches, at_deadline, crash_at, drop_any, end_of, factory, node_config,
-    reliable, restart_at, restart_without_ledger_at, run_digest, start_swarm, summarize, wire_kind,
+    DropRule, SimNode, assert_blocks_agree_from, assert_emitted_blocks_agree,
+    assert_no_equivocation, assert_parallel_matches, at_deadline, crash_at, drop_any, end_of,
+    factory, node_config, reliable, restart_at, restart_without_ledger_at, run_digest, start_swarm,
+    summarize, wire_kind,
 };
 
 const VALIDATORS: u64 = 4;
@@ -35,17 +38,17 @@ const STALE: Duration = Duration::from_millis(1_500);
 
 #[derive(Clone, Copy)]
 struct Case {
-    // the defaults (sync past 3000) or a tenth of them (sync past 300,
-    // hand-off within 200, reach 300, retention 1200), for shorter runs
-    small: bool,
-    // the node (re)boots at this slot, past the sync threshold
+    // every validator keeps this many slots of block entries, fewer than
+    // `boot`: the peers of the node hold no slot it has
+    keep: usize,
+    // the node (re)boots at this slot
     boot: u64,
     // Cadence messages to the node are dropped this long after its boot, so
-    // the slots right after the anchor must come from Chain Sync's pull
+    // the slots right after the restart must come from Chain Sync's pull
     deaf: u64,
     // crashed at this slot with its stores kept; None: a late start
     crash: Option<u64>,
-    // crashes at its first MetablockReq (after the anchor), back 1 s later
+    // crashes at its first MetablockReq (after the restart), back 1 s later
     crash_on_pull: bool,
     // peers hold their StateResps back 1.5 s for 60 slots after the boot:
     // the synced state is older than the node's own emission by then
@@ -64,7 +67,7 @@ impl Case {
 }
 
 const LATE: Case = Case {
-    small: false,
+    keep: 1_000,
     boot: 3_050,
     deaf: 30,
     crash: None,
@@ -72,18 +75,12 @@ const LATE: Case = Case {
     stale_state: false,
 };
 
-fn validator(id: u64, small: bool) -> SimNode {
+fn validator(id: u64, keep: usize) -> SimNode {
     SimNode::new(
         NodeId::dummy(id),
         factory(move || {
             let mut config = node_config(SEED, id, VALIDATORS);
-            if small {
-                let pq = &mut config.pq;
-                pq.state_sync.live_to_statesync = Some(300);
-                pq.state_sync.statesync_to_live = Some(200);
-                pq.chain_sync.max_catch_up = Some(300);
-                pq.chain_sync.retention = Some(1_200);
-            }
+            config.pq.chain_sync.keep = Some(keep);
             config
         }),
     )
@@ -93,7 +90,7 @@ fn swarm(case: Case, parallel: Option<Parallel<NodeId>>) -> Swarm<SimNode> {
     let behind = NodeId::dummy(NODE);
     let nodes = (0..VALIDATORS)
         .map(|id| {
-            let mut node = validator(id, case.small);
+            let mut node = validator(id, case.keep);
             if id != NODE {
                 if !case.stale_state {
                     return node;
@@ -143,40 +140,43 @@ fn check(swarm: &Swarm<SimNode>, case: Case, summary: &str) {
         boot, deaf, crash, ..
     } = case;
     let old = case.old();
-    let anchor = swarm.with_node(&behind, |node| {
+    let floor = swarm.with_node(&behind, |node| {
         assert!(node.sent("state-req") > 0, "{summary}");
         assert!(node.delivered("state-resp") > 0, "{summary}");
-        let first = node
+        // the first block after the restart is at the floor, the agreed head
+        let floor = node
             .blocks()
             .range(old..)
             .next()
             .map(|(slot, _)| *slot)
             .expect("blocks after the sync");
-        let anchor = first.0.checked_sub(1).expect("anchored above slot 0");
         if crash.is_none() {
-            assert_eq!(node.blocks().keys().next(), Some(&first), "{summary}");
+            assert_eq!(node.blocks().keys().next(), Some(&floor), "{summary}");
         }
-        // past Chain Sync's reach, within statesync_to_live of the head
-        assert!(anchor > boot - 100, "anchor {anchor}\n{summary}");
+        assert!(floor.0 > boot - 100, "floor {floor:?}\n{summary}");
         assert!(
-            node.blocks().range(old..first).next().is_none(),
+            node.blocks().range(old..floor).next().is_none(),
             "{summary}"
         );
         if deaf > 0 {
             assert!(node.sent("metablock-req") > 0, "{summary}");
         }
         if deaf >= 20 {
-            // the deaf window after the anchor: pulled by Chain Sync
+            // the deaf window after the restart: pulled by Chain Sync
             let pulled = node.blocks_on(CommitPath::ChainSync);
-            let window = (first.0..boot + deaf - 5).map(Slot);
-            assert!(window.clone().count() >= 10, "anchor {anchor}\n{summary}");
+            let window = (floor.0..boot + deaf - 5).map(Slot);
+            assert!(window.clone().count() >= 10, "floor {floor:?}\n{summary}");
             assert!(
                 window.into_iter().all(|slot| pulled.contains(&slot)),
                 "{summary}"
             );
         }
         if case.crash_on_pull {
-            assert_eq!(node.incarnation(), 2, "crashed after the anchor\n{summary}");
+            assert_eq!(
+                node.incarnation(),
+                2,
+                "crashed after the restart\n{summary}"
+            );
         }
         // then Cadence commits again, and its executed state is certified
         assert!(
@@ -184,12 +184,12 @@ fn check(swarm: &Swarm<SimNode>, case: Case, summary: &str) {
             "{summary}"
         );
         assert!(node.exec_cap().0 > boot + deaf, "{summary}");
-        anchor
+        floor
     });
 
     let horizon = Slot(case.slots());
     let blocks = assert_blocks_agree_from(swarm, horizon, |id| match id == behind {
-        true => Slot(anchor + 1),
+        true => floor,
         false => Slot::FIRST,
     });
     assert_eq!(blocks.len() as u64, horizon.0);
@@ -220,20 +220,21 @@ fn a_validator_down_for_3000_slots_state_syncs_from_its_old_stores() {
     assert_parallel_matches(|parallel| run(case, parallel));
 }
 
-// Cadence is live through the anchor: its commits above it chain at once
+// Cadence is live through the restart: its commits above the floor chain
+// at once
 #[test]
 fn a_late_validator_state_syncs_with_cadence_live() {
     let case = Case { deaf: 0, ..LATE };
     assert_parallel_matches(|parallel| run(case, parallel));
 }
 
-// a crash at the first pull after the anchor (Cadence deaf for 5 slots, the
-// synced state 1.5 s old): the kept Chain Sync store holds only unchained
-// Cadence commits above a gap, a frozen log, which the boot anchor resolves
+// a crash at the first pull after the restart (Cadence deaf for 5 slots,
+// the synced state 1.5 s old): Chain Sync's store holds the floor at the
+// agreed head, so the next boot goes on from there
 #[test]
-fn a_crash_right_after_the_anchor_resumes_from_the_kept_stores() {
+fn a_crash_right_after_the_restart_resumes_at_the_stored_floor() {
     let case = Case {
-        small: true,
+        keep: 200,
         boot: 350,
         deaf: 5,
         crash_on_pull: true,
@@ -243,10 +244,9 @@ fn a_crash_right_after_the_anchor_resumes_from_the_kept_stores() {
     assert_parallel_matches(|parallel| run(case, parallel));
 }
 
-// The Ledger store lost, Chain Sync's log kept (from slot ~100): the Ledger
-// keeps the re-emitted log while it waits for slot 0, and the synced state
-// (1.5 s old) lies below Chain Sync's emit tip: the stale anchor re-emits
-// after it.
+// The Ledger store lost: Chain Sync restarts at the agreed head, the Ledger
+// keeps the blocks above the floor while State Sync downloads a state, and
+// the synced state (1.5 s old) lies below what Chain Sync emitted by then.
 #[test]
 fn a_restart_without_the_ledger_store_resyncs_the_ledger() {
     const CRASH: u64 = 1_300;
@@ -254,7 +254,7 @@ fn a_restart_without_the_ledger_store_resyncs_the_ledger() {
     const SLOTS: u64 = BOOT + 100;
     assert_parallel_matches(|parallel| {
         let case = Case {
-            small: true,
+            keep: 200,
             boot: BOOT,
             deaf: 0,
             crash: Some(CRASH),
@@ -268,12 +268,25 @@ fn a_restart_without_the_ledger_store_resyncs_the_ledger() {
         swarm.run_until_time(end_of(SLOTS));
         let summary = summarize("state sync without a ledger store", &swarm);
 
-        assert_blocks_agree(&swarm, Slot(SLOTS));
+        // the restart skips the slots from the crash up to the floor
+        let floor = swarm.with_node(&behind, |node| {
+            let crashed = node.last_block_at_crash().expect("blocks before the crash");
+            let after_crash = node.blocks().range(crashed..).nth(1);
+            after_crash
+                .map(|(slot, _)| *slot)
+                .expect("blocks after the restart")
+        });
+        assert!(floor.0 > BOOT - 100, "floor {floor:?}\n{summary}");
+        assert_blocks_agree_from(&swarm, Slot(SLOTS), |id| match id == behind {
+            true => floor,
+            false => Slot::FIRST,
+        });
+        assert_emitted_blocks_agree(&swarm);
         assert_no_equivocation(&swarm);
         swarm.with_node(&behind, |node| {
             assert_eq!(node.incarnation(), 1, "{summary}");
             // the boot had no Ledger state; a state sync gave it one, below
-            // what Chain Sync had emitted by then: a stale anchor
+            // what Chain Sync had emitted by then
             let synced = node.executed_at_boot().expect("a synced state").slot;
             assert!(synced.0 > BOOT - 100, "{summary}");
             let emitted = node.last_block_at_boot_state().expect("blocks");

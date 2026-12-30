@@ -53,7 +53,7 @@ use monad_mcp_node::{common::NodeCredential, da};
 use monad_pq_api::{
     Component, Entry, EpochHandle, Lane, Lanes, Metablock, NodeId, ProposalId, ProposalScope, Slot,
     SlotLifecycle, Timestamp, TimestampDelta, WirePriority,
-    chain_sync::{ChainHash, ChainSyncMessage, ChainVote},
+    chain_sync::{ChainHash, ChainPrefix, ChainSyncConfig, ChainSyncMessage, ChainVote},
     da::Scheme,
     ledger::StateRoot,
     network::WireOutbound,
@@ -258,8 +258,6 @@ const ANSWER_PLAN: u64 = 8;
 
 // the slots over which the members keep to one way of voting for the chain
 const CHAIN_STRETCH: u64 = 16;
-// a late answer comes just before Chain Sync asks another validator
-const LATE_ANSWER: TimestampDelta = TimestampDelta::from_millis(900);
 
 // what the chain votes of a stretch of slots say
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -366,6 +364,12 @@ impl Plot {
             2 => ChainVotes::Wrong,
             _ => ChainVotes::Once,
         }
+    }
+
+    // a late answer comes just before Chain Sync asks another validator
+    fn late_answer(&self) -> TimestampDelta {
+        let timeout = ChainSyncConfig::new(self.delta).request_timeout;
+        TimestampDelta::from_nanos(timeout.as_nanos() / 10 * 9)
     }
 
     // one way for each member and asker
@@ -1139,23 +1143,23 @@ impl Colluder {
     fn speak_of_the_chain(&mut self, to: Vec<NodeId>, said: ChainSyncMessage, qos: WirePriority) {
         let encode = |said| WireMessage::ChainSync(alloy_rlp::encode(said).into());
         match said {
-            ChainSyncMessage::ChainVote(vote) => {
-                let wrong = ChainSyncMessage::ChainVote(ChainVote {
-                    chain_hash: ChainHash([0xEE; 32]),
+            ChainSyncMessage::Vote(vote) => {
+                let cap = vote.prefix.cap;
+                let hash = ChainHash([0xEE; 32]);
+                let wrong = ChainSyncMessage::Vote(ChainVote {
+                    prefix: ChainPrefix { cap, hash },
                     ..vote
                 });
-                let side_b = self.plot.slot(vote.cap).side_b;
-                let (lied, told) = match self.plot.chain_votes(vote.cap) {
+                let side_b = self.plot.slot(cap).side_b;
+                let (lied, told) = match self.plot.chain_votes(cap) {
                     ChainVotes::True => (vec![], to),
                     ChainVotes::Split => to.into_iter().partition(|to| side_b.contains(to)),
-                    ChainVotes::Wrong if vote.cap.0 % 2 == 0 => (to, vec![]),
+                    ChainVotes::Wrong if cap.0 % 2 == 0 => (to, vec![]),
                     ChainVotes::Wrong => (vec![], to),
-                    ChainVotes::Once if self.voted.insert(vote.cap.0 / CHAIN_STRETCH) => {
-                        (vec![], to)
-                    }
+                    ChainVotes::Once if self.voted.insert(cap.0 / CHAIN_STRETCH) => (vec![], to),
                     ChainVotes::Once => return,
                 };
-                for (to, vote) in [(lied, wrong), (told, ChainSyncMessage::ChainVote(vote))] {
+                for (to, vote) in [(lied, wrong), (told, ChainSyncMessage::Vote(vote))] {
                     if !to.is_empty() {
                         self.push(to, encode(vote), qos);
                     }
@@ -1166,16 +1170,11 @@ impl Colluder {
                     let (to, said) = (vec![asker], said.clone());
                     match self.plot.answer(self.me, asker) {
                         Answer::True => self.push(to, encode(said), qos),
-                        Answer::Headless => {
-                            let mut said = said;
-                            if let ChainSyncMessage::MetablockResp { metablocks } = &mut said {
-                                metablocks.pop_first();
-                            }
-                            self.push(to, encode(said), qos);
-                        }
+                        Answer::Headless => self.push(to, encode(headless(said)), qos),
                         Answer::Late => {
                             let message = encode(said);
-                            self.push_after(LATE_ANSWER, WireOutbound { to, message, qos });
+                            let late = self.plot.late_answer();
+                            self.push_after(late, WireOutbound { to, message, qos });
                         }
                         Answer::Lie => {
                             let lie = self.corrupt_chain(said);
@@ -1194,17 +1193,19 @@ impl Colluder {
     fn corrupt_chain(&mut self, mut said: ChainSyncMessage) -> ChainSyncMessage {
         match &mut said {
             ChainSyncMessage::ProposalResp { bytes, .. } => {
-                *bytes = match bytes.take() {
-                    Some(_) if self.draw.one_in(2) => None,
-                    _ => Some(Bytes::from_static(b"not the proposal")),
+                *bytes = if self.draw.one_in(2) {
+                    Bytes::new()
+                } else {
+                    Bytes::from_static(b"not the proposal")
                 };
             }
-            ChainSyncMessage::MetablockResp { metablocks } => {
+            ChainSyncMessage::MetablockResp { prior, metablocks } => {
                 let mut draw = Draw(self.draw.next());
-                for (slot, metablock) in metablocks {
+                let slots = (prior.cap.0..).map(Slot);
+                for (slot, metablock) in slots.zip(metablocks) {
                     let lanes = metablock.as_slice().len();
                     *metablock = Lanes::new(lanes, |lane| {
-                        let palette = self.palette(*slot, lane);
+                        let palette = self.palette(slot, lane);
                         palette[draw.within(0..palette.len() as u64) as usize]
                     });
                 }
@@ -1260,6 +1261,23 @@ impl Colluder {
             self.act(act);
         }
     }
+}
+
+// the true answer without its first metablock, whose prior moves past it
+fn headless(said: ChainSyncMessage) -> ChainSyncMessage {
+    let ChainSyncMessage::MetablockResp {
+        prior,
+        mut metablocks,
+    } = said
+    else {
+        return said;
+    };
+    if metablocks.is_empty() {
+        return ChainSyncMessage::MetablockResp { prior, metablocks };
+    }
+    let first = metablocks.remove(0);
+    let prior = prior.extend(&first);
+    ChainSyncMessage::MetablockResp { prior, metablocks }
 }
 
 impl Component for Colluder {

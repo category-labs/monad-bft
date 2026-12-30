@@ -250,7 +250,7 @@ pub fn wire_kind(message: &WireMessage) -> &'static str {
         WireMessage::Chunk(_) => "da-chunk",
         WireMessage::Pull(_) => "da-pull",
         WireMessage::ChainSync(bytes) => match ChainSyncMessage::decode(&mut &bytes[..]) {
-            Ok(ChainSyncMessage::ChainVote(_)) => "chain-vote",
+            Ok(ChainSyncMessage::Vote(_)) => "chain-vote",
             Ok(ChainSyncMessage::ProposalReq { .. }) => "proposal-req",
             Ok(ChainSyncMessage::ProposalResp { .. }) => "proposal-resp",
             Ok(ChainSyncMessage::MetablockReq { .. }) => "metablock-req",
@@ -453,7 +453,7 @@ pub struct SimNode {
     speculated: BTreeMap<Slot, Metablock>,
     // the BlockEntries, in emission order (a restart may emit a slot again)
     blocks: BTreeMap<Slot, LedgerRecord>,
-    // BlockEntries emitted again, the same: Chain Sync's recovered log
+    // BlockEntries emitted again, the same: a restarted Chain Sync pulls them
     reemitted: u64,
     // of every slot it opened, the same in every incarnation
     deadlines: BTreeMap<Slot, Timestamp>,
@@ -705,7 +705,7 @@ impl SimNode {
             .collect()
     }
 
-    // the highest CapAgreed (from a chain cert) this node saw
+    // the highest CapAgreed (from Chain Sync) this node saw
     pub fn agreed_cap(&self) -> Slot {
         self.agreed_cap
     }
@@ -857,7 +857,7 @@ impl SimNode {
     fn record_block(&mut self, record: LedgerRecord) {
         let slot = record.entry.slot;
         if let Some(previous) = self.blocks.get(&slot) {
-            // Chain Sync re-emits its retained entries on recovery
+            // a restarted Chain Sync pulls its log again
             assert_eq!(
                 previous.entry, record.entry,
                 "node {:?} emitted {slot:?} differently",
@@ -1427,7 +1427,7 @@ pub fn assert_blocks_agree(swarm: &Swarm<SimNode>, horizon: Slot) -> BTreeMap<Sl
 }
 
 // every node emitted every slot from `first(node)` below `horizon`, all
-// with the same entry (a state-synced node has none below its anchor)
+// with the same entry (a restarted log has none below its floor)
 pub fn assert_blocks_agree_from(
     swarm: &Swarm<SimNode>,
     horizon: Slot,

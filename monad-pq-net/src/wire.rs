@@ -264,7 +264,7 @@ mod tests {
     use monad_mcp_da::stub::ChunksSubset;
     use monad_pq_api::{
         Lane, ProposalId, ProposalScope, Slot,
-        chain_sync::{ChainHash, ChainSyncMessage, ChainVote},
+        chain_sync::{ChainHash, ChainPrefix, ChainSyncMessage, ChainVote},
         da::{Pull, Scheme},
         ledger::{ExecState, ExecStateData, StateRoot},
         state_sync::{StateSyncMessage, StateSyncResponse},
@@ -293,8 +293,11 @@ mod tests {
     // the messages that are one wire message, with the tag of each
     fn one_wire_messages() -> Vec<(WireAppTag, Msg)> {
         let vote = ChainVote {
-            cap: Slot(8),
-            chain_hash: ChainHash([1; 32]),
+            prefix: ChainPrefix {
+                cap: Slot(8),
+                hash: ChainHash([1; 32]),
+            },
+            held_from: Slot(2),
         };
         let state = ExecState {
             slot: Slot(7),
@@ -321,7 +324,7 @@ mod tests {
             ),
             (
                 WireAppTag::ChainSync,
-                AppMessage::ChainSync(ChainSyncMessage::ChainVote(vote)),
+                AppMessage::ChainSync(ChainSyncMessage::Vote(vote)),
             ),
             (
                 WireAppTag::ChainSync,

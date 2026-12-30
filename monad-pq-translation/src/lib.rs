@@ -16,10 +16,27 @@
 //! The translation of the Quantum Cadence validator, which the Ledger calls
 //! on each block it executes.
 
+use bytes::Bytes;
 use monad_pq_api::{
-    chain_sync::BlockEntry,
-    translation::{ExecutionBlock, ExecutionLane},
+    Lane, ProposalId, Slot,
+    chain_sync::{BlockEntry, ChainHash},
 };
+
+// placeholder: the identity merge keeps the included proposals in lane
+// order, without decryption or reordering
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ExecutionBlock {
+    pub slot: Slot,
+    pub chain_hash: ChainHash,
+    pub lanes: Vec<ExecutionLane>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ExecutionLane {
+    pub lane: Lane,
+    pub pid: ProposalId,
+    pub payload: Bytes,
+}
 
 /// placeholder: the identity merge; no decryption, no reordering. The
 /// included lanes go to execution in lane order, excluded lanes are dropped.
@@ -35,6 +52,8 @@ pub fn translate(entry: BlockEntry) -> ExecutionBlock {
         .zip(proposals)
         .filter_map(|((lane, entry), payload)| {
             let pid = entry.pid()?;
+            // a committed Included entry always decodes
+            let payload = payload.expect("a block entry has the bytes of each included lane");
             Some(ExecutionLane { lane, pid, payload })
         })
         .collect();
@@ -47,8 +66,7 @@ pub fn translate(entry: BlockEntry) -> ExecutionBlock {
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-    use monad_pq_api::{Entry, Lane, Lanes, Slot, chain_sync::ChainHash};
+    use monad_pq_api::{Entry, Lanes};
     use monad_pq_test_util::pid;
 
     use super::*;
@@ -61,7 +79,12 @@ mod tests {
             Entry::Included(pid(3)),
         ];
         let entries = Lanes::from_vec(entries).unwrap();
-        let proposals = Lanes::from_vec(vec![Some(Bytes::from_static(b"a")), None, None]).unwrap();
+        let proposals = vec![
+            Some(Bytes::from_static(b"a")),
+            None,
+            Some(Bytes::from_static(b"c")),
+        ];
+        let proposals = Lanes::from_vec(proposals).unwrap();
         let entry = BlockEntry {
             slot: Slot(4),
             entries,
@@ -71,7 +94,7 @@ mod tests {
         let block = translate(entry);
         assert_eq!(block.slot, Slot(4));
         assert_eq!(block.chain_hash, ChainHash([7; 32]));
-        let lanes: Vec<(Lane, Option<Bytes>)> = block
+        let lanes: Vec<(Lane, Bytes)> = block
             .lanes
             .into_iter()
             .map(|lane| (lane.lane, lane.payload))
@@ -79,9 +102,8 @@ mod tests {
         assert_eq!(
             lanes,
             vec![
-                (Lane::new_unchecked(0), Some(Bytes::from_static(b"a"))),
-                // included but invalid
-                (Lane::new_unchecked(2), None),
+                (Lane::new_unchecked(0), Bytes::from_static(b"a")),
+                (Lane::new_unchecked(2), Bytes::from_static(b"c")),
             ]
         );
     }

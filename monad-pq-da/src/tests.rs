@@ -587,7 +587,7 @@ fn a_header_not_of_the_lanes_proposer_does_not_match() {
 }
 
 #[test]
-fn a_hollow_header_is_unverifiable() {
+fn a_hollow_header_matches_only_its_bytes() {
     let epoch = epoch_of(N);
     let hollow = first_hop(
         Scheme::D33HollowLeanSig,
@@ -600,6 +600,12 @@ fn a_hollow_header_is_unverifiable() {
     .signed_header;
     assert_eq!(
         check_proposal(&epoch, SCOPE, &hollow, &payload()),
-        ProposalCheck::Unverifiable
+        ProposalCheck::Matches
+    );
+    let mut other = payload().to_vec();
+    other[0] ^= 1;
+    assert_eq!(
+        check_proposal(&epoch, SCOPE, &hollow, &Bytes::from(other)),
+        ProposalCheck::Mismatch
     );
 }

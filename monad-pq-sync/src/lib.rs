@@ -14,9 +14,11 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 //! Chain Sync and State Sync of the Quantum Cadence validator, behind
-//! `monad_pq_api::Component`. Both count votes with the private `quorum`.
+//! `monad_pq_api::Component`. Both weigh votes with the private `quorum`.
 
 pub mod chain_sync;
 pub mod state_sync;
 
 mod quorum;
+mod recent_votes;
+mod refresher;

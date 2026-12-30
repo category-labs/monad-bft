@@ -96,10 +96,9 @@ pub trait Router<W> {
 pub struct NodeRouter {
     // the scheme our proposals go to DA under
     proposal_scheme: Scheme,
-    // slots Cadence committed whose BlockEntry has not come yet
+    // slots Cadence committed whose BlockEntry has not come yet, at or above
+    // the block floor
     committed: BTreeSet<Slot>,
-    // the last BlockEntry settled
-    settled_through: Option<Slot>,
 }
 
 impl NodeRouter {
@@ -107,34 +106,27 @@ impl NodeRouter {
         Self {
             proposal_scheme,
             committed: BTreeSet::new(),
-            settled_through: None,
         }
     }
 
     // deviation(F-cs-settle): E10 for a slot Chain Sync finalized without a
     // Cadence Commit (F-cs-path), so the mempool settles its lanes
-    // false for an entry Chain Sync emits again (a stale anchor): settled and
-    // recorded already. A downward reset leaves start..mark unsettled
-    fn settle_chain_sync<W>(
-        &mut self,
-        entry: &BlockEntry,
-        sink: &mut impl Sink<Routed<W>>,
-    ) -> bool {
-        if self.settled_through.is_some_and(|last| entry.slot <= last) {
-            return false;
-        }
-        self.settled_through = Some(entry.slot);
+    fn settle_chain_sync<W>(&mut self, entry: &BlockEntry, sink: &mut impl Sink<Routed<W>>) {
         let committed = self.committed.contains(&entry.slot);
-        self.committed = match entry.slot.checked_next() {
-            Some(next) => self.committed.split_off(&next),
-            None => BTreeSet::new(),
-        };
+        self.forget_below(entry.slot.checked_next());
         if !committed {
             let included = entry.entries.clone().map(Entry::is_included);
             let finalized = ProposingInput::Finalized(entry.slot, included, CommitPath::ChainSync);
             sink.send(Routed::Proposing(finalized));
         }
-        true
+    }
+
+    // None: past the last slot
+    fn forget_below(&mut self, slot: Option<Slot>) {
+        self.committed = match slot {
+            Some(slot) => self.committed.split_off(&slot),
+            None => BTreeSet::new(),
+        };
     }
 }
 
@@ -153,23 +145,16 @@ impl<W> Router<W> for NodeRouter {
             Effect::Da(output) => route_da(output, sink),
             Effect::Proposing(output) => route_proposing(self.proposal_scheme, output, sink),
             Effect::ChainSync(output) => {
-                let fresh = match &output {
+                match &output {
                     ChainSyncOutput::BlockEntry(entry) => self.settle_chain_sync(entry, sink),
-                    _ => true,
-                };
-                route_chain_sync(output, fresh, sink)
+                    // no BlockEntry comes below the floor
+                    ChainSyncOutput::BlockFloor(floor) => self.forget_below(Some(*floor)),
+                    _ => {}
+                }
+                route_chain_sync(output, sink)
             }
             Effect::Ledger(output) => route_ledger(output, sink),
-            Effect::StateSync(output) => {
-                // no BlockEntry comes for the slots up to an anchor
-                if let StateSyncOutput::Anchor { slot, .. } = &output {
-                    self.committed = match slot.checked_next() {
-                        Some(next) => self.committed.split_off(&next),
-                        None => BTreeSet::new(),
-                    };
-                }
-                route_state_sync(output, sink)
-            }
+            Effect::StateSync(output) => route_state_sync(output, sink),
             Effect::Epoch(output) => route_epoch(output, sink),
         }
     }
@@ -250,24 +235,7 @@ fn route_cadence<W>(output: CadenceOutput<CadenceWireMsg>, sink: &mut impl Sink<
             let outbound = outbound.map(AppMessage::Cadence);
             sink.send(Routed::Network(NetworkInput::Send(outbound)));
         }
-        CadenceOutput::Lifecycle(event) => {
-            // not drawn: Lifecycle; the repeater ends at Halted and CapAgreed
-            sink.send(Routed::Network(NetworkInput::Lifecycle(event)));
-            // not drawn: Lifecycle
-            sink.send(Routed::Da(DAInput::Lifecycle(event)));
-            // not drawn: Lifecycle
-            sink.send(Routed::Proposing(ProposingInput::Lifecycle(event)));
-            // not drawn: Lifecycle
-            sink.send(Routed::ChainSync(ChainSyncInput::Lifecycle(event)));
-            // not drawn: Lifecycle
-            sink.send(Routed::StateSync(StateSyncInput::Lifecycle(event)));
-            // not drawn: Lifecycle
-            sink.send(Routed::Epoch(EpochInput::Lifecycle(event)));
-            // not drawn: Lifecycle to Ledger/Execution; LedgerInput has no
-            // Lifecycle variant, deviation(F-ledger-lifecycle)
-            // added: F-ledger-meta, the ledger dir's deadline
-            sink.send(Routed::Observer(Observation::Lifecycle(event)));
-        }
+        CadenceOutput::Lifecycle(event) => route_lifecycle(event, sink),
         // E8
         CadenceOutput::DACommand(slot, command) => {
             sink.send(Routed::Da(DAInput::Command(slot, command)));
@@ -293,19 +261,44 @@ fn route_cadence<W>(output: CadenceOutput<CadenceWireMsg>, sink: &mut impl Sink<
     }
 }
 
+// Every reader takes every event and ignores the ones it does not need.
+fn route_lifecycle<W>(event: SlotLifecycle, sink: &mut impl Sink<Routed<W>>) {
+    // not drawn: Lifecycle; the repeater ends at Halted and CapAgreed
+    sink.send(Routed::Network(NetworkInput::Lifecycle(event)));
+    // not drawn: Lifecycle; Cadence halts the slots below CapAgreed
+    sink.send(Routed::Cadence(CadenceInput::Lifecycle(event)));
+    // not drawn: Lifecycle
+    sink.send(Routed::Da(DAInput::Lifecycle(event)));
+    // not drawn: Lifecycle
+    sink.send(Routed::Proposing(ProposingInput::Lifecycle(event)));
+    // not drawn: Lifecycle
+    sink.send(Routed::ChainSync(ChainSyncInput::Lifecycle(event)));
+    // not drawn: Lifecycle
+    sink.send(Routed::StateSync(StateSyncInput::Lifecycle(event)));
+    // not drawn: Lifecycle
+    sink.send(Routed::Epoch(EpochInput::Lifecycle(event)));
+    // not drawn: Lifecycle to Ledger/Execution; LedgerInput has no
+    // Lifecycle variant, deviation(F-ledger-lifecycle)
+    // added: F-ledger-meta, the ledger dir's deadline
+    sink.send(Routed::Observer(Observation::Lifecycle(event)));
+}
+
 fn route_da<W>(output: DAOutput, sink: &mut impl Sink<Routed<W>>) {
     match output {
         // E9
         DAOutput::Consensus(slot, event) => {
             sink.send(Routed::Cadence(CadenceInput::DAEvent(slot, event)));
         }
-        // E12
+        // E12: valid proposals only, Cadence learns validity from DA's events
         DAOutput::Resolved {
             scope,
             header,
             message,
         } => {
-            let input = ChainSyncInput::Resolved(scope, header, message);
+            let Some(bytes) = message else {
+                return;
+            };
+            let input = ChainSyncInput::Resolved(scope, header, bytes);
             sink.send(Routed::ChainSync(input));
         }
         // not drawn: diagram note, DA sends through the Network; DA names
@@ -342,26 +335,25 @@ fn route_proposing<W>(scheme: Scheme, output: ProposingOutput, sink: &mut impl S
     }
 }
 
-// `fresh`: a BlockEntry not emitted before, which the recorder logs
-fn route_chain_sync<W>(output: ChainSyncOutput, fresh: bool, sink: &mut impl Sink<Routed<W>>) {
+fn route_chain_sync<W>(output: ChainSyncOutput, sink: &mut impl Sink<Routed<W>>) {
     match output {
         // not drawn: diagram note, Chain Sync sends through the Network
         ChainSyncOutput::Send(outbound) => {
             let outbound = outbound.map(AppMessage::ChainSync);
             sink.send(Routed::Network(NetworkInput::Send(outbound)));
         }
-        // E19
-        ChainSyncOutput::ChainCert(cert) => {
-            sink.send(Routed::Cadence(CadenceInput::ChainCert(cert)));
+        // E19 is now CapAgreed, to every reader of Lifecycle
+        ChainSyncOutput::Lifecycle(event) => route_lifecycle(event, sink),
+        // a state is needed while the executed cap is below the floor
+        ChainSyncOutput::BlockFloor(floor) => {
+            sink.send(Routed::StateSync(StateSyncInput::BlockFloor(floor)));
         }
         ChainSyncOutput::BlockEntry(entry) => {
             // E13 and E14: the Ledger translates, deviation(F-ledger-translates)
             let input = LedgerInput::BlockEntry(entry.clone());
             sink.send(Routed::Ledger(input));
             // added: F-ledger-meta, the ledger dir (rpc, explorer) and log line
-            if fresh {
-                sink.send(Routed::Observer(Observation::BlockEntry(entry)));
-            }
+            sink.send(Routed::Observer(Observation::BlockEntry(entry)));
         }
     }
 }
@@ -397,19 +389,6 @@ fn route_state_sync<W>(output: StateSyncOutput, sink: &mut impl Sink<Routed<W>>)
         StateSyncOutput::ApplyState(data) => {
             sink.send(Routed::Ledger(LedgerInput::ApplyState(data)));
         }
-        // added: F-cs-jump, after the ApplyState it follows
-        StateSyncOutput::Anchor {
-            slot,
-            chain_hash,
-            certified,
-        } => {
-            let anchor = ChainSyncInput::Anchor {
-                slot,
-                chain_hash,
-                certified,
-            };
-            sink.send(Routed::ChainSync(anchor));
-        }
     }
 }
 
@@ -440,7 +419,7 @@ mod tests {
     use monad_pq_api::{
         Entry, Lane, Lanes, NodeId,
         chain_sync::{ChainHash, ChainSyncMessage},
-        ledger::{ExecStateData, StateRoot},
+        ledger::StateRoot,
         transport::PeerTable,
     };
     use monad_pq_net::wire::WireMessage;
@@ -474,18 +453,28 @@ mod tests {
 
     #[test]
     fn a_lifecycle_event_reaches_every_reader_but_the_ledger() {
-        let event = SlotLifecycle::CapAgreed { cap: Slot(3) };
+        let readers = [
+            "network",
+            "cadence",
+            "da",
+            "proposing",
+            "chain-sync",
+            "state-sync",
+            "epoch",
+            "observer",
+        ];
+        let opened = SlotLifecycle::Opened {
+            slot: Slot(3),
+            deadline: Timestamp::from_millis(1_000),
+        };
         assert_eq!(
-            destinations(Effect::Cadence(CadenceOutput::Lifecycle(event))),
-            [
-                "network",
-                "da",
-                "proposing",
-                "chain-sync",
-                "state-sync",
-                "epoch",
-                "observer"
-            ]
+            destinations(Effect::Cadence(CadenceOutput::Lifecycle(opened))),
+            readers
+        );
+        let cap = SlotLifecycle::CapAgreed { cap: Slot(3) };
+        assert_eq!(
+            destinations(Effect::ChainSync(ChainSyncOutput::Lifecycle(cap))),
+            readers
         );
     }
 
@@ -572,10 +561,10 @@ mod tests {
         );
     }
 
-    // F-cs-jump: ApplyState then Anchor; commits up to the anchor are dropped
-    // and the first entry after it (no Commit here) settles
+    // commits below a floor get no BlockEntry; the first entry above it
+    // (no Commit here) settles
     #[test]
-    fn a_state_sync_applies_then_anchors_and_settles_from_the_anchor() {
+    fn a_block_floor_reaches_state_sync_and_drops_the_commits_below_it() {
         let mut router = NodeRouter::new(Scheme::D33LeanSig);
         let mut sink: Vec<Routed<WireMessage>> = Vec::new();
         for slot in [3, 10, 60] {
@@ -583,36 +572,12 @@ mod tests {
             router.route(Timestamp::GENESIS, Effect::Cadence(commit), &mut sink);
         }
         sink.clear();
-        let state = ExecState {
-            slot: Slot(49),
-            state_root: StateRoot([2; 32]),
-            chain_hash: ChainHash([3; 32]),
+        let floor = Effect::ChainSync(ChainSyncOutput::BlockFloor(Slot(50)));
+        router.route(Timestamp::GENESIS, floor, &mut sink);
+        let [Routed::StateSync(StateSyncInput::BlockFloor(floor))] = &sink[..] else {
+            panic!("the floor to State Sync");
         };
-        let data = ExecStateData { state };
-        router.route(
-            Timestamp::GENESIS,
-            Effect::StateSync(StateSyncOutput::ApplyState(data)),
-            &mut sink,
-        );
-        let anchor = StateSyncOutput::Anchor {
-            slot: state.slot,
-            chain_hash: state.chain_hash,
-            certified: true,
-        };
-        router.route(Timestamp::GENESIS, Effect::StateSync(anchor), &mut sink);
-        let [
-            Routed::Ledger(LedgerInput::ApplyState(applied)),
-            Routed::ChainSync(ChainSyncInput::Anchor {
-                slot,
-                chain_hash,
-                certified: true,
-            }),
-        ] = &sink[..]
-        else {
-            panic!("ApplyState to the Ledger, then Anchor to Chain Sync");
-        };
-        assert_eq!(applied.state, state);
-        assert_eq!((*slot, *chain_hash), (state.slot, state.chain_hash));
+        assert_eq!(*floor, Slot(50));
         assert_eq!(router.committed, BTreeSet::from([Slot(60)]));
 
         let entry = |slot| BlockEntry {
@@ -635,12 +600,30 @@ mod tests {
         router.route(Timestamp::GENESIS, committed, &mut sink);
         assert_eq!(settled(&sink), 0);
         assert!(router.committed.is_empty());
-        // re-emitted for a stale anchor: to execution only, not settled or
-        // recorded again
-        sink.clear();
-        let again = Effect::ChainSync(ChainSyncOutput::BlockEntry(entry(50)));
-        router.route(Timestamp::GENESIS, again, &mut sink);
-        assert!(matches!(&sink[..], [Routed::Ledger(_)]));
+    }
+
+    #[test]
+    fn only_a_valid_resolved_proposal_reaches_chain_sync() {
+        let scope = ProposalScope::new(Slot(1), Lane::new_unchecked(0));
+        let payload = Bytes::from_static(b"batch");
+        let header = monad_pq_test_util::header(&monad_pq_test_util::epoch_of(4), scope, &payload);
+        let route = |message| {
+            let mut router = NodeRouter::new(Scheme::D33LeanSig);
+            let mut sink: Vec<Routed<WireMessage>> = Vec::new();
+            let resolved = DAOutput::Resolved {
+                scope,
+                header: header.clone(),
+                message,
+            };
+            router.route(Timestamp::GENESIS, Effect::Da(resolved), &mut sink);
+            sink
+        };
+        let valid = route(Some(payload.clone()));
+        let [Routed::ChainSync(ChainSyncInput::Resolved(_, _, bytes))] = &valid[..] else {
+            panic!("a valid proposal to Chain Sync");
+        };
+        assert_eq!(*bytes, payload);
+        assert!(route(None).is_empty());
     }
 
     #[test]

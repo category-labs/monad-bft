@@ -32,7 +32,6 @@ pub mod network;
 pub mod persist;
 pub mod proposing;
 pub mod state_sync;
-pub mod translation;
 pub mod transport;
 
 pub use monad_mcp_cadence::stub::{
@@ -98,8 +97,8 @@ pub enum CommitPath {
     Fast,
     Coda,
     HaltingGadget,
-    // committed from a chain certificate and pulled metablocks (Chain Sync),
-    // without the slot's own consensus. deviation(F-path-sync)
+    // committed from pulled metablocks (Chain Sync), without the slot's own
+    // consensus. deviation(F-path-sync)
     ChainSync,
 }
 

@@ -13,8 +13,9 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! Vote counting shared by Chain Sync and State Sync: one vote per validator
-//! per cap, weighed by stake as monad-mcp-cadence weighs its QCs.
+//! Vote counting shared by Chain Sync and State Sync, weighed by stake as
+//! monad-mcp-cadence weighs its QCs. State Sync's `VoteTally` keeps one vote
+//! per validator per cap.
 
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -64,6 +65,14 @@ impl Electorate {
         self.validators.index_of(node)
     }
 
+    // the validators among `nodes`
+    pub(crate) fn set_of<'a>(&self, nodes: impl IntoIterator<Item = &'a NodeId>) -> ValidatorSet {
+        nodes
+            .into_iter()
+            .filter_map(|node| self.index_of(node))
+            .collect()
+    }
+
     // checked: None for an index of another epoch's set (tallies outlive epochs)
     fn checked(&self, index: ValidatorIndex) -> Option<ValidatorIndex> {
         ValidatorIndex::new(index.get(), self.validators.len())
@@ -90,6 +99,15 @@ impl Electorate {
     // more than 1/3 of the stake: at least one correct validator (f + 1)
     pub(crate) fn is_small(&self, voters: &ValidatorSet) -> bool {
         self.stake_of(voters) > self.validators.total_stake().honest_threshold()
+    }
+
+    // the others have at most a third of the stake (n - f of n equal stakes)
+    pub(crate) fn is_at_least_two_thirds(&self, voters: &ValidatorSet) -> bool {
+        let mut others = self.everyone();
+        for voter in voters.iter() {
+            others.remove(voter);
+        }
+        !self.is_small(&others)
     }
 
     pub(crate) fn everyone(&self) -> ValidatorSet {
@@ -189,15 +207,6 @@ impl<H: Copy + Ord> VoteTally<H> {
             .unwrap_or_default()
     }
 
-    // a value at cap whose voters `reach` (Electorate::is_small, is_quorum)
-    pub(crate) fn matching(&self, cap: Slot, reach: impl Fn(&ValidatorSet) -> bool) -> Option<H> {
-        let values = self.counts.get(&cap)?;
-        values
-            .iter()
-            .find(|(_, voters)| reach(voters))
-            .map(|(value, _)| *value)
-    }
-
     // the highest (cap, value) up to `limit` whose voters `reach`
     pub(crate) fn highest_matching(
         &self,
@@ -219,22 +228,6 @@ impl<H: Copy + Ord> VoteTally<H> {
             .filter(|(_, votes)| votes.range(cap..).next().is_some())
             .map(|(voter, _)| *voter)
             .collect()
-    }
-
-    // votes below this cap are dropped
-    pub(crate) fn floor(&self) -> Slot {
-        self.floor
-    }
-
-    // withdraws `voter`'s votes at `from` and above, so it may vote them anew
-    pub(crate) fn forget(&mut self, voter: ValidatorIndex, from: Slot) {
-        let Some(votes) = self.by_validator.get_mut(&voter) else {
-            return;
-        };
-        let withdrawn = votes.split_off(&from);
-        for (cap, value) in withdrawn {
-            self.uncount(voter, cap, value);
-        }
     }
 
     // every vote, the floor stays
@@ -296,6 +289,18 @@ mod tests {
         assert_eq!(counts_at(10), (7, 4));
     }
 
+    // n - f: 3 of 4 and 4 of 6 equal stakes, where a quorum of 6 is 5
+    #[test]
+    fn at_least_two_thirds_leaves_at_most_a_third() {
+        let electorate = |n| Electorate::at(&epoch_of(n), Slot(0), &NodeId::dummy(0)).unwrap();
+        let (four, six) = (electorate(4), electorate(6));
+        assert!(four.is_at_least_two_thirds(&set(&[0, 1, 2])));
+        assert!(!four.is_at_least_two_thirds(&set(&[0, 1])));
+        assert!(six.is_at_least_two_thirds(&set(&[0, 1, 2, 3])));
+        assert!(!six.is_quorum(&set(&[0, 1, 2, 3])));
+        assert!(!six.is_at_least_two_thirds(&set(&[0, 1, 2])));
+    }
+
     #[test]
     fn thresholds_weigh_stake_not_count() {
         // stakes 5, 1, 1, 1 (total 8): quorum > 5, small > 2
@@ -308,6 +313,10 @@ mod tests {
         assert!(!electorate.is_small(&set(&[1, 2])));
         // an index of another (larger) table weighs nothing
         assert!(!electorate.is_small(&set(&[1, 2, 9])));
+        // at least 2/3 of 8 leaves at most 2 to the others
+        assert!(electorate.is_at_least_two_thirds(&set(&[0, 1])));
+        assert!(!electorate.is_at_least_two_thirds(&set(&[0])));
+        assert!(!electorate.is_at_least_two_thirds(&set(&[1, 2, 3])));
     }
 
     #[test]
@@ -320,7 +329,7 @@ mod tests {
         assert_eq!(tally.insert(voter(1), Slot(5), 'b'), None);
         let two = |voters: &ValidatorSet| voters.len() >= 2;
         let one = |voters: &ValidatorSet| !voters.is_empty();
-        assert_eq!(tally.matching(Slot(5), two), Some('a'));
+        assert_eq!(tally.highest_matching(two, Slot(5)), Some((Slot(5), 'a')));
 
         // far-ahead votes evict only the voter's own oldest
         tally.insert(voter(1), Slot(90), 'x');
@@ -337,20 +346,5 @@ mod tests {
         assert_eq!(tally.insert(voter(2), Slot(5), 'a'), None);
         assert!(tally.voters(Slot(5), 'a').is_empty());
         assert_eq!(tally.voters_from(Slot(91)).len(), 1);
-    }
-
-    #[test]
-    fn a_forgotten_vote_may_be_cast_again() {
-        let mut tally = VoteTally::new(8);
-        for cap in [3, 5, 7] {
-            tally.insert(voter(0), Slot(cap), 'a');
-        }
-        tally.insert(voter(1), Slot(5), 'a');
-        tally.forget(voter(0), Slot(5));
-        assert_eq!(tally.voters(Slot(3), 'a'), set(&[0]));
-        assert_eq!(tally.voters(Slot(5), 'a'), set(&[1]));
-        assert!(tally.voters(Slot(7), 'a').is_empty());
-        // a different value for a withdrawn cap now counts
-        assert_eq!(tally.insert(voter(0), Slot(5), 'b'), Some(set(&[0])));
     }
 }

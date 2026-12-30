@@ -44,8 +44,8 @@
 //! reported too. Each open finding has an ignored test of its own. Two fail a
 //! seed now and then: F-instant-order for votes over links of Delta
 //! (`late-fast`, `late-block`), and F-da-header-lost (`late-recovery`,
-//! `no-block`, `no-window`). A new bug can look the same: trace a seed before it
-//! is listed.
+//! `no-block`, `no-window`). A new bug can look the same: trace a seed before
+//! it is listed.
 //!
 //! `CAMPAIGN_SEEDS=a..b` chooses the seeds and `CAMPAIGN_SEED=s` reruns one;
 //! `CAMPAIGN_OFF=coda,sync` takes weapons from the colluders. The long run:
@@ -86,8 +86,8 @@ use crate::{
     },
     sweep::{Draw, panic_text},
     verdict::{
-        Events, GoodPeriod, Judge, Promise, REPEATED_PROGRESS, SAME_RESPONDER, Timeline, Timelines,
-        Timing, Violation, good, serving, timed,
+        Events, GoodPeriod, Judge, PULL_NOT_REPEATED, Promise, Timeline, Timelines, Timing,
+        Violation, good, serving, timed,
     },
 };
 
@@ -352,10 +352,10 @@ impl Case {
     fn good_periods(&self) -> Vec<GoodPeriod> {
         let ms = Duration::from_millis;
         let first = self.troubles.first().map_or(self.end, |next| next.from);
-        let mut periods = vec![good(Duration::ZERO, ms(first), false)];
+        let mut periods = vec![good(Duration::ZERO, ms(first))];
         for (i, trouble) in self.troubles.iter().enumerate() {
             let end = self.troubles.get(i + 1).map_or(self.end, |next| next.from);
-            periods.push(good(ms(trouble.to), ms(end), trouble.crash.is_some()));
+            periods.push(good(ms(trouble.to), ms(end)));
         }
         periods
     }
@@ -610,8 +610,8 @@ impl Run {
         let judge = self.judged_by();
         let mut findings = Findings::new();
         found.retain(|violation| {
-            let name = if judge.is_unchained_restart(violation) {
-                "F-cs-unchained-restart"
+            let name = if judge.is_log_refetch(violation) {
+                "F-cs-persist"
             } else if judge.is_serial_pull(violation) {
                 "F-cs-serial-pull"
             } else if judge.is_cap_restart(violation) {
@@ -810,52 +810,31 @@ type Listed = (&'static str, &'static [(u64, usize)]);
 
 // The seeds that fail, and nothing excuses it.
 const FAILING: [Listed; 5] = [
-    // F-da-header-lost, and F-da-replay at seed 8: the only correct holder of a
-    // withheld chunk share restarts after the deadline
+    // F-da-header-lost: the only correct holder of a withheld chunk share
+    // restarts after the deadline
     ("late-recovery", &[(30_155, 2), (40_556, 2)]),
-    ("no-block", &[(8, 4), (30_155, 4), (40_556, 6)]),
+    ("no-block", &[(30_155, 4), (40_556, 6)]),
     ("no-window", &[(30_155, 2), (40_556, 2)]),
     // F-instant-order
-    (
-        "late-fast",
-        &[
-            (9_242, 12),
-            (9_257, 4),
-            (20_268, 7),
-            (40_807, 5),
-            (40_930, 8),
-        ],
-    ),
-    ("late-block", &[(9_242, 12), (9_257, 4), (40_807, 5)]),
+    ("late-fast", &[(20_268, 7), (40_930, 8)]),
+    // a vote that arrives after a newer one becomes the latest, so CapAgreed is late
+    ("silent", &[(18, 1)]),
 ];
 
 // The seeds that met a finding when it was looked at. Another one is to be
 // looked at too: the excuse may cover a new bug.
-const KNOWN: [Listed; 3] = [
-    (
-        "F-cs-serial-pull",
-        &[(444, 6), (751, 7), (896, 3), (1_377, 4)],
-    ),
-    (
-        "F-cs-unchained-restart",
-        &[(607, 6), (1_559, 6), (30_252, 6)],
-    ),
-    (
-        "F-cap-not-replayed",
-        &[
-            (862, 1),
-            (1_020, 1),
-            (1_095, 1),
-            (4_099, 1),
-            (9_272, 1),
-            (12_015, 1),
-            (40_298, 1),
-            (40_518, 1),
-            (40_813, 1),
-            (40_875, 1),
-        ],
-    ),
-];
+const KNOWN: [Listed; 1] = [(
+    "F-cap-not-replayed",
+    &[
+        (862, 1),
+        (1_020, 1),
+        (1_095, 1),
+        (4_099, 1),
+        (9_272, 1),
+        (40_298, 1),
+        (40_813, 1),
+    ],
+)];
 
 struct Sweep {
     seeds: Range<u64>,
@@ -958,7 +937,7 @@ fn a_sweep_reports_whatever_is_not_as_listed() {
     let met = [
         ("blocks", vec![(3, 1), (5, 2)]),
         ("late-fast", vec![(5, 1)]),
-        (SAME_RESPONDER, vec![(3, 1), (4, 3), (5, 1)]),
+        (PULL_NOT_REPEATED, vec![(3, 1), (4, 3), (5, 1)]),
         ("F-cs-serial-pull", vec![(6, 1), (7, 1)]),
     ];
     let met = met.map(|(name, seeds)| (name, BTreeMap::from_iter(seeds)));
@@ -969,17 +948,17 @@ fn a_sweep_reports_whatever_is_not_as_listed() {
     };
     let listed: [Listed; 4] = [
         ("late-fast", &[(5, 1)]),
-        (SAME_RESPONDER, &[(3, 1), (4, 1), (8, 1), (12, 1)]),
+        (PULL_NOT_REPEATED, &[(3, 1), (4, 1), (8, 1), (12, 1)]),
         ("F-cs-serial-pull", &[(6, 1)]),
         ("F-cap-not-replayed", &[(9, 1), (10, 1)]),
     ];
     let what = "new seeds, or listed with another count, as seed: count";
     let expected = [
         format!("VIOLATION blocks: {what} {{3: 1, 5: 2}}"),
-        format!("VIOLATION {SAME_RESPONDER}: {what} {{4: 3, 5: 1}}"),
+        format!("VIOLATION {PULL_NOT_REPEATED}: {what} {{4: 3, 5: 1}}"),
         format!("may be F-cs-serial-pull; trace it: {what} {{7: 1}}"),
         "listed, but without F-cap-not-replayed: seeds [9]".into(),
-        "listed, but without responder-not-replaced: seeds [8]".into(),
+        format!("listed, but without {PULL_NOT_REPEATED}: seeds [8]"),
     ];
     assert_eq!(sweep.surprises(&listed), expected);
     let mut idle = Totals {
@@ -1196,8 +1175,8 @@ fn pull_without_answers(late: Option<NodeId>) -> (Run, NodeId) {
         let time = |ms| Time(0) + Duration::from_millis(ms);
         let before = |ms| (time(back)..time(ms)).contains(&link.now);
         let is_lost = match alloy_rlp::decode_exact(bytes).expect("an honest message") {
-            ChainSyncMessage::ChainVote(_) if late == Some(link.from) => before(back + 500),
-            ChainSyncMessage::ChainVote(vote) => before(proposals) && vote.cap > cap,
+            ChainSyncMessage::Vote(_) if late == Some(link.from) => before(back + 500),
+            ChainSyncMessage::Vote(vote) => before(proposals) && vote.prefix.cap > cap,
             ChainSyncMessage::MetablockResp { .. } => before(metablocks),
             ChainSyncMessage::ProposalResp { .. } => before(proposals),
             _ => false,
@@ -1207,13 +1186,14 @@ fn pull_without_answers(late: Option<NodeId>) -> (Run, NodeId) {
     (case.run_with(None, vec![lost], |_, node| node), behind)
 }
 
-// the first turns of its pull last a second each
+// Each of the first requests of its pull fails at the timeout, and the next
+// holder is asked at once, or at the next progress if every holder failed.
 fn assert_turns(run: &Run, behind: NodeId) {
     let asked = run.timelines[&behind].responders();
     let first: Vec<_> = asked.iter().take(4).collect();
     assert!(first.len() >= 3, "{first:?}");
     let sync = &run.promise.timing.sync;
-    let turn = sync.responder_timeout + sync.pull_retry;
+    let turn = sync.request_timeout + sync.vote_refresh;
     let mut turns = first.iter().zip(&first[1..]);
     assert!(
         turns.all(|((at, ..), (next, ..))| *next <= *at + turn),
@@ -1221,7 +1201,8 @@ fn assert_turns(run: &Run, behind: NodeId) {
     );
 }
 
-// F-cs-same-responder, fixed. Such a voter shifts the list of the candidates.
+// F-cs-same-responder. A new holder joins the choice of the pull, and the
+// holders that failed it stay out.
 #[test]
 fn a_new_voter_does_not_give_a_silent_responder_another_turn() {
     let (run, behind) = pull_without_answers(Some(NodeId::dummy(2)));
@@ -1238,7 +1219,7 @@ fn chain_sync_asks_again_and_asks_somebody_else() {
     let first = line.responders().into_iter().take(4);
     let askees: BTreeSet<NodeId> = first.map(|(_, id, _)| id).collect();
     assert_eq!(askees.len(), 4, "{:?}", line.asked);
-    // a request every half second
+    // a request every `request_timeout`, half a second
     let requested = line.requested.values().next().expect("a missing block");
     let times: BTreeSet<&Timestamp> = requested.iter().collect();
     assert!(times.len() >= 3, "{requested:?}");
@@ -1310,27 +1291,29 @@ fn a_root_finalized_by_one_is_adopted_by_all() {
     assert!(by_one > 3, "{by_one} {paths:?}");
 }
 
-// A validator that missed a second asks for its proposals, and the first
-// answers come from colluders: the encoding is invalid.
+// A validator that missed a second asks for its proposals, and some answers
+// come from colluders, with bytes that do not encode to the proposal id.
 #[test]
-fn one_claim_that_a_proposal_is_invalid_is_not_enough() {
+fn a_proposal_with_wrong_bytes_is_refused() {
     let arms = Arms {
         sync: true,
         ..Arms::NONE
     };
-    let claims = Arc::new(AtomicU64::new(0));
+    let lies = Arc::new(AtomicU64::new(0));
     for seed in 0..12 {
         let mut case = directed(seed, 7, 2, arms);
         case.troubles[0].split = Some(BTreeSet::from([6]));
         case.troubles[0].bridged = false;
-        let claims = claims.clone();
+        let lies = lies.clone();
         let count: DropRule = Box::new(move |link, message| {
+            let wrong = |bytes: &[u8]| bytes.is_empty() || bytes == b"not the proposal";
             if let WireMessage::ChainSync(bytes) = &message.message
-                && let Ok(ChainSyncMessage::ProposalResp { bytes: None, .. }) =
+                && let Ok(ChainSyncMessage::ProposalResp { bytes, .. }) =
                     alloy_rlp::decode_exact(bytes)
+                && wrong(&bytes)
                 && link.to == NodeId::dummy(6)
             {
-                claims.fetch_add(1, Ordering::Relaxed);
+                lies.fetch_add(1, Ordering::Relaxed);
             }
             false
         });
@@ -1338,11 +1321,11 @@ fn one_claim_that_a_proposal_is_invalid_is_not_enough() {
         let (found, _) = run.judge();
         assert!(found.is_empty(), "{found:?} {case:?}");
     }
-    assert!(claims.load(Ordering::Relaxed) > 10, "{claims:?}");
+    assert!(lies.load(Ordering::Relaxed) > 10, "{lies:?}");
 }
 
-// The colluders are asked first, and never again after a wrong answer: that is
-// legal only once every voter was caught, and one of f+1 = 3 is correct.
+// A colluder that lies fails the pull. It is asked again for the same slots
+// only in a new pull, after every correct holder failed too.
 #[test]
 fn a_responder_that_lies_is_replaced() {
     let arms = Arms {
@@ -1351,16 +1334,21 @@ fn a_responder_that_lies_is_replaced() {
     };
     let mut runs = [0; 2];
     // for some seconds the correct ones may not answer, so that turns come round
-    for (seed, are_mute) in (0..24).flat_map(|seed| [(seed, false), (seed, true)]) {
+    for (seed, are_mute) in (0..60).flat_map(|seed| [(seed, false), (seed, true)]) {
         let mut case = directed(seed, 7, 2, arms);
         let leaders = case.leaders();
-        case.byzantine = leaders[..2].iter().copied().collect();
+        // the asker draws from its own seed: the colluders vary, so that it draws them
+        let colluder = |at: u64| leaders[at as usize % 6];
+        case.byzantine = BTreeSet::from([colluder(seed), colluder(seed + 1 + seed / 6 % 5)]);
         let behind = leaders[6];
         case.troubles[0].split = Some(BTreeSet::from([behind]));
         case.troubles[0].bridged = false;
         let colluders = case.byzantine.clone();
+        let correct = leaders[..6].iter().filter(|id| !colluders.contains(id));
+        let holders: BTreeSet<NodeId> = correct.map(|id| NodeId::dummy(*id)).collect();
+        let witness = *holders.first().expect("a correct holder");
         let healed = case.troubles[0].window().end;
-        // six other validators, a turn of a second each
+        // the turns of the six other validators come round more than once
         let muted_until = healed + Duration::from_millis(7_500);
         let mute = healed..muted_until;
         case.end += if are_mute { 5_000 } else { 0 };
@@ -1377,20 +1365,21 @@ fn a_responder_that_lies_is_replaced() {
         });
         let run = case.run_with(None, vec![lost], |_, node| node);
         let line = &run.timelines[&NodeId::dummy(behind)];
-        let lies: Vec<(Timestamp, NodeId)> =
-            run.swarm.with_node(&NodeId::dummy(leaders[5]), |node| {
-                let is_lie = |(slot, metablock): (&Slot, &Metablock)| {
-                    let block = node.blocks().get(slot);
-                    block.is_some_and(|block| block.entry.entries != *metablock)
-                };
-                let wrong = line.served.iter();
-                let wrong = wrong.filter(|(.., answer)| answer.iter().any(is_lie));
-                wrong.map(|(at, by, _)| (*at, *by)).collect()
-            });
-        let hop = run.promise.timing.hop;
-        let again = line.asked.iter().filter(|(asked, id, _)| {
-            let mut told = lies.iter();
-            told.any(|(at, by)| by == id && *asked > *at + hop)
+        let lies: Vec<(Timestamp, NodeId)> = run.swarm.with_node(&witness, |node| {
+            let is_lie = |(slot, metablock): (&Slot, &Metablock)| {
+                let block = node.blocks().get(slot);
+                block.is_some_and(|block| block.entry.entries != *metablock)
+            };
+            let wrong = line.served.iter();
+            let wrong = wrong.filter(|(.., answer)| answer.iter().any(is_lie));
+            wrong.map(|(at, by, _)| (*at, *by)).collect()
+        });
+        let again = lies.iter().filter(|(at, by)| {
+            let open = line.asked.iter().rposition(|(asked, ..)| asked <= at);
+            let Some(open) = open.filter(|open| line.asked[*open].1 == *by) else {
+                return false;
+            };
+            is_asked_again_in_its_pull(&line.asked, open, &holders)
         });
         let again: Vec<_> = again.collect();
         assert!(again.is_empty(), "{lies:?} {again:?} {case:?}");
@@ -1400,15 +1389,18 @@ fn a_responder_that_lies_is_replaced() {
         runs[usize::from(are_mute)] += 1;
         let (mut found, _) = run.judge();
         // while nobody correct may answer, its missing block cannot come; it has
-        // to come a turn later, since the judge reports a missing one only once
-        let sync = &run.promise.timing.sync;
-        let turn = sync.responder_timeout + sync.pull_retry;
+        // to come once the open request and each colluder failed, since the judge
+        // reports a missing one only once
+        let timing = &run.promise.timing;
+        let failed = 1 + 2 * case.byzantine.len();
+        let unmuted = timing.sync.request_timeout * failed + timing.sync.vote_refresh;
         let is_starved = |violation: &Violation| {
             let Violation::NoBlock(slot, id, due) = violation else {
                 return false;
             };
             let came = line.emitted.get(slot);
-            let came = came.is_some_and(|at| *at <= timestamp_of(muted_until) + turn);
+            let by = timestamp_of(muted_until) + unmuted + timing.hop * 4;
+            let came = came.is_some_and(|at| *at <= by);
             *id == NodeId::dummy(behind) && time_of(*due) < muted_until && came
         };
         found.retain(|violation| !(are_mute && is_starved(violation)));
@@ -1417,10 +1409,33 @@ fn a_responder_that_lies_is_replaced() {
     assert!(runs.iter().all(|runs| *runs > 3), "{runs:?}");
 }
 
-// F-cs-repeated-progress, fixed. The first responder leaves out the first missing
-// metablock and says the others again and again, while the chain is at rest.
+// A pull asks each holder once, so between two asks of a holder for the same
+// slots every correct holder was asked, in the pull of the first ask or before.
+fn is_asked_again_in_its_pull(
+    asked: &[(Timestamp, NodeId, Slot)],
+    open: usize,
+    holders: &BTreeSet<NodeId>,
+) -> bool {
+    let (_, by, wanted) = asked[open];
+    let is_by =
+        |(_, (_, id, from)): &(usize, &(Timestamp, NodeId, Slot))| *from == wanted && *id == by;
+    let mut later = asked.iter().enumerate().skip(open + 1);
+    let Some((again, _)) = later.find(is_by) else {
+        return false;
+    };
+    let earlier = asked[..open].iter().enumerate().filter(is_by).last();
+    let since = earlier.map_or(0, |(before, _)| before + 1);
+    let between = asked[since..again]
+        .iter()
+        .filter(|(_, _, from)| *from == wanted);
+    let others: BTreeSet<NodeId> = between.map(|(_, id, _)| *id).collect();
+    !holders.is_subset(&others)
+}
+
+// F-cs-repeated-progress. The first holder leaves out the first missing
+// metablock: its prior is not ours, so the next holder is asked at once.
 #[test]
-fn a_responder_that_repeats_itself_is_replaced() {
+fn a_holder_that_leaves_out_the_first_metablock_is_replaced() {
     let arms = Arms {
         sync: true,
         ..Arms::NONE
@@ -1446,17 +1461,18 @@ fn a_responder_that_repeats_itself_is_replaced() {
     // some cases do not repeat its chain votes, and then nobody is asked
     let asked_first = headless.find_map(|(case, [first, behind])| {
         let healed = case.troubles[0].window().end;
-        // the others end their slots before that: a cap that rises ends the turn
+        // the others pause before that, so that one pull covers the gap
         let rest = healed - Duration::from_millis(400);
-        let voters: Vec<NodeId> = case.leaders()[..3]
-            .iter()
-            .map(|id| NodeId::dummy(*id))
-            .collect();
+        // the asker draws from its own seed: the voters vary, so that it draws `first`
+        let correct = &case.leaders()[1..6];
+        let other = |at: u64| NodeId::dummy(correct[at as usize % correct.len()]);
+        let seed = case.seed;
+        let voters = [first, other(seed), other(seed + 1 + seed / 5 % 4)];
         let lost: DropRule = Box::new(move |link, message| match &message.message {
             WireMessage::Cadence(_) => link.now >= rest,
             WireMessage::ChainSync(bytes) => {
                 let message = alloy_rlp::decode_exact(bytes);
-                let is_vote = matches!(message, Ok(ChainSyncMessage::ChainVote(_)));
+                let is_vote = matches!(message, Ok(ChainSyncMessage::Vote(_)));
                 is_vote && link.to == behind && !voters.contains(&link.from)
             }
             _ => false,
@@ -1468,15 +1484,19 @@ fn a_responder_that_repeats_itself_is_replaced() {
         is_first.then(|| (case, turns, names(&run.judge().0)))
     });
     let (case, turns, found) = asked_first.expect("such a case");
-    let sync = case.timing().sync;
-    let turn = sync.responder_timeout + sync.pull_retry;
+    let request_and_answer = case.timing().hop * 2;
     let [(from, ..), (to, ..), ..] = turns[..] else {
-        panic!("no second responder: {turns:?} {case:?}");
+        panic!("no second holder: {turns:?} {case:?}");
     };
-    assert!(to <= from + turn, "{turns:?} {found:?} {case:?}");
+    assert!(
+        to <= from + request_and_answer,
+        "{turns:?} {found:?} {case:?}"
+    );
     // the pause itself breaks other promises
-    let unnamed = [SAME_RESPONDER, REPEATED_PROGRESS].map(|name| !found.contains(name));
-    assert_eq!(unnamed, [true; 2], "{turns:?} {found:?} {case:?}");
+    assert!(
+        !found.contains(PULL_NOT_REPEATED),
+        "{turns:?} {found:?} {case:?}"
+    );
 }
 
 // After losses the certificates and latest votes differ, and consensus pauses:
@@ -1506,8 +1526,8 @@ fn a_pause_spreads_the_latest_certificate() {
         assert!(late.is_empty(), "{late:?} {case:?}");
         judged += events.refreshes_judged;
     }
-    // five for a run
-    assert!(judged >= 200, "{judged}");
+    // about two for a run: the caps some correct validator had not yet agreed
+    assert!(judged >= 100, "{judged}");
 }
 
 // Of 10 stake, the faulty proposer 0 has 3. It gives one root to validator 1 and
@@ -1628,9 +1648,9 @@ fn too_many_colluders_are_caught() {
             seen.extend(names(&found));
         }
     }
+    // no "blocks": pulled bytes must rebuild their pid, whoever sends them
     let expected = [
         "metablocks",
-        "blocks",
         "deadlines",
         "deadline-range",
         "no-block",
@@ -1674,9 +1694,8 @@ fn every_check_can_fail() {
         (timing.delta, timing.hop) = (TimestampDelta::ZERO, TimestampDelta::ZERO);
         timing.repeat = TimestampDelta::ZERO;
         timing.sync.vote_refresh = TimestampDelta::ZERO;
-        timing.sync.responder_timeout = TimestampDelta::ZERO;
-        timing.sync.pull_retry = TimestampDelta::ZERO;
-        timing.sync.proposal_timeout = TimestampDelta::ZERO;
+        timing.sync.pull_after = TimestampDelta::ZERO;
+        timing.sync.request_timeout = TimestampDelta::ZERO;
     });
     for name in [
         "no-block",

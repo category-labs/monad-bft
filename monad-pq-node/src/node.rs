@@ -34,6 +34,7 @@ use monad_mcp_node::config::SourceKind;
 use monad_mcp_proposing::stub::{Mempool, RandomSource};
 use monad_pq_api::{
     Component, EpochHandle, Slot, Timestamp,
+    chain_sync::ChainPrefix,
     ledger::ExecState,
     network::{WireInbound, WireOutbound},
     persist::PersistStore,
@@ -224,6 +225,13 @@ impl<W> Node<NodeRouter, W> {
             chain_sync: chain_sync_store,
             ledger: ledger_store,
         } = stores;
+        // a stream of the node's generator for each component that draws
+        let stream = |stream| {
+            let mut rng = node_config.rng();
+            rng.set_stream(stream);
+            rng
+        };
+        let chain_sync = ChainSync::new(config.chain_sync(), me, ChainPrefix::GENESIS, stream(1));
         let parts = Parts {
             epoch: Part::new(Epoch::new(epoch_handle.clone()), Unit::default()),
             discovery: Part::new(PeerDiscovery::new(config.peers()), Unit::default()),
@@ -231,7 +239,7 @@ impl<W> Node<NodeRouter, W> {
             cadence: Part::new(cadence, cadence_store),
             da: Part::new(da, Unit::default()),
             proposing: Part::new(proposing, Unit::default()),
-            chain_sync: Part::new(ChainSync::new(config.chain_sync(), me), chain_sync_store),
+            chain_sync: Part::new(chain_sync, chain_sync_store),
             ledger: Part::new(Ledger::default(), ledger_store),
             state_sync: Part::new(StateSync::new(config.state_sync(), me), Unit::default()),
         };

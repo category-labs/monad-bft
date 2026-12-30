@@ -34,7 +34,6 @@ use monad_pq_api::{
     Lanes, Metablock, NodeId, ProposalDAEvent, ProposalId, Recipients, SignedProposalHeader, Slot,
     SlotLifecycle, SlotStage, Timestamp, TimestampDelta, ValidatorIndex, ValidatorSet,
     cadence::{CadenceInput, CadenceOutput},
-    chain_sync::{ChainCert, ChainHash, ChainVote},
     persist::PersistStore,
 };
 use monad_pq_coda::{Choice, CodaMessage, CodaPersist, DUMMY_VIEW, Step};
@@ -92,7 +91,8 @@ enum Ev {
     Repeat,
     Crash(u64),
     Restart(u64),
-    ChainCert {
+    // Chain Sync's CapAgreed, which reaches the repeater and Cadence
+    CapAgreed {
         to: u64,
         cap: Slot,
     },
@@ -487,16 +487,13 @@ impl Sim {
                 self.nodes[id as usize].da = SimDa::new(now);
                 self.with_node(id, |cadence| cadence.recovered(now));
             }
-            Ev::ChainCert { to, cap } => {
-                let cert = ChainCert {
-                    vote: ChainVote {
-                        cap,
-                        chain_hash: ChainHash::default(),
-                    },
-                    signers: ValidatorSet::full(self.n as usize),
-                };
+            Ev::CapAgreed { to, cap } => {
+                let event = SlotLifecycle::CapAgreed { cap };
+                if self.nodes[to as usize].cadence.is_some() {
+                    self.lifecycle(to, event);
+                }
                 self.with_node(to, |cadence| {
-                    cadence.handle(now, CadenceInput::ChainCert(cert))
+                    cadence.handle(now, CadenceInput::Lifecycle(event))
                 });
             }
         }
@@ -532,6 +529,27 @@ impl Sim {
         }
     }
 
+    fn lifecycle(&mut self, id: u64, event: SlotLifecycle) {
+        let trace = &mut self.nodes[id as usize].trace;
+        trace.lifecycle.push((self.now, event));
+        match event {
+            SlotLifecycle::Opened { slot, deadline } => self.da_opened(id, slot, deadline),
+            SlotLifecycle::Halted { slot } => {
+                let stage = SlotStage::Halted(slot);
+                self.nodes[id as usize]
+                    .live
+                    .retain(|(until, _, _)| *until != stage);
+                self.halted(id, slot);
+            }
+            SlotLifecycle::CapAgreed { cap } => {
+                self.nodes[id as usize]
+                    .live
+                    .retain(|(until, _, _)| until.slot() >= cap);
+            }
+            SlotLifecycle::ExecAgreed { .. } => {}
+        }
+    }
+
     // `before`: the store that the call found
     fn handle_output(&mut self, id: u64, before: &Store, output: CadenceOutput<CadenceWireMsg>) {
         let now = self.now;
@@ -550,26 +568,7 @@ impl Sim {
                 }
                 self.send(id, &outbound.to, outbound.message);
             }
-            CadenceOutput::Lifecycle(event) => {
-                let trace = &mut self.nodes[id as usize].trace;
-                trace.lifecycle.push((now, event));
-                match event {
-                    SlotLifecycle::Opened { slot, deadline } => self.da_opened(id, slot, deadline),
-                    SlotLifecycle::Halted { slot } => {
-                        let stage = SlotStage::Halted(slot);
-                        self.nodes[id as usize]
-                            .live
-                            .retain(|(until, _, _)| *until != stage);
-                        self.halted(id, slot);
-                    }
-                    SlotLifecycle::CapAgreed { cap } => {
-                        self.nodes[id as usize]
-                            .live
-                            .retain(|(until, _, _)| until.slot() >= cap);
-                    }
-                    SlotLifecycle::ExecAgreed { .. } => {}
-                }
-            }
+            CadenceOutput::Lifecycle(event) => self.lifecycle(id, event),
             CadenceOutput::DACommand(slot, command) => {
                 match &command {
                     ChorusDACommand::Pin { j, pid, holders } => {
@@ -1474,7 +1473,7 @@ fn a_restart_reopens_from_the_agreed_cap_and_replays_halted_slots() {
     for id in 0..4 {
         sim.schedule(
             LATENCY,
-            Ev::ChainCert {
+            Ev::CapAgreed {
                 to: id,
                 cap: Slot(2),
             },
@@ -1546,13 +1545,13 @@ fn a_restart_reopens_from_the_agreed_cap_and_replays_halted_slots() {
 }
 
 #[test]
-fn a_chain_cert_closes_slots_and_forgets_their_records() {
+fn an_agreed_cap_closes_slots_and_forgets_their_records() {
     let mut sim = Sim::new(4, 2);
     sim.start();
     sim.run_until(deadline(4));
     sim.schedule(
         LATENCY,
-        Ev::ChainCert {
+        Ev::CapAgreed {
             to: 0,
             cap: Slot(3),
         },
@@ -1575,27 +1574,27 @@ fn a_chain_cert_closes_slots_and_forgets_their_records() {
             .iter()
             .all(|(until, _, _)| until.slot() >= Slot(3))
     );
-    // a repeated cert changes nothing
+    // a repeated cap changes nothing
     let len = sim.trace(0).lifecycle.len();
     sim.schedule(
         LATENCY,
-        Ev::ChainCert {
+        Ev::CapAgreed {
             to: 0,
             cap: Slot(3),
         },
     );
     sim.run_until(sim.now + LATENCY * 2);
-    let cap_events = sim.trace(0).lifecycle[len..]
+    let halts = sim.trace(0).lifecycle[len..]
         .iter()
-        .filter(|(_, e)| matches!(e, SlotLifecycle::CapAgreed { .. }))
+        .filter(|(_, e)| matches!(e, SlotLifecycle::Halted { .. }))
         .count();
-    assert_eq!(cap_events, 0);
+    assert_eq!(halts, 0);
 }
 
 #[test]
-fn a_chain_cert_jumps_a_lagging_node() {
+fn an_agreed_cap_jumps_a_lagging_node() {
     let mut sim = Sim::new(4, 2);
-    // node 3 hears nothing until the cert
+    // node 3 hears nothing until the cap
     sim.drop = Box::new(|_, to, _| to == 3);
     sim.start();
     sim.run_until(deadline(9));
@@ -1604,7 +1603,7 @@ fn a_chain_cert_jumps_a_lagging_node() {
     sim.drop = Box::new(|_, _, _| false);
     sim.schedule(
         LATENCY,
-        Ev::ChainCert {
+        Ev::CapAgreed {
             to: 3,
             cap: Slot(9),
         },

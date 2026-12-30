@@ -216,8 +216,8 @@ pub fn measure(scenario: &Scenario, outcome: &Outcome, params: &Params) -> Recor
         let ledger = &ledgers[&id];
         let finalized = ledger.range(..Slot(slots)).count() as u64;
         let highest = ledger.keys().next_back().map(|slot| slot.0);
-        // slots missing below the node's highest finalized slot (a state
-        // sync skips the slots up to its anchor)
+        // slots missing below the node's highest finalized slot (a restarted
+        // Chain Sync skips the slots below its floor)
         let gaps = highest.map_or(0, |highest| highest + 1 - ledger.len() as u64);
         // the gaps as [from, to) ranges, the first 20
         let mut gap_ranges: Vec<[u64; 2]> = Vec::new();

@@ -23,7 +23,7 @@ use std::{
 
 use monad_mcp_common::stub::NodeCredential;
 use monad_pq_api::{
-    Component, EpochHandle, PersistCommand, Slot, Timestamp, TimestampDelta,
+    Component, EpochHandle, PersistCommand, Slot, SlotLifecycle, Timestamp, TimestampDelta,
     cadence::{CadenceInput, CadenceOutput},
 };
 use tracing::warn;
@@ -190,10 +190,11 @@ impl Component for Cadence {
                     .receive(now, inbound.sender, inbound.message);
             }
             CadenceInput::DAEvent(slot, event) => self.runtime(now).handle_input(now, slot, event),
-            CadenceInput::ChainCert(cert) => {
-                // deviation(F-cert-local): the signer set is not re-counted here
-                self.runtime(now).handle_chain_cert(now, cert.vote.cap);
+            CadenceInput::Lifecycle(SlotLifecycle::CapAgreed { cap }) => {
+                self.runtime(now).handle_cap_agreed(now, cap);
             }
+            // its own events, routed back to every reader
+            CadenceInput::Lifecycle(_) => {}
             CadenceInput::StateCert(cert) => {
                 // the vote's slot is the last executed one: the cap is the next
                 let cap = cert.vote.slot.checked_next().unwrap_or(Slot::MAX_CAP);

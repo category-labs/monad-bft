@@ -35,7 +35,7 @@ pub enum Life {
     // that stops it, whose slot is then below the cap
     Halted { slot: Slot },
     // every slot below `cap` is closed, completed here or not (CapAgreed,
-    // from a chain cert)
+    // from Chain Sync)
     Closed { cap: Slot },
 }
 

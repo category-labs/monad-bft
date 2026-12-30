@@ -15,7 +15,7 @@
 
 //! The walking skeleton: every validator correct, a reliable network. Every
 //! slot commits on the fast path everywhere, every node emits the same
-//! BlockEntries, chain certificates form, and the parallel engine gives the
+//! BlockEntries, Chain Sync agrees on caps, and the parallel engine gives the
 //! sequential run.
 
 use monad_pq_api::{CommitPath, NodeId, Slot};
@@ -54,7 +54,7 @@ fn run(validators: u64, parallel: Option<Parallel<NodeId>>) -> u64 {
     for id in swarm.node_ids() {
         swarm.with_node(&id, |node| {
             assert_eq!(node.incarnation(), 0);
-            // chain certificates form and Cadence agrees on the cap
+            // the chain votes agree on a cap, which reaches Cadence
             let cap = node.agreed_cap();
             assert!(cap >= Slot(SLOTS / 2), "node {id:?} agreed cap {cap:?}");
             // and state certificates, from execution through State Sync

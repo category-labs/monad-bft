@@ -14,9 +14,8 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 //! State Sync: votes on the executed state, forms state certificates gated
-//! behind local execution, and fetches a whole state when execution lags.
-//! Sync mode, its rounds, re-targeting and the hand-off to Chain Sync:
-//! docs/pq-node-api/findings.md, F-cs-jump.
+//! behind local execution, and fetches a whole state while the executed cap
+//! is below Chain Sync's block floor.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -35,12 +34,6 @@ use super::quorum::{Electorate, VoteTally, same_validators};
 
 #[derive(Clone, Debug)]
 pub struct StateSyncConfig {
-    // enter sync mode when the agreed state is more than this many slots
-    // past local execution
-    pub live_to_statesync: u64,
-    // a verified state within this many slots of the agreed one is applied
-    // and Chain Sync pulls the rest; further behind, sync re-targets
-    pub statesync_to_live: u64,
     pub request_retry: TimestampDelta,
     // the latest own vote is resent this long after the last send.
     // deviation(F-ss-repeat): no SlotStage ends at ExecAgreed
@@ -55,8 +48,6 @@ pub struct StateSyncConfig {
 impl Default for StateSyncConfig {
     fn default() -> Self {
         Self {
-            live_to_statesync: 3_000,
-            statesync_to_live: 2_000,
             request_retry: TimestampDelta::from_millis(500),
             vote_refresh: TimestampDelta::from_millis(1_000),
             vote_window: 64,
@@ -81,7 +72,8 @@ fn vote_of(slot: Slot, (state_root, chain_hash): Voted) -> StateVote {
     }
 }
 
-// one sync-mode round: fetch a state at least as recent as `target`
+// one sync-mode round: fetch a state at least as recent as `target`, which
+// covers the block floor
 struct Round {
     target: StateVote,
     attempt: usize,
@@ -101,10 +93,10 @@ pub struct StateSync {
     latest_vote: Option<StateVote>,
     last_vote_at: Option<Timestamp>,
     latest_cert: Option<Slot>,
+    // Chain Sync holds no block entry below it
+    floor: Slot,
     // Some in sync mode
     round: Option<Round>,
-    // rounds re-targeted since sync mode was entered
-    retargets: u64,
     // per responding validator, its latest response not yet applied
     held: BTreeMap<NodeId, ExecStateData>,
     // slots covered by the last applied state (0: none)
@@ -126,8 +118,8 @@ impl StateSync {
             latest_vote: None,
             last_vote_at: None,
             latest_cert: None,
+            floor: Slot::FIRST,
             round: None,
-            retargets: 0,
             held: BTreeMap::new(),
             applied: 0,
             outbox: VecDeque::new(),
@@ -144,11 +136,7 @@ impl StateSync {
         self.round.as_ref().map(|round| round.target)
     }
 
-    pub fn retargets(&self) -> u64 {
-        self.retargets
-    }
-
-    // slots executed here, or covered by an applied state
+    // the executed cap: slots executed here, or covered by an applied state
     fn executed(&self) -> u64 {
         let local = self.local.map_or(0, |local| local.executed());
         local.max(self.applied)
@@ -180,15 +168,6 @@ impl StateSync {
     fn on_executed(&mut self, now: Timestamp, state: ExecState) {
         if self.local.is_some_and(|local| state.slot <= local.slot) {
             return;
-        }
-        if self.local.is_none() && self.applied == 0 {
-            // the first state since boot (a recovered one, or slot 0):
-            // Chain Sync ignores it unless its own log is behind or frozen
-            self.outbox.push_back(StateSyncOutput::Anchor {
-                slot: state.slot,
-                chain_hash: state.chain_hash,
-                certified: false,
-            });
         }
         self.local = Some(state);
         let vote = StateVote::from(state);
@@ -285,7 +264,7 @@ impl StateSync {
             StateSyncMessage::StateReq(request) => self.serve(sender, request),
             StateSyncMessage::StateResp(StateSyncResponse { data }) => {
                 self.hold(sender, data);
-                self.try_apply(now);
+                self.try_apply();
             }
         }
     }
@@ -304,7 +283,7 @@ impl StateSync {
             self.echo(now, vote);
         }
         self.check_cert(vote);
-        self.try_apply(now);
+        self.try_apply();
     }
 
     // page: "echo on f+1 votes", unless it contradicts our own state
@@ -358,18 +337,19 @@ impl StateSync {
         }
     }
 
-    // the most advanced quorum-voted held state: handed off within
-    // `statesync_to_live` of the agreed state, else the round re-targets
-    fn try_apply(&mut self, now: Timestamp) {
+    // the most advanced quorum-voted held state that covers the floor
+    fn try_apply(&mut self) {
         if !self.is_syncing() {
             return;
         }
         let base = self.executed();
         self.held.retain(|_, held| held.state.executed() > base);
+        let floor = self.floor.get();
         // our echo counts: we echo only f+1-backed values, which an honest node executed
         let verified = self
             .held
             .values()
+            .filter(|held| held.state.executed() >= floor)
             .filter(|held| {
                 let vote = StateVote::from(held.state);
                 self.electorate(vote.slot).is_some_and(|electorate| {
@@ -381,77 +361,53 @@ impl StateSync {
         let Some(data) = verified else {
             return;
         };
-        let state = data.state;
-        self.held.retain(|_, held| held.state.slot > state.slot);
-        let agreed = self.highest(false).map_or(0, |agreed| agreed.executed());
-        if agreed
-            > state
-                .executed()
-                .saturating_add(self.config.statesync_to_live)
-        {
-            // too far behind to hand off: aim the next round at the newest
-            // quorum state, now
-            let target = self.highest(true).filter(|target| target.slot > state.slot);
-            let target = target.unwrap_or(StateVote::from(state));
-            tracing::info!(
-                verified = state.slot.0,
-                agreed,
-                target = target.slot.0,
-                "state sync: re-targeting"
-            );
-            self.retargets += 1;
-            if let Some(round) = &mut self.round {
-                round.target = target;
-                round.next_due = now;
-            }
-            return;
-        }
         tracing::warn!(
-            slot = state.slot.0,
+            slot = data.state.slot.0,
             executed = base,
-            agreed,
-            "state sync: applying a quorum-voted state and anchoring Chain Sync"
+            floor,
+            "state sync: applying a quorum-voted state above the block floor"
         );
-        self.applied = state.executed();
+        self.applied = data.state.executed();
         self.held.clear();
         self.round = None;
         self.outbox.push_back(StateSyncOutput::ApplyState(data));
-        self.outbox.push_back(StateSyncOutput::Anchor {
-            slot: state.slot,
-            chain_hash: state.chain_hash,
-            certified: true,
-        });
     }
 
-    fn check_lag(&mut self, now: Timestamp) {
+    // the highest state f+1 voted, if it covers every slot below the floor
+    fn covering_target(&self) -> Option<StateVote> {
+        let agreed = self.highest(false)?;
+        (agreed.executed() >= self.floor.get()).then_some(agreed)
+    }
+
+    // A state is needed while the executed cap is below the floor.
+    fn check_floor(&mut self, now: Timestamp) {
         let base = self.executed();
-        let agreed = self.highest(false);
-        let lag = agreed.map_or(0, |agreed| agreed.executed().saturating_sub(base));
-        match &self.round {
-            None if lag > self.config.live_to_statesync => {
-                let target = self.highest(true).or(agreed).expect("a lag has a vote");
-                tracing::warn!(
+        if base >= self.floor.get() {
+            if self.round.take().is_some() {
+                tracing::info!(
                     executed = base,
-                    agreed = ?agreed.map(|agreed| agreed.slot.0),
-                    target = target.slot.0,
-                    "state sync: execution lags, entering sync mode"
+                    "state sync: execution reached the block floor"
                 );
-                self.retargets = 0;
-                self.round = Some(Round {
-                    target,
-                    attempt: 0,
-                    next_due: now,
-                });
-            }
-            None => return,
-            Some(_) if lag <= self.config.statesync_to_live => {
-                // execution caught up by itself (Chain Sync pulled enough)
-                tracing::info!(executed = base, "state sync: back to live without a sync");
-                self.round = None;
                 self.held.clear();
-                return;
             }
-            Some(_) => {}
+            return;
+        }
+        let stale = self
+            .round
+            .as_ref()
+            .is_none_or(|round| round.target.executed() < self.floor.get());
+        if stale && let Some(target) = self.covering_target() {
+            tracing::warn!(
+                executed = base,
+                floor = self.floor.get(),
+                target = target.slot.0,
+                "state sync: the executed cap is below the block floor, downloading a state"
+            );
+            self.round = Some(Round {
+                target,
+                attempt: 0,
+                next_due: now,
+            });
         }
         self.request(now);
     }
@@ -508,11 +464,12 @@ impl Component for StateSync {
                 }
             }
             StateSyncInput::Executed(state) => self.on_executed(now, state),
+            StateSyncInput::BlockFloor(floor) => self.floor = floor,
             StateSyncInput::Received(Inbound { sender, message }) => {
                 self.receive(now, sender, message)
             }
         }
-        self.check_lag(now);
+        self.check_floor(now);
     }
 
     fn poll(&mut self) -> Option<StateSyncOutput> {
@@ -538,7 +495,7 @@ impl Component for StateSync {
             }
             self.last_vote_at = Some(now);
         }
-        self.check_lag(now);
+        self.check_floor(now);
     }
 }
 
@@ -593,14 +550,8 @@ mod tests {
         node_with(me, n, StateSyncConfig::default())
     }
 
-    // sync mode past 30 slots of lag, hand-off within 20
-    fn small_node(me: u64, n: u64) -> StateSync {
-        let config = StateSyncConfig {
-            live_to_statesync: 30,
-            statesync_to_live: 20,
-            ..StateSyncConfig::default()
-        };
-        node_with(me, n, config)
+    fn floor_at(sync: &mut StateSync, floor: u64) {
+        sync.handle(Timestamp::GENESIS, StateSyncInput::BlockFloor(Slot(floor)));
     }
 
     fn drain(sync: &mut StateSync) -> Vec<StateSyncOutput> {
@@ -644,23 +595,11 @@ mod tests {
             .collect()
     }
 
-    // ApplyState and Anchor, in output order
-    fn handoffs(outputs: &[StateSyncOutput]) -> Vec<(&'static str, Slot, ChainHash)> {
+    fn applied(outputs: &[StateSyncOutput]) -> Vec<Slot> {
         outputs
             .iter()
             .filter_map(|output| match output {
-                StateSyncOutput::ApplyState(data) => {
-                    Some(("apply", data.state.slot, data.state.chain_hash))
-                }
-                StateSyncOutput::Anchor {
-                    slot,
-                    chain_hash,
-                    certified,
-                } => Some((
-                    if *certified { "anchor" } else { "boot-anchor" },
-                    *slot,
-                    *chain_hash,
-                )),
+                StateSyncOutput::ApplyState(data) => Some(data.state.slot),
                 _ => None,
             })
             .collect()
@@ -752,55 +691,62 @@ mod tests {
         assert_eq!(formed[0].signers.len(), 3);
     }
 
-    // the first Executed since boot (here a recovered state) anchors Chain
-    // Sync; later ones do not
+    // the executed cap of a fresh node is 0: a floor of 0 needs no state,
+    // and a floor needs a target that covers it
     #[test]
-    fn the_first_executed_state_anchors_chain_sync() {
+    fn a_state_is_needed_while_the_executed_cap_is_below_the_floor() {
         let mut sync = node(0, 4);
-        sync.handle(Timestamp::GENESIS, StateSyncInput::Executed(state(7, 3)));
-        assert_eq!(
-            handoffs(&drain(&mut sync)),
-            vec![("boot-anchor", Slot(7), hash(3))]
-        );
-        sync.handle(Timestamp::GENESIS, StateSyncInput::Executed(state(8, 4)));
-        assert!(handoffs(&drain(&mut sync)).is_empty());
-    }
-
-    // a fresh node has executed 0 slots: votes at slot 29 (30 executed) are
-    // 30 slots ahead, not more
-    #[test]
-    fn a_fresh_node_enters_sync_mode_only_past_live_to_statesync() {
-        let mut sync = small_node(0, 4);
         vote_from(&mut sync, 1, 29, 1);
         vote_from(&mut sync, 2, 29, 1);
+        floor_at(&mut sync, 0);
         assert!(requests(&drain(&mut sync)).is_empty());
         assert!(!sync.is_syncing());
 
-        vote_from(&mut sync, 1, 30, 2);
-        vote_from(&mut sync, 2, 30, 2);
+        // f+1 voted slot 29, which covers the slots below 30, not below 31
+        floor_at(&mut sync, 31);
+        assert!(requests(&drain(&mut sync)).is_empty());
+        floor_at(&mut sync, 30);
         let requests = requests(&drain(&mut sync));
         assert!(sync.is_syncing());
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].1, Slot(30));
+        assert_eq!(requests[0].1, Slot(29));
         assert!([NodeId::dummy(1), NodeId::dummy(2)].contains(&requests[0].0));
     }
 
-    // a lagging node fetches the state from a voter, applies it once a
-    // quorum backs its exact (slot, root, chain hash), then anchors
+    // the condition holds for either input order
+    #[test]
+    fn the_floor_and_the_executed_state_may_come_in_either_order() {
+        let mut first_floor = node(0, 4);
+        floor_at(&mut first_floor, 10);
+        first_floor.handle(Timestamp::GENESIS, StateSyncInput::Executed(state(9, 1)));
+        let mut first_state = node(0, 4);
+        first_state.handle(Timestamp::GENESIS, StateSyncInput::Executed(state(9, 1)));
+        floor_at(&mut first_state, 10);
+        for mut sync in [first_floor, first_state] {
+            vote_from(&mut sync, 1, 20, 2);
+            vote_from(&mut sync, 2, 20, 2);
+            assert!(!sync.is_syncing());
+            assert!(requests(&drain(&mut sync)).is_empty());
+        }
+    }
+
+    // a lagging node fetches the state from a voter and applies it once a
+    // quorum backs its exact (slot, root, chain hash)
     #[test]
     fn a_lagging_node_applies_a_quorum_backed_state() {
-        let mut lagging = small_node(0, 4);
-        let mut ahead = small_node(1, 4);
+        let mut lagging = node(0, 4);
+        let mut ahead = node(1, 4);
         ahead.handle(Timestamp::GENESIS, StateSyncInput::Executed(state(40, 9)));
         drain(&mut ahead);
 
         lagging.handle(Timestamp::GENESIS, StateSyncInput::Executed(state(2, 3)));
+        floor_at(&mut lagging, 38);
         drain(&mut lagging);
         vote_from(&mut lagging, 1, 40, 9);
         vote_from(&mut lagging, 2, 40, 9);
         let request = requests(&drain(&mut lagging))
             .pop()
-            .expect("f+1 votes 38 slots ahead: a state request");
+            .expect("f+1 votes above the floor: a state request");
         assert_eq!(request.1, Slot(40));
 
         // served by the node ahead
@@ -823,24 +769,21 @@ mod tests {
             message: response,
         };
         lagging.handle(Timestamp::GENESIS, StateSyncInput::Received(inbound));
-        assert_eq!(
-            handoffs(&drain(&mut lagging)),
-            vec![("apply", Slot(40), hash(9)), ("anchor", Slot(40), hash(9))]
-        );
+        assert_eq!(applied(&drain(&mut lagging)), vec![Slot(40)]);
         assert!(!lagging.is_syncing());
 
         // the ledger's Executed then gates the cert in
         lagging.handle(Timestamp::GENESIS, StateSyncInput::Executed(state(40, 9)));
         let outputs = drain(&mut lagging);
         assert_eq!(certs(&outputs).len(), 1);
-        assert!(handoffs(&outputs).is_empty());
+        assert!(applied(&outputs).is_empty());
     }
 
     // Refreshed votes for two states are f+1 for neither: State Sync relies on
     // Chain Sync to keep the chain moving until both execute a common state
     #[test]
     fn a_laggard_between_votes_for_two_states_syncs_at_their_next_common_one() {
-        let mut ahead = [1, 2].map(|id| (id, small_node(id, 4)));
+        let mut ahead = [1, 2].map(|id| (id, node(id, 4)));
         for (id, sync) in &mut ahead {
             for slot in 40..=39 + *id {
                 let executed = StateSyncInput::Executed(state(slot, slot as u8));
@@ -848,7 +791,10 @@ mod tests {
             }
             drain(sync);
         }
-        let mut lagging = small_node(0, 4);
+        let mut lagging = node(0, 4);
+        lagging.handle(Timestamp::GENESIS, StateSyncInput::Executed(state(2, 3)));
+        floor_at(&mut lagging, 38);
+        drain(&mut lagging);
         let mut now = Timestamp::GENESIS;
         for _ in 0..5 {
             now = now + StateSyncConfig::default().vote_refresh;
@@ -866,24 +812,13 @@ mod tests {
         vote_from(&mut lagging, 1, 41, 41);
         assert_eq!(requests(&drain(&mut lagging))[0].1, Slot(41));
         respond(&mut lagging, 2, state(41, 41));
-        assert_eq!(
-            handoffs(&drain(&mut lagging)),
-            vec![
-                ("apply", Slot(41), hash(41)),
-                ("anchor", Slot(41), hash(41))
-            ]
-        );
+        assert_eq!(applied(&drain(&mut lagging)), vec![Slot(41)]);
     }
 
     #[test]
     fn a_response_without_a_quorum_is_held_until_votes_back_it() {
-        let mut sync = small_node(0, 8);
-        let applies = |outputs: &[StateSyncOutput]| {
-            outputs
-                .iter()
-                .filter(|output| matches!(output, StateSyncOutput::ApplyState(_)))
-                .count()
-        };
+        let mut sync = node(0, 8);
+        floor_at(&mut sync, 40);
         // n = 8: f+1 is 3 voters, a quorum 6
         vote_from(&mut sync, 1, 50, 4);
         vote_from(&mut sync, 2, 50, 4);
@@ -898,85 +833,52 @@ mod tests {
         respond(&mut sync, 99, state(50, 4));
         respond(&mut sync, 3, state(50, 4));
         assert_eq!(sync.held.len(), 2);
-        assert_eq!(applies(&drain(&mut sync)), 0);
+        assert!(applied(&drain(&mut sync)).is_empty());
         // 3 votes and our echo: 4, then 5
         vote_from(&mut sync, 4, 50, 4);
-        assert_eq!(applies(&drain(&mut sync)), 0);
+        assert!(applied(&drain(&mut sync)).is_empty());
         vote_from(&mut sync, 5, 50, 4);
-        assert_eq!(applies(&drain(&mut sync)), 1);
+        assert_eq!(applied(&drain(&mut sync)), vec![Slot(50)]);
     }
 
-    // the verified state is 30 slots below the agreed one (more than 20):
-    // the round aims at the newer quorum state instead of applying
+    // a held state below the floor does not cover it: the next restart
+    // raised the floor, and the round aims at a newer state
     #[test]
-    fn a_round_retargets_when_the_agreed_state_moved_past_the_window() {
-        let mut sync = small_node(0, 4);
+    fn a_state_below_a_raised_floor_is_not_applied() {
+        let mut sync = node(0, 4);
+        floor_at(&mut sync, 90);
         vote_from(&mut sync, 1, 100, 1);
         vote_from(&mut sync, 2, 100, 1);
         assert_eq!(requests(&drain(&mut sync))[0].1, Slot(100));
         vote_from(&mut sync, 1, 130, 2);
         vote_from(&mut sync, 2, 130, 2);
-        drain(&mut sync);
-
-        respond(&mut sync, 1, state(100, 1));
+        floor_at(&mut sync, 120);
         let outputs = drain(&mut sync);
-        assert!(handoffs(&outputs).is_empty());
-        assert_eq!(sync.retargets(), 1);
         assert_eq!(sync.target().map(|target| target.slot), Some(Slot(130)));
-        assert!(sync.is_syncing());
-        // the next request goes out at once, for the new target
         assert_eq!(requests(&outputs).last().map(|r| r.1), Some(Slot(130)));
 
-        respond(&mut sync, 2, state(130, 2));
-        assert_eq!(
-            handoffs(&drain(&mut sync)),
-            vec![
-                ("apply", Slot(130), hash(2)),
-                ("anchor", Slot(130), hash(2))
-            ]
-        );
-        assert!(!sync.is_syncing());
-    }
-
-    // within 20 slots of the agreed state the verified one is handed off,
-    // and Chain Sync pulls the slots after it
-    #[test]
-    fn a_verified_state_within_the_window_is_handed_off() {
-        let mut sync = small_node(0, 4);
-        vote_from(&mut sync, 1, 100, 1);
-        vote_from(&mut sync, 2, 100, 1);
-        vote_from(&mut sync, 1, 120, 2);
-        vote_from(&mut sync, 2, 120, 2);
-        drain(&mut sync);
         respond(&mut sync, 1, state(100, 1));
-        assert_eq!(
-            handoffs(&drain(&mut sync)),
-            vec![
-                ("apply", Slot(100), hash(1)),
-                ("anchor", Slot(100), hash(1))
-            ]
-        );
-        assert_eq!(sync.retargets(), 0);
+        assert!(applied(&drain(&mut sync)).is_empty());
+        assert!(sync.is_syncing());
+        respond(&mut sync, 2, state(130, 2));
+        assert_eq!(applied(&drain(&mut sync)), vec![Slot(130)]);
         assert!(!sync.is_syncing());
     }
 
     #[test]
-    fn execution_that_catches_up_leaves_sync_mode() {
-        let mut sync = small_node(0, 4);
+    fn execution_that_reaches_the_floor_leaves_sync_mode() {
+        let mut sync = node(0, 4);
+        floor_at(&mut sync, 81);
         vote_from(&mut sync, 1, 100, 1);
         vote_from(&mut sync, 2, 100, 1);
         assert!(sync.is_syncing());
-        // 80 of 101 slots executed: 21 behind
+        // the executed cap 80 is below the floor 81
         sync.handle(Timestamp::GENESIS, StateSyncInput::Executed(state(79, 5)));
         assert!(sync.is_syncing());
         sync.handle(Timestamp::GENESIS, StateSyncInput::Executed(state(80, 5)));
         assert!(!sync.is_syncing());
         // a late response is not applied
         respond(&mut sync, 1, state(100, 1));
-        assert!(
-            !handoffs(&drain(&mut sync))
-                .iter()
-                .any(|(kind, ..)| *kind == "apply")
-        );
+        assert!(applied(&drain(&mut sync)).is_empty());
     }
 }

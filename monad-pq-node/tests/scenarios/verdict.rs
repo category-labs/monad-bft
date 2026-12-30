@@ -33,12 +33,13 @@ use alloy_rlp::decode_exact;
 use monad_mcp_common::spec::ValidatorData as _;
 use monad_pq_api::{
     CommitPath, Entry, EpochHandle, Lane, Metablock, NodeId, ProposalScope, Slot, SlotLifecycle,
-    Timestamp, TimestampDelta, ValidatorSet, chain_sync::ChainSyncMessage, network::WireOutbound,
+    Timestamp, TimestampDelta, ValidatorSet,
+    chain_sync::{ChainSyncConfig, ChainSyncMessage},
+    network::WireOutbound,
 };
 use monad_pq_coda::{DUMMY_VIEW, Quorums};
 use monad_pq_net::wire::WireMessage;
 use monad_pq_node::{NodeOutput, router::Observation};
-use monad_pq_sync::chain_sync::ChainSyncConfig;
 use monad_sim_swarm::Swarm;
 
 use crate::{
@@ -73,10 +74,9 @@ pub struct Timeline {
     pub served: Vec<(Timestamp, NodeId, Metablocks)>,
 }
 
-// A responder without the first metablock was not replaced in time. In the
-// second case it repeats true answers, and its span lets it stay longer.
-pub const SAME_RESPONDER: &str = "responder-not-replaced";
-pub const REPEATED_PROGRESS: &str = "repeated-progress";
+// A request of metablocks got no right answer, and no other request followed
+// in time, though correct validators held its first slot.
+pub const PULL_NOT_REPEATED: &str = "pull-not-repeated";
 
 type Metablocks = BTreeMap<Slot, Metablock>;
 type Asked = (Timestamp, NodeId, Slot);
@@ -87,20 +87,6 @@ impl Timeline {
         let mut responders = self.asked.clone();
         responders.dedup_by_key(|(_, id, _)| *id);
         responders
-    }
-
-    // The same, and the first request of a new pull. One that goes on asks
-    // again after `retry`.
-    fn turns(&self, retry: TimestampDelta) -> Vec<Asked> {
-        let mut turns = Vec::new();
-        let mut last = None;
-        for (at, id, slot) in &self.asked {
-            if last.is_none_or(|(then, by)| by != id || *at > then + retry) {
-                turns.push((*at, *id, *slot));
-            }
-            last = Some((*at, id));
-        }
-        turns
     }
 
     // the first slot without a block at this time
@@ -128,13 +114,20 @@ impl Timeline {
         opened.map(|(_, at)| *at).min()
     }
 
-    // The caps at which its chain ended for some time, with the time it got
-    // there, up to the first slot that Cadence did not commit here.
+    // when it first voted the cap or a later one, unless a restart has lowered
+    // its vote since
+    fn reached(&self, cap: Slot) -> Option<Timestamp> {
+        let first = self.voted.range(cap..).map(|(_, at)| *at).min()?;
+        let restarted = self.reopened.range(first..).next().is_some();
+        (!restarted).then_some(first)
+    }
+
+    // the caps at which its log ended for a time, and when: the gate follows the log end
     fn rests(&self) -> BTreeMap<Slot, Timestamp> {
         let mut rests = BTreeMap::new();
         let mut reached = Timestamp::GENESIS;
         for slot in 0.. {
-            let next = self.committed.get(&Slot(slot)).copied();
+            let next = self.emitted.get(&Slot(slot)).copied();
             if slot > 0 && next.is_none_or(|next| next > reached) {
                 rests.insert(Slot(slot), reached);
             }
@@ -159,11 +152,14 @@ fn note_served(
         return;
     };
     // a colluder may send broken bytes
-    if let Ok(ChainSyncMessage::MetablockResp { metablocks }) = decode_exact(bytes) {
-        for to in &outbound.to {
-            let line = timelines.entry(*to).or_default();
-            line.served.push((now, from, metablocks.clone()));
-        }
+    let Ok(ChainSyncMessage::MetablockResp { prior, metablocks }) = decode_exact(bytes) else {
+        return;
+    };
+    let slots = (prior.cap.0..).map(Slot);
+    let metablocks: Metablocks = slots.zip(metablocks).collect();
+    for to in &outbound.to {
+        let line = timelines.entry(*to).or_default();
+        line.served.push((now, from, metablocks.clone()));
     }
 }
 
@@ -226,8 +222,8 @@ fn note_sent(
 ) {
     if let WireMessage::ChainSync(bytes) = &outbound.message {
         match decode_exact(bytes).expect("an own message decodes") {
-            ChainSyncMessage::ChainVote(vote) => {
-                timeline.voted.entry(vote.cap).or_insert(now);
+            ChainSyncMessage::Vote(vote) => {
+                timeline.voted.entry(vote.prefix.cap).or_insert(now);
                 timeline.vote_sends.push(now);
             }
             ChainSyncMessage::ProposalReq { scope, .. } => {
@@ -261,8 +257,6 @@ fn note_sent(
 pub struct GoodPeriod {
     pub start: Timestamp,
     pub end: Timestamp,
-    // a validator was down before it and lost its chunks
-    pub after_crash: bool,
 }
 
 // What the time limits are made of. A timer counts in Delta and a message
@@ -312,21 +306,31 @@ impl Timing {
     }
 
     // the same for a block that a validator gets from Chain Sync once the others
-    // committed: the refresh of the chain votes and their echo, and the pull
+    // committed: the slot is overdue, the votes of the others are known, and
+    // the pull
     fn block(&self) -> TimestampDelta {
-        self.recovery() + self.sync.vote_refresh + self.sum(0, 2) + self.pull()
+        self.recovery().max(self.sync.pull_after) + self.votes() + self.pull()
     }
 
-    // one responder that does not answer, a retry and the answer, and the
-    // request of the proposals
+    // The latest chain votes of the correct validators are known: an older vote
+    // that overtook a newer one is replaced by the next refresh.
+    fn votes(&self) -> TimestampDelta {
+        self.sync.vote_refresh + self.sum(0, 2)
+    }
+
+    // the metablocks, and then the proposals, which a pulled slot has overdue
     fn pull(&self) -> TimestampDelta {
-        let waits = self.sync.responder_timeout + self.sync.pull_retry;
-        waits + self.sum(0, 2) + self.proposals()
+        self.ask() + self.proposals()
     }
 
-    // a request of the proposals that waits for its turn, and the answer
+    // a request of the proposals, once they are overdue and a holder is known
     fn proposals(&self) -> TimestampDelta {
-        self.sync.proposal_timeout + self.sum(0, 2)
+        self.ask()
+    }
+
+    // a holder that does not answer within the timeout, and the answer of the next
+    fn ask(&self) -> TimestampDelta {
+        self.sync.request_timeout + self.sum(0, 2)
     }
 
     // from the last input to the opening of the window: FINALIZED halts
@@ -485,8 +489,8 @@ pub struct Events {
     pub fallback_judged: u64,
     pub recovery_judged: u64,
     pub follow_judged: u64,
-    // (cap, validator) certificates judged from the votes on, and those judged
-    // from the refresh of the votes on
+    // (cap, validator) caps agreed, judged from the votes that reached them, and
+    // those judged from the refresh of votes that reached them before
     pub certs_judged: u64,
     pub refreshes_judged: u64,
     // messages of Chain Sync judged by their repetition
@@ -607,20 +611,28 @@ impl Judge<'_> {
         (found, events)
     }
 
-    // F-cs-unchained-restart: the validator crashed before its first block, with
-    // a later slot committed ahead of slot 0, and never emitted any.
-    pub fn is_unchained_restart(&self, violation: &Violation) -> bool {
-        let (Violation::NoBlock(_, id, _) | Violation::LateBlock(_, id, _)) = violation else {
+    // F-cs-persist: a restarted validator pulls its whole log again, proposals
+    // too, before it emits a new block that another correct one had in time.
+    pub fn is_log_refetch(&self, violation: &Violation) -> bool {
+        let (Violation::NoBlock(slot, id, due) | Violation::LateBlock(slot, id, due)) = violation
+        else {
             return false;
         };
         let line = self.line(*id);
-        let first = line.committed.get(&Slot(0));
-        let mut commits = line.committed.values();
-        let unchained = commits.any(|at| first.is_none_or(|first| at < first));
-        self.swarm.with_node(id, |node| {
-            let fresh = node.incarnation() > 0 && node.last_block_at_crash().is_none();
-            unchained && fresh && node.blocks().is_empty()
-        })
+        let Some(boot) = line.reopened.range(..=*due).next_back() else {
+            return false;
+        };
+        let before_boot = line.emitted.iter().filter(|(_, at)| *at < boot);
+        let had = before_boot.map(|(slot, _)| *slot).max();
+        let is_had = |slot: Slot| had.is_some_and(|had| slot <= had);
+        let mut asked = line.asked.iter();
+        let refetched = asked.any(|(at, _, from)| at >= boot && is_had(*from));
+        let mut others = self.correct().filter(|other| other != id);
+        let is_held = others.any(|other| {
+            let came = self.line(other).emitted.get(slot);
+            came.is_some_and(|at| at <= due)
+        });
+        (refetched || had.is_none()) && !is_had(*slot) && is_held
     }
 
     // F-cap-not-replayed: the caps certified since the proposer restarted leave
@@ -646,55 +658,58 @@ impl Judge<'_> {
         slot.0 >= cap + self.promise.cutoff
     }
 
-    // F-cs-serial-pull: late by at most `responder_timeout` for each responder
-    // that did not serve, but for the one in the limit.
+    // F-cs-serial-pull: late by at most `request_timeout` for each request that
+    // failed, but for the one in the limit.
     pub fn is_serial_pull(&self, violation: &Violation) -> bool {
-        let (came, silent, due) = match violation {
-            Violation::NoBlock(slot, id, due) => {
+        let (came, failed, due) = match violation {
+            Violation::NoBlock(slot, id, due) | Violation::LateBlock(slot, id, due) => {
                 let Some(came) = self.line(*id).emitted.get(slot).copied() else {
                     return false;
                 };
-                (came, self.silent_responders(*id, *slot, *due, came), due)
+                (came, self.failed_requests(*id, *slot, *due, came), due)
             }
             Violation::NoWindow(first, id, due) => {
                 let slots = first.0..first.0 + self.promise.window.0;
                 let Some(came) = self.line(*id).opened_any(slots) else {
                     return false;
                 };
-                let silent = self.correct().map(|id| {
+                let failed = self.correct().map(|id| {
                     let missing = self.line(id).first_missing(*due);
-                    self.silent_responders(id, missing, *due, came)
+                    self.failed_requests(id, missing, *due, came)
                 });
-                (came, silent.max().unwrap_or(0), due)
+                (came, failed.max().unwrap_or(0), due)
             }
             _ => return false,
         };
-        let timeout = self.promise.timing.sync.responder_timeout;
-        silent > 1 && came <= *due + timeout * (silent - 1)
+        let timeout = self.promise.timing.sync.request_timeout;
+        failed > 1 && came <= *due + timeout * (failed - 1)
     }
 
-    // The responders replaced without the right first metablock, once a
-    // certificate had closed the slot in time for a pull; none if it was later.
-    fn silent_responders(&self, id: NodeId, slot: Slot, due: Timestamp, came: Timestamp) -> usize {
+    // The requests for the slot or before it, from the start of the widest limit
+    // on, that another request followed: metablock requests whose holder did
+    // not serve the first slot, and rounds of proposal requests.
+    fn failed_requests(&self, id: NodeId, slot: Slot, due: Timestamp, came: Timestamp) -> usize {
+        let timing = &self.promise.timing;
         let line = self.line(id);
-        let closed = self.correct().filter_map(|id| self.line(id).closed(slot));
-        let in_time = due.saturating_sub_delta(self.promise.timing.pull());
-        let Some(closed) = closed.min().filter(|at| *at <= in_time) else {
-            return 0;
-        };
-        let responders = line.responders();
-        let asked = responders.iter().filter(|(at, ..)| *at < came);
-        let ends = responders.iter().skip(1).map(|(at, ..)| *at);
-        let tenures = asked.zip(ends.chain([came]));
-        let late = tenures.filter(|(_, to)| *to > closed);
-        let silent = late.filter(|((from, responder, wanted), to)| {
+        let since = due.saturating_sub_delta(timing.repeat() + timing.block());
+        let asked = line
+            .asked
+            .iter()
+            .filter(|(at, _, from)| (since..came).contains(at) && *from <= slot);
+        let asked: Vec<&Asked> = asked.collect();
+        let ends = asked.iter().skip(1).map(|(at, ..)| *at);
+        let turns = asked.iter().zip(ends.chain([came]));
+        let silent = turns.filter(|((from, holder, wanted), to)| {
             let mut served = line.served.iter();
             !served.any(|(at, by, metablocks)| {
-                let in_turn = by == responder && (*from..*to).contains(at);
+                let in_turn = by == holder && (*from..*to).contains(at);
                 in_turn && self.is_right(*wanted, metablocks)
             })
         });
-        silent.count()
+        let requested = line.requested.get(&slot).into_iter().flatten();
+        let rounds: BTreeSet<&Timestamp> =
+            requested.filter(|at| (since..came).contains(*at)).collect();
+        silent.count() + rounds.len().saturating_sub(1)
     }
 
     // whether the answer has the slot, and only metablocks that were finalized
@@ -855,16 +870,17 @@ impl Judge<'_> {
         }
     }
 
-    // A certificate counts 2f+1 votes for its cap: with every Byzantine one,
-    // the correct validators that voted for the cap by then have to be enough.
+    // CapAgreed counts the latest votes of 2f+1 that reach its cap: with every
+    // Byzantine one, the correct validators that voted the cap or a later one by
+    // then have to be enough.
     fn certificates(&self, found: &mut Vec<Violation>) {
         let validators = self.promise.epoch.validators_at(Slot(0)).expect("in range");
         let ids = || validators.indices().map(|index| *validators.node_id(index));
         for id in self.correct() {
             for (cap, at) in &self.line(id).agreed {
                 let may_vote = |id: &NodeId| {
-                    let sent = self.line(*id).voted.get(cap);
-                    !self.promise.correct.contains(id) || sent.is_some_and(|sent| sent <= at)
+                    let mut sent = self.line(*id).voted.range(cap..);
+                    !self.promise.correct.contains(id) || sent.any(|(_, sent)| sent <= at)
                 };
                 let (quorums, voters) = self.stake_of(ids().filter(may_vote));
                 if !quorums.is_strong(&voters) {
@@ -1166,43 +1182,53 @@ impl Judge<'_> {
         }
     }
 
-    // Chain votes of f+1 correct validators make the others vote, and so give
-    // everyone the certificate.
+    // A validator sends its chain vote at each move and again at each refresh.
+    // Once correct validators with more than two-thirds of the stake reached a
+    // cap, every correct validator agrees on it or a later one.
     fn votes_for_the_chain(&self, found: &mut Vec<Violation>, events: &mut Events) {
-        let hops = self.promise.timing.sum(0, 2);
+        let timing = &self.promise.timing;
         let certified = |id, cap: Slot, by: Timestamp| {
             let mut caps = self.line(id).agreed.range(cap..);
             caps.any(|(_, at)| *at <= by)
         };
         let voted = self.correct().flat_map(|id| self.line(id).voted.keys());
         let caps: BTreeSet<Slot> = voted.copied().collect();
+        // no CapAgreed names cap 0, where every log begins
+        let caps = caps.range(Slot(1)..);
         for good in &self.promise.good {
-            for cap in &caps {
-                // a vote from before may be lost, and is not cast again
-                let votes = || self.correct().filter_map(|id| self.line(id).voted.get(cap));
-                let Some(cast) = self.weak_at(|line| line.voted.get(cap).copied()) else {
+            for cap in caps.clone() {
+                let Some(reached) = self.strong_at(|line| line.reached(*cap)) else {
                     continue;
                 };
-                let due = cast + hops;
-                if votes().any(|at| *at < good.start) || due > good.end {
+                let due = reached.max(good.start) + timing.votes();
+                let everywhere = self.correct().all(|id| certified(id, *cap, good.start));
+                if everywhere || due > good.end {
                     continue;
                 }
+                // reached before: the refresh brings the votes again
+                let judged = if reached < good.start {
+                    &mut events.refreshes_judged
+                } else {
+                    &mut events.certs_judged
+                };
                 for id in self.correct() {
-                    events.certs_judged += 1;
+                    *judged += 1;
                     if !certified(id, *cap, due) {
                         found.push(Violation::LateCert(*cap, id, due));
                     }
                 }
             }
-            self.refreshes(good, &certified, found, events);
         }
     }
 
-    // What Chain Sync sends again: chain votes, requests of a missing proposal,
-    // and, to somebody else, requests of metablocks that nobody answered.
+    // What Chain Sync sends again: its chain vote, and a request of metablocks or
+    // of a proposal that got no right answer while correct validators held the slot.
     fn repeats(&self, found: &mut Vec<Violation>, events: &mut Events) {
         let sync = &self.promise.timing.sync;
-        let turn = sync.responder_timeout + sync.pull_retry;
+        // At the timeout the next holder is asked at once. Once every holder
+        // failed, a new request goes out at the next progress, and the vote
+        // refresh brings one.
+        let again = sync.request_timeout + sync.vote_refresh;
         for id in self.correct() {
             let line = self.line(id);
             let mut check = |what, due: Timestamp, is_kept: bool| {
@@ -1222,85 +1248,58 @@ impl Judge<'_> {
                     check("vote-not-repeated", due, next <= due);
                 }
             }
+            let has = |slot: Slot, by| line.emitted.get(&slot).is_some_and(|at| *at <= by);
             let requested = line.requested.iter().filter(|_| is_up);
             for (slot, sent) in requested {
-                let has = |slot: Slot, by| line.emitted.get(&slot).is_some_and(|at| *at <= by);
                 for at in sent {
-                    let due = *at + sync.proposal_timeout;
+                    let due = *at + again;
                     // the block waits for its own proposals only
                     let is_next = slot.0 == 0 || has(Slot(slot.0 - 1), *at);
-                    if is_next && due <= end {
-                        let again = sent.iter().any(|next| next > at && *next <= due);
-                        check("request-not-repeated", due, again || has(*slot, due));
+                    if is_next && self.is_held(id, *slot, *at, due) {
+                        let asked = sent.iter().any(|next| next > at && *next <= due);
+                        check("request-not-repeated", due, asked || has(*slot, due));
                     }
                 }
             }
-            let turns = line.turns(sync.pull_retry);
-            for (i, (at, responder, wanted)) in turns.iter().enumerate() {
-                let due = *at + turn;
-                let served = line
-                    .served
-                    .iter()
-                    .filter(|(then, by, _)| by == responder && (*at..=due).contains(then));
-                let answers: Vec<&Metablocks> = served.map(|(.., answer)| answer).collect();
-                let is_served = answers.iter().any(|answer| self.is_right(*wanted, answer));
-                if is_served || !self.is_good(*at, due) {
+            for (i, (at, holder, wanted)) in line.asked.iter().enumerate() {
+                let due = *at + again;
+                if !self.is_held(id, *wanted, *at, due) {
                     continue;
                 }
-                let mut later = turns[i + 1..].iter();
-                let next = later.any(|(next, by, _)| by != responder && *next <= due);
-                let has = |times: &BTreeMap<Slot, Timestamp>| {
+                let mut served = line.served.iter();
+                let is_served = served.any(|(then, by, answer)| {
+                    by == holder && (*at..=due).contains(then) && self.is_right(*wanted, answer)
+                });
+                if is_served {
+                    continue;
+                }
+                let next = line.asked[i + 1..].iter().any(|(next, ..)| *next <= due);
+                let had = |times: &BTreeMap<Slot, Timestamp>| {
                     times.get(wanted).is_some_and(|then| *then <= due)
                 };
-                let is_kept = next || has(&line.committed) || has(&line.emitted);
-                // Only a span of several batches lets it stay beyond the limit,
-                // and only while the chain rests: a cap that rises ends the turn.
-                let highest = |by: Timestamp| {
-                    let known = self.correct().flat_map(|id| &self.line(id).agreed);
-                    let known = known.filter(|(_, then)| **then <= by);
-                    known.map(|(cap, _)| cap.0).max().unwrap_or(0)
-                };
-                let cap = highest(*at);
-                let is_long = cap.saturating_sub(wanted.0) > sync.metablock_batch;
-                let may_stay = is_long && highest(due) == cap;
-                let are_true = answers.iter().all(|answer| self.is_true(answer));
-                let what = if may_stay && are_true && answers.len() > 1 {
-                    REPEATED_PROGRESS
-                } else {
-                    SAME_RESPONDER
-                };
-                check(what, due, is_kept);
+                let is_kept = next || had(&line.committed) || had(&line.emitted);
+                check(PULL_NOT_REPEATED, due, is_kept);
             }
         }
     }
 
-    // In a pause each repeats its votes for the latest certified cap and for its
-    // latest one; a restart forgets the first (F-cs-vote-lost).
-    fn refreshes(
-        &self,
-        good: &GoodPeriod,
-        certified: &impl Fn(NodeId, Slot, Timestamp) -> bool,
-        found: &mut Vec<Violation>,
-        events: &mut Events,
-    ) {
-        let timing = &self.promise.timing;
-        let due = good.start + timing.sync.vote_refresh + timing.sum(0, 2);
-        let mut votes = self.correct().flat_map(|id| self.line(id).voted.values());
-        let is_quiet = !votes.any(|at| (good.start..due).contains(at));
-        let known = self.correct().flat_map(|id| &self.line(id).agreed);
-        let known = known.filter(|(_, at)| **at < good.start);
-        let Some(cap) = known.map(|(cap, _)| *cap).max() else {
-            return;
+    // Correct validators with more than a third of the stake, the asking one
+    // aside, held the slot without a restart, and their votes were known at
+    // `at`, in a good period that lasts until `due`.
+    fn is_held(&self, asker: NodeId, slot: Slot, at: Timestamp, due: Timestamp) -> bool {
+        let mut good = self.promise.good.iter();
+        let Some(good) = good.find(|good| good.start <= at && due <= good.end) else {
+            return false;
         };
-        if !is_quiet || good.after_crash || due > good.end {
-            return;
-        }
-        for id in self.correct() {
-            events.refreshes_judged += 1;
-            if !certified(id, cap, due) {
-                found.push(Violation::LateCert(cap, id, due));
-            }
-        }
+        let votes = self.promise.timing.votes();
+        let holders = self.correct().filter(|id| {
+            let emitted = self.line(*id).emitted.get(&slot);
+            let is_known = emitted.is_some_and(|then| (*then).max(good.start) + votes <= at);
+            let is_up = self.swarm.with_node(id, |node| node.incarnation()) == 0;
+            *id != asker && is_known && is_up
+        });
+        let (quorums, set) = self.stake_of(holders);
+        quorums.is_weak(&set)
     }
 
     fn blocks(&self, deadlines: &Deadlines, found: &mut Vec<Violation>, events: &mut Events) {
@@ -1318,7 +1317,7 @@ impl Judge<'_> {
     }
 
     // A block needs the metablocks up to its slot, the block before it, and the
-    // proposals, from DA or from f+1 validators that have the block.
+    // proposals: from DA, or once they are overdue from a holder of the block.
     fn late_blocks(
         &self,
         id: NodeId,
@@ -1342,7 +1341,12 @@ impl Judge<'_> {
                     Some(deadline) if self.is_fast(slot, *deadline, good) => {
                         from.max(*deadline + timing.fast())
                     }
-                    _ => from.max(*committed).max(shared) + timing.proposals(),
+                    _ => {
+                        let overdue = deadlines.get(&slot).map(|at| *at + timing.sync.pull_after);
+                        let known = shared.max(good.start) + timing.votes();
+                        let asked = from.max(*committed).max(known);
+                        asked.max(overdue.unwrap_or(asked)) + timing.proposals()
+                    }
                 };
                 if due > good.end {
                     break;
@@ -1361,12 +1365,25 @@ impl Judge<'_> {
 
     // when the correct validators for which this happened were f+1 by stake
     fn weak_at(&self, at: impl Fn(&Timeline) -> Option<Timestamp>) -> Option<Timestamp> {
+        self.quorum_at(at, Quorums::is_weak)
+    }
+
+    // the same for 2f+1
+    fn strong_at(&self, at: impl Fn(&Timeline) -> Option<Timestamp>) -> Option<Timestamp> {
+        self.quorum_at(at, Quorums::is_strong)
+    }
+
+    fn quorum_at(
+        &self,
+        at: impl Fn(&Timeline) -> Option<Timestamp>,
+        is_enough: fn(&Quorums, &ValidatorSet) -> bool,
+    ) -> Option<Timestamp> {
         let when = |id| Some((at(self.line(id))?, id));
         let mut have: Vec<(Timestamp, NodeId)> = self.correct().filter_map(when).collect();
         have.sort();
         (1..=have.len()).find_map(|count| {
             let (quorums, set) = self.stake_of(have[..count].iter().map(|(_, id)| *id));
-            quorums.is_weak(&set).then(|| have[count - 1].0)
+            is_enough(&quorums, &set).then(|| have[count - 1].0)
         })
     }
 
@@ -1489,12 +1506,11 @@ impl Judge<'_> {
 }
 
 // a good period, from sim times; trouble begins at the instant `to`
-pub fn good(from: Duration, to: Duration, after_crash: bool) -> GoodPeriod {
+pub fn good(from: Duration, to: Duration) -> GoodPeriod {
     let at = |at: Duration| Timestamp::from_nanos(at.as_nanos());
     debug_assert_eq!(time_of(at(from)).0, from.as_nanos() as i128);
     GoodPeriod {
         start: at(from),
         end: at(to).saturating_sub_delta(TimestampDelta::from_nanos(1)),
-        after_crash,
     }
 }

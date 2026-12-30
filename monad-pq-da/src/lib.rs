@@ -202,8 +202,6 @@ impl Component for Da {
 pub enum ProposalCheck {
     Matches,
     Mismatch,
-    // a hollow header: its root is a sim digest, not rebuilt here
-    Unverifiable,
 }
 
 // the validators at `scope` and its lane's proposer
@@ -243,13 +241,6 @@ pub fn check_proposal(
         return ProposalCheck::Mismatch;
     }
     let scheme = header.header.scheme;
-    match scheme {
-        Scheme::D33Secp | Scheme::D33LeanSig => {}
-        // hollow (sim-only): its variants exist only under monad-mcp-common's
-        // enable_hollow, which this crate's own features cannot name
-        #[allow(unreachable_patterns)]
-        _ => return ProposalCheck::Unverifiable,
-    }
     // a cheap filter before the encoding
     if usize::try_from(header.header.msg_len).ok() != Some(bytes.len()) {
         return ProposalCheck::Mismatch;

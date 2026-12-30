@@ -13,14 +13,15 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::ops::Range;
 
 use alloy_rlp::{RlpDecodable, RlpEncodable};
 use bytes::Bytes;
+use monad_mcp_ledger::keccak256;
 
 use crate::{
     EpochHandle, Inbound, Lanes, Metablock, NodeId, Outbound, ProposalId, ProposalScope,
-    SignedProposalHeader, Slot, SlotLifecycle, ValidatorSet,
+    SignedProposalHeader, Slot, SlotLifecycle, TimestampDelta,
 };
 
 // R_s := H(R_{s-1} || H(entries_s)), R_{-1} = [0; 32]
@@ -29,82 +30,122 @@ use crate::{
 )]
 pub struct ChainHash(pub [u8; 32]);
 
-pub enum ChainSyncInput {
-    // for counting by stake
-    Epoch(EpochHandle),
-    // decide when the data are overdue to initiate pulling
-    Lifecycle(SlotLifecycle),
-    // the pieces: the metablock from Cadence, the proposals from DA
-    Commit(Slot, Metablock),
-    // DA's resolution, with the header Chain Sync serves along with it
-    Resolved(ProposalScope, SignedProposalHeader, Option<Bytes>),
-    Received(Inbound<ChainSyncMessage, NodeId>),
-    // from State Sync: state through `slot` applied, R_slot = chain_hash; the
-    // log restarts at slot + 1 unless already past it. deviation(F-cs-jump)
-    Anchor {
-        slot: Slot,
-        chain_hash: ChainHash,
-        // a quorum voted it (ApplyState), not the Ledger's own recovered state
-        certified: bool,
-    },
+// the agreed chain below cap; hash = R_{cap-1}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, RlpEncodable, RlpDecodable)]
+pub struct ChainPrefix {
+    pub cap: Slot,
+    pub hash: ChainHash,
 }
 
-pub enum ChainSyncOutput {
-    Send(Outbound<ChainSyncMessage>),
-    // to Cadence, on matching chain votes of more than 2/3 of the stake (F-quorum)
-    ChainCert(ChainCert),
-    // to the Ledger, in slot order without gaps
-    BlockEntry(BlockEntry),
+impl ChainPrefix {
+    pub const GENESIS: ChainPrefix = ChainPrefix {
+        cap: Slot::FIRST,
+        hash: ChainHash([0; 32]),
+    };
+
+    // H(entries_s) is over the metablock's wire RLP (codec)
+    pub fn extend(&self, metablock: &Metablock) -> ChainPrefix {
+        let entries = keccak256(&alloy_rlp::encode(metablock));
+        let hash = ChainHash(keccak256(&[self.hash.0, entries].concat()));
+        let cap = self.cap.checked_next().expect("slot overflow");
+        ChainPrefix { cap, hash }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, RlpEncodable, RlpDecodable)]
+pub struct ChainVote {
+    // counted: my log ends here
+    pub prefix: ChainPrefix,
+    // information only, not hashed: I serve block entries from here up to prefix.cap
+    pub held_from: Slot,
+}
+
+// stub until QUASI: accepted as checked
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ChainCert {
+    pub prefix: ChainPrefix,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct BlockEntry {
     pub slot: Slot,
     pub entries: Metablock,
-    // None for an excluded lane, and for an included proposal that does not
-    // re-encode to its root (the page's "None proposal")
+    // Some for exactly the included lanes
     pub proposals: Lanes<Option<Bytes>>,
+    // R_slot
     pub chain_hash: ChainHash,
-}
-
-// "Every slot strictly below cap is finalized at the sender, and the chain
-// up to cap - 1 hashes to chain_hash." The paper's FinalizedUpTo (§6).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, RlpEncodable, RlpDecodable)]
-pub struct ChainVote {
-    pub cap: Slot,
-    pub chain_hash: ChainHash,
-}
-
-// deviation(F-cert-local): a post-quantum "strong QC" is a local count of
-// matching votes of more than 2/3 of the stake. It names its signers but carries no signatures, so it
-// is not transferable: a receiver must count the votes itself.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct ChainCert {
-    pub vote: ChainVote,
-    pub signers: ValidatorSet,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ChainSyncMessage {
-    // echoed on f+1
-    ChainVote(ChainVote),
-    // a proposal of a finalized entry that DA has not resolved for too long
+    Vote(ChainVote),
+    MetablockReq {
+        slots: Range<Slot>,
+    },
+    // prior: the sender's prefix at slots.start
+    MetablockResp {
+        prior: ChainPrefix,
+        metablocks: Vec<Metablock>,
+    },
     ProposalReq {
         scope: ProposalScope,
         pid: ProposalId,
     },
-    // the proposer's header (of the requested pid) and the bytes; None: the
-    // proposal is invalid (does not re-encode to its root)
     ProposalResp {
         scope: ProposalScope,
         header: SignedProposalHeader,
-        bytes: Option<Bytes>,
+        bytes: Bytes,
     },
-    // a chain vote above the local tip
-    MetablockReq {
-        slots: Range<Slot>,
-    },
-    MetablockResp {
-        metablocks: BTreeMap<Slot, Metablock>,
-    },
+}
+
+pub enum ChainSyncInput {
+    Epoch(EpochHandle),
+    // Opened gives the deadlines that make a slot overdue, ExecAgreed bounds the trim
+    Lifecycle(SlotLifecycle),
+    // from Cadence, in outcome form
+    Commit(Slot, Metablock),
+    // from DA: valid proposals only
+    Resolved(ProposalScope, SignedProposalHeader, Bytes),
+    Cert(ChainCert),
+    Received(Inbound<ChainSyncMessage, NodeId>),
+}
+
+pub enum ChainSyncOutput {
+    Send(Outbound<ChainSyncMessage>),
+    // CapAgreed
+    Lifecycle(SlotLifecycle),
+    // to State Sync: no log entry below this slot is held or will be fetched;
+    // at boot, at each restart and at each trim
+    BlockFloor(Slot),
+    // to the ledger, in slot order without gaps above the floor
+    BlockEntry(BlockEntry),
+}
+
+#[derive(Clone, Debug)]
+pub struct ChainSyncConfig {
+    // block entries kept for serving, unless ExecAgreed is lower
+    pub keep: usize,
+    pub vote_refresh: TimestampDelta,
+    // recent votes kept for each validator
+    pub recent_votes: usize,
+    // a slot is overdue this long after its deadline
+    pub pull_after: TimestampDelta,
+    pub request_timeout: TimestampDelta,
+    pub max_proposal_requests: usize,
+}
+
+impl ChainSyncConfig {
+    // delta: the assumed maximum message delay. deviation(F-cs-defaults):
+    // only keep and the refresh interval are fixed values, the rest are guesses
+    pub fn new(delta: TimestampDelta) -> Self {
+        let deltas = |count: u64| delta.checked_mul(count).expect("in range");
+        Self {
+            keep: 4_000,
+            vote_refresh: deltas(2),
+            recent_votes: 32,
+            pull_after: deltas(10),
+            request_timeout: deltas(10),
+            max_proposal_requests: 16,
+        }
+    }
 }

@@ -518,7 +518,7 @@ pub struct ProbeLog {
     // the highest of them
     pub last_opened_late: Option<u64>,
     pub completed_count: u64,
-    // slots a cap closed before they halted here: the chain cert of a slot
+    // slots a cap closed before they halted here: the agreed cap of a slot
     // often comes before its quorum of Finalized
     pub closed_unhalted: u64,
     // slots a cap closed that Cadence had not committed here (a cap jump);

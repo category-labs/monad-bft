@@ -15,7 +15,7 @@
 
 //! Slot instances under the conductor, with their timers. Commit and
 //! completion are separate here: a slot completes when it halts, and only a
-//! chain cert closes slots.
+//! cap agreed by Chain Sync closes slots.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -132,9 +132,9 @@ impl<S: PqSlotConsensus<Message = CadenceWireMsg>> Runtime<S> {
         self.step(now);
     }
 
-    // every slot strictly below cap was finalized by some correct validator
-    pub fn handle_chain_cert(&mut self, now: Timestamp, cap: Slot) {
-        if self.conductor.handle_chain_cert(now, cap) {
+    // more than 2/3 of the stake has block entries for every slot below cap
+    pub fn handle_cap_agreed(&mut self, now: Timestamp, cap: Slot) {
+        if self.conductor.handle_cap_agreed(now, cap) {
             // before PersistWindows: the windows it drops are below this cap
             self.push(RuntimeOutput::PersistAgreedCap(cap));
         }
@@ -277,7 +277,6 @@ impl<S: PqSlotConsensus<Message = CadenceWireMsg>> Runtime<S> {
                 self.timers.retain(|wake| match wake {
                     Wake::Deadline(slot) | Wake::Slot(slot, _) => *slot >= cap,
                 });
-                self.push(RuntimeOutput::Lifecycle(SlotLifecycle::CapAgreed { cap }));
                 // every opened slot halts once, so a reader can pair them
                 for slot in halted {
                     self.push(RuntimeOutput::Lifecycle(SlotLifecycle::Halted { slot }));
@@ -533,7 +532,7 @@ mod tests {
         runtime: &mut Runtime<StubSlot>,
         store: &mut Store,
     ) -> Vec<RuntimeOutput<StubSlot>> {
-        runtime.handle_chain_cert(at(5), Slot(2));
+        runtime.handle_cap_agreed(at(5), Slot(2));
         drain(runtime, store);
         for from in [1, 2] {
             let message = WindowMessage::Finalized(at(700));
@@ -637,7 +636,7 @@ mod tests {
         let mut store = store_without_windows(&[(4, true)]);
         let mut runtime = start(7, &store, at(0));
         // past the sync boundary of window 0
-        runtime.handle_chain_cert(at(5), Slot(2));
+        runtime.handle_cap_agreed(at(5), Slot(2));
         drain(&mut runtime, &mut store);
         let finalized = |from| {
             let message = window_message(4, WindowMessage::Finalized(at(700)));
@@ -663,7 +662,7 @@ mod tests {
         let mut store = store_without_windows(&[(4, false), (5, true), (6, true)]);
         let mut runtime = start(4, &store, at(0));
         drain(&mut runtime, &mut store);
-        runtime.handle_chain_cert(at(5), Slot(6));
+        runtime.handle_cap_agreed(at(5), Slot(6));
         drain(&mut runtime, &mut store);
         let waiting: Vec<_> = runtime.unopened.keys().copied().collect();
         assert_eq!(waiting, vec![Slot(6)]);
@@ -674,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chain_cert_is_written_before_the_windows_it_drops() {
+    fn an_agreed_cap_is_written_before_the_windows_it_drops() {
         let mut store = Store::default();
         let mut runtime = start(1, &store, at(0));
         for due in [900, 1_300, 2_000] {
@@ -689,7 +688,7 @@ mod tests {
                 .any(|record| record.window == 1)
         );
 
-        runtime.handle_chain_cert(at(2_000), Slot(12));
+        runtime.handle_cap_agreed(at(2_000), Slot(12));
         let outputs = drain(&mut runtime, &mut store);
         let position = |wanted: fn(&RuntimeOutput<StubSlot>) -> bool| {
             outputs.iter().position(wanted).expect("written")
@@ -700,7 +699,7 @@ mod tests {
         assert!(store.windows.windows.iter().all(|record| record.window > 1));
     }
 
-    fn halts_and_caps(outputs: &[RuntimeOutput<StubSlot>]) -> Vec<SlotLifecycle> {
+    fn halts(outputs: &[RuntimeOutput<StubSlot>]) -> Vec<SlotLifecycle> {
         let events = outputs.iter().filter_map(|output| match output {
             RuntimeOutput::Lifecycle(SlotLifecycle::Opened { .. }) => None,
             RuntimeOutput::Lifecycle(event) => Some(*event),
@@ -717,13 +716,12 @@ mod tests {
         runtime.handle_due(at(200));
         let outputs = drain(&mut runtime, &mut store);
         let halted = |slot| SlotLifecycle::Halted { slot: Slot(slot) };
-        assert_eq!(halts_and_caps(&outputs), vec![halted(0)]);
+        assert_eq!(halts(&outputs), vec![halted(0)]);
 
         // after the cap, as a reader that pairs Opened and Halted needs it
-        runtime.handle_chain_cert(at(250), Slot(3));
+        runtime.handle_cap_agreed(at(250), Slot(3));
         let outputs = drain(&mut runtime, &mut store);
-        let cap = SlotLifecycle::CapAgreed { cap: Slot(3) };
-        assert_eq!(halts_and_caps(&outputs), vec![cap, halted(1), halted(2)]);
+        assert_eq!(halts(&outputs), vec![halted(1), halted(2)]);
     }
 
     #[test]
@@ -737,7 +735,7 @@ mod tests {
         assert!(matches!(outputs[..], [RuntimeOutput::Local(Slot(0), _)]));
 
         // past the sync boundary of window 0
-        runtime.handle_chain_cert(at(1), Slot(2));
+        runtime.handle_cap_agreed(at(1), Slot(2));
         drain(&mut runtime, &mut store);
         for from in [1, 2] {
             let message = WindowMessage::Finalized(at(700));

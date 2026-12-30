@@ -114,6 +114,8 @@ fn crashed(parallel: Option<Parallel<NodeId>>) -> u64 {
     swarm.with_node(&down, |node| {
         assert_eq!(node.incarnation(), 1);
         assert!(node.discarded() > 0);
+        // its log again from slot 0, pulled from the peers
+        assert_eq!(node.reemitted(), at_crash.0 + 1, "pulled again");
     });
     run_digest(&swarm)
 }
@@ -400,15 +402,9 @@ fn a_restart_beside_f_silent_validators_keeps_the_chain_moving() {
 
 // A validator that crashes before it chained its first slot. Validator 3
 // starts late with empty stores, as in `a_late_validator_catches_up`, and
-// crashes 300 ms later, before a pulled metablock reached it: its Chain
-// Sync log holds the slots Cadence committed since its boot, none of them
-// chained, and not slot 0. It boots again from that log and every message
-// arrives. It should pull the chain from slot 0 and emit it as the others
-// do. It emits nothing, ever: recovery takes a log whose first record is
-// neither chained nor slot 0 for one pruned below an anchor that was lost,
-// and keeps it frozen until an anchor from State Sync, which never comes
-// (the Ledger has no state to report, and the validator is not far enough
-// behind to state sync), deviation(F-cs-unchained-restart).
+// crashes 300 ms later, before a pulled metablock reached it. Its Chain Sync
+// store holds no entry yet, so it boots again at genesis, pulls the chain
+// from slot 0 and emits it as the others do.
 fn crash_before_the_first_chained_slot() -> Swarm<SimNode> {
     let (boot, crash, restart) = (at_deadline(15), at_deadline(18), at_deadline(25));
     let unanswered: DropRule = Box::new(move |link, message| {
@@ -424,7 +420,6 @@ fn crash_before_the_first_chained_slot() -> Swarm<SimNode> {
 }
 
 #[test]
-#[ignore = "F-cs-unchained-restart: a Chain Sync log recovered without slot 0 and without a chained slot stays frozen, so the validator never emits a block"]
 fn a_validator_crashing_before_its_first_chained_slot_catches_up() {
     let swarm = crash_before_the_first_chained_slot();
     let summary = summarize("crash before the first chained slot", &swarm);

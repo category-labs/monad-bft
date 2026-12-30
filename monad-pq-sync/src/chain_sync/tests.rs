@@ -13,32 +13,58 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use monad_mcp_common::stub::NodeId as McpNodeId;
-use monad_pq_api::{ValidatorIndex, persist::PersistStore};
-use monad_pq_test_util::{epoch_of, epoch_with_stakes, header, header_by, pid};
+use monad_pq_api::{
+    Lanes, TimestampDelta,
+    chain_sync::{BlockEntry, ChainCert, ChainHash},
+    persist::PersistStore,
+};
+use monad_pq_test_util::{epoch_of, header};
+use rand::SeedableRng as _;
 
-use super::{hash::metablock_hash, *};
+use super::*;
 
 const T0: Timestamp = Timestamp::from_millis(1_000);
+const DELTA: TimestampDelta = TimestampDelta::from_millis(100);
 
 fn config() -> ChainSyncConfig {
-    ChainSyncConfig {
-        lag_threshold: 2,
-        metablock_batch: 3,
-        ..ChainSyncConfig::default()
-    }
+    ChainSyncConfig::new(DELTA)
 }
 
-fn node(me: u64, n: u64) -> ChainSync {
-    let mut sync = ChainSync::new(config(), NodeId::dummy(me));
+fn rng_of(me: u64) -> ChaCha8Rng {
+    ChaCha8Rng::seed_from_u64(me)
+}
+
+// node `me` of `n` equal validators
+fn node_of(me: u64, n: u64, config: ChainSyncConfig) -> ChainSync {
+    let mut sync = ChainSync::new(config, NodeId::dummy(me), ChainPrefix::GENESIS, rng_of(me));
     sync.handle(T0, ChainSyncInput::Epoch(epoch_of(n)));
     sync
 }
 
-// the header of the proposal of `payload(slot, lane)`, by the lane's
-// proposer among 4 validators
+fn node_with(me: u64, config: ChainSyncConfig) -> ChainSync {
+    node_of(me, 4, config)
+}
+
+// node `me` of 4 equal validators
+fn node(me: u64) -> ChainSync {
+    node_with(me, config())
+}
+
+fn after_ms(millis: u64) -> Timestamp {
+    T0 + TimestampDelta::from_millis(millis)
+}
+
+fn payload(slot: u64, lane: Lane) -> Bytes {
+    Bytes::from(format!("{slot}/{lane:?}"))
+}
+
+fn scope(slot: u64, lane: u8) -> ProposalScope {
+    ProposalScope::new(Slot(slot), Lane::new_unchecked(lane))
+}
+
+// the header of `payload(slot, lane)` by the lane's proposer
 fn proposal_header(slot: u64, lane: Lane) -> SignedProposalHeader {
     let scope = ProposalScope::new(Slot(slot), lane);
     header(&epoch_of(4), scope, &payload(slot, lane))
@@ -55,12 +81,18 @@ fn metablock(slot: u64) -> Metablock {
     Lanes::from_vec(entries).unwrap()
 }
 
-fn payload(slot: u64, lane: Lane) -> Bytes {
-    Bytes::from(format!("{slot}/{lane:?}"))
+fn prefix_to(cap: u64) -> ChainPrefix {
+    let slots = 0..cap;
+    slots.fold(ChainPrefix::GENESIS, |prefix, slot| {
+        prefix.extend(&metablock(slot))
+    })
 }
 
-fn scope(slot: u64, lane: u8) -> ProposalScope {
-    ProposalScope::new(Slot(slot), Lane::new_unchecked(lane))
+fn chain_vote(cap: u64, held_from: u64) -> ChainVote {
+    ChainVote {
+        prefix: prefix_to(cap),
+        held_from: Slot(held_from),
+    }
 }
 
 fn commit(sync: &mut ChainSync, slot: u64) {
@@ -71,17 +103,38 @@ fn resolve(sync: &mut ChainSync, slot: u64) {
     for (lane, entry) in metablock(slot).indexed_iter() {
         if entry.is_included() {
             let scope = ProposalScope::new(Slot(slot), lane);
-            let message = Some(payload(slot, lane));
             let header = proposal_header(slot, lane);
-            sync.handle(T0, ChainSyncInput::Resolved(scope, header, message));
+            let input = ChainSyncInput::Resolved(scope, header, payload(slot, lane));
+            sync.handle(T0, input);
         }
     }
 }
 
-fn chain_to(cap: u64) -> ChainHash {
-    (0..cap).fold(ChainHash::default(), |hash, slot| {
-        chain_hash(hash, &metablock(slot))
-    })
+// a node whose log holds slots 0..cap
+fn holder(me: u64, cap: u64) -> ChainSync {
+    let mut sync = node(me);
+    for slot in 0..cap {
+        commit(&mut sync, slot);
+        resolve(&mut sync, slot);
+    }
+    drain(&mut sync);
+    sync
+}
+
+fn receive_at(sync: &mut ChainSync, now: Timestamp, from: u64, message: ChainSyncMessage) {
+    let inbound = Inbound {
+        sender: NodeId::dummy(from),
+        message,
+    };
+    sync.handle(now, ChainSyncInput::Received(inbound));
+}
+
+fn receive(sync: &mut ChainSync, from: u64, message: ChainSyncMessage) {
+    receive_at(sync, T0, from, message);
+}
+
+fn vote_from(sync: &mut ChainSync, from: u64, vote: ChainVote) {
+    receive(sync, from, ChainSyncMessage::Vote(vote));
 }
 
 fn drain(sync: &mut ChainSync) -> Vec<ChainSyncOutput> {
@@ -89,51 +142,86 @@ fn drain(sync: &mut ChainSync) -> Vec<ChainSyncOutput> {
 }
 
 fn entries(outputs: &[ChainSyncOutput]) -> Vec<BlockEntry> {
-    outputs
-        .iter()
-        .filter_map(|output| match output {
-            ChainSyncOutput::BlockEntry(entry) => Some(entry.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn certs(outputs: &[ChainSyncOutput]) -> Vec<ChainCert> {
-    outputs
-        .iter()
-        .filter_map(|output| match output {
-            ChainSyncOutput::ChainCert(cert) => Some(cert.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn votes(outputs: &[ChainSyncOutput]) -> Vec<ChainVote> {
-    outputs
-        .iter()
-        .filter_map(|output| match output {
-            ChainSyncOutput::Send(Outbound {
-                message: ChainSyncMessage::ChainVote(vote),
-                ..
-            }) => Some(*vote),
-            _ => None,
-        })
-        .collect()
-}
-
-fn vote(cap: u64) -> ChainVote {
-    ChainVote {
-        cap: Slot(cap),
-        chain_hash: chain_to(cap),
+    let mut entries = Vec::new();
+    for output in outputs {
+        if let ChainSyncOutput::BlockEntry(entry) = output {
+            entries.push(entry.clone());
+        }
     }
+    entries
 }
 
-fn receive(sync: &mut ChainSync, from: u64, message: ChainSyncMessage) {
-    let inbound = Inbound {
-        sender: NodeId::dummy(from),
-        message,
-    };
-    sync.handle(T0, ChainSyncInput::Received(inbound));
+fn slots(outputs: &[ChainSyncOutput]) -> Vec<u64> {
+    entries(outputs)
+        .iter()
+        .map(|entry| entry.slot.get())
+        .collect()
+}
+
+fn floors(outputs: &[ChainSyncOutput]) -> Vec<u64> {
+    let mut floors = Vec::new();
+    for output in outputs {
+        if let ChainSyncOutput::BlockFloor(floor) = output {
+            floors.push(floor.get());
+        }
+    }
+    floors
+}
+
+fn caps_agreed(outputs: &[ChainSyncOutput]) -> Vec<u64> {
+    let mut caps = Vec::new();
+    for output in outputs {
+        if let ChainSyncOutput::Lifecycle(SlotLifecycle::CapAgreed { cap }) = output {
+            caps.push(cap.get());
+        }
+    }
+    caps
+}
+
+// every message sent, with its recipients
+fn sent(outputs: &[ChainSyncOutput]) -> Vec<(Recipients, ChainSyncMessage)> {
+    let mut sent = Vec::new();
+    for output in outputs {
+        if let ChainSyncOutput::Send(Outbound { to, message, .. }) = output {
+            sent.push((to.clone(), message.clone()));
+        }
+    }
+    sent
+}
+
+fn votes_sent(outputs: &[ChainSyncOutput]) -> Vec<ChainVote> {
+    let mut votes = Vec::new();
+    for (_, message) in sent(outputs) {
+        if let ChainSyncMessage::Vote(vote) = message {
+            votes.push(vote);
+        }
+    }
+    votes
+}
+
+// (recipient, range) of each metablock request
+fn metablock_requests(outputs: &[ChainSyncOutput]) -> Vec<(u64, Range<u64>)> {
+    let mut requests = Vec::new();
+    for (to, message) in sent(outputs) {
+        let (Recipients::Node(to), ChainSyncMessage::MetablockReq { slots }) = (to, message) else {
+            continue;
+        };
+        requests.push((u64::from(to), slots.start.get()..slots.end.get()));
+    }
+    requests
+}
+
+// (recipient, scope) of each proposal request
+fn proposal_requests(outputs: &[ChainSyncOutput]) -> Vec<(u64, ProposalScope)> {
+    let mut requests = Vec::new();
+    for (to, message) in sent(outputs) {
+        let (Recipients::Node(to), ChainSyncMessage::ProposalReq { scope, .. }) = (to, message)
+        else {
+            continue;
+        };
+        requests.push((u64::from(to), scope));
+    }
+    requests
 }
 
 fn expected_entry(slot: u64) -> BlockEntry {
@@ -145,46 +233,69 @@ fn expected_entry(slot: u64) -> BlockEntry {
         slot: Slot(slot),
         entries: metablock,
         proposals,
-        chain_hash: chain_to(slot + 1),
+        chain_hash: prefix_to(slot + 1).hash,
     }
 }
 
-#[test]
-fn the_metablock_hash_is_pinned() {
-    // two included lanes with fixed pids (the fixture before real headers)
-    let metablock = Lanes::from_vec(vec![Entry::Included(pid(3)), Entry::Included(pid(4))]);
-    let hash = metablock_hash(&metablock.unwrap());
-    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-    assert_eq!(
-        hex,
-        "3b51ddd67429b0d76f0b7c22872cfb5eaf62d4cdba72f1af0932cef98b74f414"
-    );
+fn metablock_response(prior: u64, end: u64) -> ChainSyncMessage {
+    ChainSyncMessage::MetablockResp {
+        prior: prefix_to(prior),
+        metablocks: (prior..end).map(metablock).collect(),
+    }
+}
+
+fn proposal_response(slot: u64, lane: u8) -> ChainSyncMessage {
+    let lane = Lane::new_unchecked(lane);
+    ChainSyncMessage::ProposalResp {
+        scope: ProposalScope::new(Slot(slot), lane),
+        header: proposal_header(slot, lane),
+        bytes: payload(slot, lane),
+    }
+}
+
+// node 0, at genesis, told by validators 1 and 2 that they hold 0..cap
+fn behind(cap: u64) -> ChainSync {
+    let mut sync = node(0);
+    vote_from(&mut sync, 1, chain_vote(cap, 0));
+    vote_from(&mut sync, 2, chain_vote(cap, 0));
+    sync
 }
 
 #[test]
-fn entries_are_emitted_in_slot_order_whatever_the_input_order() {
-    let mut sync = node(0, 4);
-    // slot 2 committed and resolved first, slot 1 resolved before commit
+fn a_node_starts_with_a_floor_at_its_start() {
+    let mut fresh = ChainSync::new(config(), NodeId::dummy(0), ChainPrefix::GENESIS, rng_of(0));
+    assert_eq!(floors(&drain(&mut fresh)), vec![0]);
+    let start = prefix_to(5);
+    let mut late = ChainSync::new(config(), NodeId::dummy(0), start, rng_of(0));
+    assert_eq!(floors(&drain(&mut late)), vec![5]);
+    late.handle(T0, ChainSyncInput::Epoch(epoch_of(4)));
+    assert_eq!(votes_sent(&drain(&mut late)), vec![chain_vote(5, 5)]);
+}
+
+#[test]
+fn entries_are_emitted_in_slot_order_with_the_bytes_of_each_included_lane() {
+    let mut sync = node(0);
+    drain(&mut sync);
+    // slot 2 committed and resolved first, slot 1 resolved before its commit
     commit(&mut sync, 2);
     resolve(&mut sync, 2);
     resolve(&mut sync, 1);
     assert!(entries(&drain(&mut sync)).is_empty());
-    // slot 0 is empty: committed is enough
+    // slot 0 is empty: its metablock is enough
     commit(&mut sync, 0);
     assert_eq!(entries(&drain(&mut sync)), vec![expected_entry(0)]);
-    assert_eq!(sync.metablock_tip(), Slot(1));
     commit(&mut sync, 1);
+    let outputs = drain(&mut sync);
     assert_eq!(
-        entries(&drain(&mut sync)),
+        entries(&outputs),
         vec![expected_entry(1), expected_entry(2)]
     );
-    // a slot waits for every included proposal; slot 3 is empty
+    // one vote per handled input: the log end moved to 3 here
+    assert_eq!(votes_sent(&outputs), vec![chain_vote(3, 0)]);
+    // a commit before DA resolved its lanes waits for them
     commit(&mut sync, 4);
-    assert!(entries(&drain(&mut sync)).is_empty());
     commit(&mut sync, 3);
-    assert_eq!(entries(&drain(&mut sync)), vec![expected_entry(3)]);
-    assert_eq!(sync.metablock_tip(), Slot(5));
-    assert_eq!(sync.emit_tip(), Slot(4));
+    assert_eq!(slots(&drain(&mut sync)), vec![3]);
     resolve(&mut sync, 4);
     assert_eq!(entries(&drain(&mut sync)), vec![expected_entry(4)]);
     // a second commit of a slot changes nothing
@@ -192,208 +303,696 @@ fn entries_are_emitted_in_slot_order_whatever_the_input_order() {
     assert!(drain(&mut sync).is_empty());
 }
 
+// The log goes to the store. A restart recovers it through the binary's RLP,
+// emits it again and votes its end once it has the Epoch.
 #[test]
-fn a_vote_follows_the_metablock_tip() {
-    let mut sync = node(0, 4);
-    commit(&mut sync, 1);
-    assert!(votes(&drain(&mut sync)).is_empty());
-    // one cumulative vote for the new tip, before any proposal resolves
-    commit(&mut sync, 0);
+fn a_restart_recovers_the_stored_log_and_votes_its_end() {
+    let mut sync = holder(0, 4);
+    let mut store = PersistStore::default();
+    for command in sync.poll_persists() {
+        store.apply(command);
+    }
+    let mut restarted = ChainSync::new(config(), NodeId::dummy(0), ChainPrefix::GENESIS, rng_of(0));
+    for (slot, record) in store.entries() {
+        let bytes = alloy_rlp::encode(record);
+        let record = alloy_rlp::decode_exact::<LogRecord>(&bytes).expect("a stored record");
+        restarted.recover(*slot, record);
+    }
+    restarted.recovered(T0);
+    let outputs = drain(&mut restarted);
+    assert_eq!(floors(&outputs), vec![0]);
+    let held = |slot: u64| sync.log.get(Slot(slot)).expect("held").block_entry();
+    let stored: Vec<BlockEntry> = (0..4).map(held).collect();
+    assert_eq!(entries(&outputs), stored);
+    restarted.handle(T0, ChainSyncInput::Epoch(epoch_of(4)));
+    assert_eq!(votes_sent(&drain(&mut restarted)), vec![chain_vote(4, 0)]);
+}
+
+// slot 1 includes both lanes: its stored proposals do not fit a metablock
+// that excludes them
+#[test]
+fn a_stored_record_whose_proposals_do_not_fit_its_metablock_is_refused() {
+    let mut sync = holder(0, 2);
+    let commands = sync.poll_persists();
+    let Some(PersistCommand::Persist(_, mut record)) = commands.into_iter().nth(1) else {
+        panic!("the record of slot 1");
+    };
+    let entry = record.entry.as_mut().expect("an entry");
+    entry.metablock = metablock(0);
+    let bytes = alloy_rlp::encode(&record);
+    assert!(alloy_rlp::decode_exact::<LogRecord>(&bytes).is_err());
+}
+
+#[test]
+fn the_own_vote_goes_to_the_other_validators_and_is_refreshed() {
+    let mut sync = node(0);
     let outputs = drain(&mut sync);
-    assert_eq!(votes(&outputs), vec![vote(2)]);
-    assert!(entries(&outputs).len() == 1);
-    let Some(ChainSyncOutput::Send(send)) = outputs
-        .iter()
-        .find(|output| matches!(output, ChainSyncOutput::Send(_)))
-    else {
-        panic!("a vote");
+    let votes = sent(&outputs);
+    assert_eq!(votes.len(), 1);
+    let (Recipients::Validators(_, to), ChainSyncMessage::Vote(vote)) = &votes[0] else {
+        panic!("a vote to the validators: {votes:?}");
+    };
+    assert_eq!(*vote, chain_vote(0, 0));
+    let to: Vec<usize> = to.iter().map(|index| index.get()).collect();
+    assert_eq!(to, vec![1, 2, 3]);
+
+    let due = sync.next_due().expect("a refresh");
+    assert_eq!(due, T0 + config().vote_refresh);
+    sync.handle_due(due);
+    assert_eq!(votes_sent(&drain(&mut sync)), vec![chain_vote(0, 0)]);
+}
+
+#[test]
+fn the_agreed_head_and_cap_agreed_come_from_recent_votes() {
+    let mut sync = node(0);
+    // node 1 alone is a quarter of the stake: no agreed head
+    vote_from(&mut sync, 1, chain_vote(6, 0));
+    assert!(metablock_requests(&drain(&mut sync)).is_empty());
+    // a vote at the same cap on another chain is not the same prefix
+    let forked = ChainVote {
+        prefix: ChainPrefix {
+            cap: Slot(6),
+            hash: ChainHash([9; 32]),
+        },
+        held_from: Slot(0),
+    };
+    vote_from(&mut sync, 2, forked);
+    assert!(metablock_requests(&drain(&mut sync)).is_empty());
+    // validators 1 and 2 voted prefix 6 among their recent votes
+    vote_from(&mut sync, 2, chain_vote(6, 0));
+    vote_from(&mut sync, 2, chain_vote(7, 0));
+    let requests = metablock_requests(&drain(&mut sync));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1, 0..6);
+
+    // latest caps 0 (own), 6 and 7: two thirds reach no cap past 0
+    vote_from(&mut sync, 3, chain_vote(3, 0));
+    assert_eq!(caps_agreed(&drain(&mut sync)), vec![3]);
+    vote_from(&mut sync, 3, chain_vote(9, 0));
+    assert_eq!(caps_agreed(&drain(&mut sync)), vec![6]);
+    // a lower vote does not take the cap back
+    vote_from(&mut sync, 3, chain_vote(1, 0));
+    assert!(caps_agreed(&drain(&mut sync)).is_empty());
+    // a non-validator does not count
+    vote_from(&mut sync, 7, chain_vote(9, 0));
+    assert!(caps_agreed(&drain(&mut sync)).is_empty());
+}
+
+#[test]
+fn a_slot_is_pulled_only_once_it_is_overdue() {
+    let mut sync = node(0);
+    let deadline = after_ms(100);
+    let opened = SlotLifecycle::Opened {
+        slot: Slot(0),
+        deadline,
+    };
+    sync.handle(T0, ChainSyncInput::Lifecycle(opened));
+    vote_from(&mut sync, 1, chain_vote(3, 0));
+    vote_from(&mut sync, 2, chain_vote(3, 0));
+    assert!(metablock_requests(&drain(&mut sync)).is_empty());
+
+    // 100 ms to the deadline, then pull_after
+    sync.handle_due(after_ms(1_099));
+    assert!(metablock_requests(&drain(&mut sync)).is_empty());
+    sync.handle_due(after_ms(1_100));
+    let requests = metablock_requests(&drain(&mut sync));
+    assert_eq!(
+        requests.iter().map(|r| r.1.clone()).collect::<Vec<_>>(),
+        vec![0..3]
+    );
+}
+
+#[test]
+fn pulled_metablocks_and_proposals_become_block_entries() {
+    let mut sync = behind(3);
+    let requests = metablock_requests(&drain(&mut sync));
+    let [(asked, _)] = requests[..] else {
+        panic!("one request: {requests:?}");
+    };
+    receive(&mut sync, asked, metablock_response(0, 3));
+    let outputs = drain(&mut sync);
+    // slot 0 is empty; a pulled slot's proposals are overdue at once
+    assert_eq!(slots(&outputs), vec![0]);
+    let mut scopes: Vec<ProposalScope> = proposal_requests(&outputs)
+        .into_iter()
+        .map(|(_, scope)| scope)
+        .collect();
+    scopes.sort_by_key(|scope| (scope.slot, scope.lane));
+    assert_eq!(scopes, vec![scope(1, 0), scope(1, 1), scope(2, 0)]);
+
+    for (slot, lane) in [(1, 0), (1, 1), (2, 0)] {
+        receive(&mut sync, 1, proposal_response(slot, lane));
+    }
+    let outputs = drain(&mut sync);
+    assert_eq!(
+        entries(&outputs),
+        vec![expected_entry(1), expected_entry(2)]
+    );
+    assert_eq!(votes_sent(&outputs).last(), Some(&chain_vote(3, 0)));
+}
+
+// the asked holder failed: the next request goes to the other holder
+fn next_holder(sync: &mut ChainSync, asked: u64) -> u64 {
+    let requests = metablock_requests(&drain(sync));
+    let [(next, ref range)] = requests[..] else {
+        panic!("one new request: {requests:?}");
+    };
+    assert_eq!(*range, 0..4);
+    assert_ne!(next, asked);
+    next
+}
+
+fn asked_holder(sync: &mut ChainSync) -> u64 {
+    let requests = metablock_requests(&drain(sync));
+    let [(asked, _)] = requests[..] else {
+        panic!("one request: {requests:?}");
+    };
+    asked
+}
+
+#[test]
+fn a_metablock_response_with_a_wrong_prior_fails_its_sender() {
+    let mut sync = behind(4);
+    let asked = asked_holder(&mut sync);
+    receive(&mut sync, asked, metablock_response(1, 4));
+    next_holder(&mut sync, asked);
+    assert!(sync.pending.is_empty());
+}
+
+#[test]
+fn a_metablock_response_that_does_not_fold_to_the_head_fails_its_sender() {
+    let mut sync = behind(4);
+    let asked = asked_holder(&mut sync);
+    let mut metablocks: Vec<Metablock> = (0..4).map(metablock).collect();
+    metablocks.swap(1, 2);
+    let forged = ChainSyncMessage::MetablockResp {
+        prior: ChainPrefix::GENESIS,
+        metablocks,
+    };
+    receive(&mut sync, asked, forged);
+    next_holder(&mut sync, asked);
+    // short of the head
+    receive(&mut sync, asked, metablock_response(0, 3));
+    assert!(sync.pending.is_empty());
+}
+
+#[test]
+fn a_request_without_an_answer_fails_after_the_timeout() {
+    let mut sync = behind(4);
+    let asked = asked_holder(&mut sync);
+    let timeout = T0 + config().request_timeout;
+    sync.handle_due(timeout);
+    let other = next_holder(&mut sync, asked);
+    // every holder failed: the pull ends, and the next one starts afresh
+    let second_timeout = timeout + config().request_timeout;
+    sync.handle_due(second_timeout);
+    assert!(metablock_requests(&drain(&mut sync)).is_empty());
+    assert!(sync.metablock_pull.is_none());
+    sync.handle_due(second_timeout);
+    let requests = metablock_requests(&drain(&mut sync));
+    assert_eq!(requests.len(), 1);
+    assert!([asked, other].contains(&requests[0].0));
+    // the late answer of the first holder still counts
+    receive(&mut sync, asked, metablock_response(0, 4));
+    assert_eq!(sync.pending.len(), 3);
+}
+
+// the asked holder trims slot 0: the request fails before its timeout
+#[test]
+fn a_metablock_request_fails_when_the_asked_validator_no_longer_holds_its_start() {
+    let mut sync = behind(4);
+    let asked = asked_holder(&mut sync);
+    vote_from(&mut sync, asked, chain_vote(4, 1));
+    next_holder(&mut sync, asked);
+}
+
+// the head moves to 6 between the first ask and the second
+#[test]
+fn a_late_answer_to_the_first_ask_of_a_pull_is_accepted_after_the_head_moved() {
+    let mut sync = behind(4);
+    let asked = asked_holder(&mut sync);
+    vote_from(&mut sync, 1, chain_vote(6, 0));
+    vote_from(&mut sync, 2, chain_vote(6, 0));
+    assert!(metablock_requests(&drain(&mut sync)).is_empty());
+    sync.handle_due(T0 + config().request_timeout);
+    next_holder(&mut sync, asked);
+    receive(&mut sync, asked, metablock_response(0, 4));
+    assert_eq!(
+        sync.pending.keys().copied().collect::<Vec<_>>(),
+        vec![Slot(1), Slot(2), Slot(3)]
+    );
+    // next reached the head of the pull: a new pull goes to the agreed head
+    let requests = metablock_requests(&drain(&mut sync));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1, 4..6);
+}
+
+#[test]
+fn a_moving_next_does_not_send_a_second_request() {
+    let mut sync = behind(6);
+    let asked = asked_holder(&mut sync);
+    // Cadence commits slots 0 and 1 while the pull is open
+    commit(&mut sync, 0);
+    commit(&mut sync, 1);
+    let outputs = drain(&mut sync);
+    assert_eq!(slots(&outputs), vec![0]);
+    assert!(metablock_requests(&outputs).is_empty());
+    // the answer starts below next: its slots below next are skipped
+    receive(&mut sync, asked, metablock_response(0, 6));
+    assert!(metablock_requests(&drain(&mut sync)).is_empty());
+    assert!(sync.metablock_pull.is_none());
+    assert_eq!(
+        sync.pending.keys().copied().collect::<Vec<_>>(),
+        (1..6).map(Slot).collect::<Vec<_>>()
+    );
+}
+
+// node 0 holds the metablocks 0..3, and asked for proposal (2, lane 0)
+fn asking_for_a_proposal() -> (ChainSync, u64) {
+    let mut sync = behind(3);
+    let asked = asked_holder(&mut sync);
+    receive(&mut sync, asked, metablock_response(0, 3));
+    for (slot, lane) in [(1, 0), (1, 1)] {
+        receive(&mut sync, 1, proposal_response(slot, lane));
+    }
+    let outputs = drain(&mut sync);
+    let requests = proposal_requests(&outputs);
+    let Some((asked, _)) = requests.iter().find(|(_, s)| *s == scope(2, 0)) else {
+        panic!("a request for (2, 0): {requests:?}");
+    };
+    (sync, *asked)
+}
+
+fn proposal_retries(sync: &mut ChainSync) -> Vec<u64> {
+    let requests = proposal_requests(&drain(sync));
+    requests.into_iter().map(|(to, _)| to).collect()
+}
+
+#[test]
+fn a_proposal_response_with_another_header_fails_its_sender() {
+    let (mut sync, asked) = asking_for_a_proposal();
+    let ChainSyncMessage::ProposalResp { header, .. } = proposal_response(5, 0) else {
+        unreachable!()
+    };
+    let forged = ChainSyncMessage::ProposalResp {
+        scope: scope(2, 0),
+        header,
+        bytes: payload(5, Lane::new_unchecked(0)),
+    };
+    receive(&mut sync, asked, forged);
+    let retries = proposal_retries(&mut sync);
+    assert_eq!(retries.len(), 1);
+    assert_ne!(retries[0], asked);
+}
+
+// the asked holder trims slot 2: the request fails before its timeout
+#[test]
+fn a_proposal_request_fails_when_the_asked_validator_no_longer_holds_its_slot() {
+    let (mut sync, asked) = asking_for_a_proposal();
+    vote_from(&mut sync, asked, chain_vote(3, 3));
+    let retries = proposal_retries(&mut sync);
+    assert_eq!(retries.len(), 1);
+    assert_ne!(retries[0], asked);
+}
+
+#[test]
+fn a_proposal_response_whose_bytes_do_not_re_encode_fails_its_sender() {
+    let (mut sync, asked) = asking_for_a_proposal();
+    let forged = ChainSyncMessage::ProposalResp {
+        scope: scope(2, 0),
+        header: proposal_header(2, Lane::new_unchecked(0)),
+        bytes: Bytes::from_static(b"other bytes"),
+    };
+    receive(&mut sync, asked, forged);
+    let retries = proposal_retries(&mut sync);
+    assert_eq!(retries.len(), 1);
+    assert_ne!(retries[0], asked);
+    assert!(slots(&drain(&mut sync)).is_empty());
+}
+
+#[test]
+fn an_unasked_response_counts_only_if_it_is_valid_and_needed() {
+    let (mut sync, asked) = asking_for_a_proposal();
+    let unasked = (1..3).find(|node| *node != asked).unwrap();
+    // not needed: slot 1 is in the log already
+    receive(&mut sync, unasked, proposal_response(1, 0));
+    assert!(drain(&mut sync).is_empty());
+    // invalid from a node not asked: dropped, no retry
+    let forged = ChainSyncMessage::ProposalResp {
+        scope: scope(2, 0),
+        header: proposal_header(2, Lane::new_unchecked(0)),
+        bytes: Bytes::from_static(b"other bytes"),
+    };
+    receive(&mut sync, unasked, forged);
+    assert!(proposal_retries(&mut sync).is_empty());
+    receive(&mut sync, unasked, proposal_response(2, 0));
+    assert_eq!(slots(&drain(&mut sync)), vec![2]);
+    // an unasked metablock response that folds to the agreed head
+    vote_from(&mut sync, 1, chain_vote(5, 0));
+    vote_from(&mut sync, 2, chain_vote(5, 0));
+    drain(&mut sync);
+    receive(&mut sync, 3, metablock_response(3, 5));
+    assert_eq!(slots(&drain(&mut sync)), vec![3]);
+    assert_eq!(
+        sync.pending.keys().copied().collect::<Vec<_>>(),
+        vec![Slot(4)]
+    );
+}
+
+#[test]
+fn a_log_end_without_a_holder_restarts_the_log_at_once() {
+    // validators 1 and 2 hold from 10: with the node, three of four do not
+    // hold slot 0, and no pull can open
+    let mut sync = node(0);
+    vote_from(&mut sync, 1, chain_vote(20, 10));
+    assert_eq!(floors(&drain(&mut sync)), vec![0]);
+    vote_from(&mut sync, 2, chain_vote(20, 10));
+    let outputs = drain(&mut sync);
+    assert!(metablock_requests(&outputs).is_empty());
+    assert_eq!(floors(&outputs), vec![20]);
+    assert_eq!(votes_sent(&outputs), vec![chain_vote(20, 20)]);
+    // the log goes on from the head
+    commit(&mut sync, 20);
+    resolve(&mut sync, 20);
+    assert_eq!(slots(&drain(&mut sync)), vec![20]);
+    // a late commit below the floor is ignored
+    commit(&mut sync, 3);
+    assert!(drain(&mut sync).is_empty());
+}
+
+// a holder that claims slot 0 and never answers: validator 1, possibly faulty
+#[test]
+fn a_holder_that_does_not_answer_delays_the_restart_by_one_request_timeout() {
+    let mut sync = node(0);
+    vote_from(&mut sync, 1, chain_vote(20, 0));
+    vote_from(&mut sync, 2, chain_vote(20, 10));
+    vote_from(&mut sync, 3, chain_vote(20, 10));
+    let outputs = drain(&mut sync);
+    assert_eq!(floors(&outputs), vec![0]);
+    assert_eq!(metablock_requests(&outputs), vec![(1, 0..20)]);
+    let timeout = T0 + config().request_timeout;
+    sync.handle_due(timeout.saturating_sub_delta(TimestampDelta::from_millis(1)));
+    assert!(floors(&drain(&mut sync)).is_empty());
+    sync.handle_due(timeout);
+    let outputs = drain(&mut sync);
+    assert!(metablock_requests(&outputs).is_empty());
+    assert_eq!(floors(&outputs), vec![20]);
+}
+
+// Validator 2 restarted at genesis after it voted 5, validator 3 is behind:
+// with the node, three of four do not hold slot 0, but validator 1 serves it.
+#[test]
+fn a_holder_of_the_log_end_that_answers_prevents_a_restart() {
+    let mut sync = node(0);
+    vote_from(&mut sync, 2, chain_vote(5, 0));
+    vote_from(&mut sync, 2, chain_vote(0, 0));
+    vote_from(&mut sync, 3, chain_vote(0, 0));
+    vote_from(&mut sync, 1, chain_vote(5, 0));
+    let outputs = drain(&mut sync);
+    assert_eq!(floors(&outputs), vec![0]);
+    assert_eq!(metablock_requests(&outputs), vec![(1, 0..5)]);
+    receive(&mut sync, 1, metablock_response(0, 5));
+    let outputs = drain(&mut sync);
+    assert!(floors(&outputs).is_empty());
+    assert_eq!(slots(&outputs), vec![0]);
+    assert_eq!(
+        sync.pending.keys().copied().collect::<Vec<_>>(),
+        (1..5).map(Slot).collect::<Vec<_>>()
+    );
+}
+
+// node 0 of 7: a restart needs 5 known non-holders, the node itself among them
+#[test]
+fn a_node_that_heard_part_of_the_stake_does_not_restart() {
+    let mut sync = node_of(0, 7, config());
+    for from in 1..4 {
+        vote_from(&mut sync, from, chain_vote(20, 10));
+    }
+    let outputs = drain(&mut sync);
+    assert_eq!(floors(&outputs), vec![0]);
+    assert!(metablock_requests(&outputs).is_empty());
+    vote_from(&mut sync, 4, chain_vote(20, 10));
+    assert_eq!(floors(&drain(&mut sync)), vec![20]);
+}
+
+// three of 7 hold slot 0 up to 15 only, three hold 10 up to the head 20
+#[test]
+fn holders_below_the_head_block_a_restart_and_are_pulled_from() {
+    let mut sync = node_of(0, 7, config());
+    for from in 1..4 {
+        vote_from(&mut sync, from, chain_vote(15, 0));
+    }
+    for from in 4..7 {
+        vote_from(&mut sync, from, chain_vote(20, 10));
+    }
+    let outputs = drain(&mut sync);
+    assert_eq!(floors(&outputs), vec![0]);
+    let requests = metablock_requests(&outputs);
+    let [(to, ref range)] = requests[..] else {
+        panic!("one request: {requests:?}");
+    };
+    assert!((1..4).contains(&to));
+    assert_eq!(*range, 0..15);
+}
+
+// Validators 1 and 2 voted 21 before 20, and faulty validator 6 claims 21
+// from 21: the head is 21, and no holder of slot 0 reaches it.
+#[test]
+fn a_head_that_no_holder_of_the_log_end_reaches_does_not_restart_the_log() {
+    let mut sync = node_of(0, 7, config());
+    let deadline = after_ms(100);
+    let opened = SlotLifecycle::Opened {
+        slot: Slot(0),
+        deadline,
+    };
+    sync.handle(T0, ChainSyncInput::Lifecycle(opened));
+    vote_from(&mut sync, 6, chain_vote(21, 21));
+    for from in 1..3 {
+        vote_from(&mut sync, from, chain_vote(21, 0));
+    }
+    for from in 1..6 {
+        vote_from(&mut sync, from, chain_vote(20, 0));
+    }
+    drain(&mut sync);
+    sync.handle_due(deadline + config().pull_after);
+    let outputs = drain(&mut sync);
+    assert!(floors(&outputs).is_empty());
+    let requests = metablock_requests(&outputs);
+    let [(to, ref range)] = requests[..] else {
+        panic!("one request: {requests:?}");
+    };
+    assert!((1..6).contains(&to));
+    assert_eq!(*range, 0..20);
+}
+
+// Holders of slot 0 reach 12, 11 and 10, but only 11 is agreed below the
+// head 20 of the others, who hold from 15.
+#[test]
+fn a_pull_targets_the_highest_agreed_prefix_that_a_holder_reaches() {
+    let mut sync = node_of(0, 7, config());
+    let deadline = after_ms(100);
+    let opened = SlotLifecycle::Opened {
+        slot: Slot(0),
+        deadline,
+    };
+    sync.handle(T0, ChainSyncInput::Lifecycle(opened));
+    for from in 4..7 {
+        vote_from(&mut sync, from, chain_vote(10, 0));
+        vote_from(&mut sync, from, chain_vote(11, 0));
+        vote_from(&mut sync, from, chain_vote(20, 15));
+    }
+    vote_from(&mut sync, 1, chain_vote(12, 0));
+    vote_from(&mut sync, 2, chain_vote(11, 0));
+    vote_from(&mut sync, 3, chain_vote(10, 0));
+    drain(&mut sync);
+    sync.handle_due(deadline + config().pull_after);
+    let outputs = drain(&mut sync);
+    assert!(floors(&outputs).is_empty());
+    let requests = metablock_requests(&outputs);
+    let [(to, ref range)] = requests[..] else {
+        panic!("one request: {requests:?}");
+    };
+    assert!([1, 2].contains(&to));
+    assert_eq!(*range, 0..11);
+}
+
+// slot 1 is committed, its proposals never come, and the others hold from 2
+#[test]
+fn a_pending_log_end_that_no_validator_holds_restarts_the_log() {
+    let mut sync = node(0);
+    let deadline = after_ms(100);
+    let opened = SlotLifecycle::Opened {
+        slot: Slot(1),
+        deadline,
+    };
+    sync.handle(T0, ChainSyncInput::Lifecycle(opened));
+    for slot in 0..5 {
+        commit(&mut sync, slot);
+    }
+    resolve(&mut sync, 2);
+    resolve(&mut sync, 4);
+    for from in 1..4 {
+        vote_from(&mut sync, from, chain_vote(5, 2));
+    }
+    let outputs = drain(&mut sync);
+    assert_eq!(slots(&outputs), vec![0]);
+    assert_eq!(floors(&outputs), vec![0]);
+    sync.handle_due(deadline + config().pull_after);
+    let outputs = drain(&mut sync);
+    assert!(proposal_requests(&outputs).is_empty());
+    assert_eq!(floors(&outputs), vec![5]);
+    assert!(sync.pending.is_empty());
+}
+
+#[test]
+fn a_log_that_more_than_a_third_may_hold_is_pulled_from_one_holder() {
+    let mut sync = node(0);
+    vote_from(&mut sync, 1, chain_vote(20, 0));
+    vote_from(&mut sync, 2, chain_vote(20, 10));
+    // validator 2 does not hold slot 0, validator 3 has not voted
+    let outputs = drain(&mut sync);
+    assert_eq!(floors(&outputs), vec![0]);
+    assert_eq!(metablock_requests(&outputs), vec![(1, 0..20)]);
+    // a second holder: the open request stays the only one
+    vote_from(&mut sync, 3, chain_vote(20, 0));
+    let outputs = drain(&mut sync);
+    assert!(floors(&outputs).is_empty());
+    assert!(metablock_requests(&outputs).is_empty());
+}
+
+#[test]
+fn a_holder_serves_only_what_its_log_holds() {
+    let mut sync = holder(1, 6);
+    let serves = |sync: &mut ChainSync, message| {
+        receive(sync, 0, message);
+        sent(&drain(sync))
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect::<Vec<_>>()
+    };
+    let request = |start: u64, end: u64| ChainSyncMessage::MetablockReq {
+        slots: Slot(start)..Slot(end),
     };
     assert_eq!(
-        send.to,
-        Recipients::Validators(Slot(1), monad_pq_api::ValidatorSet::full(4))
+        serves(&mut sync, request(2, 5)),
+        vec![metablock_response(2, 5)]
     );
-    assert_eq!(send.qos.repeat_until, Some(SlotStage::CapAgreed(Slot(1))));
-}
+    assert_eq!(
+        serves(&mut sync, request(0, 6)),
+        vec![metablock_response(0, 6)]
+    );
+    assert!(serves(&mut sync, request(2, 7)).is_empty());
+    assert!(serves(&mut sync, request(4, 4)).is_empty());
 
-#[test]
-fn a_chain_cert_forms_once_at_quorum() {
-    for n in [4u64, 8] {
-        let quorum = n - (n - 1) / 3;
-        let mut sync = node(0, n);
-        commit(&mut sync, 0);
-        drain(&mut sync);
-        // with our own vote, quorum - 1 others complete it
-        for from in 1..quorum - 1 {
-            receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(1)));
-        }
-        assert!(certs(&drain(&mut sync)).is_empty(), "n = {n}");
-        receive(&mut sync, quorum - 1, ChainSyncMessage::ChainVote(vote(1)));
-        let certs_formed = certs(&drain(&mut sync));
-        assert_eq!(certs_formed.len(), 1, "n = {n}");
-        assert_eq!(certs_formed[0].vote, vote(1));
-        assert_eq!(certs_formed[0].signers.len() as u64, quorum);
-        // once per cap; non-validators and repeats do not count
-        receive(&mut sync, quorum, ChainSyncMessage::ChainVote(vote(1)));
-        receive(&mut sync, 99, ChainSyncMessage::ChainVote(vote(1)));
-        assert!(certs(&drain(&mut sync)).is_empty());
-    }
-}
-
-// stakes 1, 1, 1, 1, 4 (total 8): a quorum is more than 5, a small set more
-// than 2, whatever the count
-#[test]
-fn certs_and_echoes_weigh_stake_not_count() {
-    let stakes = [1, 1, 1, 1, 4];
-    let node = |me| {
-        let mut sync = ChainSync::new(config(), NodeId::dummy(me));
-        let epoch = monad_pq_test_util::epoch_with_stakes(&stakes, 2);
-        sync.handle(T0, ChainSyncInput::Epoch(epoch));
-        sync
+    let proposal = |slot: u64, lane: u8| ChainSyncMessage::ProposalReq {
+        scope: scope(slot, lane),
+        pid: proposal_header(slot, Lane::new_unchecked(lane)).pid(),
     };
+    assert_eq!(
+        serves(&mut sync, proposal(4, 1)),
+        vec![proposal_response(4, 1)]
+    );
+    // lane 1 of slot 5 is excluded, slot 6 is not in the log
+    assert!(serves(&mut sync, proposal(5, 1)).is_empty());
+    assert!(serves(&mut sync, proposal(6, 0)).is_empty());
+    let wrong_pid = ChainSyncMessage::ProposalReq {
+        scope: scope(4, 0),
+        pid: proposal_header(4, Lane::new_unchecked(1)).pid(),
+    };
+    assert!(serves(&mut sync, wrong_pid).is_empty());
+
+    // below the floor: nothing
+    let exec_agreed = SlotLifecycle::ExecAgreed { cap: Slot(3) };
+    let config = ChainSyncConfig {
+        keep: 2,
+        ..config()
+    };
+    let mut trimmed = node_with(1, config);
+    for slot in 0..6 {
+        commit(&mut trimmed, slot);
+        resolve(&mut trimmed, slot);
+    }
+    trimmed.handle(T0, ChainSyncInput::Lifecycle(exec_agreed));
+    drain(&mut trimmed);
+    assert!(serves(&mut trimmed, request(2, 5)).is_empty());
+    assert!(serves(&mut trimmed, proposal(2, 0)).is_empty());
+    assert_eq!(
+        serves(&mut trimmed, request(3, 5)),
+        vec![metablock_response(3, 5)]
+    );
+}
+
+#[test]
+fn the_log_is_trimmed_below_keep_and_exec_agreed() {
+    let config = ChainSyncConfig {
+        keep: 4,
+        ..config()
+    };
+    let mut sync = node_with(0, config);
+    for slot in 0..10 {
+        commit(&mut sync, slot);
+        resolve(&mut sync, slot);
+    }
+    // no ExecAgreed yet: everything stays
+    assert_eq!(floors(&drain(&mut sync)), vec![0]);
+    let exec_agreed = |cap| ChainSyncInput::Lifecycle(SlotLifecycle::ExecAgreed { cap: Slot(cap) });
+    sync.handle(T0, exec_agreed(3));
+    let outputs = drain(&mut sync);
+    assert_eq!(floors(&outputs), vec![3]);
+    assert_eq!(votes_sent(&outputs), vec![chain_vote(10, 3)]);
+    // log end 10 - keep 4 bounds it now
+    sync.handle(T0, exec_agreed(9));
+    assert_eq!(floors(&drain(&mut sync)), vec![6]);
+    commit(&mut sync, 10);
+    resolve(&mut sync, 10);
+    assert_eq!(floors(&drain(&mut sync)), vec![7]);
+}
+
+#[test]
+fn a_slot_proposal_from_a_peer_is_pulled_once_overdue() {
     let mut sync = node(0);
-    commit(&mut sync, 0);
-    drain(&mut sync);
-    // ours (1) and three more of stake 1: 4 of 5 validators, stake 4
-    for from in 1..4 {
-        receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(1)));
-    }
-    assert!(certs(&drain(&mut sync)).is_empty());
-    // and stake 4: a cert
-    receive(&mut sync, 4, ChainSyncMessage::ChainVote(vote(1)));
-    assert_eq!(certs(&drain(&mut sync)).len(), 1);
-
-    // the heavy validator alone is a small set, echoed
-    let mut sync = node(1);
-    receive(&mut sync, 4, ChainSyncMessage::ChainVote(vote(5)));
-    assert_eq!(votes(&drain(&mut sync)), vec![vote(5)]);
-    // 3 of 5 validators with stake 6 form a cert (by count n - f = 4)
-    let mut sync = node(4);
-    commit(&mut sync, 0);
-    drain(&mut sync);
-    receive(&mut sync, 0, ChainSyncMessage::ChainVote(vote(1)));
-    assert!(certs(&drain(&mut sync)).is_empty());
-    receive(&mut sync, 1, ChainSyncMessage::ChainVote(vote(1)));
-    let formed = certs(&drain(&mut sync));
-    assert_eq!(formed.len(), 1);
-    assert_eq!(formed[0].signers.len(), 3);
-}
-
-// votes stored under 4 equal stakes would weigh 6 of 8 under stakes 1, 5,
-// 1, 1: a swapped table drops them, an equal one keeps them
-#[test]
-fn a_swapped_table_does_not_reweigh_stored_votes() {
-    let voters = |sync: &ChainSync| {
-        let voters = sync.votes.voters(Slot(1), chain_to(1));
-        voters.iter().map(|voter| voter.get()).collect::<Vec<_>>()
-    };
-    let mut sync = node(0, 4);
-    commit(&mut sync, 0);
-    receive(&mut sync, 1, ChainSyncMessage::ChainVote(vote(1)));
-    assert!(certs(&drain(&mut sync)).is_empty());
-    // a rebuilt equal handle and a clone of the current one
-    for same in [epoch_of(4), sync.epoch.clone().unwrap()] {
-        sync.handle(T0, ChainSyncInput::Epoch(same));
-    }
-    assert_eq!(voters(&sync), vec![0, 1]);
-
-    let heavy = epoch_with_stakes(&[1, 5, 1, 1], 2);
-    sync.handle(T0, ChainSyncInput::Epoch(heavy));
-    // our own vote counts again, validator 1's old one does not
-    assert_eq!(voters(&sync), vec![0]);
-    receive(&mut sync, 2, ChainSyncMessage::ChainVote(vote(1)));
-    assert!(certs(&drain(&mut sync)).is_empty());
-    receive(&mut sync, 1, ChainSyncMessage::ChainVote(vote(1)));
-    let formed = certs(&drain(&mut sync));
-    assert_eq!(formed.len(), 1);
-    assert_eq!(formed[0].signers.len(), 3);
-}
-
-#[test]
-fn f_plus_one_votes_are_echoed_unless_they_contradict_our_chain() {
-    for n in [4u64, 8] {
-        let small = (n - 1) / 3 + 1;
-        let mut sync = node(0, n);
-        // a cap above our tip: echoed at f+1, once
-        for from in 1..small {
-            receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(5)));
-        }
-        assert!(votes(&drain(&mut sync)).is_empty(), "n = {n}");
-        receive(&mut sync, small, ChainSyncMessage::ChainVote(vote(5)));
-        assert_eq!(votes(&drain(&mut sync)), vec![vote(5)], "n = {n}");
-        receive(&mut sync, small + 1, ChainSyncMessage::ChainVote(vote(5)));
-        assert!(votes(&drain(&mut sync)).is_empty());
-
-        // a cap within our chain, with another hash: never echoed
-        commit(&mut sync, 0);
-        commit(&mut sync, 1);
-        drain(&mut sync);
-        let forged = ChainVote {
-            cap: Slot(1),
-            chain_hash: ChainHash([1; 32]),
+    let deadline = after_ms(100);
+    for slot in 0..2 {
+        let opened = SlotLifecycle::Opened {
+            slot: Slot(slot),
+            deadline,
         };
-        for from in 1..=small {
-            receive(&mut sync, from, ChainSyncMessage::ChainVote(forged));
-        }
-        assert!(votes(&drain(&mut sync)).is_empty());
+        sync.handle(T0, ChainSyncInput::Lifecycle(opened));
     }
+    vote_from(&mut sync, 1, chain_vote(2, 0));
+    vote_from(&mut sync, 2, chain_vote(2, 0));
+    commit(&mut sync, 0);
+    commit(&mut sync, 1);
+    assert!(proposal_requests(&drain(&mut sync)).is_empty());
+    sync.handle_due(deadline + config().pull_after);
+    let requests = proposal_requests(&drain(&mut sync));
+    let mut scopes: Vec<ProposalScope> = requests.iter().map(|(_, scope)| *scope).collect();
+    scopes.sort_by_key(|scope| (scope.slot, scope.lane));
+    assert_eq!(scopes, vec![scope(1, 0), scope(1, 1)]);
+    // DA resolves it after all
+    resolve(&mut sync, 1);
+    assert_eq!(slots(&drain(&mut sync)), vec![1]);
 }
 
-// a byzantine-free in-memory network of chain syncs; validators without an
-// instance are silent
+// a mini network of chain syncs that delivers every message at once
 struct Net {
     now: Timestamp,
     nodes: BTreeMap<u64, ChainSync>,
     outputs: BTreeMap<u64, Vec<ChainSyncOutput>>,
-    // (kind, from, to) of every delivered message
-    delivered: Vec<(&'static str, u64, u64)>,
-}
-
-fn kind(message: &ChainSyncMessage) -> &'static str {
-    match message {
-        ChainSyncMessage::ChainVote(_) => "vote",
-        ChainSyncMessage::ProposalReq { .. } => "proposal-req",
-        ChainSyncMessage::ProposalResp { .. } => "proposal-resp",
-        ChainSyncMessage::MetablockReq { .. } => "metablock-req",
-        ChainSyncMessage::MetablockResp { .. } => "metablock-resp",
-    }
-}
-
-fn id_of(node: NodeId) -> u64 {
-    (0..300)
-        .find(|id| NodeId::dummy(*id) == node)
-        .expect("a dummy node")
 }
 
 impl Net {
-    fn new(nodes: impl IntoIterator<Item = (u64, ChainSync)>) -> Self {
-        Self {
-            now: T0,
-            nodes: nodes.into_iter().collect(),
-            outputs: BTreeMap::new(),
-            delivered: Vec::new(),
-        }
-    }
-
-    // deliver until no node has anything to send
     fn settle(&mut self) {
         loop {
             let mut queue = Vec::new();
             for (id, sync) in &mut self.nodes {
                 for output in std::iter::from_fn(|| sync.poll()) {
-                    match output {
-                        ChainSyncOutput::Send(Outbound { to, message, .. }) => {
-                            let recipients: Vec<u64> = match to {
-                                Recipients::Validators(_, set) => {
-                                    set.iter().map(|index| index.get() as u64).collect()
-                                }
-                                Recipients::Node(node) => vec![id_of(node)],
-                                Recipients::Nodes(nodes) => nodes.into_iter().map(id_of).collect(),
-                            };
-                            for to in recipients {
-                                queue.push((*id, to, message.clone()));
-                            }
-                        }
-                        other => self.outputs.entry(*id).or_default().push(other),
+                    let ChainSyncOutput::Send(Outbound { to, message, .. }) = output else {
+                        self.outputs.entry(*id).or_default().push(output);
+                        continue;
+                    };
+                    for to in recipients(to) {
+                        queue.push((*id, to, message.clone()));
                     }
                 }
             }
@@ -401,18 +1000,9 @@ impl Net {
                 return;
             }
             for (from, to, message) in queue {
-                if from == to {
-                    continue;
+                if let Some(sync) = self.nodes.get_mut(&to) {
+                    receive_at(sync, self.now, from, message);
                 }
-                let Some(sync) = self.nodes.get_mut(&to) else {
-                    continue;
-                };
-                self.delivered.push((kind(&message), from, to));
-                let inbound = Inbound {
-                    sender: NodeId::dummy(from),
-                    message,
-                };
-                sync.handle(self.now, ChainSyncInput::Received(inbound));
             }
         }
     }
@@ -420,1509 +1010,328 @@ impl Net {
     // run timers until `until`
     fn run(&mut self, until: Timestamp) {
         self.settle();
-        while let Some(due) = self.nodes.values().filter_map(|sync| sync.next_due()).min() {
-            if due > until {
-                break;
-            }
-            self.now = self.now.max(due);
+        loop {
+            let dues = self.nodes.values().filter_map(ChainSync::next_due);
+            let Some(due) = dues.min().filter(|due| *due <= until) else {
+                return;
+            };
+            self.now = due;
             for sync in self.nodes.values_mut() {
-                if sync.next_due().is_some_and(|due| due <= self.now) {
-                    sync.handle_due(self.now);
+                if sync.next_due().is_some_and(|at| at <= due) {
+                    sync.handle_due(due);
                 }
             }
             self.settle();
         }
     }
+}
 
-    fn count(&self, kind: &str) -> usize {
-        self.delivered.iter().filter(|(k, ..)| *k == kind).count()
-    }
-
-    fn take(&mut self, id: u64) -> Vec<ChainSyncOutput> {
-        self.outputs.remove(&id).unwrap_or_default()
+fn recipients(to: Recipients) -> Vec<u64> {
+    match to {
+        Recipients::Validators(_, set) => set.iter().map(|index| index.get() as u64).collect(),
+        Recipients::Node(node) => vec![u64::from(node)],
+        Recipients::Nodes(nodes) => nodes.into_iter().map(u64::from).collect(),
     }
 }
 
-fn up_to_date(me: u64, n: u64, slots: u64) -> ChainSync {
-    let mut sync = node(me, n);
-    for slot in 0..slots {
+// the holders' first votes are lost: their refreshes reach node 0
+#[test]
+fn a_node_that_missed_slots_catches_up_by_pulls() {
+    let mut nodes: BTreeMap<u64, ChainSync> = (1..4).map(|id| (id, holder(id, 8))).collect();
+    nodes.insert(0, node(0));
+    let mut net = Net {
+        now: T0,
+        nodes,
+        outputs: BTreeMap::new(),
+    };
+    net.run(after_ms(1_000));
+    let caught_up = slots(&net.outputs[&0]);
+    assert_eq!(caught_up, (0..8).collect::<Vec<_>>());
+    assert_eq!(entries(&net.outputs[&0])[7], expected_entry(7));
+    for id in 0..4 {
+        assert_eq!(caps_agreed(&net.outputs[&id]).last(), Some(&8), "node {id}");
+    }
+}
+
+fn net_of(nodes: impl IntoIterator<Item = (u64, ChainSync)>) -> Net {
+    Net {
+        now: T0,
+        nodes: nodes.into_iter().collect(),
+        outputs: BTreeMap::new(),
+    }
+}
+
+// a holder of 0..cap that Cadence gave `late` after the slots above it
+fn holder_with_late_slot(me: u64, cap: u64, late: u64) -> ChainSync {
+    let mut sync = holder(me, late);
+    for slot in (late + 1..cap).chain([late]) {
         commit(&mut sync, slot);
         resolve(&mut sync, slot);
     }
+    drain(&mut sync);
     sync
 }
 
+// 0 and 1 got slot 39 after 40 and never voted cap 40, 2 starts at 40, 3 is silent
 #[test]
-fn a_lagging_node_pulls_metablocks_and_proposals_from_peers() {
-    const SLOTS: u64 = 10;
-    // validators 1 and 2 are up to date, 0 lags behind, 3 is silent
-    let mut net = Net::new([
-        (0, node(0, 4)),
-        (1, up_to_date(1, 4, SLOTS)),
-        (2, up_to_date(2, 4, SLOTS)),
-    ]);
-    net.run(T0 + TimestampDelta::from_millis(3_000));
-
-    let outputs = net.take(0);
-    let lagging = &net.nodes[&0];
-    assert_eq!(lagging.metablock_tip(), Slot(SLOTS));
-    assert_eq!(lagging.emit_tip(), Slot(SLOTS));
-    let pulled = entries(&outputs);
-    assert_eq!(pulled, (0..SLOTS).map(expected_entry).collect::<Vec<_>>());
-    for slot in 0..SLOTS {
-        assert_eq!(lagging.committed_via_chain_sync(Slot(slot)), Some(true));
-    }
-    // 10 slots in batches of at most 3, over the real exchange
-    assert!(net.count("metablock-req") >= 4);
-    assert!(net.count("metablock-resp") >= 4);
-    // every included proposal is asked of, and answered by, both peers
-    let included: usize = (0..SLOTS)
-        .map(|slot| {
-            metablock(slot)
-                .iter()
-                .filter_map(|entry| entry.pid())
-                .count()
-        })
-        .sum();
-    assert!(net.count("proposal-req") >= 2 * included);
-    assert!(net.count("proposal-resp") >= 2 * included);
-    // the laggard's echo completes the quorum of 3: everyone certifies
-    let cert = certs(&outputs)
-        .last()
-        .cloned()
-        .expect("a cert at the laggard");
-    assert_eq!(cert.vote, vote(SLOTS));
-    for id in [1, 2] {
-        let last = certs(&net.take(id)).last().cloned().expect("a cert");
-        assert_eq!(last.vote, vote(SLOTS));
-    }
-}
-
-// what `sync` votes when its refresh is due
-fn refreshed_votes(sync: &mut ChainSync) -> Vec<ChainVote> {
-    drain(sync);
-    sync.handle_due(T0 + config().vote_refresh);
-    votes(&drain(sync))
-}
-
-#[test]
-fn a_refresh_sends_the_vote_at_the_certified_cap_and_the_latest() {
-    let mut sync = up_to_date(0, 4, 2);
-    for from in [1, 2] {
-        receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(2)));
-    }
-    assert_eq!(sync.latest_cert, Slot(2));
-    // one vote is both
-    assert_eq!(refreshed_votes(&mut sync), vec![vote(2)]);
-    commit(&mut sync, 2);
-    assert_eq!(refreshed_votes(&mut sync), vec![vote(2), vote(3)]);
-
-    // a certified cap below an anchor has no vote of ours
-    let mut sync = node(0, 4);
-    anchor(&mut sync, 9);
-    for from in 1..=3 {
-        receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(5)));
-    }
-    assert_eq!(sync.latest_cert, Slot(5));
-    assert_eq!(refreshed_votes(&mut sync), vec![vote(10)]);
-}
-
-// 0 and 1 finalized slot 39 after 40, so neither voted for cap 40, and their
-// tips differ; 2 was anchored at 39, so it votes for cap 40; 3 is silent
-#[test]
-#[ignore = "F-cs-echo-anchor: no cap gets the votes of three validators, so the certificate stays at 31"]
-fn validators_around_an_anchor_certify_past_it() {
-    let ahead = |me, other, slots| {
-        let mut sync = up_to_date(me, 4, 39);
-        for from in [other, 3] {
-            receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(31)));
-        }
-        assert_eq!(sync.latest_cert, Slot(31));
-        for slot in 40..slots {
-            commit(&mut sync, slot);
-        }
-        commit(&mut sync, 39);
-        sync
-    };
-    let mut anchored = node(2, 4);
-    anchor(&mut anchored, 39);
-    let mut net = Net::new([(0, ahead(0, 1, 41)), (1, ahead(1, 0, 42)), (2, anchored)]);
-    net.run(T0 + TimestampDelta::from_millis(3_000));
-    for sync in net.nodes.values() {
-        assert!(sync.latest_cert >= Slot(39));
-    }
-}
-
-#[test]
-fn below_the_tip_only_a_hash_of_our_chain_is_echoed() {
-    let echoed = |sync: &mut ChainSync, voters: [u64; 3], vote| {
-        for from in voters {
-            receive(sync, from, ChainSyncMessage::ChainVote(vote));
-        }
-        votes(&drain(sync))
-    };
-    // 1, 2 and 3 are a small set, no quorum with us; 1, 2 and 4 are a quorum
-    let mut sync = node(0, 5);
-    let stakes = epoch_with_stakes(&[1, 1, 1, 1, 4], 2);
-    sync.handle(T0, ChainSyncInput::Epoch(stakes));
-    anchor(&mut sync, 9);
-    // slot 10 last: caps 11 and 12 are on our chain, without our vote
-    for slot in [12, 11, 10] {
-        commit(&mut sync, slot);
-    }
-    drain(&mut sync);
-    assert_eq!(sync.metablock_tip(), Slot(13));
-
-    // unknown hashes: above the latest certificate, then at it and below
-    assert!(echoed(&mut sync, [1, 2, 3], vote(4)).is_empty());
-    assert!(echoed(&mut sync, [1, 2, 4], vote(5)).is_empty());
-    assert_eq!(sync.latest_cert, Slot(5));
-    assert!(echoed(&mut sync, [1, 2, 3], vote(3)).is_empty());
-
-    // known hashes: another one, then ours
-    let forged = ChainVote {
-        cap: Slot(11),
-        chain_hash: ChainHash([1; 32]),
-    };
-    assert!(echoed(&mut sync, [1, 2, 3], forged).is_empty());
-    assert_eq!(echoed(&mut sync, [1, 2, 3], vote(12)), vec![vote(12)]);
-}
-
-// at W = 100 and p = 60, validator 1 finalized every slot that may be open
-// above the certified cap, one at a time; 2 is at that cap, 3 is silent
-#[test]
-fn a_vote_per_open_slot_does_not_evict_the_one_at_the_certified_cap() {
-    const CERTIFIED: u64 = 6;
-    const OPEN: u64 = 2 * 100 - 60;
-    let mut lagging = ChainSync::new(ChainSyncConfig::default(), NodeId::dummy(0));
-    lagging.handle(T0, ChainSyncInput::Epoch(epoch_of(4)));
-    for slot in 0..CERTIFIED - 1 {
-        commit(&mut lagging, slot);
-    }
-    for cap in CERTIFIED..=CERTIFIED + OPEN {
-        receive(&mut lagging, 1, ChainSyncMessage::ChainVote(vote(cap)));
-    }
-    receive(
-        &mut lagging,
-        2,
-        ChainSyncMessage::ChainVote(vote(CERTIFIED)),
-    );
-    // with our echo
-    assert_eq!(lagging.latest_cert, Slot(CERTIFIED));
-    let requests = metablock_requests(&mut lagging);
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].1, Slot(CERTIFIED - 1)..Slot(CERTIFIED));
-}
-
-// validators 1 and 2 hold the certificate for cap 31, and only 2 finalized
-// slot 31; 3 is silent since. Votes for caps 31 and 32 are f+1 for neither
-#[test]
-fn a_laggard_catches_up_with_validators_at_two_caps() {
-    let certified = |me, other, slots| {
-        let mut sync = up_to_date(me, 4, slots);
-        for from in [other, 3] {
-            receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(31)));
-        }
-        assert_eq!(sync.latest_cert, Slot(31));
-        drain(&mut sync);
-        sync
-    };
-    let mut lagging = up_to_date(0, 4, 20);
-    drain(&mut lagging);
-    receive(&mut lagging, 1, ChainSyncMessage::ChainVote(vote(31)));
-    receive(&mut lagging, 2, ChainSyncMessage::ChainVote(vote(32)));
-    assert!(drain(&mut lagging).is_empty());
-
+fn validators_around_a_start_point_agree_past_it() {
+    let mut started = ChainSync::new(config(), NodeId::dummy(2), prefix_to(40), rng_of(2));
+    started.handle(T0, ChainSyncInput::Epoch(epoch_of(4)));
+    drain(&mut started);
     let nodes = [
-        (0, lagging),
-        (1, certified(1, 2, 31)),
-        (2, certified(2, 1, 32)),
+        (0, holder_with_late_slot(0, 41, 39)),
+        (1, holder_with_late_slot(1, 42, 39)),
+        (2, started),
     ];
-    let mut net = Net::new(nodes);
-    net.run(T0 + TimestampDelta::from_millis(3_000));
-    assert_eq!(net.nodes[&0].metablock_tip(), Slot(31));
-    assert_eq!(
-        certs(&net.take(0)).last().map(|cert| cert.vote),
-        Some(vote(31))
-    );
-}
-
-// peers stop repeating votes of certified caps: a laggard may see votes only
-// at the head, so pulled batches wait in the buffer until the chain reaches it
-#[test]
-fn pulled_batches_wait_for_a_voted_cap() {
-    let mut lagging = node(0, 4);
-    let mut ahead = up_to_date(1, 4, 10);
-    drain(&mut ahead);
-    for from in [1, 2] {
-        receive(&mut lagging, from, ChainSyncMessage::ChainVote(vote(10)));
-    }
-    // batches of 3, all in flight at once, answered one by one: nothing is
-    // final before the chain meets cap 10
-    let requests = metablock_requests(&mut lagging);
-    let ranges: Vec<Range<Slot>> = requests.iter().map(|(_, slots)| slots.clone()).collect();
-    assert_eq!(
-        ranges,
-        vec![
-            Slot(0)..Slot(3),
-            Slot(3)..Slot(6),
-            Slot(6)..Slot(9),
-            Slot(9)..Slot(10)
-        ]
-    );
-    let mut tips = Vec::new();
-    for (to, slots) in requests {
-        receive(&mut ahead, 0, ChainSyncMessage::MetablockReq { slots });
-        for output in drain(&mut ahead) {
-            if let ChainSyncOutput::Send(Outbound { message, .. }) = output {
-                receive(&mut lagging, to, message);
-            }
-        }
-        tips.push(lagging.metablock_tip());
-    }
-    assert_eq!(tips, vec![Slot(0), Slot(0), Slot(0), Slot(10)]);
-    assert_eq!(lagging.committed_via_chain_sync(Slot(9)), Some(true));
-}
-
-// the lagging node's MetablockReqs, with their addressee
-fn metablock_requests(sync: &mut ChainSync) -> Vec<(u64, Range<Slot>)> {
-    drain(sync)
-        .into_iter()
-        .filter_map(|output| match output {
-            ChainSyncOutput::Send(Outbound {
-                to: Recipients::Node(to),
-                message: ChainSyncMessage::MetablockReq { slots },
-                ..
-            }) => Some((id_of(to), slots)),
-            _ => None,
-        })
-        .collect()
-}
-
-// Cadence closes the slots of a certificate, so one missing slot is pulled;
-// for f+1 votes alone it is not, since its own commit may still come
-#[test]
-fn a_certificate_above_the_tip_is_pulled_at_any_lag() {
-    // the window keeps the votes at the cap itself, whatever its size
-    for vote_window in [0, config().vote_window] {
-        let mut sync = node(0, 7);
-        sync.config.vote_window = vote_window;
-        for slot in 0..5 {
-            commit(&mut sync, slot);
-        }
-        // f+1 votes and our echo: 4 of the 5 of a quorum
-        for from in 1..=3 {
-            receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(6)));
-        }
-        assert_eq!(sync.own_votes.get(&Slot(6)), Some(&chain_to(6)));
-        assert!(metablock_requests(&mut sync).is_empty());
-        receive(&mut sync, 4, ChainSyncMessage::ChainVote(vote(6)));
-        assert_eq!(sync.latest_cert, Slot(6));
-        let requests = metablock_requests(&mut sync);
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].1, Slot(5)..Slot(6));
-        // the own commit ends the pull
-        commit(&mut sync, 5);
-        sync.handle_due(T0 + config().pull_retry);
-        assert!(metablock_requests(&mut sync).is_empty());
-    }
-}
-
-// one round: `server` answers every request as if it were the addressee
-fn serve_pulls(lagging: &mut ChainSync, server: &mut ChainSync) -> bool {
-    let requests = metablock_requests(lagging);
-    for (to, slots) in &requests {
-        receive(
-            server,
-            0,
-            ChainSyncMessage::MetablockReq {
-                slots: slots.clone(),
-            },
+    let mut net = net_of(nodes);
+    net.run(after_ms(1_000));
+    for id in 0..3 {
+        assert_eq!(
+            caps_agreed(&net.outputs[&id]).last(),
+            Some(&40),
+            "node {id}"
         );
-        for output in drain(server) {
-            if let ChainSyncOutput::Send(Outbound { message, .. }) = output {
-                receive(lagging, *to, message);
-            }
-        }
     }
-    !requests.is_empty()
 }
 
-#[test]
-fn only_the_outstanding_responder_is_heard_within_its_range() {
-    // f+1 votes of 7 and our echo are no certificate, which would pull sooner
-    let mut lagging = node(0, 7);
-    let mut ahead = up_to_date(1, 7, 10);
-    drain(&mut ahead);
-    for from in [1, 2, 3] {
-        for cap in 1..=10 {
-            receive(&mut lagging, from, ChainSyncMessage::ChainVote(vote(cap)));
-        }
-    }
-    // the pull started at the first cap past the lag threshold (3), so the
-    // responder's span is 0..3: one batch
-    let requests = metablock_requests(&mut lagging);
-    assert_eq!(requests.len(), 1);
-    let asked = requests[0].0;
-    assert_eq!(requests[0].1, Slot(0)..Slot(3));
-    let other = if asked == 1 { 2 } else { 1 };
-    let honest = |range: Range<u64>| ChainSyncMessage::MetablockResp {
-        metablocks: range.map(|slot| (Slot(slot), metablock(slot))).collect(),
+// at W = 100 and p = 60, validator 1 voted every slot that may be open above
+// the cap of validator 2, one at a time; 3 is silent
+fn votes_of_one_slot_each(recent_votes: usize) -> Vec<(u64, Range<u64>)> {
+    const CAP: u64 = 6;
+    const OPEN: u64 = 2 * 100 - 60;
+    let config = ChainSyncConfig {
+        recent_votes,
+        ..config()
     };
-    // valid data, but unsolicited (wrong sender), then outside every
-    // open request (the target is cap 10)
-    receive(&mut lagging, other, honest(0..3));
-    assert_eq!(lagging.metablock_tip(), Slot(0));
-    receive(&mut lagging, asked, honest(10..13));
-    assert_eq!(lagging.metablock_tip(), Slot(0));
-    assert!(lagging.pulled.is_empty());
-    // the honest pull still completes on retries
-    let later = T0 + TimestampDelta::from_millis(1_000);
-    lagging.handle_due(later);
-    while serve_pulls(&mut lagging, &mut ahead) {}
-    assert_eq!(lagging.metablock_tip(), Slot(10));
-}
-
-// F-cs-reach: f+1 votes only past the reach (max_catch_up, and retention:
-// what peers still serve) leave the node stranded: no pull, out_of_reach
-#[test]
-fn a_node_behind_by_more_than_retention_is_stranded() {
-    let retention = config().retention.min(config().max_catch_up);
-    let far = retention + 44;
-    let mut lagging = node(0, 4);
-    for from in [1, 2] {
-        receive(&mut lagging, from, ChainSyncMessage::ChainVote(vote(far)));
+    let mut lagging = node_with(0, config);
+    for slot in 0..CAP - 1 {
+        commit(&mut lagging, slot);
+        resolve(&mut lagging, slot);
     }
-    assert!(metablock_requests(&mut lagging).is_empty());
-    assert_eq!(lagging.out_of_reach(), Some(vote(far)));
-
-    // a voted cap within reach is pulled as usual
-    receive(
-        &mut lagging,
-        1,
-        ChainSyncMessage::ChainVote(vote(retention)),
-    );
-    receive(
-        &mut lagging,
-        2,
-        ChainSyncMessage::ChainVote(vote(retention)),
-    );
-    let requests = metablock_requests(&mut lagging);
-    assert_eq!(requests.len(), 4);
-    assert_eq!(requests[0].1, Slot(0)..Slot(3));
+    for cap in CAP..=CAP + OPEN {
+        vote_from(&mut lagging, 1, chain_vote(cap, 0));
+    }
+    vote_from(&mut lagging, 2, chain_vote(CAP, 0));
+    metablock_requests(&drain(&mut lagging))
 }
 
-// F-cs-reach: Cadence commits are final, so they are kept past the reach
 #[test]
-fn cadence_commits_are_kept_past_the_reach() {
-    let mut sync = ChainSync::new(
-        ChainSyncConfig {
-            retention: 4,
-            ..config()
-        },
-        NodeId::dummy(0),
-    );
-    sync.handle(T0, ChainSyncInput::Epoch(epoch_of(4)));
-    // slot 1's proposals never resolve, so the emit tip stays at 1
-    for slot in 0..20 {
+#[ignore = "F-cs-vote-limit: 32 recent votes of validator 1 hold none at the cap of validator 2, so nothing is agreed"]
+fn a_vote_per_open_slot_does_not_evict_the_one_at_the_lower_cap() {
+    let requests = votes_of_one_slot_each(config().recent_votes);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1, 5..6);
+}
+
+#[test]
+fn recent_votes_over_the_open_slots_keep_the_one_at_the_lower_cap() {
+    let requests = votes_of_one_slot_each(2 * 100 - 60 + 2);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1, 5..6);
+}
+
+// 1 and 2 hold 0..31 and 0..32, and 3 is silent since; the laggard hears only
+// their refreshes, which share no prefix
+#[test]
+#[ignore = "F-cs-repeat: only the latest vote is refreshed, so a laggard sees validators at two caps and no agreed prefix"]
+fn a_laggard_catches_up_with_validators_at_two_caps() {
+    let nodes = [(0, holder(0, 20)), (1, holder(1, 31)), (2, holder(2, 32))];
+    let mut net = net_of(nodes);
+    net.run(after_ms(3_000));
+    assert_eq!(slots(&net.outputs[&0]).last(), Some(&30));
+    for id in 0..3 {
+        assert_eq!(
+            caps_agreed(&net.outputs[&id]).last(),
+            Some(&31),
+            "node {id}"
+        );
+    }
+}
+
+// two votes of seven agree on no prefix; a cert does, once the slot is overdue
+#[test]
+fn a_cert_above_the_log_end_is_pulled_once_the_slot_is_overdue() {
+    let mut sync = node_of(0, 7, config());
+    for slot in 0..5 {
         commit(&mut sync, slot);
-    }
-    assert_eq!(sync.emit_tip(), Slot(1));
-    assert_eq!(sync.metablock_tip(), Slot(20));
-    assert_eq!(sync.accepted.len(), 20);
-    assert_eq!(sync.committed_via_chain_sync(Slot(19)), Some(false));
-    // the stalled slot resolves: everything emits, the log prunes to 4
-    resolve(&mut sync, 1);
-    for slot in 2..20 {
         resolve(&mut sync, slot);
     }
-    assert_eq!(sync.emit_tip(), Slot(20));
-    assert_eq!(sync.accepted.len(), 4);
+    let deadline = after_ms(100);
+    let opened = SlotLifecycle::Opened {
+        slot: Slot(5),
+        deadline,
+    };
+    sync.handle(T0, ChainSyncInput::Lifecycle(opened));
+    for from in [1, 2] {
+        vote_from(&mut sync, from, chain_vote(6, 0));
+    }
+    let overdue = deadline + config().pull_after;
+    sync.handle_due(overdue);
+    assert!(metablock_requests(&drain(&mut sync)).is_empty());
+
+    let cert = ChainCert {
+        prefix: prefix_to(6),
+    };
+    sync.handle(overdue, ChainSyncInput::Cert(cert));
+    let requests = metablock_requests(&drain(&mut sync));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1, 5..6);
+    // the own commit ends the pull
+    commit(&mut sync, 5);
+    sync.handle_due(overdue + config().request_timeout);
+    assert!(metablock_requests(&drain(&mut sync)).is_empty());
+    assert!(sync.metablock_pull.is_none());
 }
 
-// one span (tip to the voted cap) comes from one responder; a liar is
-// caught once and the next voter serves the whole span again
+// the asked holder leaves out slot 0 and sends that again and again
 #[test]
-fn one_liar_among_the_voters_is_skipped_for_the_whole_span() {
-    const CAP: u64 = 15;
-    let mut lagging = node(0, 4);
-    let mut honest = up_to_date(3, 4, CAP);
-    drain(&mut honest);
-    for from in [1, 2, 3] {
-        receive(&mut lagging, from, ChainSyncMessage::ChainVote(vote(CAP)));
+fn a_holder_that_repeats_a_headless_answer_is_replaced_at_once() {
+    let mut sync = behind(4);
+    let asked = asked_holder(&mut sync);
+    for _ in 0..3 {
+        receive(&mut sync, asked, metablock_response(1, 4));
     }
+    let other = next_holder(&mut sync, asked);
+    receive(&mut sync, other, metablock_response(0, 4));
+    // slot 0 is empty and became a block entry at once
+    assert_eq!(sync.pending.len(), 3);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Colluding {
+    Hold,
+    Withdraw,
+    Silent,
+}
+
+const N: u64 = 11;
+const HOLDER: u64 = 9;
+const COLLUDERS: [u64; 3] = [0, 8, 10];
+
+// Whom node `me` asks, in order. The colluders vote `turns[t]` at the start of
+// turn t, one request_timeout long; the others do not hold slot 0.
+fn asks_with_colluders(me: u64, turns: &[[Colluding; 3]]) -> Vec<u64> {
+    let mut sync = node_of(me, N, config());
+    let others = (0..N).filter(|id| ![me, HOLDER].contains(id) && !COLLUDERS.contains(id));
+    let others: Vec<u64> = others.collect();
     let mut asked = Vec::new();
-    for _ in 0..20 {
-        let requests = metablock_requests(&mut lagging);
-        if requests.is_empty() {
-            break;
-        }
-        for (to, slots) in requests {
-            asked.push(to);
-            receive(&mut honest, 0, ChainSyncMessage::MetablockReq { slots });
-            for output in drain(&mut honest) {
-                let ChainSyncOutput::Send(Outbound {
-                    message: ChainSyncMessage::MetablockResp { mut metablocks },
-                    ..
-                }) = output
-                else {
-                    continue;
-                };
-                // node 1 lies about slot 13
-                if to == 1 && metablocks.contains_key(&Slot(13)) {
-                    metablocks.insert(Slot(13), metablock(12));
-                }
-                let message = ChainSyncMessage::MetablockResp { metablocks };
-                receive(&mut lagging, to, message);
-            }
-        }
-    }
-    assert_eq!(lagging.metablock_tip(), Slot(CAP));
-    // 5 batches of 3 from the liar, then 5 from one honest voter
-    assert_eq!(asked.len(), 10);
-    assert_eq!(asked[..5], [1; 5]);
-    assert_ne!(asked[5], 1);
-    assert!(asked[5..].iter().all(|to| *to == asked[5]));
-}
-
-// a responder trickling one valid slot just under responder_timeout keeps
-// "progressing", but its tenure ends at the span deadline (5 batches x 1 s)
-#[test]
-fn a_trickling_responder_is_replaced_at_its_span_deadline() {
-    const CAP: u64 = 15;
-    let mut lagging = node(0, 4);
-    let mut honest = up_to_date(3, 4, CAP);
-    drain(&mut honest);
-    for from in [1, 2, 3] {
-        receive(&mut lagging, from, ChainSyncMessage::ChainVote(vote(CAP)));
-    }
-    let step = config().responder_timeout.as_millis() * 9 / 10;
-    let mut now = T0;
-    let mut asked = Vec::new();
-    for _ in 0..40 {
-        if lagging.metablock_tip() == Slot(CAP) {
-            break;
-        }
-        let requests = metablock_requests(&mut lagging);
-        // node 1 answers only the first slot of its first open request
-        let trickle = requests.iter().any(|(to, _)| *to == 1);
-        for (to, slots) in requests
-            .into_iter()
-            .take(if trickle { 1 } else { usize::MAX })
-        {
-            asked.push(to);
-            receive(&mut honest, 0, ChainSyncMessage::MetablockReq { slots });
-            for output in drain(&mut honest) {
-                let ChainSyncOutput::Send(Outbound {
-                    message: ChainSyncMessage::MetablockResp { mut metablocks },
-                    ..
-                }) = output
-                else {
-                    continue;
-                };
-                if to == 1 {
-                    metablocks = metablocks.into_iter().take(1).collect();
-                }
-                // delivered at the current time: progress resets the timeout
-                let inbound = Inbound {
-                    sender: NodeId::dummy(to),
-                    message: ChainSyncMessage::MetablockResp { metablocks },
-                };
-                lagging.handle(now, ChainSyncInput::Received(inbound));
-            }
-        }
-        if trickle {
-            now = now + TimestampDelta::from_millis(step);
-            lagging.handle_due(now);
-        }
-    }
-    assert_eq!(lagging.metablock_tip(), Slot(CAP));
-    let first_honest = asked.iter().position(|to| *to != 1).expect("replaced");
-    assert!(first_honest > 0, "the trickler served first");
-    assert!(asked[first_honest..].iter().all(|to| *to != 1));
-    // kept while it "progressed" every 0.9 s (each reset the progress
-    // timeout) and replaced at the first wake past its 5 s span deadline
-    // (selected at 1.0 s, answers until 5.5 s, replaced at 6.4 s; the 7th
-    // ask is its last pipelined request); without the deadline it would
-    // hold the role for all 40 steps
-    assert_eq!(first_honest, 7, "{asked:?}");
-}
-
-// node 1 leaves out slot 0 and repeats the others: replaced one timeout after
-// its last new slot, not at its span deadline (5 batches x 1 s)
-#[test]
-fn a_responder_repeating_itself_is_replaced_after_the_timeout() {
-    const CAP: u64 = 15;
-    let mut lagging = node(0, 4);
-    for from in [1, 2, 3] {
-        receive(&mut lagging, from, ChainSyncMessage::ChainVote(vote(CAP)));
-    }
-    let mut now = T0;
-    loop {
-        let requests = metablock_requests(&mut lagging);
-        if requests.iter().any(|(to, _)| *to != 1) {
-            break;
-        }
-        now = now + TimestampDelta::from_millis(20);
-        for (to, slots) in requests {
-            let metablocks = (slots.start.get().max(1)..slots.end.get())
-                .map(|slot| (Slot(slot), metablock(slot)))
-                .collect();
-            let inbound = Inbound {
-                sender: NodeId::dummy(to),
-                message: ChainSyncMessage::MetablockResp { metablocks },
+    for (turn, choices) in turns.iter().enumerate() {
+        let start = T0 + config().request_timeout * turn;
+        for (colluder, choice) in COLLUDERS.iter().zip(choices) {
+            let held_from = match choice {
+                Colluding::Hold => 0,
+                Colluding::Withdraw => 10,
+                Colluding::Silent => continue,
             };
-            lagging.handle(now, ChainSyncInput::Received(inbound));
+            let vote = ChainSyncMessage::Vote(chain_vote(20, held_from));
+            receive_at(&mut sync, start, *colluder, vote);
         }
-        lagging.handle_due(now);
-    }
-    assert!(now >= T0 + config().responder_timeout);
-    assert!(
-        now <= T0 + config().responder_timeout + config().pull_retry,
-        "{now:?}"
-    );
-
-    // the next one serves the span
-    let mut honest = up_to_date(2, 4, CAP);
-    drain(&mut honest);
-    lagging.handle_due(now + config().pull_retry);
-    while serve_pulls(&mut lagging, &mut honest) {}
-    assert_eq!(lagging.metablock_tip(), Slot(CAP));
-}
-
-// whom a node of `n` that gets no answer asks in each turn of one
-// responder_timeout; `voters[turn]` vote for a new cap as the turn begins
-fn asked_by_turn(me: u64, n: u64, voters: &[Vec<u64>]) -> Vec<u64> {
-    let mut sync = node(me, n);
-    let mut asked = Vec::new();
-    for (turn, voters) in voters.iter().enumerate() {
-        let start = T0 + config().responder_timeout * turn;
-        let vote = vote(5 * (turn as u64 + 1));
-        for from in voters {
-            let inbound = Inbound {
-                sender: NodeId::dummy(*from),
-                message: ChainSyncMessage::ChainVote(vote),
-            };
-            sync.handle(start, ChainSyncInput::Received(inbound));
+        if turn == 0 {
+            for from in &others {
+                let vote = ChainSyncMessage::Vote(chain_vote(20, 10));
+                receive_at(&mut sync, start, *from, vote);
+            }
+            let vote = ChainSyncMessage::Vote(chain_vote(20, 0));
+            receive_at(&mut sync, start, HOLDER, vote);
         }
-        // the second is a retry; the next votes come before another is due
-        for millis in [1, 801] {
-            sync.handle_due(start + TimestampDelta::from_millis(millis));
-        }
-        let to: BTreeSet<u64> = metablock_requests(&mut sync)
-            .into_iter()
-            .map(|(to, _)| to)
-            .collect();
-        assert_eq!(to.len(), 1, "turn {turn}: {to:?}");
-        asked.extend(to);
+        sync.handle_due(start);
+        let requests = metablock_requests(&drain(&mut sync));
+        asked.extend(requests.into_iter().map(|(to, _)| to));
     }
     asked
 }
 
-// F-cs-same-responder: `HOLDER` alone has the missing slot; before each turn
-// the silent colluders choose who of them votes, knowing whom we would ask
+// HOLDER alone has slot 0; before each turn the colluders choose how they vote,
+// knowing whom we would ask. A pull asks each holder once.
 #[test]
 fn colluders_cannot_keep_the_only_holder_from_being_asked() {
-    const N: u64 = 11;
-    const HOLDER: u64 = 9;
-    const COLLUDERS: [u64; 3] = [0, 8, 10];
+    let kinds = [Colluding::Hold, Colluding::Withdraw, Colluding::Silent];
+    let mut choices = Vec::new();
+    for a in kinds {
+        for b in kinds {
+            for c in kinds {
+                choices.push([a, b, c]);
+            }
+        }
+    }
     for me in 1..=7 {
-        let mut turns: Vec<Vec<u64>> = Vec::new();
+        let mut turns: Vec<[Colluding; 3]> = Vec::new();
         loop {
-            let schedules = (0..1u32 << COLLUDERS.len()).map(|picked| {
-                let votes = |id: &u64| match COLLUDERS.iter().position(|c| c == id) {
-                    Some(colluder) => picked & (1 << colluder) != 0,
-                    None => *id != me,
-                };
-                let mut schedule = turns.clone();
-                schedule.push((0..N).filter(votes).collect());
-                schedule
+            let mut avoiding = choices.iter().filter_map(|choice| {
+                let schedule = [&turns[..], &[*choice]].concat();
+                let asked = asks_with_colluders(me, &schedule);
+                (!asked.contains(&HOLDER)).then_some((schedule, asked))
             });
-            let avoids =
-                |schedule: &Vec<Vec<u64>>| asked_by_turn(me, N, schedule).last() != Some(&HOLDER);
-            let Some(schedule) = schedules.rev().find(avoids) else {
+            let Some((schedule, asked)) = avoiding.next() else {
                 break;
             };
+            assert!(
+                asked.len() <= COLLUDERS.len(),
+                "node {me}: {asked:?} {schedule:?}"
+            );
             turns = schedule;
-            // the holder, never asked, precedes whoever had a turn: at most
-            // one turn for each validator but us and the holder
-            assert!(turns.len() as u64 <= N - 2, "node {me} never asks");
         }
     }
 }
 
-// 0 answers garbage without slot 0, then 7 and 8 end the pull: they evict
-// their votes for its cap. 1, asked first in the next pull, is not blamed
+// Every holder answers garbage or nothing: the pull ends and leaves no pending
+// slot. The next pull asks a holder that failed before, and takes its answer.
 #[test]
 fn an_ended_pull_leaves_nothing_to_the_next() {
-    let vote_all = |sync: &mut ChainSync, voters: &[u64], cap| {
-        for from in voters {
-            receive(sync, *from, ChainSyncMessage::ChainVote(vote(cap)));
-        }
-    };
-    let response = |slots: Range<u64>, metablock_of: fn(u64) -> Metablock| {
-        let metablocks = slots.map(|slot| (Slot(slot), metablock_of(slot))).collect();
-        ChainSyncMessage::MetablockResp { metablocks }
-    };
-    let one_vote_each = ChainSyncConfig {
-        max_votes_per_validator: 1,
-        ..config()
-    };
-    let mut sync = ChainSync::new(one_vote_each, NodeId::dummy(2));
-    sync.handle(T0, ChainSyncInput::Epoch(epoch_of(10)));
-
-    vote_all(&mut sync, &[0, 1, 7, 8], 20);
-    let requests = metablock_requests(&mut sync);
-    assert!(!requests.is_empty());
-    for (to, slots) in requests {
-        assert_eq!(to, 0);
-        let slots = slots.start.get().max(1)..slots.end.get();
-        receive(&mut sync, 0, response(slots, |slot| metablock(slot + 1)));
+    let mut sync = node_of(2, 10, config());
+    for from in [0, 1, 7, 8] {
+        vote_from(&mut sync, from, chain_vote(20, 0));
     }
-    assert!(!sync.pulled.is_empty());
-    vote_all(&mut sync, &[7, 8], 1_000);
-    assert!(sync.pull.is_none());
-    drain(&mut sync);
-
-    vote_all(&mut sync, &[1, 3, 4, 5], 21);
+    let mut now = T0;
+    let mut failed = Vec::new();
     loop {
-        let requests = metablock_requests(&mut sync);
-        if requests.is_empty() {
+        let requests = metablock_requests(&drain(&mut sync));
+        let [(asked, _)] = requests[..] else {
             break;
+        };
+        failed.push(asked);
+        if asked == 0 {
+            receive_at(&mut sync, now, 0, metablock_response(1, 20));
+            continue;
         }
-        for (to, slots) in requests {
-            assert_eq!(to, 1);
-            let slots = slots.start.get()..slots.end.get();
-            receive(&mut sync, 1, response(slots, metablock));
-        }
+        now = now + config().request_timeout;
+        sync.handle_due(now);
     }
-    assert_eq!(sync.metablock_tip(), Slot(21));
+    failed.sort();
+    assert_eq!(failed, vec![0, 1, 7, 8]);
+    assert!(sync.metablock_pull.is_none());
+    assert!(sync.pending.is_empty());
+
+    sync.handle_due(sync.next_due().expect("a refresh"));
+    let asked = asked_holder(&mut sync);
+    receive(&mut sync, asked, metablock_response(0, 20));
+    // slot 0 is empty and became a block entry at once
+    assert_eq!(sync.pending.len(), 19);
 }
 
-// F-cs-same-responder: 6 misses the votes of some turns; once back it goes
-// before everyone who had a turn, even if all others had theirs meanwhile
+// Holders 1 to 4 vote at once, 5 and 6 only from the third turn on; nobody
+// answers. A pull asks each holder once, whenever it became one.
 #[test]
 fn a_voter_that_was_away_keeps_its_place() {
-    let regular = [1, 2, 3, 4];
-    let voters: Vec<Vec<u64>> = [&[][..], &[], &[], &[], &[], &[5, 6], &[5], &[5, 6], &[5, 6]]
-        .iter()
-        .map(|others| [&regular[..], others].concat())
-        .collect();
-    assert_eq!(asked_by_turn(0, 7, &voters), [1, 2, 3, 4, 1, 5, 2, 6, 3]);
-}
-
-// the head runs more than vote_window past the span's cap during a pull:
-// the certs it forms would prune the votes the span validates against
-#[test]
-fn votes_at_the_span_cap_outlive_pruning_during_a_pull() {
-    const SPAN: u64 = 100;
-    const HEAD: u64 = 180;
-    for force_prune in [false, true] {
-        let mut lagging = node(0, 4);
-        let mut ahead = up_to_date(1, 4, HEAD);
-        drain(&mut ahead);
-        for from in [1, 2] {
-            receive(&mut lagging, from, ChainSyncMessage::ChainVote(vote(SPAN)));
-        }
-        let first = metablock_requests(&mut lagging);
-        assert_eq!(first.len(), 4, "batches in flight");
-        // the head advances; with the laggard's echo each cap certifies
-        for cap in SPAN + 1..=HEAD {
-            for from in [1, 2] {
-                receive(&mut lagging, from, ChainSyncMessage::ChainVote(vote(cap)));
-            }
-        }
-        // certs up to the head would prune below HEAD - vote_window > SPAN
-        assert_eq!(lagging.latest_cert, Slot(HEAD));
-        assert!(HEAD - config().vote_window > SPAN);
-        // (1) the pull holds the floor at its span's cap and keeps the votes
-        assert_eq!(lagging.votes.floor(), Slot(SPAN));
-        let two = |voters: &ValidatorSet| voters.len() >= 2;
-        assert!(lagging.votes.matching(Slot(SPAN), two).is_some());
-        if force_prune {
-            // (2) pruned anyway: the span moves to the current target
-            lagging.votes.prune_below(Slot(HEAD - 10));
-        }
-        let mut now = T0;
-        for (to, slots) in first {
-            receive(&mut ahead, 0, ChainSyncMessage::MetablockReq { slots });
-            for output in drain(&mut ahead) {
-                if let ChainSyncOutput::Send(Outbound { message, .. }) = output {
-                    receive(&mut lagging, to, message);
-                }
-            }
-        }
-        for _ in 0..200 {
-            if lagging.metablock_tip() == Slot(HEAD) {
-                break;
-            }
-            if !serve_pulls(&mut lagging, &mut ahead) {
-                now = now + config().pull_retry;
-                lagging.handle_due(now);
-            }
-        }
-        assert_eq!(
-            lagging.metablock_tip(),
-            Slot(HEAD),
-            "force_prune = {force_prune}"
-        );
-    }
-}
-
-// a reply slower than pull_retry still counts: the retry goes to the same
-// responder and its earlier request stays open
-#[test]
-fn a_reply_after_a_retry_is_still_heard() {
-    let mut lagging = node(0, 4);
-    let mut ahead = up_to_date(1, 4, 6);
-    drain(&mut ahead);
-    for from in [1, 2] {
-        receive(&mut lagging, from, ChainSyncMessage::ChainVote(vote(6)));
-    }
-    let first = metablock_requests(&mut lagging);
-    assert_eq!(first.len(), 2);
-    let to = first[0].0;
-    // no answer within pull_retry: the same requests to the same responder
-    lagging.handle_due(T0 + config().pull_retry);
-    assert_eq!(metablock_requests(&mut lagging), first);
-
-    // the answer to the first round arrives late, batch by batch
-    let mut pulled = Vec::new();
-    for (_, slots) in first {
-        receive(&mut ahead, 0, ChainSyncMessage::MetablockReq { slots });
-        for output in drain(&mut ahead) {
-            if let ChainSyncOutput::Send(Outbound { message, .. }) = output {
-                receive(&mut lagging, to, message);
-            }
-        }
-        pulled.push(lagging.pulled.len());
-    }
-    // the second batch reaches the voted cap: all accepted
-    assert_eq!(pulled, vec![3, 0]);
-    assert_eq!(lagging.metablock_tip(), Slot(6));
-}
-
-#[test]
-fn a_pulled_chain_that_misses_the_votes_is_dropped() {
-    // f+1 votes of 7 and our echo are no certificate, which would pull sooner
-    let mut sync = node(0, 7);
-    for from in [1, 2, 3] {
-        for cap in 1..=6 {
-            receive(&mut sync, from, ChainSyncMessage::ChainVote(vote(cap)));
-        }
-    }
-    let requests = metablock_requests(&mut sync);
-    assert_eq!(requests.len(), 1);
-    let (liar, slots) = requests[0].clone();
-    assert_eq!(slots, Slot(0)..Slot(3));
-
-    // right for slots 0 and 1, wrong for slot 2: the matching prefix stays
-    let bogus = (0..3)
-        .map(|slot| {
-            let wrong = if slot == 2 { 3 } else { slot };
-            (Slot(slot), metablock(wrong))
-        })
-        .collect();
-    receive(
-        &mut sync,
-        liar,
-        ChainSyncMessage::MetablockResp { metablocks: bogus },
-    );
-    assert_eq!(sync.metablock_tip(), Slot(2));
-    assert!(sync.pulled.is_empty());
-
-    // the others stay silent for a turn each: the third turn would be the
-    // liar's again, and is skipped
+    let mut sync = node_of(0, 7, config());
     let mut asked = Vec::new();
-    let mut now = T0;
-    for _ in 0..3 {
-        sync.handle_due(now);
-        let requests = metablock_requests(&mut sync);
-        assert!(!requests.is_empty());
-        assert!(requests.iter().all(|(to, _)| *to != liar), "{asked:?}");
-        asked.push(requests[0].0);
-        now = now + config().responder_timeout;
-    }
-    assert_ne!(asked[0], asked[1]);
-    assert_eq!(asked[0], asked[2]);
-
-    // then the one asked last answers the retry
-    let mut honest = up_to_date(asked[2], 7, 6);
-    drain(&mut honest);
-    sync.handle_due(T0 + config().responder_timeout * 2 + config().pull_retry);
-    while serve_pulls(&mut sync, &mut honest) {}
-    assert_eq!(sync.metablock_tip(), Slot(6));
-    assert_eq!(sync.committed_via_chain_sync(Slot(2)), Some(true));
-}
-
-#[test]
-fn an_invalid_proposal_needs_f_plus_one_matching_responses() {
-    for n in [4u64, 8] {
-        let small = (n - 1) / 3 + 1;
-        let mut sync = node(0, n);
-        commit(&mut sync, 0);
-        commit(&mut sync, 1);
-        // lane 1 resolves, lane 0 never does
-        let lane1 = scope(1, 1);
-        let header1 = proposal_header(1, lane1.lane);
-        sync.handle(
-            T0,
-            ChainSyncInput::Resolved(lane1, header1, Some(payload(1, lane1.lane))),
-        );
-        drain(&mut sync);
-
-        let lane0 = scope(1, 0);
-        let response = |bytes| ChainSyncMessage::ProposalResp {
-            scope: lane0,
-            header: proposal_header(1, lane0.lane),
-            bytes,
+    for turn in 0..6 {
+        let start = T0 + config().request_timeout * turn;
+        let voters = match turn {
+            0 => &[1, 2, 3, 4][..],
+            2 => &[5, 6][..],
+            _ => &[][..],
         };
-        // a dissenting responder, then f of the f+1 needed Nones, one twice
-        receive(&mut sync, 1, response(Some(Bytes::from_static(b"forged"))));
-        for from in 2..small + 1 {
-            receive(&mut sync, from, response(None));
+        for from in voters {
+            let vote = ChainSyncMessage::Vote(chain_vote(20, 0));
+            receive_at(&mut sync, start, *from, vote);
         }
-        receive(&mut sync, 2, response(None));
-        // the dissenter, failed, is not heard again
-        receive(&mut sync, 1, response(None));
-        assert!(entries(&drain(&mut sync)).is_empty(), "n = {n}");
-        receive(&mut sync, small + 1, response(None));
-        let emitted = entries(&drain(&mut sync));
-        assert_eq!(emitted.len(), 1, "n = {n}");
-        assert_eq!(emitted[0].slot, Slot(1));
-        assert_eq!(emitted[0].proposals[Lane::new_unchecked(0)], None);
-        assert_eq!(
-            emitted[0].proposals[Lane::new_unchecked(1)],
-            Some(payload(1, lane1.lane))
-        );
+        sync.handle_due(start);
+        let requests = metablock_requests(&drain(&mut sync));
+        asked.extend(requests.into_iter().map(|(to, _)| to));
     }
-}
-
-// slot 1 committed with lane 1 resolved: only lane 0 is missing
-fn waiting_for_lane_zero(n: u64) -> ChainSync {
-    let mut sync = node(0, n);
-    commit(&mut sync, 0);
-    commit(&mut sync, 1);
-    let lane1 = Lane::new_unchecked(1);
-    let header1 = proposal_header(1, lane1);
-    let resolved = ChainSyncInput::Resolved(scope(1, 1), header1, Some(payload(1, lane1)));
-    sync.handle(T0, resolved);
-    drain(&mut sync);
-    sync
-}
-
-fn lane_zero_response(header: SignedProposalHeader, bytes: Bytes) -> ChainSyncMessage {
-    ChainSyncMessage::ProposalResp {
-        scope: scope(1, 0),
-        header,
-        bytes: Some(bytes),
-    }
-}
-
-#[test]
-fn one_response_matching_its_header_resolves_a_proposal() {
-    let mut sync = waiting_for_lane_zero(4);
-    let lane0 = Lane::new_unchecked(0);
-    let response = lane_zero_response(proposal_header(1, lane0), payload(1, lane0));
-    receive(&mut sync, 2, response);
-    let emitted = entries(&drain(&mut sync));
-    assert_eq!(emitted, vec![expected_entry(1)]);
-    // and the header is served with it, from the log
-    let pid = proposal_header(1, lane0).pid();
-    let request = ChainSyncMessage::ProposalReq {
-        scope: scope(1, 0),
-        pid,
-    };
-    receive(&mut sync, 3, request);
-    let served: Vec<ChainSyncMessage> = drain(&mut sync)
-        .into_iter()
-        .filter_map(|output| match output {
-            ChainSyncOutput::Send(Outbound { message, .. }) => Some(message),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        served,
-        vec![lane_zero_response(
-            proposal_header(1, lane0),
-            payload(1, lane0)
-        )]
-    );
-}
-
-#[test]
-fn a_response_not_matching_its_header_is_dropped_and_another_heard() {
-    let mut sync = waiting_for_lane_zero(4);
-    let lane0 = Lane::new_unchecked(0);
-    let honest = proposal_header(1, lane0);
-    let bytes = payload(1, lane0);
-    let epoch = epoch_of(4);
-    let other_bytes = Bytes::from_static(b"other");
-    // tampered bytes under the honest header
-    receive(
-        &mut sync,
-        1,
-        lane_zero_response(honest.clone(), other_bytes.clone()),
-    );
-    // a header of another root, of another lane, or by another signer
-    let other_root = header(&epoch, scope(1, 0), &other_bytes);
-    receive(
-        &mut sync,
-        1,
-        lane_zero_response(other_root.clone(), other_bytes),
-    );
-    let other_lane = proposal_header(1, Lane::new_unchecked(1));
-    receive(&mut sync, 2, lane_zero_response(other_lane, bytes.clone()));
-    let stranger = header_by(McpNodeId::dummy(3), &epoch, scope(1, 0), &bytes);
-    receive(&mut sync, 3, lane_zero_response(stranger, bytes.clone()));
-    // the honest header under another header's signature: the same pid
-    let forged = SignedProposalHeader {
-        header: honest.header.clone(),
-        sig: other_root.sig,
-    };
-    assert_eq!(forged.pid(), honest.pid());
-    receive(&mut sync, 3, lane_zero_response(forged, bytes.clone()));
-    assert!(entries(&drain(&mut sync)).is_empty());
-    // a responder whose answer failed is not heard again for the lane
-    for failed in [1, 3] {
-        receive(
-            &mut sync,
-            failed,
-            lane_zero_response(honest.clone(), bytes.clone()),
-        );
-    }
-    assert!(entries(&drain(&mut sync)).is_empty());
-    // the next responder's honest answer resolves it
-    receive(&mut sync, 2, lane_zero_response(honest, bytes));
-    assert_eq!(entries(&drain(&mut sync)), vec![expected_entry(1)]);
-}
-
-// a None answer counts only under the proposer's header: the pid excludes
-// the signature, and that header is served with the None
-#[test]
-fn a_none_under_a_forged_header_does_not_count() {
-    let mut sync = waiting_for_lane_zero(4);
-    let honest = proposal_header(1, Lane::new_unchecked(0));
-    let other = header(&epoch_of(4), scope(1, 0), &Bytes::from_static(b"other"));
-    let forged = SignedProposalHeader {
-        header: honest.header.clone(),
-        sig: other.sig,
-    };
-    assert_eq!(forged.pid(), honest.pid());
-    let none = |header| ChainSyncMessage::ProposalResp {
-        scope: scope(1, 0),
-        header,
-        bytes: None,
-    };
-    // f+1 = 2 of 4: a forged None, then an authentic one
-    receive(&mut sync, 1, none(forged));
-    receive(&mut sync, 2, none(honest.clone()));
-    // the forger is not heard again
-    receive(&mut sync, 1, none(honest.clone()));
-    assert!(entries(&drain(&mut sync)).is_empty());
-    receive(&mut sync, 3, none(honest.clone()));
-    let emitted = entries(&drain(&mut sync));
-    assert_eq!(emitted.len(), 1);
-    assert_eq!(emitted[0].proposals[Lane::new_unchecked(0)], None);
-    // the header served with the None is the proposer's
-    let request = ChainSyncMessage::ProposalReq {
-        scope: scope(1, 0),
-        pid: honest.pid(),
-    };
-    receive(&mut sync, 3, request);
-    let served: Vec<ChainSyncMessage> = drain(&mut sync)
-        .into_iter()
-        .filter_map(|output| match output {
-            ChainSyncOutput::Send(Outbound { message, .. }) => Some(message),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(served, vec![none(honest)]);
-}
-
-// an epoch update between two None answers: answers counted under the old
-// validator table are dropped, and a larger table does not panic
-#[test]
-fn an_epoch_update_restarts_the_count_of_invalid_answers() {
-    let mut sync = waiting_for_lane_zero(4);
-    let none = || ChainSyncMessage::ProposalResp {
-        scope: scope(1, 0),
-        header: proposal_header(1, Lane::new_unchecked(0)),
-        bytes: None,
-    };
-    // f+1 = 2 of 4: one None, then 7 validators (f+1 = 3)
-    receive(&mut sync, 1, none());
-    sync.handle(T0, ChainSyncInput::Epoch(epoch_of(7)));
-    receive(&mut sync, 6, none());
-    receive(&mut sync, 5, none());
-    assert!(entries(&drain(&mut sync)).is_empty());
-    receive(&mut sync, 1, none());
-    let emitted = entries(&drain(&mut sync));
-    assert_eq!(emitted.len(), 1);
-    assert_eq!(emitted[0].proposals[Lane::new_unchecked(0)], None);
-}
-
-#[test]
-fn only_held_data_is_served() {
-    let mut sync = up_to_date(0, 4, 3);
-    drain(&mut sync);
-    let pid0 = metablock(1)[Lane::new_unchecked(0)].pid().unwrap();
-    // known: served; unknown pid or unknown slot: silence, never None
-    receive(
-        &mut sync,
-        1,
-        ChainSyncMessage::ProposalReq {
-            scope: scope(1, 0),
-            pid: pid0,
-        },
-    );
-    receive(
-        &mut sync,
-        1,
-        ChainSyncMessage::ProposalReq {
-            scope: scope(1, 0),
-            pid: pid(99),
-        },
-    );
-    receive(
-        &mut sync,
-        1,
-        ChainSyncMessage::ProposalReq {
-            scope: scope(7, 0),
-            pid: pid0,
-        },
-    );
-    // a lane past the slot's lanes and a reversed range: silence, no panic
-    receive(
-        &mut sync,
-        1,
-        ChainSyncMessage::ProposalReq {
-            scope: scope(1, 4),
-            pid: pid0,
-        },
-    );
-    #[allow(clippy::reversed_empty_ranges)]
-    let reversed = Slot(9)..Slot(2);
-    receive(
-        &mut sync,
-        1,
-        ChainSyncMessage::MetablockReq { slots: reversed },
-    );
-    receive(
-        &mut sync,
-        1,
-        ChainSyncMessage::ProposalResp {
-            scope: scope(1, 4),
-            header: proposal_header(1, Lane::new_unchecked(0)),
-            bytes: None,
-        },
-    );
-    receive(
-        &mut sync,
-        1,
-        ChainSyncMessage::MetablockReq {
-            slots: Slot(2)..Slot(9),
-        },
-    );
-    receive(
-        &mut sync,
-        1,
-        ChainSyncMessage::MetablockReq {
-            slots: Slot(5)..Slot(9),
-        },
-    );
-    let sent: Vec<ChainSyncMessage> = drain(&mut sync)
-        .into_iter()
-        .filter_map(|output| match output {
-            ChainSyncOutput::Send(Outbound { message, .. }) => Some(message),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        sent,
-        vec![
-            ChainSyncMessage::ProposalResp {
-                scope: scope(1, 0),
-                header: proposal_header(1, Lane::new_unchecked(0)),
-                bytes: Some(payload(1, Lane::new_unchecked(0))),
-            },
-            ChainSyncMessage::MetablockResp {
-                metablocks: BTreeMap::from([(Slot(2), metablock(2))]),
-            },
-        ]
-    );
-}
-
-#[test]
-fn the_log_resumes_after_a_restart() {
-    let mut store = PersistStore::default();
-    let mut sync = node(0, 4);
-    let mut persist = |sync: &mut ChainSync| {
-        for command in sync.poll_persists() {
-            store.apply(command);
-        }
-    };
-    for slot in 0..6 {
-        commit(&mut sync, slot);
-        resolve(&mut sync, slot);
-        persist(&mut sync);
-    }
-    // slot 7 committed but slot 6 missing: kept unchained
-    commit(&mut sync, 7);
-    persist(&mut sync);
-    let before = entries(&drain(&mut sync));
-    assert_eq!(before.len(), 6);
-
-    let mut restarted = ChainSync::new(config(), NodeId::dummy(0));
-    for (slot, record) in store.entries() {
-        restarted.recover(*slot, record.clone());
-    }
-    // inputs only after recovery, the epoch first
-    restarted.recovered(T0);
-    restarted.handle(T0, ChainSyncInput::Epoch(epoch_of(4)));
-    let outputs = drain(&mut restarted);
-    // the retained entries again, for a ledger that lost them, and the tip vote
-    assert_eq!(entries(&outputs), before);
-    assert_eq!(votes(&outputs), vec![vote(6)]);
-    assert_eq!(restarted.metablock_tip(), Slot(6));
-    assert_eq!(restarted.emit_tip(), Slot(6));
-
-    for slot in [6, 7] {
-        commit(&mut restarted, slot);
-        resolve(&mut restarted, slot);
-    }
-    assert_eq!(
-        entries(&drain(&mut restarted)),
-        vec![expected_entry(6), expected_entry(7)]
-    );
-}
-
-// a store whose first record has no chain hash cannot anchor R: the log
-// stays frozen rather than chain and vote from the default hash
-#[test]
-fn an_unanchored_log_neither_chains_nor_votes() {
-    let mut restarted = ChainSync::new(config(), NodeId::dummy(0));
-    let record = LogRecord {
-        metablock: metablock(5),
-        via_sync: false,
-        chain_hash: None,
-        proposals: None,
-    };
-    restarted.recover(Slot(5), record);
-    restarted.recovered(T0);
-    restarted.handle(T0, ChainSyncInput::Epoch(epoch_of(4)));
-    commit(&mut restarted, 6);
-    let outputs = drain(&mut restarted);
-    assert!(votes(&outputs).is_empty());
-    assert!(entries(&outputs).is_empty());
-    assert_eq!(restarted.metablock_tip(), Slot(5));
-
-    // an anchor at slot 4 (R_4) gives the missing hash: 5 and 6 chain
-    anchor(&mut restarted, 4);
-    resolve(&mut restarted, 5);
-    resolve(&mut restarted, 6);
-    let outputs = drain(&mut restarted);
-    assert_eq!(votes(&outputs).last(), Some(&vote(7)));
-    assert_eq!(
-        entries(&outputs),
-        vec![expected_entry(5), expected_entry(6)]
-    );
-}
-
-// State Sync applied the state through `slot`: R_slot is chain_to(slot + 1)
-fn anchor(sync: &mut ChainSync, slot: u64) {
-    let chain_hash = chain_to(slot + 1);
-    sync.handle(
-        T0,
-        ChainSyncInput::Anchor {
-            slot: Slot(slot),
-            chain_hash,
-            certified: true,
-        },
-    );
-}
-
-fn forgets(sync: &mut ChainSync) -> Vec<Slot> {
-    sync.poll_persists()
-        .into_iter()
-        .filter_map(|command| match command {
-            PersistCommand::Forget { below } => Some(below),
-            PersistCommand::Persist(..) => None,
-        })
-        .collect()
-}
-
-// F-cs-jump: a node far behind is anchored at slot 49; both tips move to
-// 50, Cadence's commits above stay, and the slots from 50 on are pulled
-#[test]
-fn an_anchor_resets_the_log_which_then_emits_from_the_slot_after_it() {
-    let mut lagging = node(0, 4);
-    for slot in 0..2 {
-        commit(&mut lagging, slot);
-        resolve(&mut lagging, slot);
-    }
-    for slot in [52, 53] {
-        commit(&mut lagging, slot);
-    }
-    drain(&mut lagging);
-    lagging.poll_persists();
-    assert_eq!(lagging.emit_tip(), Slot(2));
-
-    anchor(&mut lagging, 49);
-    assert_eq!(lagging.metablock_tip(), Slot(50));
-    assert_eq!(lagging.emit_tip(), Slot(50));
-    assert_eq!(forgets(&mut lagging), vec![Slot(50)]);
-    let kept: Vec<Slot> = lagging.accepted.keys().copied().collect();
-    assert_eq!(kept, vec![Slot(52), Slot(53)]);
-    assert!(entries(&drain(&mut lagging)).is_empty());
-
-    let mut ahead = up_to_date(1, 4, 60);
-    drain(&mut ahead);
-    for from in [1, 2] {
-        receive(&mut lagging, from, ChainSyncMessage::ChainVote(vote(60)));
-    }
-    let requests = metablock_requests(&mut lagging);
-    assert!(!requests.is_empty());
-    assert!(requests.iter().all(|(_, slots)| slots.start >= Slot(50)));
-    // answer these, then every further round
-    for (to, slots) in requests {
-        receive(&mut ahead, 0, ChainSyncMessage::MetablockReq { slots });
-        for output in drain(&mut ahead) {
-            if let ChainSyncOutput::Send(Outbound { message, .. }) = output {
-                receive(&mut lagging, to, message);
-            }
-        }
-    }
-    while serve_pulls(&mut lagging, &mut ahead) {}
-    assert_eq!(lagging.metablock_tip(), Slot(60));
-    assert_eq!(lagging.committed_via_chain_sync(Slot(52)), Some(false));
-    assert_eq!(lagging.committed_via_chain_sync(Slot(51)), Some(true));
-    for slot in 50..60 {
-        resolve(&mut lagging, slot);
-    }
-    assert_eq!(
-        entries(&drain(&mut lagging)),
-        (50..60).map(expected_entry).collect::<Vec<_>>()
-    );
-    assert_eq!(lagging.emit_tip(), Slot(60));
-}
-
-// an anchor below the emit tip on our chain moves nothing; the entries after
-// it go out again (a Ledger with an empty store dropped them), at the emit
-// tip nothing happens
-#[test]
-fn a_stale_anchor_reemits_the_entries_after_it() {
-    let mut sync = up_to_date(0, 4, 10);
-    drain(&mut sync);
-    sync.poll_persists();
-    for (slot, again) in [(4, 5..10), (9, 10..10)] {
-        anchor(&mut sync, slot);
-        assert_eq!(sync.metablock_tip(), Slot(10));
-        assert_eq!(sync.emit_tip(), Slot(10));
-        assert!(sync.poll_persists().is_empty());
-        let reemitted = entries(&drain(&mut sync));
-        assert_eq!(reemitted, again.map(expected_entry).collect::<Vec<_>>());
-    }
-    assert_eq!(sync.accepted.len(), 10);
-}
-
-// below the retained log the anchor cannot be checked: the log restarts at
-// it and pulls the slots it no longer holds
-#[test]
-fn a_stale_anchor_below_the_retained_log_restarts_there() {
-    let mut sync = ChainSync::new(
-        ChainSyncConfig {
-            retention: 4,
-            ..config()
-        },
-        NodeId::dummy(0),
-    );
-    sync.handle(T0, ChainSyncInput::Epoch(epoch_of(4)));
-    for slot in 0..20 {
-        commit(&mut sync, slot);
-        resolve(&mut sync, slot);
-    }
-    drain(&mut sync);
-    assert_eq!(sync.accepted.keys().next(), Some(&Slot(16)));
-    anchor(&mut sync, 10);
-    assert_eq!(
-        (sync.metablock_tip(), sync.emit_tip()),
-        (Slot(11), Slot(11))
-    );
-    // the kept log above waits for 11..16 to be pulled
-    assert_eq!(sync.accepted.keys().next(), Some(&Slot(16)));
-}
-
-// metablocks chained to 20, the emit tip stuck at 1 (slot 1's proposals
-// never come), everything else resolved
-fn stuck_emission() -> ChainSync {
-    let mut sync = node(0, 4);
-    for slot in 0..20 {
-        commit(&mut sync, slot);
-        if slot != 1 {
-            resolve(&mut sync, slot);
-        }
-    }
-    drain(&mut sync);
-    sync.poll_persists();
-    assert_eq!((sync.emit_tip(), sync.metablock_tip()), (Slot(1), Slot(20)));
-    sync
-}
-
-// an anchor on our chain between the emit tip and the metablock tip skips
-// the stuck emission and keeps the chained log above it
-#[test]
-fn an_anchor_on_our_chain_fast_forwards_a_stuck_emission() {
-    let mut sync = stuck_emission();
-    anchor(&mut sync, 10);
-    assert_eq!(
-        entries(&drain(&mut sync)),
-        (11..20).map(expected_entry).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        (sync.emit_tip(), sync.metablock_tip()),
-        (Slot(20), Slot(20))
-    );
-    assert_eq!(forgets(&mut sync), vec![Slot(11)]);
-    assert_eq!(sync.accepted.keys().next(), Some(&Slot(11)));
-    assert_eq!(sync.committed_via_chain_sync(Slot(15)), Some(false));
-    assert_eq!(sync.hashes[&Slot(19)], chain_to(20));
-    // below the emit tip it is stale: 16..19 go out again, nothing moves
-    anchor(&mut sync, 15);
-    assert_eq!(
-        entries(&drain(&mut sync)),
-        (16..20).map(expected_entry).collect::<Vec<_>>()
-    );
-    assert!(sync.poll_persists().is_empty());
-    assert_eq!(sync.emit_tip(), Slot(20));
-}
-
-// a quorum-certified R_10 that differs from ours: the log restarts from it
-#[test]
-fn an_anchor_off_our_chain_resets_the_log() {
-    let mut sync = stuck_emission();
-    let other = ChainHash([9; 32]);
-    sync.handle(
-        T0,
-        ChainSyncInput::Anchor {
-            slot: Slot(10),
-            chain_hash: other,
-            certified: true,
-        },
-    );
-    // nothing of ours stands: no entry, the log and its store are emptied,
-    // our votes from the anchor on are withdrawn
-    assert!(entries(&drain(&mut sync)).is_empty());
-    assert_eq!(
-        (sync.metablock_tip(), sync.emit_tip()),
-        (Slot(11), Slot(11))
-    );
-    assert!(sync.accepted.is_empty());
-    assert_eq!(forgets(&mut sync), vec![Slot::MAX]);
-    // only the new tip's vote, on the certified hash
-    let own: Vec<_> = sync.own_votes.range(Slot(11)..).collect();
-    assert_eq!(own, vec![(&Slot(11), &other)]);
-    assert_eq!(sync.latest_vote.map(|vote| vote.chain_hash), Some(other));
-    // and in our tally: the old votes from cap 11 are gone, the new one counts
-    let me = ValidatorSet::from_iter([ValidatorIndex::new_unchecked(0)]);
-    assert_eq!(sync.votes.voters(Slot(11), other), me);
-    for cap in [11, 15, 20] {
-        assert!(sync.votes.voters(Slot(cap), chain_to(cap)).is_empty());
-    }
-    // the certified chain is pulled anew from 11, R_10 = `other`
-    commit(&mut sync, 11);
-    assert_eq!(sync.hashes[&Slot(11)], chain_hash(other, &metablock(11)));
-}
-
-// a restart resumes at the first chained slot above an anchor; with none,
-// the frozen log waits for the boot anchor
-#[test]
-fn the_log_resumes_after_an_anchor() {
-    let restart = |store: &PersistStore<Slot, LogRecord>| {
-        let mut restarted = ChainSync::new(config(), NodeId::dummy(0));
-        for (slot, record) in store.entries() {
-            restarted.recover(*slot, record.clone());
-        }
-        restarted.recovered(T0);
-        restarted.handle(T0, ChainSyncInput::Epoch(epoch_of(4)));
-        restarted
-    };
-    let persist = |sync: &mut ChainSync, store: &mut PersistStore<Slot, LogRecord>| {
-        for command in sync.poll_persists() {
-            store.apply(command);
-        }
-    };
-
-    let mut store = PersistStore::default();
-    let mut sync = up_to_date(0, 4, 3);
-    drain(&mut sync);
-    persist(&mut sync, &mut store);
-    anchor(&mut sync, 49);
-    for slot in 50..53 {
-        commit(&mut sync, slot);
-        resolve(&mut sync, slot);
-    }
-    persist(&mut sync, &mut store);
-    let emitted = entries(&drain(&mut sync));
-    assert_eq!(emitted, (50..53).map(expected_entry).collect::<Vec<_>>());
-    assert_eq!(
-        store.entries().next().map(|(slot, _)| *slot),
-        Some(Slot(50))
-    );
-
-    let mut restarted = restart(&store);
-    let outputs = drain(&mut restarted);
-    assert_eq!(entries(&outputs), emitted);
-    assert_eq!(votes(&outputs), vec![vote(53)]);
-    assert_eq!(restarted.metablock_tip(), Slot(53));
-    assert_eq!(restarted.emit_tip(), Slot(53));
-    // the boot anchor of the Ledger state (slot 52) is stale here
-    anchor(&mut restarted, 52);
-    assert_eq!(restarted.emit_tip(), Slot(53));
-
-    // a crash before slot 50 chains: only the unchained commit 52 is stored
-    let mut store = PersistStore::default();
-    let mut sync = up_to_date(0, 4, 3);
-    persist(&mut sync, &mut store);
-    anchor(&mut sync, 49);
-    commit(&mut sync, 52);
-    persist(&mut sync, &mut store);
-    let stored: Vec<Slot> = store.entries().map(|(slot, _)| *slot).collect();
-    assert_eq!(stored, vec![Slot(52)]);
-    let mut restarted = restart(&store);
-    assert!(drain(&mut restarted).is_empty());
-    assert_eq!(restarted.metablock_tip(), Slot(52));
-    anchor(&mut restarted, 49);
-    for slot in 50..53 {
-        commit(&mut restarted, slot);
-        resolve(&mut restarted, slot);
-    }
-    assert_eq!(
-        entries(&drain(&mut restarted)),
-        (50..53).map(expected_entry).collect::<Vec<_>>()
-    );
-}
-
-#[test]
-fn retention_bounds_the_log_and_its_store() {
-    let mut store = PersistStore::default();
-    let mut sync = ChainSync::new(
-        ChainSyncConfig {
-            retention: 4,
-            ..config()
-        },
-        NodeId::dummy(0),
-    );
-    sync.handle(T0, ChainSyncInput::Epoch(epoch_of(4)));
-    for slot in 0..20 {
-        commit(&mut sync, slot);
-        resolve(&mut sync, slot);
-        for command in sync.poll_persists() {
-            store.apply(command);
-        }
-    }
-    assert_eq!(store.len(), 4);
-    assert_eq!(sync.emitted.len(), 4);
-    let kept: BTreeSet<Slot> = store.entries().map(|(slot, _)| *slot).collect();
-    assert_eq!(kept, (16..20).map(Slot).collect());
+    assert!(asked[..2].iter().all(|id| *id < 5), "{asked:?}");
+    let mut distinct = asked.clone();
+    distinct.sort();
+    assert_eq!(distinct, vec![1, 2, 3, 4, 5, 6], "{asked:?}");
 }

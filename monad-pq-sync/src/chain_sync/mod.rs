@@ -13,1250 +13,700 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! Chain Sync, the finalization log. It joins each slot's metablock (from
-//! Cadence, or pulled from peers) with the included proposals (from DA, or
-//! pulled from peers) and emits one `BlockEntry` per slot in slot order.
-//!
-//! The log is dense: the conductor opens every slot number from Slot(0) and
-//! every opened slot commits (an all-Excluded metablock if nothing was
-//! included), so slot s is emitted only after every slot below it, from
-//! Slot(0) or from State Sync's latest `Anchor` + 1 (F-cs-jump).
-//!
-//! Two frontiers: the metablock tip (every slot below has a known metablock,
-//! chained into R) drives chain votes, certificates, lag detection and
-//! metablock serving; the emit tip (every slot below is emitted) also waits
-//! for proposals. deviation(F-cs-vote-point): votes follow the metablock tip,
-//! not the emitted BlockEntry.
+//! Chain Sync, the log of block entries. It joins each slot's metablock, from
+//! Cadence or pulled, with the slot's included proposals, from DA or pulled,
+//! and emits the slots in order as block entries. Its chain vote is its log
+//! end. From the recent votes of the validators it derives the agreed head,
+//! CapAgreed and the holders it pulls from, and it stores none of them.
 
-pub mod hash;
+mod asking;
+mod log;
 mod record;
 #[cfg(test)]
 mod tests;
+mod votes;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Range,
 };
 
-use alloy_rlp::RlpEncodable;
 use bytes::Bytes;
 use monad_mcp_common::spec::ProposalHeader as _;
 use monad_pq_api::{
-    Component, Entry, EpochHandle, Inbound, Lane, Lanes, Metablock, NodeId, Outbound,
-    PersistCommand, ProposalId, ProposalScope, Qos, Recipients, SignedProposalHeader, Slot,
-    SlotLifecycle, SlotStage, Timestamp, TimestampDelta, ValidatorSet,
+    Component, Entry, EpochHandle, Inbound, Lane, Metablock, NodeId, Outbound, PersistCommand,
+    ProposalId, ProposalScope, Qos, Recipients, SignedProposalHeader, Slot, SlotLifecycle,
+    Timestamp,
     chain_sync::{
-        BlockEntry, ChainCert, ChainHash, ChainSyncInput, ChainSyncMessage, ChainSyncOutput,
-        ChainVote,
+        ChainPrefix, ChainSyncConfig, ChainSyncInput, ChainSyncMessage, ChainSyncOutput, ChainVote,
     },
 };
-use monad_pq_da::{ProposalCheck, check_proposal, header_authentic};
+use monad_pq_da::{ProposalCheck, check_proposal};
+use rand_chacha::ChaCha8Rng;
 
-use self::hash::chain_hash;
-use super::quorum::{Electorate, VoteTally, same_validators};
+pub use self::record::LogRecord;
+use self::{
+    asking::Asking,
+    log::{Log, ValidProposal},
+    votes::ChainVotes,
+};
+use crate::{quorum::Electorate, refresher::Refresher};
 
-#[derive(Clone, Debug)]
-pub struct ChainSyncConfig {
-    // without a certificate above the metablock tip, pull only when f+1
-    // validators vote a cap this many slots past it, so Cadence's own
-    // commits are not raced
-    pub lag_threshold: u64,
-    // slots per MetablockReq; a MetablockResp of more than 7 slots of 5
-    // lanes exceeds one 1472 B frame (F-compat)
-    pub metablock_batch: u64,
-    // pulled but unvalidated slots kept above the metablock tip. The pull
-    // reach is also bounded by `retention`, what peers still serve
-    pub max_catch_up: u64,
-    pub pull_retry: TimestampDelta,
-    // a pull responder without progress for this long is replaced; until
-    // then requests are resent to it and its late answers still count
-    pub responder_timeout: TimestampDelta,
-    // after a metablock is accepted, how long DA has to resolve its
-    // proposals before they are requested from peers (and the retry period)
-    pub proposal_timeout: TimestampDelta,
-    // slots above the emit tip whose missing proposals are requested
-    pub proposal_window: u64,
-    // the latest own vote and the one at the latest certificate are resent
-    // once this long after the last send, the paper's cumulative
-    // FinalizedUpTo (§6). deviation(F-cs-repeat)
-    pub vote_refresh: TimestampDelta,
-    // emitted slots kept (and persisted) below the emit tip, for serving;
-    // also the most metablocks held above the emit tip. Memory: lanes ×
-    // proposal size × retention, twice in the binary (budget: F-cs-jump)
-    pub retention: u64,
-    // votes kept below the latest certificate's cap
-    pub vote_window: u64,
-    // at least 2W - p + 1: a vote per slot the Conductor may hold open, and
-    // the one at the certified cap; the lowest are evicted first
-    pub max_votes_per_validator: usize,
-}
-
-impl Default for ChainSyncConfig {
-    fn default() -> Self {
-        Self {
-            lag_threshold: 4,
-            metablock_batch: 6,
-            // with `retention`, any lag under State Sync's live_to_statesync
-            // (3000 slots, 5 min at 100 ms) is pulled block by block
-            max_catch_up: 3_000,
-            pull_retry: TimestampDelta::from_millis(200),
-            responder_timeout: TimestampDelta::from_millis(1_000),
-            proposal_timeout: TimestampDelta::from_millis(500),
-            proposal_window: 64,
-            vote_refresh: TimestampDelta::from_millis(1_000),
-            // a margin over live_to_statesync: peers still serve the slots a
-            // node just under that lag needs next
-            retention: 4_000,
-            vote_window: 64,
-            max_votes_per_validator: 512,
-        }
-    }
-}
-
-// What Chain Sync persists per slot. A slot is written when its metablock
-// is accepted, again when it is chained, and again when it is emitted.
-// Decoding checks the proposals against the metablock (record.rs).
-#[derive(Clone, PartialEq, Eq, Debug, RlpEncodable)]
-#[rlp(trailing)]
-pub struct LogRecord {
-    pub metablock: Metablock,
-    // committed from pulled metablocks under f+1 chain votes, not by Cadence
-    pub via_sync: bool,
-    // R_s, once every slot below is known
-    pub chain_hash: Option<ChainHash>,
-    // once emitted
-    pub proposals: Option<Lanes<Emitted>>,
-}
-
-// A lane of an emitted slot: an included lane has its proposer's header,
-// served with the bytes, and the bytes, None for an invalid proposal.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Emitted {
-    Excluded,
-    Included {
-        header: SignedProposalHeader,
-        bytes: Option<Bytes>,
-    },
-}
-
-impl Emitted {
-    // as in `BlockEntry::proposals`
-    pub fn bytes(&self) -> Option<Bytes> {
-        match self {
-            Self::Excluded => None,
-            Self::Included { bytes, .. } => bytes.clone(),
-        }
-    }
-}
-
-// the answers to the pull of one lane's pid, each bounded by the validators
-#[derive(Default)]
-struct Answers {
-    // answered None (invalid) under the proposer's header
-    invalid: ValidatorSet,
-    // answered what failed a check: their later answers are ignored
-    failed: ValidatorSet,
-    // hollow only: the bytes answered, with who answered them (once each)
-    unverified: Vec<(Bytes, ValidatorSet)>,
-}
-
-// a pid's resolution, by DA or a peer
-struct Resolution {
-    pid: ProposalId,
-    header: SignedProposalHeader,
-    message: Option<Bytes>,
-}
-
-struct Accepted {
+// a final metablock at or above the log end
+struct Pending {
     metablock: Metablock,
-    via_sync: bool,
+    // pulled from a peer: its proposals are overdue at once
+    pulled: bool,
 }
 
-// requests in flight to the responder at once; twice as many recent ones
-// stay open, so late answers still count
-const MAX_OUTSTANDING: usize = 4;
-
-// One responder serves one validation span (the tip to the voted cap at its
-// selection), so a mismatch blames exactly it. Its tenure ends when the
-// span is validated, on a mismatch, after `responder_timeout` without
-// progress, past a deadline proportional to the span, or once it falls
-// further behind the target than at its selection.
-struct Pull {
-    target: ChainVote,
-    // responders chosen so far
-    turns: usize,
-    // the last turn of each: the next is the candidate whose turn is longest
-    // ago, whoever joins or leaves the candidates
-    last_turn: BTreeMap<NodeId, usize>,
-    next_due: Timestamp,
-    responder: Option<NodeId>,
-    // the last progress from the responder, or its selection
-    since: Timestamp,
-    // the responder's span ends below this cap
-    span_end: Slot,
-    // responder_timeout per batch of its span, from its selection
-    deadline: Timestamp,
-    selected_at: Timestamp,
-    // slots from the buffer frontier to the target at its selection
-    gap: u64,
-    // the next request round follows an answer (send only new ranges),
-    // not a retry (resend every open one)
-    progressed: bool,
-    // recent requests to the responder, answered in any order
-    outstanding: VecDeque<Range<Slot>>,
-    // responders caught serving metablocks that miss the votes
-    caught: BTreeSet<NodeId>,
+// the pull of the metablocks from `start` up to an agreed target, both kept
+// until the pull ends
+struct MetablockPull {
+    start: Slot,
+    target: ChainPrefix,
+    asking: Asking,
 }
 
 pub struct ChainSync {
     config: ChainSyncConfig,
     me: NodeId,
     epoch: Option<EpochHandle>,
-
-    // final metablocks: retained chained slots and unchained Cadence commits
-    accepted: BTreeMap<Slot, Accepted>,
-    // R_s for retained s below the metablock tip
-    hashes: BTreeMap<Slot, ChainHash>,
-    meta_tip: Slot,
-    tip_hash: ChainHash,
-    // pulled from peers (with the responder), not yet matched against f+1
-    // chain votes
-    pulled: BTreeMap<Slot, (Metablock, NodeId)>,
-    // false after recovering a log whose first record is not chained: R is
-    // unknown, so nothing is chained or voted until an Anchor. deviation(F-cs-anchor-lost)
-    anchored: bool,
-    pull: Option<Pull>,
-
-    // DA's (and peers') resolutions; a scope may resolve several pids
-    resolved: BTreeMap<(Slot, Lane), Vec<Resolution>>,
-    // per included lane we are pulling, the answers for its pid, counted
-    // under the current epoch handle
-    answers: BTreeMap<(Slot, Lane), Answers>,
-    proposal_due: BTreeMap<Slot, Timestamp>,
-    next_emit: Slot,
-    emitted: BTreeMap<Slot, Lanes<Emitted>>,
-
-    votes: VoteTally<ChainHash>,
-    own_votes: BTreeMap<Slot, ChainHash>,
-    latest_vote: Option<ChainVote>,
-    last_vote_at: Option<Timestamp>,
-    // the cap of the latest certificate; FIRST: none yet
-    latest_cert: Slot,
-
-    dirty: BTreeSet<Slot>,
-    forgotten_below: Slot,
+    log: Log,
+    pending: BTreeMap<Slot, Pending>,
+    // the valid proposals of slots at or above the log end, from DA and
+    // peers; a lane may resolve several pids
+    proposals: BTreeMap<(Slot, Lane), Vec<ValidProposal>>,
+    // the deadlines of the slots Cadence opened, at or above the log end
+    deadlines: BTreeMap<Slot, Timestamp>,
+    // when opened slots become overdue
+    overdue_at: BTreeSet<Timestamp>,
+    votes: ChainVotes,
+    // the cap of the last ExecAgreed
+    exec_agreed: Slot,
+    // the cap of the last CapAgreed emitted
+    cap_announced: Slot,
+    refresher: Refresher<ChainVote>,
+    metablock_pull: Option<MetablockPull>,
+    proposal_pulls: BTreeMap<(Slot, Lane), Asking>,
+    // a stream of the node's generator, so a simulation replays
+    rng: ChaCha8Rng,
+    // the records of the store, until the log is rebuilt from them
+    stored: Vec<(Slot, LogRecord)>,
     outbox: VecDeque<ChainSyncOutput>,
-    persists: Vec<PersistCommand<Slot, LogRecord>>,
 }
 
 impl ChainSync {
-    pub fn new(config: ChainSyncConfig, me: NodeId) -> Self {
-        let votes = VoteTally::new(config.max_votes_per_validator);
+    // start: genesis, a cert, or later a persisted point
+    pub fn new(config: ChainSyncConfig, me: NodeId, start: ChainPrefix, rng: ChaCha8Rng) -> Self {
+        let outbox = VecDeque::from([ChainSyncOutput::BlockFloor(start.cap)]);
         Self {
+            votes: ChainVotes::new(config.recent_votes),
+            refresher: Refresher::new(config.vote_refresh),
+            rng,
             config,
             me,
             epoch: None,
-            accepted: BTreeMap::new(),
-            hashes: BTreeMap::new(),
-            meta_tip: Slot::FIRST,
-            tip_hash: ChainHash::default(),
-            pulled: BTreeMap::new(),
-            anchored: true,
-            pull: None,
-            resolved: BTreeMap::new(),
-            answers: BTreeMap::new(),
-            proposal_due: BTreeMap::new(),
-            next_emit: Slot::FIRST,
-            emitted: BTreeMap::new(),
-            votes,
-            own_votes: BTreeMap::new(),
-            latest_vote: None,
-            last_vote_at: None,
-            latest_cert: Slot::FIRST,
-            dirty: BTreeSet::new(),
-            forgotten_below: Slot::FIRST,
-            outbox: VecDeque::new(),
-            persists: Vec::new(),
+            log: Log::new(start),
+            pending: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+            deadlines: BTreeMap::new(),
+            overdue_at: BTreeSet::new(),
+            exec_agreed: Slot::FIRST,
+            cap_announced: Slot::FIRST,
+            metablock_pull: None,
+            proposal_pulls: BTreeMap::new(),
+            stored: Vec::new(),
+            outbox,
         }
     }
 
-    // every slot below has a chained metablock
-    pub fn metablock_tip(&self) -> Slot {
-        self.meta_tip
+    // deviation(F-cs-epoch): every vote weighs with the stake at the log end
+    fn electorate(&self) -> Option<Electorate> {
+        Electorate::at(self.epoch.as_ref()?, self.log.end().cap, &self.me)
     }
 
-    // every slot below is emitted
-    pub fn emit_tip(&self) -> Slot {
-        self.next_emit
-    }
-
-    // deviation(F-cs-path): ChainSyncOutput cannot say how a slot was
-    // committed; the node can ask here for a retained slot
-    pub fn committed_via_chain_sync(&self, slot: Slot) -> Option<bool> {
-        self.accepted.get(&slot).map(|accepted| accepted.via_sync)
-    }
-
-    // deviation(F-cs-reach): the f+1 chain vote this node cannot pull up to,
-    // since it lies past `reach()`. State Sync takes over past its
-    // `live_to_statesync` and brings the node back with an Anchor (F-cs-jump)
-    pub fn out_of_reach(&self) -> Option<ChainVote> {
-        let electorate = self.electorate(self.meta_tip)?;
-        let (cap, chain_hash) = self
-            .votes
-            .highest_matching(|voters| electorate.is_small(voters), Slot::MAX_CAP)?;
-        (cap > self.reach()).then_some(ChainVote { cap, chain_hash })
-    }
-
-    // The highest slot (exclusive) this node pulls metablocks for: within
-    // `max_catch_up` of the metablock tip and `retention` of the emit tip,
-    // so a stuck emit tip bounds the pulled buffer and a pull never aims
-    // past what peers still serve. Cadence commits are kept regardless.
-    fn reach(&self) -> Slot {
-        let by_tip = self
-            .meta_tip
-            .checked_add(self.config.max_catch_up)
-            .unwrap_or(Slot::MAX);
-        let by_emit = self
-            .next_emit
-            .checked_add(self.config.retention.max(1))
-            .unwrap_or(Slot::MAX);
-        by_tip.min(by_emit)
-    }
-
-    fn electorate(&self, slot: Slot) -> Option<Electorate> {
-        Electorate::at(self.epoch.as_ref()?, slot, &self.me)
-    }
-
-    // the slot whose validators count votes for cap
-    fn vote_slot(cap: Slot) -> Option<Slot> {
-        cap.checked_sub(1)
-    }
-
-    fn next(slot: Slot) -> Slot {
-        slot.checked_next().expect("slot overflow")
-    }
-
-    fn handle_lifecycle(&mut self, event: SlotLifecycle) {
-        // Opened, Halted and ExecAgreed carry nothing the log needs: a
-        // slot's data are overdue relative to its acceptance, deviation(F-cs-lifecycle)
-        if let SlotLifecycle::CapAgreed { cap } = event {
-            self.prune_votes(cap);
+    // the first slot without a metablock, after the log and the pending slots
+    fn next(&self) -> Slot {
+        let mut next = self.log.end().cap;
+        while self.pending.contains_key(&next) {
+            next = after(next);
         }
+        next
     }
 
-    // whether R_slot is on our retained chain: None if neither R_slot nor
-    // R_{slot+1} is retained
-    fn on_our_chain(&self, slot: Slot, certified: ChainHash) -> Option<bool> {
-        if let Some(own) = self.hashes.get(&slot) {
-            return Some(*own == certified);
+    // my prefix at `cap`, from the log or the pending slots up to `next`
+    fn prefix_at(&self, cap: Slot) -> Option<ChainPrefix> {
+        let end = self.log.end();
+        if cap <= end.cap {
+            return self.log.prefix_at(cap);
         }
-        let start = Self::next(slot);
-        let next = self.hashes.get(&start)?;
-        let accepted = self.accepted.get(&start)?;
-        Some(chain_hash(certified, &accepted.metablock) == *next)
+        let mut prefix = end;
+        for (slot, pending) in self.pending.range(end.cap..cap) {
+            if *slot != prefix.cap {
+                return None;
+            }
+            prefix = prefix.extend(&pending.metablock);
+        }
+        (prefix.cap == cap).then_some(prefix)
     }
 
-    // deviation(F-cs-jump): emit from slot + 1. On our chain: re-emit the
-    // retained entries from there, or skip a stuck emission; else restart
-    fn anchor(&mut self, slot: Slot, chain_hash: ChainHash, certified: bool) {
-        let start = Self::next(slot);
-        let mut off_chain = false;
-        if self.anchored {
-            match self.on_our_chain(slot, chain_hash) {
-                // the Ledger may have dropped them (an empty Ledger store)
-                Some(true) if start < self.next_emit => return self.reemit_from(start),
-                Some(true) if start == self.next_emit => return,
-                // a known hash at slot or slot + 1: start <= meta_tip
-                Some(true) => return self.skip_emission_to(start),
-                Some(false) => {
-                    let source = match certified {
-                        true => "a quorum-certified state",
-                        false => "our Ledger's recovered state",
-                    };
-                    tracing::error!(
-                        ?slot,
-                        ?chain_hash,
-                        "chain sync: our chain disagrees with {source}; resetting"
-                    );
-                    off_chain = true;
+    // Cadence never opened the slot, or pull_after passed since its deadline
+    fn is_overdue(&self, slot: Slot, now: Timestamp) -> bool {
+        let Some(deadline) = self.deadlines.get(&slot) else {
+            return true;
+        };
+        now >= *deadline + self.config.pull_after
+    }
+
+    fn pending_pid(&self, slot: Slot, lane: Lane) -> Option<ProposalId> {
+        let pending = self.pending.get(&slot)?;
+        pending.metablock.get(lane)?.pid()
+    }
+
+    fn has_proposal(&self, slot: Slot, lane: Lane, pid: ProposalId) -> bool {
+        let Some(known) = self.proposals.get(&(slot, lane)) else {
+            return false;
+        };
+        known.iter().any(|proposal| proposal.pid() == pid)
+    }
+
+    // the pid that a pending slot still needs at `lane`
+    fn wanted_pid(&self, slot: Slot, lane: Lane) -> Option<ProposalId> {
+        let pid = self.pending_pid(slot, lane)?;
+        let held = self.has_proposal(slot, lane, pid);
+        (!held).then_some(pid)
+    }
+
+    fn on_lifecycle(&mut self, event: SlotLifecycle) {
+        match event {
+            SlotLifecycle::Opened { slot, deadline } => {
+                if slot < self.log.end().cap {
+                    return;
                 }
-                None if start == self.next_emit => return,
-                None => {}
+                self.deadlines.insert(slot, deadline);
+                self.overdue_at.insert(deadline + self.config.pull_after);
             }
-        }
-        tracing::warn!(
-            emit_tip = self.next_emit.0,
-            metablock_tip = self.meta_tip.0,
-            anchored = self.anchored,
-            anchor = slot.0,
-            "chain sync: anchored by a state sync; slots up to the anchor are skipped"
-        );
-        self.meta_tip = start;
-        self.next_emit = start;
-        self.tip_hash = chain_hash;
-        self.anchored = true;
-        if off_chain {
-            // nothing of ours at or above it stands: pulled anew; our votes
-            // from start are withdrawn, also from the tally, and cast anew
-            self.accepted.clear();
-            drop(self.own_votes.split_off(&start));
-            self.latest_vote = self.latest_vote.filter(|vote| vote.cap < start);
-            if let Some(me) = self.electorate(slot).and_then(|electorate| electorate.me) {
-                self.votes.forget(me, start);
-            }
-        }
-        // Cadence commits at or above the anchor chain next
-        self.accepted = self.accepted.split_off(&start);
-        self.hashes.clear();
-        self.emitted.clear();
-        // unvalidated, and attributed to a pull that ends here
-        self.pulled.clear();
-        self.pull = None;
-        let below = (start, Lane::new_unchecked(0));
-        self.resolved = self.resolved.split_off(&below);
-        self.answers = self.answers.split_off(&below);
-        self.proposal_due = self.proposal_due.split_off(&start);
-        self.dirty = self.dirty.split_off(&start);
-        // the records at or above start are rewritten once chained; until
-        // then a restart is frozen and the boot anchor resolves it
-        self.forgotten_below = start;
-        // off our chain, the stored records above it go too
-        let below = if off_chain { Slot::MAX } else { start };
-        self.persists.push(PersistCommand::Forget { below });
-    }
-
-    // a stale anchor on our chain: the Ledger is at `start` - 1, so the
-    // retained entries from `start` go out again (it ignores what it has)
-    fn reemit_from(&mut self, start: Slot) {
-        let slots: Vec<Slot> = self.emitted.range(start..).map(|(slot, _)| *slot).collect();
-        tracing::info!(
-            from = start.0,
-            count = slots.len(),
-            "chain sync: re-emitting for a stale anchor"
-        );
-        for slot in slots {
-            self.outbox
-                .push_back(ChainSyncOutput::BlockEntry(self.block_entry(slot)));
+            SlotLifecycle::ExecAgreed { cap } => self.exec_agreed = self.exec_agreed.max(cap),
+            SlotLifecycle::Halted { .. } | SlotLifecycle::CapAgreed { .. } => {}
         }
     }
 
-    // the anchor is on our chain but the emit tip is stuck below it (its
-    // proposals pruned at peers): emit from `start`, keep the chained log
-    fn skip_emission_to(&mut self, start: Slot) {
-        tracing::warn!(
-            emit_tip = self.next_emit.0,
-            metablock_tip = self.meta_tip.0,
-            anchor_next = start.0,
-            "chain sync: an anchor on our chain skips the stuck emission"
-        );
-        self.next_emit = start;
-        self.accepted = self.accepted.split_off(&start);
-        self.hashes = self.hashes.split_off(&start);
-        self.emitted = self.emitted.split_off(&start);
-        let below = (start, Lane::new_unchecked(0));
-        self.resolved = self.resolved.split_off(&below);
-        self.answers = self.answers.split_off(&below);
-        self.proposal_due = self.proposal_due.split_off(&start);
-        self.dirty = self.dirty.split_off(&start);
-        self.forgotten_below = start;
-        self.persists.push(PersistCommand::Forget { below: start });
-    }
-
-    fn commit(&mut self, slot: Slot, metablock: Metablock) {
-        if let Some(accepted) = self.accepted.get(&slot) {
-            if accepted.metablock != metablock {
-                tracing::error!(?slot, "Cadence committed a second, different metablock");
-            }
-            return;
+    fn on_commit(&mut self, slot: Slot, metablock: Metablock) {
+        if slot >= self.log.end().cap {
+            return self.add_pending(slot, metablock, false);
         }
-        if slot < self.meta_tip {
-            // chained and pruned already
-            return;
-        }
-        // never dropped, even past the reach: a Cadence commit is final and,
-        // if every node dropped it, gone. deviation(F-cs-reach)
-        if self
-            .pulled
-            .get(&slot)
-            .is_some_and(|(pulled, _)| *pulled != metablock)
-        {
-            tracing::warn!(
+        let differs = self
+            .log
+            .get(slot)
+            .is_some_and(|entry| entry.metablock != metablock);
+        if differs {
+            tracing::error!(
                 ?slot,
-                "a pulled metablock conflicts with Cadence; dropping the pull"
+                "Cadence committed a metablock that the log does not hold"
             );
-            self.pulled.clear();
         }
-        self.pulled.remove(&slot);
-        self.accept(slot, metablock, false);
     }
 
-    fn accept(&mut self, slot: Slot, metablock: Metablock, via_sync: bool) {
-        self.accepted.insert(
-            slot,
-            Accepted {
-                metablock,
-                via_sync,
-            },
-        );
-        self.dirty.insert(slot);
-    }
-
-    fn resolve(
-        &mut self,
-        slot: Slot,
-        lane: Lane,
-        header: SignedProposalHeader,
-        message: Option<Bytes>,
-    ) {
-        if slot < self.next_emit {
+    fn add_pending(&mut self, slot: Slot, metablock: Metablock, pulled: bool) {
+        if let Some(known) = self.pending.get(&slot) {
+            if known.metablock != metablock {
+                tracing::error!(?slot, "two different final metablocks for one slot");
+            }
             return;
         }
-        let pid = header.pid();
-        let known = self.resolved.entry((slot, lane)).or_default();
-        if known.iter().all(|known| known.pid != pid) {
-            known.push(Resolution {
-                pid,
-                header,
-                message,
-            });
+        self.pending.insert(slot, Pending { metablock, pulled });
+    }
+
+    fn on_resolved(&mut self, scope: ProposalScope, header: SignedProposalHeader, bytes: Bytes) {
+        if scope.slot < self.log.end().cap {
+            return;
+        }
+        self.store_proposal(scope, ValidProposal { header, bytes });
+    }
+
+    fn store_proposal(&mut self, scope: ProposalScope, proposal: ValidProposal) {
+        let key = (scope.slot, scope.lane);
+        let pid = proposal.pid();
+        let known = self.proposals.entry(key).or_default();
+        if known.iter().any(|known| known.pid() == pid) {
+            return;
+        }
+        known.push(proposal);
+        if self.pending_pid(scope.slot, scope.lane) == Some(pid) {
+            self.proposal_pulls.remove(&key);
         }
     }
 
-    fn resolution(&self, slot: Slot, lane: Lane, pid: &ProposalId) -> Option<&Resolution> {
-        self.resolved
-            .get(&(slot, lane))?
-            .iter()
-            .find(|known| known.pid == *pid)
-    }
-
-    fn receive(&mut self, now: Timestamp, sender: NodeId, message: ChainSyncMessage) {
+    fn receive(&mut self, sender: NodeId, message: ChainSyncMessage) {
         match message {
-            ChainSyncMessage::ChainVote(vote) => self.on_vote(now, sender, vote),
+            ChainSyncMessage::Vote(vote) => self.on_vote(sender, vote),
+            ChainSyncMessage::MetablockReq { slots } => self.serve_metablocks(sender, slots),
+            ChainSyncMessage::MetablockResp { prior, metablocks } => {
+                self.on_metablocks(sender, prior, metablocks)
+            }
             ChainSyncMessage::ProposalReq { scope, pid } => self.serve_proposal(sender, scope, pid),
             ChainSyncMessage::ProposalResp {
                 scope,
                 header,
                 bytes,
             } => self.on_proposal(sender, scope, header, bytes),
-            ChainSyncMessage::MetablockReq { slots } => self.serve_metablocks(sender, slots),
-            ChainSyncMessage::MetablockResp { metablocks } => {
-                self.on_metablocks(now, sender, metablocks)
-            }
         }
     }
 
-    fn on_vote(&mut self, now: Timestamp, sender: NodeId, vote: ChainVote) {
-        let Some(slot) = Self::vote_slot(vote.cap) else {
-            return;
-        };
-        let Some(electorate) = self.electorate(slot) else {
-            return;
-        };
-        let Some(voter) = electorate.index_of(&sender) else {
-            return;
-        };
-        let Some(voters) = self.votes.insert(voter, vote.cap, vote.chain_hash) else {
-            return;
-        };
-        self.check_cert(vote, voters, &electorate);
-        if electorate.is_small(&voters) {
-            self.echo(now, vote, &electorate);
-        }
-    }
-
-    // page: "echo on f+1", unless it contradicts our own chain at that cap
-    fn echo(&mut self, now: Timestamp, vote: ChainVote, electorate: &Electorate) {
-        if electorate.me.is_none() || self.own_votes.contains_key(&vote.cap) {
-            return;
-        }
-        if vote.cap <= self.meta_tip {
-            let slot = Self::vote_slot(vote.cap).expect("cap above zero");
-            match self.hashes.get(&slot) {
-                Some(own) if *own == vote.chain_hash => {}
-                Some(_) => {
-                    tracing::error!(?vote, "f+1 chain votes contradict our chain");
-                    return;
-                }
-                // unknown, as below an Anchor: a chain that we do not hold.
-                // deviation(F-cs-echo-anchor)
-                None => return,
-            }
-        }
-        self.cast(now, vote, electorate);
-    }
-
-    fn cast(&mut self, now: Timestamp, vote: ChainVote, electorate: &Electorate) {
-        let Some(me) = electorate.me else {
-            return;
-        };
-        let slot = Self::vote_slot(vote.cap).expect("cap above zero");
-        self.own_votes.insert(vote.cap, vote.chain_hash);
-        if self.latest_vote.is_none_or(|latest| latest.cap < vote.cap) {
-            self.latest_vote = Some(vote);
-        }
-        self.last_vote_at = Some(now);
-        let qos = Qos::default().repeat_until(SlotStage::CapAgreed(slot));
-        self.outbox.push_back(ChainSyncOutput::Send(Outbound {
-            to: Recipients::Validators(slot, electorate.everyone()),
-            message: ChainSyncMessage::ChainVote(vote),
-            qos,
-        }));
-        if let Some(voters) = self.votes.insert(me, vote.cap, vote.chain_hash) {
-            self.check_cert(vote, voters, electorate);
-        }
-    }
-
-    fn check_cert(&mut self, vote: ChainVote, signers: ValidatorSet, electorate: &Electorate) {
-        if !electorate.is_quorum(&signers) || vote.cap <= self.latest_cert {
-            return;
-        }
-        self.latest_cert = vote.cap;
-        self.outbox
-            .push_back(ChainSyncOutput::ChainCert(ChainCert { vote, signers }));
-        self.prune_votes(vote.cap);
-    }
-
-    fn prune_votes(&mut self, cap: Slot) {
-        let mut floor = cap
-            .checked_sub(self.config.vote_window)
-            .unwrap_or(Slot::FIRST);
-        // the votes the current pull span validates against stay (one span)
-        if let Some(pull) = &self.pull {
-            floor = floor.min(pull.span_end);
-        }
-        self.votes.prune_below(floor);
-        self.own_votes = self.own_votes.split_off(&floor);
-    }
-
-    fn set_epoch(&mut self, epoch: EpochHandle) {
-        let swapped = self
-            .epoch
-            .as_ref()
-            .is_some_and(|old| !same_validators(old, &epoch));
+    fn on_epoch(&mut self, epoch: EpochHandle) {
         self.epoch = Some(epoch);
-        // indices of the old handle may name other validators
-        self.answers.clear();
-        if !swapped {
+        let Some(electorate) = self.electorate() else {
+            return;
+        };
+        self.announce_cap(&electorate);
+    }
+
+    fn on_vote(&mut self, sender: NodeId, vote: ChainVote) {
+        let Some(electorate) = self.electorate() else {
+            return;
+        };
+        if electorate.index_of(&sender).is_none() {
             return;
         }
-        // the new table would re-weigh stored votes; ours count again
-        self.votes.clear();
-        for (cap, chain_hash) in self.own_votes.clone() {
-            let me = Self::vote_slot(cap)
-                .and_then(|slot| self.electorate(slot))
-                .and_then(|electorate| electorate.me);
-            if let Some(me) = me {
-                self.votes.insert(me, cap, chain_hash);
-            }
+        let moved = self.votes.record(sender, vote);
+        self.fail_unheld_requests();
+        if moved {
+            self.announce_cap(&electorate);
         }
     }
 
-    // a vote for the metablock tip, once per tip
-    fn vote_tip(&mut self, now: Timestamp) {
-        if !self.anchored {
-            return;
+    // A request fails as soon as the asked validator's latest vote
+    // does not hold what it was asked.
+    fn fail_unheld_requests(&mut self) {
+        if let Some(pull) = &mut self.metablock_pull {
+            let slots = pull.start..pull.target.cap;
+            pull.asking
+                .fail_unless_holder(|node| self.votes.holds(node, &slots));
         }
-        let Some(slot) = Self::vote_slot(self.meta_tip) else {
-            return;
-        };
-        let vote = ChainVote {
-            cap: self.meta_tip,
-            chain_hash: self.tip_hash,
-        };
-        match self.own_votes.get(&vote.cap) {
-            Some(own) if *own == vote.chain_hash => {}
-            Some(_) => tracing::error!(?vote, "our chain differs from a vote we echoed"),
-            None => {
-                if let Some(electorate) = self.electorate(slot) {
-                    self.cast(now, vote, &electorate);
-                }
-            }
+        for ((slot, _), asking) in &mut self.proposal_pulls {
+            let slots = *slot..after(*slot);
+            asking.fail_unless_holder(|node| self.votes.holds(node, &slots));
         }
     }
 
-    // only what we hold, with its header: None only for a proposal we know
-    // is invalid
+    fn serve_metablocks(&mut self, sender: NodeId, slots: Range<Slot>) {
+        // the sim skips the codec, which refuses a reversed range
+        if slots.is_empty() {
+            return;
+        }
+        let Some(prior) = self.log.prefix_at(slots.start) else {
+            return;
+        };
+        let Some(metablocks) = self.log.metablocks(slots) else {
+            return;
+        };
+        self.send_to(
+            sender,
+            ChainSyncMessage::MetablockResp { prior, metablocks },
+        );
+    }
+
+    // From any sender: the prior is my prefix at its cap, and the metablocks
+    // fold it to the target of the pull or to an agreed prefix.
+    fn on_metablocks(&mut self, sender: NodeId, prior: ChainPrefix, metablocks: Vec<Metablock>) {
+        if !self.accepts_metablocks(prior, &metablocks) {
+            tracing::debug!(
+                ?sender,
+                ?prior,
+                "a metablock response that fails its checks"
+            );
+            if let Some(pull) = &mut self.metablock_pull
+                && pull.asking.is_open_to(&sender)
+            {
+                pull.asking.fail(sender);
+            }
+            return;
+        }
+        let next = self.next();
+        let mut slot = prior.cap;
+        for metablock in metablocks {
+            if slot >= next {
+                self.add_pending(slot, metablock, true);
+            }
+            slot = after(slot);
+        }
+    }
+
+    fn accepts_metablocks(&self, prior: ChainPrefix, metablocks: &[Metablock]) -> bool {
+        if self.prefix_at(prior.cap) != Some(prior) {
+            return false;
+        }
+        let folded = metablocks
+            .iter()
+            .fold(prior, |prefix, metablock| prefix.extend(metablock));
+        let target = self.metablock_pull.as_ref().map(|pull| pull.target);
+        if target == Some(folded) {
+            return true;
+        }
+        let Some(electorate) = self.electorate() else {
+            return false;
+        };
+        self.votes.is_agreed(folded, &electorate)
+    }
+
     fn serve_proposal(&mut self, sender: NodeId, scope: ProposalScope, pid: ProposalId) {
-        let ProposalScope { slot, lane } = scope;
-        // the lane comes from the wire: checked access only
-        let from_log = match self.emitted.get(&slot).and_then(|lanes| lanes.get(lane)) {
-            Some(Emitted::Included { header, bytes }) if header.pid() == pid => {
-                Some((header.clone(), bytes.clone()))
-            }
-            _ => None,
-        };
-        let held = from_log.or_else(|| {
-            let known = self.resolution(slot, lane, &pid)?;
-            Some((known.header.clone(), known.message.clone()))
-        });
-        let Some((header, bytes)) = held else {
+        let Some(entry) = self.log.get(scope.slot) else {
             return;
         };
-        self.outbox.push_back(ChainSyncOutput::Send(Outbound {
-            to: Recipients::Node(sender),
-            message: ChainSyncMessage::ProposalResp {
-                scope,
-                header,
-                bytes,
-            },
-            qos: Qos::default(),
-        }));
+        // the lane comes from the wire: checked access only
+        let Some(Some(proposal)) = entry.proposals.get(scope.lane) else {
+            return;
+        };
+        if proposal.pid() != pid {
+            return;
+        }
+        let message = ChainSyncMessage::ProposalResp {
+            scope,
+            header: proposal.header.clone(),
+            bytes: proposal.bytes.clone(),
+        };
+        self.send_to(sender, message);
     }
 
-    // deviation(F-cs-proposal-check): one response that `check_proposal` matches
-    // resolves; an invalid proposal (None) needs f+1 validators answering None
+    // From any sender: a needed pid, its header, and bytes that re-encode to it
     fn on_proposal(
         &mut self,
         sender: NodeId,
         scope: ProposalScope,
         header: SignedProposalHeader,
-        bytes: Option<Bytes>,
+        bytes: Bytes,
     ) {
-        let ProposalScope { slot, lane } = scope;
-        let pid = header.pid();
-        let wanted = slot >= self.next_emit
-            && slot < self.proposal_limit()
-            && self.accepted.get(&slot).is_some_and(|accepted| {
-                accepted.metablock.get(lane) == Some(&Entry::Included(pid))
-            })
-            && self.resolution(slot, lane, &pid).is_none();
-        if !wanted {
+        let key = (scope.slot, scope.lane);
+        let Some(pid) = self.wanted_pid(scope.slot, scope.lane) else {
+            return;
+        };
+        if !self.proves(scope, pid, &header, &bytes) {
+            tracing::debug!(?sender, ?scope, "a proposal response that fails its checks");
+            if let Some(pull) = self.proposal_pulls.get_mut(&key)
+                && pull.is_open_to(&sender)
+            {
+                pull.fail(sender);
+            }
             return;
         }
-        let Some(electorate) = self.electorate(slot) else {
-            return;
-        };
-        let Some(responder) = electorate.index_of(&sender) else {
-            return;
-        };
-        let epoch = self.epoch.as_ref().expect("an electorate has an epoch");
-        let answers = self.answers.entry((slot, lane)).or_default();
-        if answers.failed.contains(responder) {
-            return;
+        self.store_proposal(scope, ValidProposal { header, bytes });
+    }
+
+    // hash(header) == pid, and the bytes re-encode under the header to it
+    fn proves(
+        &self,
+        scope: ProposalScope,
+        pid: ProposalId,
+        header: &SignedProposalHeader,
+        bytes: &Bytes,
+    ) -> bool {
+        if header.pid() != pid {
+            return false;
         }
-        let resolved = match bytes {
-            Some(bytes) => match check_proposal(epoch, scope, &header, &bytes) {
-                ProposalCheck::Matches => Some(Some(bytes)),
-                ProposalCheck::Mismatch => {
-                    tracing::debug!(?scope, ?sender, "a proposal that does not match its header");
-                    answers.failed.insert(responder);
-                    None
-                }
-                // deviation(F-cs-proposal-check): a hollow (sim-only) root is
-                // not rebuilt, so f+1 validators must answer the same bytes
-                ProposalCheck::Unverifiable => {
-                    let answered = |(_, voters): &(Bytes, ValidatorSet)| voters.contains(responder);
-                    if answers.unverified.iter().any(answered) {
-                        return;
-                    }
-                    let voters = match answers.unverified.iter_mut().find(|(b, _)| *b == bytes) {
-                        Some((_, voters)) => {
-                            voters.insert(responder);
-                            *voters
-                        }
-                        None => {
-                            let voters = ValidatorSet::from_iter([responder]);
-                            answers.unverified.push((bytes.clone(), voters));
-                            voters
-                        }
-                    };
-                    electorate.is_small(&voters).then_some(Some(bytes))
-                }
-            },
-            // the header goes with the None we serve: only the proposer's
-            None if !header_authentic(epoch, scope, &header) => {
-                answers.failed.insert(responder);
-                None
-            }
-            None => {
-                answers.invalid.insert(responder);
-                electorate.is_small(&answers.invalid).then_some(None)
-            }
+        let Some(epoch) = &self.epoch else {
+            return false;
         };
-        if let Some(message) = resolved {
-            self.answers.remove(&(slot, lane));
-            self.resolve(slot, lane, header, message);
+        check_proposal(epoch, scope, header, bytes) == ProposalCheck::Matches
+    }
+
+    fn progress(&mut self, now: Timestamp) {
+        self.emit_ready();
+        self.trim();
+        let Some(electorate) = self.electorate() else {
+            return;
+        };
+        let pull_failed = self.pull_metablocks(now, &electorate);
+        let request_failed = self.request_proposals(now);
+        if pull_failed || request_failed {
+            self.restart_if_unheld(now, &electorate);
+        }
+        self.vote_if_moved(now, &electorate);
+        self.refresh_vote(now, &electorate);
+    }
+
+    fn emit_ready(&mut self) {
+        let mut emitted = false;
+        loop {
+            let slot = self.log.end().cap;
+            if !self.is_complete(slot) {
+                break;
+            }
+            let Pending { metablock, .. } = self.pending.remove(&slot).expect("complete");
+            let proposals = metablock.as_ref().map_indexed(|lane, entry| {
+                let pid = entry.pid()?;
+                Some(self.take_proposal(slot, lane, pid))
+            });
+            let entry = self.log.push(metablock, proposals);
+            let block_entry = entry.block_entry();
+            self.outbox
+                .push_back(ChainSyncOutput::BlockEntry(block_entry));
+            emitted = true;
+        }
+        if emitted {
+            self.forget_below_log_end();
         }
     }
 
-    fn serve_metablocks(&mut self, sender: NodeId, slots: Range<Slot>) {
-        // BTreeMap::range panics on a reversed range; the sim skips the codec
-        if slots.start > slots.end {
+    // its metablock and every included proposal are here
+    fn is_complete(&self, slot: Slot) -> bool {
+        let Some(pending) = self.pending.get(&slot) else {
+            return false;
+        };
+        let mut included = pending
+            .metablock
+            .indexed_iter()
+            .filter_map(|(lane, entry)| {
+                let pid = entry.pid()?;
+                Some((lane, pid))
+            });
+        included.all(|(lane, pid)| self.has_proposal(slot, lane, pid))
+    }
+
+    fn take_proposal(&mut self, slot: Slot, lane: Lane, pid: ProposalId) -> ValidProposal {
+        let known = self.proposals.remove(&(slot, lane)).unwrap_or_default();
+        let mut matching = known.into_iter().filter(|proposal| proposal.pid() == pid);
+        matching
+            .next()
+            .expect("a complete slot holds its proposals")
+    }
+
+    // the log or the floor holds what is below the log end
+    fn forget_below_log_end(&mut self) {
+        let end = self.log.end().cap;
+        let first_lane = (end, Lane::new_unchecked(0));
+        self.pending = self.pending.split_off(&end);
+        self.proposals = self.proposals.split_off(&first_lane);
+        self.proposal_pulls = self.proposal_pulls.split_off(&first_lane);
+        self.deadlines = self.deadlines.split_off(&end);
+    }
+
+    // below min(log end - keep, exec agreed)
+    fn trim(&mut self) {
+        let keep = u64::try_from(self.config.keep).unwrap_or(u64::MAX);
+        let kept_from = Slot(self.log.end().cap.get().saturating_sub(keep));
+        let bound = kept_from.min(self.exec_agreed);
+        if bound <= self.log.held_from() {
             return;
         }
-        let batch = self.config.metablock_batch as usize;
-        let metablocks: BTreeMap<Slot, Metablock> = self
-            .accepted
-            .range(slots)
-            .take(batch)
-            .map(|(slot, accepted)| (*slot, accepted.metablock.clone()))
-            .collect();
-        if metablocks.is_empty() {
+        let floor = self
+            .log
+            .prefix_at(bound)
+            .expect("between the floor and the log end");
+        self.raise_floor(floor);
+    }
+
+    fn raise_floor(&mut self, floor: ChainPrefix) {
+        self.log.raise_floor(floor);
+        self.forget_below_log_end();
+        self.outbox
+            .push_back(ChainSyncOutput::BlockFloor(floor.cap));
+    }
+
+    fn announce_cap(&mut self, electorate: &Electorate) {
+        let Some(cap) = self.votes.cap_agreed(electorate) else {
+            return;
+        };
+        if cap <= self.cap_announced {
             return;
         }
+        self.cap_announced = cap;
+        let event = SlotLifecycle::CapAgreed { cap };
+        self.outbox.push_back(ChainSyncOutput::Lifecycle(event));
+    }
+
+    // True if a fetch of the log end failed: its pull ended
+    // with no holder left, or none could open.
+    fn pull_metablocks(&mut self, now: Timestamp, electorate: &Electorate) -> bool {
+        let next = self.next();
+        let pull = self.metablock_pull.as_ref();
+        if pull.is_some_and(|pull| next >= pull.target.cap) {
+            self.metablock_pull = None;
+        }
+        let pull_due = self.metablock_pull.is_none() && self.is_overdue(next, now);
+        if pull_due && !self.open_pull(next, electorate) {
+            return next == self.log.end().cap;
+        }
+        self.ask_for_metablocks(now)
+    }
+
+    // false if no holder of `next` reaches an agreed prefix
+    fn open_pull(&mut self, next: Slot, electorate: &Electorate) -> bool {
+        let Some(target) = self.votes.target(next, electorate) else {
+            return false;
+        };
+        self.metablock_pull = Some(MetablockPull {
+            start: next,
+            target,
+            asking: Asking::default(),
+        });
+        true
+    }
+
+    // One holder at a time, the same range at each ask. True
+    // if a pull from the log end ended with no holder left.
+    fn ask_for_metablocks(&mut self, now: Timestamp) -> bool {
+        let Some(pull) = &mut self.metablock_pull else {
+            return false;
+        };
+        if pull.asking.is_open() {
+            return false;
+        }
+        let reaching = self.votes.holders(pull.start..pull.target.cap);
+        let Some(holder) = pull.asking.choose(&reaching, &mut self.rng) else {
+            let start = pull.start;
+            self.metablock_pull = None;
+            return start == self.log.end().cap;
+        };
+        pull.asking.ask(holder, now);
+        // deviation(F-cs-range): the whole range in one response, up to 512 KiB
+        let slots = pull.start..pull.target.cap;
+        self.send_to(holder, ChainSyncMessage::MetablockReq { slots });
+        false
+    }
+
+    // the restart: a fetch of the log end failed
+    fn restart_if_unheld(&mut self, now: Timestamp, electorate: &Electorate) {
+        let end = self.log.end().cap;
+        if !self.is_overdue(end, now) {
+            return;
+        }
+        let Some(head) = self.votes.head(electorate) else {
+            return;
+        };
+        if end >= head.cap || !self.is_unheld(end, electorate) {
+            return;
+        }
+        self.restart(head);
+    }
+
+    // validators known not to hold `slot` have two-thirds of the stake
+    fn is_unheld(&self, slot: Slot, electorate: &Electorate) -> bool {
+        let non_holders = self.votes.non_holders(slot);
+        electorate.is_at_least_two_thirds(&electorate.set_of(&non_holders))
+    }
+
+    fn restart(&mut self, head: ChainPrefix) {
+        tracing::warn!(
+            log_end = self.log.end().cap.get(),
+            head = head.cap.get(),
+            "chain sync: no holder of the log end is left to ask, and two-thirds of the stake do not hold it; restarting at the agreed head"
+        );
+        self.metablock_pull = None;
+        self.raise_floor(head);
+        self.emit_ready();
+    }
+
+    // Overdue proposals of pending slots, in slot order. True if a
+    // request for the log end ended with no holder left.
+    fn request_proposals(&mut self, now: Timestamp) -> bool {
+        let end = self.log.end().cap;
+        let mut end_failed = false;
+        let open = self
+            .proposal_pulls
+            .values()
+            .filter(|pull| pull.is_open())
+            .count();
+        let budget = self.config.max_proposal_requests.saturating_sub(open);
+        for (scope, pid) in self.overdue_proposals(now, budget) {
+            let key = (scope.slot, scope.lane);
+            let holders = self.votes.holders(scope.slot..after(scope.slot));
+            let pull = self.proposal_pulls.entry(key).or_default();
+            let Some(holder) = pull.choose(&holders, &mut self.rng) else {
+                self.proposal_pulls.remove(&key);
+                end_failed |= scope.slot == end;
+                continue;
+            };
+            pull.ask(holder, now);
+            self.send_to(holder, ChainSyncMessage::ProposalReq { scope, pid });
+        }
+        end_failed
+    }
+
+    // Up to `budget` overdue proposals that none was asked for, of slots that
+    // a holder serves. The log end's come without a holder, to end at once.
+    fn overdue_proposals(&self, now: Timestamp, budget: usize) -> Vec<(ProposalScope, ProposalId)> {
+        let mut overdue = Vec::new();
+        if budget == 0 {
+            return overdue;
+        }
+        let end = self.log.end().cap;
+        for (slot, pending) in &self.pending {
+            let is_overdue = pending.pulled || self.is_overdue(*slot, now);
+            let unserved = *slot != end && self.votes.holders(*slot..after(*slot)).is_empty();
+            if !is_overdue || unserved {
+                continue;
+            }
+            for (lane, pid) in self.unasked_lanes(*slot, &pending.metablock) {
+                overdue.push((ProposalScope::new(*slot, lane), pid));
+                if overdue.len() == budget {
+                    return overdue;
+                }
+            }
+        }
+        overdue
+    }
+
+    // the included lanes without their proposal and without an open request
+    fn unasked_lanes(&self, slot: Slot, metablock: &Metablock) -> Vec<(Lane, ProposalId)> {
+        let mut lanes = Vec::new();
+        for (lane, entry) in metablock.indexed_iter() {
+            let Entry::Included(pid) = entry else {
+                continue;
+            };
+            let asked = self
+                .proposal_pulls
+                .get(&(slot, lane))
+                .is_some_and(Asking::is_open);
+            if asked || self.has_proposal(slot, lane, *pid) {
+                continue;
+            }
+            lanes.push((lane, *pid));
+        }
+        lanes
+    }
+
+    fn vote_if_moved(&mut self, now: Timestamp, electorate: &Electorate) {
+        let vote = ChainVote {
+            prefix: self.log.end(),
+            held_from: self.log.held_from(),
+        };
+        if self.refresher.position() == Some(&vote) {
+            return;
+        }
+        self.send_vote(vote, electorate);
+        self.refresher.sent(now, vote);
+        if self.votes.record(self.me, vote) {
+            self.announce_cap(electorate);
+        }
+    }
+
+    fn refresh_vote(&mut self, now: Timestamp, electorate: &Electorate) {
+        let Some(vote) = self.refresher.refresh(now) else {
+            return;
+        };
+        self.send_vote(vote, electorate);
+    }
+
+    fn send_vote(&mut self, vote: ChainVote, electorate: &Electorate) {
+        let to = Recipients::Validators(self.log.end().cap, electorate.others());
         self.outbox.push_back(ChainSyncOutput::Send(Outbound {
-            to: Recipients::Node(sender),
-            message: ChainSyncMessage::MetablockResp { metablocks },
+            to,
+            message: ChainSyncMessage::Vote(vote),
             qos: Qos::default(),
         }));
     }
 
-    // unvalidated until the chain through them meets f+1 matching votes;
-    // heard only from the responder, within its outstanding requests
-    fn on_metablocks(
-        &mut self,
-        now: Timestamp,
-        sender: NodeId,
-        metablocks: BTreeMap<Slot, Metablock>,
-    ) {
-        let Some(pull) = &mut self.pull else {
-            return;
-        };
-        if pull.responder != Some(sender) {
-            return;
-        }
-        let requested = |slot: &Slot| pull.outstanding.iter().any(|slots| slots.contains(slot));
-        let answered: Vec<Slot> = metablocks.keys().copied().filter(requested).collect();
-        if answered.is_empty() {
-            return;
-        }
-        pull.outstanding
-            .retain(|slots| !answered.iter().any(|slot| slots.contains(slot)));
-        let limit = self.reach();
-        let mut fresh = Vec::new();
-        for (slot, metablock) in metablocks {
-            if !answered.contains(&slot) || slot < self.meta_tip || slot >= limit {
-                continue;
-            }
-            if let Some(accepted) = self.accepted.get(&slot) {
-                if accepted.metablock != metablock {
-                    tracing::warn!(?slot, "a pulled metablock conflicts with a final one");
-                    self.blame_responder();
-                    return;
-                }
-                continue;
-            }
-            fresh.push((slot, (metablock, sender)));
-        }
-        // a slot pulled before is no progress, or a responder that repeats
-        // itself keeps its turn
-        let added = fresh
-            .iter()
-            .any(|(slot, _)| !self.pulled.contains_key(slot));
-        self.pulled.extend(fresh);
-        // progress: ask for the next batch at once
-        if added && let Some(pull) = &mut self.pull {
-            pull.next_due = now;
-            pull.since = now;
-            pull.progressed = true;
-        }
+    fn send_to(&mut self, node: NodeId, message: ChainSyncMessage) {
+        self.outbox.push_back(ChainSyncOutput::Send(Outbound {
+            to: Recipients::Node(node),
+            message,
+            qos: Qos::default(),
+        }));
     }
+}
 
-    // the responder served metablocks that miss the votes (or a final
-    // metablock): drop all it sent unvalidated and never ask it again
-    fn blame_responder(&mut self) {
-        self.pulled.clear();
-        if let Some(pull) = &mut self.pull
-            && let Some(responder) = pull.responder.take()
-        {
-            pull.caught.insert(responder);
-            pull.outstanding.clear();
-        }
-    }
-
-    // chain every accepted slot at the metablock tip
-    fn chain_accepted(&mut self) {
-        if !self.anchored {
-            return;
-        }
-        while let Some(accepted) = self.accepted.get(&self.meta_tip) {
-            self.tip_hash = chain_hash(self.tip_hash, &accepted.metablock);
-            self.hashes.insert(self.meta_tip, self.tip_hash);
-            self.dirty.insert(self.meta_tip);
-            self.proposal_due
-                .entry(self.meta_tip)
-                .or_insert(Timestamp::MIN);
-            self.meta_tip = Self::next(self.meta_tip);
-        }
-        self.pulled = self.pulled.split_off(&self.meta_tip);
-    }
-
-    // accept the pulled slots below the highest cap where the chain through
-    // them matches f+1 votes; paper §6 finalizes on f+1, deviation(P-cs-f1)
-    fn accept_pulled(&mut self) -> bool {
-        if self.pulled.is_empty() || !self.anchored {
-            return false;
-        }
-        let mut hash = self.tip_hash;
-        let mut slot = self.meta_tip;
-        let mut accept_below = None;
-        let mut mismatch = None;
-        loop {
-            let metablock = match self.accepted.get(&slot) {
-                Some(accepted) => &accepted.metablock,
-                None => match self.pulled.get(&slot) {
-                    Some((pulled, _)) => pulled,
-                    None => break,
-                },
-            };
-            hash = chain_hash(hash, metablock);
-            let cap = Self::next(slot);
-            let Some(electorate) = self.electorate(slot) else {
-                break;
-            };
-            match self
-                .votes
-                .matching(cap, |voters| electorate.is_small(voters))
-            {
-                Some(voted) if voted == hash => accept_below = Some(cap),
-                Some(_) => {
-                    mismatch = Some(cap);
-                    break;
-                }
-                None => {}
-            }
-            slot = cap;
-        }
-        // the prefix through the last matching vote stands
-        let validated_below = accept_below.unwrap_or(self.meta_tip);
-        let rest = self.pulled.split_off(&validated_below);
-        let validated = std::mem::replace(&mut self.pulled, rest);
-        if let Some(cap) = mismatch {
-            // every unvalidated metablock came from the one responder
-            tracing::warn!(?cap, "pulled metablocks do not hash to the f+1 vote");
-            self.blame_responder();
-        }
-        let accepted_any = !validated.is_empty();
-        for (slot, (metablock, _)) in validated {
-            self.accept(slot, metablock, true);
-        }
-        accepted_any
-    }
-
-    fn check_pull(&mut self, now: Timestamp) {
-        // a target past the reach could never be validated or served
-        // deviation(F-cs-anchor): aim at the highest one within it
-        let reach = self.reach();
-        let target = self.electorate(self.meta_tip).and_then(|electorate| {
-            self.votes
-                .highest_matching(|voters| electorate.is_small(voters), reach)
-                .map(|(cap, chain_hash)| ChainVote { cap, chain_hash })
-        });
-        let lag = self.config.lag_threshold;
-        let active = target.is_some_and(|target| {
-            let far = target.cap.get() > self.meta_tip.get().saturating_add(lag);
-            // our certificate closed these slots in Cadence: no repeat of
-            // their messages brings them any more
-            let closed = self.latest_cert > self.meta_tip;
-            far || (target.cap > self.meta_tip && (closed || self.pull.is_some()))
-        });
-        let Some(target) = target.filter(|_| active) else {
-            // or the first responder of the next pull is blamed for them
-            self.pulled.clear();
-            self.pull = None;
-            return;
-        };
-        let pull = self.pull.get_or_insert(Pull {
-            target,
-            turns: 0,
-            last_turn: BTreeMap::new(),
-            next_due: now,
-            responder: None,
-            since: now,
-            span_end: target.cap,
-            deadline: now,
-            selected_at: now,
-            gap: 0,
-            progressed: false,
-            outstanding: VecDeque::new(),
-            caught: BTreeSet::new(),
-        });
-        pull.target = target;
-        if pull.next_due <= now {
-            self.request_metablocks(now);
-        }
-    }
-
-    fn request_metablocks(&mut self, now: Timestamp) {
-        let Some(pull) = &mut self.pull else {
-            return;
-        };
-        pull.next_due = now + self.config.pull_retry;
-        let target = pull.target;
-        let slot = Self::vote_slot(target.cap).expect("cap above zero");
-        let Some(electorate) = self.electorate(slot) else {
-            return;
-        };
-        let mut voters = self.votes.voters_from(target.cap);
-        if let Some(me) = electorate.me {
-            voters.remove(me);
-        }
-        let all: Vec<NodeId> = voters
-            .iter()
-            .filter_map(|voter| electorate.node(voter))
-            .collect();
-        let timeout = self.config.responder_timeout;
-        let Some(pull) = &mut self.pull else {
-            return;
-        };
-        let mut candidates: Vec<NodeId> = all
-            .iter()
-            .filter(|node| !pull.caught.contains(node))
-            .copied()
-            .collect();
-        if candidates.is_empty() {
-            // every voter was caught lying (more than f liars cannot all
-            // be voters of an f+1 hash): forgive and start over
-            pull.caught.clear();
-            candidates = all;
-        }
-        if candidates.is_empty() {
-            return;
-        }
-        // the votes at the span's cap were pruned after all: aim at the
-        // current target, same responder and turn
-        if pull.responder.is_some() && pull.span_end < self.votes.floor() {
-            pull.span_end = target.cap;
-        }
-        let frontier = {
-            let known =
-                |slot: &Slot| self.accepted.contains_key(slot) || self.pulled.contains_key(slot);
-            let mut frontier = self.meta_tip;
-            while known(&frontier) {
-                frontier = Self::next(frontier);
-            }
-            frontier
-        };
-        let gap_now = target.cap.get().saturating_sub(frontier.get());
-        let falling_behind = gap_now > pull.gap && now >= pull.selected_at + timeout;
-        let tenure_over = self.meta_tip >= pull.span_end || now >= pull.deadline || falling_behind;
-        let keep = pull.responder.filter(|responder| {
-            candidates.contains(responder) && now < pull.since + timeout && !tenure_over
-        });
-        let responder = match keep {
-            Some(responder) => responder,
-            None => {
-                // a new responder serves a new span from the tip
-                let responder = candidates
-                    .into_iter()
-                    .min_by_key(|node| pull.last_turn.get(node))
-                    .expect("not empty");
-                pull.turns += 1;
-                pull.last_turn.insert(responder, pull.turns);
-                if pull.responder.is_some() {
-                    self.pulled.clear();
-                }
-                let span = target.cap.get().saturating_sub(self.meta_tip.get());
-                let batches = span.div_ceil(self.config.metablock_batch.max(1)).max(1);
-                pull.responder = Some(responder);
-                pull.since = now;
-                pull.selected_at = now;
-                pull.span_end = target.cap;
-                pull.deadline = now + timeout * batches as usize;
-                pull.gap = span;
-                pull.outstanding.clear();
-                responder
-            }
-        };
-        let resend_open = !std::mem::take(&mut pull.progressed);
-        // span_end <= target.cap <= reach (check_pull): a full buffer has met it
-        let limit = pull.span_end.min(target.cap);
-        let known =
-            |slot: &Slot| self.accepted.contains_key(slot) || self.pulled.contains_key(slot);
-        // up to MAX_OUTSTANDING batches of missing slots, in flight at once
-        let mut wanted = Vec::new();
-        let mut start = self.meta_tip;
-        while wanted.len() < MAX_OUTSTANDING {
-            while start < limit && known(&start) {
-                start = Self::next(start);
-            }
-            let end = start
-                .checked_add(self.config.metablock_batch)
-                .unwrap_or(Slot::MAX)
-                .min(limit);
-            if start >= end {
-                break;
-            }
-            wanted.push(start..end);
-            start = end;
-        }
-        let Some(pull) = &mut self.pull else {
-            return;
-        };
-        // an answered request is dropped by on_metablocks; one whose slots
-        // all arrived otherwise is done too
-        let missing = |slots: &Range<Slot>| {
-            let mut slot = slots.start;
-            while slot < slots.end {
-                if !self.accepted.contains_key(&slot) && !self.pulled.contains_key(&slot) {
-                    return true;
-                }
-                slot = Self::next(slot);
-            }
-            false
-        };
-        pull.outstanding.retain(|slots| missing(slots));
-        let mut sends = Vec::new();
-        for slots in wanted {
-            if pull.outstanding.contains(&slots) {
-                // a retry resends what is still open; an answer does not
-                if resend_open {
-                    sends.push(slots);
-                }
-            } else {
-                pull.outstanding.push_back(slots.clone());
-                sends.push(slots);
-            }
-        }
-        while pull.outstanding.len() > 2 * MAX_OUTSTANDING {
-            pull.outstanding.pop_front();
-        }
-        for slots in sends {
-            self.outbox.push_back(ChainSyncOutput::Send(Outbound {
-                to: Recipients::Node(responder),
-                message: ChainSyncMessage::MetablockReq { slots },
-                qos: Qos::default(),
-            }));
-        }
-    }
-
-    fn request_proposals(&mut self, slot: Slot) {
-        let Some(accepted) = self.accepted.get(&slot) else {
-            return;
-        };
-        let Some(electorate) = self.electorate(slot) else {
-            return;
-        };
-        let mut requests = Vec::new();
-        for (lane, entry) in accepted.metablock.indexed_iter() {
-            let Entry::Included(pid) = entry else {
-                continue;
-            };
-            if self.resolution(slot, lane, pid).is_none() {
-                requests.push((ProposalScope::new(slot, lane), *pid));
-            }
-        }
-        for (scope, pid) in requests {
-            self.outbox.push_back(ChainSyncOutput::Send(Outbound {
-                to: Recipients::Validators(slot, electorate.others()),
-                message: ChainSyncMessage::ProposalReq { scope, pid },
-                qos: Qos::default(),
-            }));
-        }
-    }
-
-    // the proposals of the slot, if every included lane is resolved
-    fn proposals_of(&self, slot: Slot) -> Option<Lanes<Emitted>> {
-        let accepted = self.accepted.get(&slot)?;
-        let mut proposals = Vec::new();
-        for (lane, entry) in accepted.metablock.indexed_iter() {
-            let proposal = match entry {
-                Entry::Included(pid) => {
-                    let known = self.resolution(slot, lane, pid)?;
-                    Emitted::Included {
-                        header: known.header.clone(),
-                        bytes: known.message.clone(),
-                    }
-                }
-                Entry::Excluded => Emitted::Excluded,
-            };
-            proposals.push(proposal);
-        }
-        Lanes::from_vec(proposals)
-    }
-
-    // the entry of an emitted slot
-    fn block_entry(&self, slot: Slot) -> BlockEntry {
-        BlockEntry {
-            slot,
-            entries: self.accepted[&slot].metablock.clone(),
-            proposals: self.emitted[&slot].as_ref().map(Emitted::bytes),
-            chain_hash: self.hashes[&slot],
-        }
-    }
-
-    fn emit_ready(&mut self) {
-        while self.next_emit < self.meta_tip {
-            let slot = self.next_emit;
-            let Some(proposals) = self.proposals_of(slot) else {
-                break;
-            };
-            self.emitted.insert(slot, proposals);
-            self.outbox
-                .push_back(ChainSyncOutput::BlockEntry(self.block_entry(slot)));
-            self.dirty.insert(slot);
-            self.proposal_due.remove(&slot);
-            self.next_emit = Self::next(slot);
-        }
-        let below = (self.next_emit, Lane::new_unchecked(0));
-        self.resolved = self.resolved.split_off(&below);
-        self.answers = self.answers.split_off(&below);
-        self.prune_log();
-    }
-
-    fn prune_log(&mut self) {
-        let keep_from = self
-            .next_emit
-            // at least the last entry, or a restart resumes at slot 0
-            .checked_sub(self.config.retention.max(1))
-            .unwrap_or(Slot::FIRST);
-        if keep_from <= self.forgotten_below {
-            return;
-        }
-        self.forgotten_below = keep_from;
-        self.emitted = self.emitted.split_off(&keep_from);
-        self.accepted = self.accepted.split_off(&keep_from);
-        self.hashes = self.hashes.split_off(&keep_from);
-        self.persists
-            .push(PersistCommand::Forget { below: keep_from });
-    }
-
-    fn flush_persists(&mut self) {
-        for slot in std::mem::take(&mut self.dirty) {
-            let Some(accepted) = self.accepted.get(&slot) else {
-                continue;
-            };
-            let record = LogRecord {
-                metablock: accepted.metablock.clone(),
-                via_sync: accepted.via_sync,
-                chain_hash: self.hashes.get(&slot).copied(),
-                proposals: self.emitted.get(&slot).cloned(),
-            };
-            self.persists.push(PersistCommand::Persist(slot, record));
-        }
-    }
-
-    fn progress(&mut self, now: Timestamp) {
-        loop {
-            self.chain_accepted();
-            if !self.accept_pulled() {
-                break;
-            }
-        }
-        self.vote_tip(now);
-        self.arm_proposal_requests(now);
-        self.emit_ready();
-        self.check_pull(now);
-        self.flush_persists();
-    }
-
-    // proposals are pulled only for slots below this, so a deep catch-up
-    // does not request every proposal at once
-    fn proposal_limit(&self) -> Slot {
-        self.next_emit
-            .checked_add(self.config.proposal_window)
-            .unwrap_or(Slot::MAX)
-    }
-
-    // newly chained slots get their first proposal deadline
-    fn arm_proposal_requests(&mut self, now: Timestamp) {
-        let timeout = self.config.proposal_timeout;
-        for due in self.proposal_due.values_mut() {
-            if *due == Timestamp::MIN {
-                *due = now + timeout;
-            }
-        }
-    }
+fn after(slot: Slot) -> Slot {
+    slot.checked_next().expect("slot overflow")
 }
 
 impl Component for ChainSync {
@@ -1267,20 +717,14 @@ impl Component for ChainSync {
 
     fn handle(&mut self, now: Timestamp, input: ChainSyncInput) {
         match input {
-            ChainSyncInput::Epoch(epoch) => self.set_epoch(epoch),
-            ChainSyncInput::Lifecycle(event) => self.handle_lifecycle(event),
-            ChainSyncInput::Commit(slot, metablock) => self.commit(slot, metablock),
-            ChainSyncInput::Resolved(scope, header, message) => {
-                self.resolve(scope.slot, scope.lane, header, message)
+            ChainSyncInput::Epoch(epoch) => self.on_epoch(epoch),
+            ChainSyncInput::Lifecycle(event) => self.on_lifecycle(event),
+            ChainSyncInput::Commit(slot, metablock) => self.on_commit(slot, metablock),
+            ChainSyncInput::Resolved(scope, header, bytes) => {
+                self.on_resolved(scope, header, bytes)
             }
-            ChainSyncInput::Received(Inbound { sender, message }) => {
-                self.receive(now, sender, message)
-            }
-            ChainSyncInput::Anchor {
-                slot,
-                chain_hash,
-                certified,
-            } => self.anchor(slot, chain_hash, certified),
+            ChainSyncInput::Cert(cert) => self.votes.record_cert(cert.prefix),
+            ChainSyncInput::Received(Inbound { sender, message }) => self.receive(sender, message),
         }
         self.progress(now);
     }
@@ -1289,121 +733,52 @@ impl Component for ChainSync {
         self.outbox.pop_front()
     }
 
-    fn next_due(&self) -> Option<Timestamp> {
-        let proposals = self
-            .proposal_due
-            .range(..self.proposal_limit())
-            .map(|(_, due)| *due)
-            .min();
-        let pull = self.pull.as_ref().map(|pull| pull.next_due);
-        let refresh = self
-            .last_vote_at
-            .filter(|_| self.latest_vote.is_some())
-            .map(|at| at + self.config.vote_refresh);
-        [proposals, pull, refresh].into_iter().flatten().min()
-    }
-
-    fn handle_due(&mut self, now: Timestamp) {
-        let due: Vec<Slot> = self
-            .proposal_due
-            .range(..self.proposal_limit())
-            .filter(|(_, due)| **due <= now)
-            .map(|(slot, _)| *slot)
-            .collect();
-        for slot in due {
-            self.request_proposals(slot);
-            self.proposal_due
-                .insert(slot, now + self.config.proposal_timeout);
-        }
-        let refresh_due = self
-            .last_vote_at
-            .is_some_and(|at| at + self.config.vote_refresh <= now);
-        if let Some(latest) = self.latest_vote.filter(|_| refresh_due) {
-            // votes count by exact cap and our latest ones may differ: f+1 of
-            // us share the highest certified cap, whose votes repeat no more
-            let certified = self
-                .own_votes
-                .get(&self.latest_cert)
-                .filter(|_| self.latest_cert != latest.cap)
-                .map(|chain_hash| ChainVote {
-                    cap: self.latest_cert,
-                    chain_hash: *chain_hash,
-                });
-            for vote in certified.into_iter().chain([latest]) {
-                let slot = Self::vote_slot(vote.cap).expect("cap above zero");
-                if let Some(electorate) = self.electorate(slot) {
-                    self.outbox.push_back(ChainSyncOutput::Send(Outbound {
-                        to: Recipients::Validators(slot, electorate.everyone()),
-                        message: ChainSyncMessage::ChainVote(vote),
-                        qos: Qos::default(),
-                    }));
-                }
-            }
-            self.last_vote_at = Some(now);
-        }
-        self.progress(now);
-    }
-
     fn poll_persists(&mut self) -> Vec<PersistCommand<Slot, LogRecord>> {
-        std::mem::take(&mut self.persists)
+        self.log.take_persists()
     }
 
     fn recover(&mut self, slot: Slot, record: LogRecord) {
-        let LogRecord {
-            metablock,
-            via_sync,
-            chain_hash,
-            proposals,
-        } = record;
-        if let Some(chain_hash) = chain_hash {
-            self.hashes.insert(slot, chain_hash);
-            if let Some(proposals) = proposals {
-                self.emitted.insert(slot, proposals);
-            }
-        }
-        self.accepted.insert(
-            slot,
-            Accepted {
-                metablock,
-                via_sync,
-            },
-        );
+        self.stored.push((slot, record));
     }
 
-    // resume the tips from the log, re-emit the retained entries (Ledger
-    // ignores what it has executed) and revote the tip
-    fn recovered(&mut self, now: Timestamp) {
-        let Some(first) = self.accepted.keys().next().copied() else {
+    // The stored log replaces the start, and its entries go to the ledger
+    // again, which ignores those it executed. The vote waits for the Epoch.
+    fn recovered(&mut self, _now: Timestamp) {
+        let stored = std::mem::take(&mut self.stored);
+        let Some(log) = Log::recovered(stored) else {
             return;
         };
-        self.forgotten_below = first;
-        let mut tip = first;
-        while self.hashes.contains_key(&tip) {
-            tip = Self::next(tip);
-        }
-        if tip == first && first != Slot::FIRST {
-            // R_{first-1} is unknown: chaining from the default hash would
-            // vote a wrong chain, so the log stays frozen until an Anchor
-            tracing::warn!(?first, "the log's first retained slot is not chained");
-            self.anchored = false;
-        }
-        if let Some(last) = Self::vote_slot(tip).filter(|_| tip > first) {
-            self.tip_hash = self.hashes[&last];
-        }
-        self.meta_tip = tip;
-        let mut emit = first;
-        while self.emitted.contains_key(&emit) {
-            emit = Self::next(emit);
-        }
-        self.next_emit = emit;
-        let retained: Vec<Slot> = self.emitted.keys().copied().collect();
-        for slot in retained {
+        self.log = log;
+        self.outbox = VecDeque::from([ChainSyncOutput::BlockFloor(self.log.held_from())]);
+        for entry in self.log.entries() {
+            let block_entry = entry.block_entry();
             self.outbox
-                .push_back(ChainSyncOutput::BlockEntry(self.block_entry(slot)));
+                .push_back(ChainSyncOutput::BlockEntry(block_entry));
         }
-        let pending: Vec<Slot> = self.accepted.range(emit..).map(|(slot, _)| *slot).collect();
-        for slot in pending {
-            self.proposal_due.insert(slot, now);
+    }
+
+    fn next_due(&self) -> Option<Timestamp> {
+        let timeout = self.config.request_timeout;
+        let metablocks = self.metablock_pull.as_ref();
+        let metablocks = metablocks.and_then(|pull| pull.asking.due(timeout));
+        let proposals = self
+            .proposal_pulls
+            .values()
+            .filter_map(|pull| pull.due(timeout));
+        let overdue = self.overdue_at.first().copied();
+        let refresh = self.refresher.next_due();
+        let dues = [metablocks, proposals.min(), overdue, refresh];
+        dues.into_iter().flatten().min()
+    }
+
+    fn handle_due(&mut self, now: Timestamp) {
+        self.overdue_at.retain(|at| *at > now);
+        let timeout = self.config.request_timeout;
+        if let Some(pull) = &mut self.metablock_pull {
+            pull.asking.expire(now, timeout);
+        }
+        for pull in self.proposal_pulls.values_mut() {
+            pull.expire(now, timeout);
         }
         self.progress(now);
     }

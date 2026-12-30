@@ -997,7 +997,7 @@ impl World {
             return;
         }
         self.call(id, None, |conductor, now| {
-            conductor.handle_chain_cert(now, Slot(cap));
+            conductor.handle_cap_agreed(now, Slot(cap));
         });
     }
 }

@@ -53,8 +53,8 @@ impl<R: Router<WireMessage>> AsyncNode<R> {
     }
 
     // `tip`: the highest slot already in the dir. A restarted Chain Sync
-    // re-emits its retained blocks; those at or below the tip are skipped
-    // so they cannot fill the sink's queue and drop new ones.
+    // pulls its log again; blocks at or below the tip are skipped so they
+    // cannot fill the sink's queue and drop new ones.
     pub fn with_ledger(mut self, ledger: LedgerSink, tip: Option<u64>) -> Self {
         self.ledger = Some(ledger);
         self.ledger_tip = tip;
