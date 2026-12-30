@@ -32,10 +32,8 @@ use crate::{
 
 /// Stores up to 2 sessions per role (initiator or responder) to handle network reordering.
 /// When a new session is established, the previous one is kept so that in-flight packets
-/// encrypted with the old session can still be decrypted. Only when a 3rd session arrives
-/// is the oldest one evicted. During planned rekey, the previous session will be evicted
-/// shortly after rekey completes due to `max_session_duration` (6h5m) exceeding
-/// `rekey_interval` (6h). See `tests::test_reordered_data_packet_after_reinit`.
+/// encrypted with the old session can still be decrypted. A third session in the same
+/// role evicts the oldest. See `tests::test_reordered_data_packet_after_reinit`.
 #[derive(Default)]
 struct RoleSessions {
     current: Option<(SessionIndex, Duration)>,
@@ -216,6 +214,19 @@ impl<M> State<M> {
 
     pub fn has_initiator_session_by_public_key(&self, public_key: &monad_secp::PubKey) -> bool {
         self.initiated_session_by_peer.contains_key(public_key)
+    }
+
+    pub fn can_rekey_transport(
+        &self,
+        public_key: &monad_secp::PubKey,
+        session_id: SessionIndex,
+    ) -> bool {
+        !self.has_initiator_session_by_public_key(public_key)
+            && self
+                .last_established_session_by_public_key
+                .get(public_key)
+                .and_then(|sessions| sessions.initiator.current)
+                .is_some_and(|(current, _)| current == session_id)
     }
 
     pub fn has_initiator_session_by_socket_and_public_key(

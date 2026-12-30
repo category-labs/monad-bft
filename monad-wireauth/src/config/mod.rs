@@ -32,11 +32,11 @@ pub struct Config {
     pub keepalive_interval: Duration,
     /// randomization to spread keepalive traffic
     pub keepalive_jitter: Duration,
-    /// time before initiating new handshake to rotate keys
+    /// interval between scheduled handshake attempts to rotate keys
     pub rekey_interval: Duration,
     /// randomization to avoid synchronized rekey storms
     pub rekey_jitter: Duration,
-    /// absolute session lifetime regardless of activity (forces rekey)
+    /// absolute session lifetime regardless of activity
     pub max_session_duration: Duration,
     /// global rate limit (per reset interval) for handshake initiations without a valid cookie.
     /// this budget is intended for "unproven" sources and prevents them from starving cookie-valid
@@ -89,7 +89,7 @@ impl Default for Config {
             keepalive_jitter: Duration::from_millis(300),
             rekey_interval: Duration::from_secs(6 * 60 * 60),
             rekey_jitter: Duration::from_secs(60),
-            max_session_duration: Duration::from_secs(6 * 60 * 60 + 5 * 60),
+            max_session_duration: Duration::from_secs(14 * 24 * 60 * 60),
             handshake_cookie_unverified_rate_limit: 500,
             handshake_cookie_verified_rate_limit: 1000,
             handshake_rate_reset_interval: Duration::from_secs(1),
