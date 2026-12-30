@@ -587,17 +587,6 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
                     event!(Level::ERROR, "parent executor returned none!");
                     return Err(());
                 };
-                let event_debug = {
-                    let _timer = DropTimer::start(Duration::from_millis(1), |elapsed| {
-                        warn!(
-                            ?elapsed,
-                            ?event,
-                            "long time to format event"
-                        )
-                    });
-                    format!("{:?}", event)
-                };
-
                 {
                     let _ledger_span = ledger_span.enter();
                     if event.is_wal_logged() {
@@ -621,11 +610,7 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
 
                 let commands = {
                     let _timer = DropTimer::start(Duration::from_millis(50), |elapsed| {
-                        warn!(
-                            ?elapsed,
-                            event =? event_debug,
-                            "long time to update event"
-                        )
+                        warn!(?elapsed, "long time to update event");
                     });
                     let _ledger_span = ledger_span.enter();
                     let _event_span = tracing::trace_span!("event_span", ?event).entered();
@@ -639,12 +624,7 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
                 if !commands.is_empty() {
                     let num_commands = commands.len();
                     let _timer = DropTimer::start(Duration::from_millis(50), |elapsed| {
-                        warn!(
-                            ?elapsed,
-                            event =? event_debug,
-                            num_commands,
-                            "long time to execute commands"
-                        )
+                        warn!(?elapsed, num_commands, "long time to execute commands");
                     });
                     let _ledger_span = ledger_span.enter();
                     let _exec_span = tracing::trace_span!("exec_span", num_commands).entered();
