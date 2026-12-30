@@ -17,14 +17,14 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     num::NonZeroU16,
     panic,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use clap::{Args as _, CommandFactory, FromArgMatches, Parser};
-use monad_keystore::keystore::Keystore;
+use monad_keystore::keystore::{Keystore, KeystoreError, LoadedKeystore};
 use monad_node_config::MonadNodeConfig;
 use monad_peer_discovery::{MonadNameRecord, NameRecord, name_record};
-use monad_secp::SecpSignature;
+use monad_secp::{KeyPair, SecpSignature};
 
 const PRINT_EXAMPLE: &str = r"Print a node configuration snippet
   sign-name-record --address 192.0.2.1:8000 --authenticated-udp-port 8001 \
@@ -114,7 +114,8 @@ struct WriteArgs {
     #[arg(
         long,
         value_name = "FILE",
-        help = "Path to the secp256k1 keystore. Defaults to id-secp in the node config directory"
+        help = "Path to the secp256k1 keystore, or the node's v3 keystore. Defaults to id-secp in \
+                the node config directory"
     )]
     keystore_path: Option<PathBuf>,
 
@@ -132,7 +133,7 @@ impl WriteArgs {
         let key_path = self
             .keystore_path
             .unwrap_or_else(|| self.node_config.with_file_name("id-secp"));
-        let keypair = Keystore::load_secp_key(&key_path, &self.password).map_err(|err| {
+        let keypair = load_secp_keypair(&key_path, &self.password).map_err(|err| {
             format!(
                 "unable to load secp keystore {}: {err:?}",
                 key_path.display()
@@ -221,6 +222,14 @@ fn command() -> clap::Command {
         .subcommand_negates_reqs(true)
 }
 
+/// The secp256k1 key of a v1 or v2 keystore, or of a v3 keystore.
+fn load_secp_keypair(path: &Path, password: &str) -> Result<KeyPair, KeystoreError> {
+    match Keystore::load(path, password)? {
+        LoadedKeystore::SingleKey { secret, version } => secret.to_secp(version),
+        LoadedKeystore::Bundle(bundle) => bundle.secp_keypair(),
+    }
+}
+
 fn main() {
     let mut matches = command().get_matches();
     if let Some((_, mut matches)) = matches.remove_subcommand() {
@@ -235,7 +244,7 @@ fn main() {
     let endpoint = args.endpoint();
     let (ip, tcp_port, udp_port) = endpoint.name_record_parts();
 
-    let keypair = match Keystore::load_secp_key(&args.keystore_path, &args.password) {
+    let keypair = match load_secp_keypair(&args.keystore_path, &args.password) {
         Ok(keypair) => keypair,
         Err(err) => {
             println!("Unable to read private key from keystore file: {:?}", err);
