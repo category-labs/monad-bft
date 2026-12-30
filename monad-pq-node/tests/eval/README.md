@@ -318,9 +318,13 @@ ledger of the metrics is the node's emitted blocks.
 ```sh
 python3 monad-pq-node/tests/eval/compare.py DIR              # one table
 python3 monad-pq-node/tests/eval/compare.py BASE_DIR NEW_DIR # base → new, ▲ = worse
+python3 monad-pq-node/tests/eval/compare.py DIR_A DIR_B DIR_C # a / b / c where they differ
 ```
 
 Runs are matched by file name (`<scenario>--n<n>-<sig>-seed<seed>.json`).
+With three or more directories a cell holds one value where all agree and the
+values in the order of the directories otherwise; nothing is marked as better
+or worse, and runs that are not in every directory are listed below the table.
 Records are deterministic: a run with the same parameters reproduces its
 record field for field, apart from wall times, memory and `params.engine`.
 
@@ -329,7 +333,11 @@ record field for field, apart from wall times, memory and `params.engine`.
 ```sh
 python3 monad-pq-node/tests/eval/stall.py DIR              # one column per S4 / S5 record
 python3 monad-pq-node/tests/eval/stall.py DIR_A DIR_B      # matched by file name, A / B
+python3 monad-pq-node/tests/eval/stall.py DIR_A DIR_B DIR_C  # one column per directory
 ```
+
+A column is headed by the record's `label` (`EVAL_LABEL`), and by the label
+and the directory where two directories hold records of one label.
 
 `latency_ms`, `on_time_all`, `missing` and `recovery` are measured against the
 natural deadline `D_s`. Two nodes that number the slots of a stall differently

@@ -3,6 +3,7 @@
 
     stall.py DIR            one column per record of DIR
     stall.py DIR_A DIR_B    records matched by file name, A / B side by side
+    stall.py DIR_A DIR_B DIR_C ...   the same with one column per directory
 
 The suite measures latency, on-time and recovery against the natural deadline
 D_s = genesis + s * tau. A node whose slot deadlines move after a stall (a window
@@ -213,7 +214,7 @@ def figures(r):
 
 def main(argv):
     dirs = [Path(a) for a in argv]
-    if not 1 <= len(dirs) <= 2:
+    if not dirs:
         sys.exit(__doc__)
     names = sorted({p.name for d in dirs for p in d.glob("*.json")})
     for name in names:
@@ -228,6 +229,9 @@ def main(argv):
                     order.append(k)
         print(f"\n### {name}\n")
         heads = [(r or {}).get("label") or d.name or str(d) for r, d in zip(recs, dirs)]
+        if len(set(heads)) < len(heads):
+            # two directories of one label (EVAL_LABEL): tell them apart by directory
+            heads = [f"{h} ({d})" for h, d in zip(heads, dirs)]
         print("| figure | " + " | ".join(heads) + " |")
         print("|---|" + "---|" * len(dirs))
         for k in order:

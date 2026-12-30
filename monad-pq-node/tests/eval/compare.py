@@ -3,6 +3,7 @@
 
     compare.py DIR            one markdown table, one row per run
     compare.py BASE NEW       one table, a cell `base → new` where they differ
+    compare.py A B C ...      one table, a cell `a / b / c` where they differ
 
 A run is identified by its file name (scenario, n, signature model, seed);
 runs present on one side only are listed at the end.
@@ -110,11 +111,31 @@ def diff(base, new):
     print("`a → b`: base → new; ▲ marks a change for the worse (wall time included).")
 
 
+def side_by_side(dirs):
+    sets = [load(d) for d in dirs]
+    print("| run | " + " | ".join(name for name, _ in METRICS) + " |")
+    print("|---" * (len(METRICS) + 1) + "|")
+    common = set(sets[0]).intersection(*sets[1:])
+    for key in sorted(common):
+        cells = []
+        for _, path in METRICS:
+            values = [fmt(get(runs[key], path)) for runs in sets]
+            cells.append(values[0] if len(set(values)) == 1 else " / ".join(values))
+        print(f"| {key} | " + " | ".join(cells) + " |")
+    print()
+    for d, runs in zip(dirs, sets):
+        for key in sorted(set(runs) - common):
+            print(f"- not in every directory: {key} (in {d})")
+    print("`a / b / c`: the directories in the order given; one value where all agree.")
+
+
 def main():
     if len(sys.argv) == 2:
         table(load(sys.argv[1]))
     elif len(sys.argv) == 3:
         diff(load(sys.argv[1]), load(sys.argv[2]))
+    elif len(sys.argv) > 3:
+        side_by_side(sys.argv[1:])
     else:
         sys.exit(__doc__)
 

@@ -743,63 +743,76 @@ not in the model (§8).
 ## 14. Evaluation
 
 Measured on the suite's global WAN model (Δ = 200 ms, default B, lead and skew bound) at n = 32
-and n = 190, against the window conductor it replaces, both on `mcp-dev` at d6da7fb8f, with the
-same commands and seeds (seed 1; seeds 2 and 3 for the S4 and S5 runs at n = 32, K = 300). That
-conductor groups slots in windows of 100 and agrees on the first deadline of every window by a
-Coda-based agreement. The fixed schedule is measured with the cumulative Chain Sync and State
-Sync votes (§8) and with the rule that a validator that finalized a slot joins the fallback only
-when asked (§11; P-fallback-on-demand in `docs/pq-node-api/findings.md`); the window conductor
-is measured as it is, without them.
+and n = 190, in three versions on `mcp-dev` at d6da7fb8f, with the same commands and seeds
+(seed 1; seeds 2 and 3 for the S4 and S5 runs at n = 32, K = 300 and for the S4 time series at
+K = 2 000):
 
-The two answer a full stall differently. The window conductor decides the rest of its open
-window and agrees on later deadlines for the windows after it; the fixed schedule keeps every
-deadline and decides the slots of the stall empty. The suite's latency, on-time and recovery
-figures are taken against the natural deadline and so do not compare for a stall; the figures
-below are in virtual time since the heal, or at the end of runs of equal length.
+- **M**, the window conductor the fixed schedule replaces, as it is. It groups slots in windows
+  of 100 and agrees on the first deadline of every window by a Coda-based agreement.
+- **M+**, the window conductor with the cumulative Chain Sync and State Sync votes (§8) and with
+  the rule that a validator that finalized a slot joins the fallback only when asked (§11;
+  P-fallback-on-demand in `docs/pq-node-api/findings.md`), ported to it (the remote branch
+  `mcp-dev-claude-sync-fallback`).
+- **P**, the fixed schedule, which has both changes.
 
-- Steady state (S1): latency, on-time and paths are equal. The fixed schedule sends no message
-  for the schedule; the window agreement is 14 % of the conductor's messages at n = 32 and 23 %
-  at n = 190 (0.2 to 3 % of its bytes).
-- During a full stall the fixed schedule sends a third of the conductor's messages and 0.29 to
-  0.57 of its bytes, mostly one `RangeVote` per deadline and peer; neither side's rate depends
-  on the length of the stall.
-- After the heal both send signed headers within 100 ms and emit 10 blocks per second from one
-  second on. The fixed schedule decides the K empty slots in 0.5 to 1.3 s. What stays: the
-  conductor has 46 to 49 empty slots whatever K, and its slot numbers are behind the natural
+M+ against P compares the two conductors with the same components below them. Figures below
+are M / M+ / P.
+
+The conductors answer a full stall differently. The window conductor decides the rest of its
+open window and agrees on later deadlines for the windows after it; the fixed schedule keeps
+every deadline and decides the slots of the stall empty. The suite's latency, on-time and
+recovery figures are taken against the natural deadline and so do not compare between the
+conductors for a stall; the figures below are in virtual time since the heal, or at the end of
+runs of equal length. M and M+ compare on every figure.
+
+- Steady state (S1): latency, on-time and paths are equal on all three. The fixed schedule
+  sends no message for the schedule; the window agreement is 14 % of the messages of M and of
+  M+ at n = 32 and 23 % at n = 190 (0.2 to 3 % of the bytes).
+- During a full stall the fixed schedule sends a third of the window conductor's messages (656
+  against 2 055 and 2 014 per second and validator at n = 32) and 0.29 to 0.62 of M+'s bytes,
+  mostly one `RangeVote` per deadline and peer; no version's rate depends on the length of the
+  stall. The two changes take the `coda` messages out of M's stall traffic and leave the rest.
+- After the heal all three send signed headers within 100 ms and emit 10 blocks per second from
+  one second on. The fixed schedule decides the K empty slots in 0.5 to 1.3 s. What stays: M
+  and M+ have 46 to 49 empty slots whatever K, and their slot numbers are behind the natural
   schedule by K·τ − 4.3 s for good (25.8 s, 195.7 s and 995.7 s for K = 300, 2 000, 10 000); the
-  fixed schedule has K − 1 to K + 2 empty slots and no shift. With neither side in the loop of
-  the next item, the blocks with payload 60 s after the heal are equal within 4 (646 and 646 in
-  seed 3, 646 and 650 at n = 190 with stub votes).
-- Both sides enter the loop between the proposer's chaining gate and Coda after a heal
-  (F-seal-coda-loop, PF-19): the conductor in 7 of 9 S4 configurations, the fixed schedule in
-  6, in three of them for 2.5 to 7 s, and not in the same ones; in seed 1 it costs the conductor
-  70 and the fixed schedule 37 empty slots over 19 s. Withholding seals with less than 150 ms of
-  lead removes it on both. 60 s after the heal the fixed schedule has as many blocks with
-  payload as the conductor in one configuration and 4 to 76 more in the other eight, which
-  follows the loop.
-- The first second after the heal does not grow with the length of the stall on either side.
-  With stub votes at n = 32 it costs the fixed schedule 14.5, 14.2 and 11.8 Mbit/s and 4.3, 4.2
-  and 6.1 thousand messages per validator for K = 300, 2 000 and 10 000, the conductor 15.0,
-  15.0 and 15.1 Mbit/s and 17.0, 14.2 and 14.3 thousand messages. With ML-DSA-sized votes it is
-  36 against 115 Mbit/s at n = 32, K = 300, since the conductor's backlog is signed per slot.
-  The fixed schedule sends 36 thousand `coda` messages in that second against the conductor's
-  187 thousand (PF-18, fixed for the slots decided on the fast path).
-- At n = 190 with ML-DSA-sized votes both recover from a 300-slot stall. The conductor hands
-  its uplink 1 003 Mbit/s per validator for one second (the uplink carries 1 000) and emits one
-  block in it; the fixed schedule hands it 169 and emits the backlog in 0.7 s. During the stall
-  the rates are 227 and 66.5 Mbit/s per validator. With stub votes the first second is 62
-  against 39 Mbit/s per validator.
-- A cut-off minority catches up through Chain Sync on both sides (PF-N2), at the same bytes.
-  Recovery shows no consistent difference at n = 32, K = 300 (means over seeds 1 to 3: 5.5 and
-  5.1 s, with a spread of 3.2 and 2.1 s); at n = 190 the conductor is 0.8 s shorter (4.4
-  against 5.2 s, one seed, not traced); at K = 1 000 and 2 000 it takes 15 to 83 s and the two
-  differ by 15 and 32 s in opposite directions.
-- With 10 % loss (S3) the two are equal within what one seed shows (221 and 223 non-empty
-  slots, a latency p99 of 573 ms on both), and so are S6 in its three variants (265 and 266
-  slots on time with the selective Coda leader), S7 and S8.
-- The simulator's memory is equal within 4 % in the stall runs at n = 32, K = 300, higher for
-  the fixed schedule at K = 2 000 and 10 000 (2.3 against 2.1 GB, 7.2 against 6.4 GB) and lower
-  at n = 190 (5.0 against 5.8 GB with stub votes).
+  fixed schedule has K − 1 to K + 2 empty slots and no shift. With no version in the loop of
+  the next item, the blocks with payload 60 s after the heal are equal within 4 (646 / 646 /
+  646 in seed 3, 646 / 646 / 650 at n = 190 with stub votes).
+- All three enter the loop between the proposer's chaining gate and Coda after a heal
+  (F-seal-coda-loop, PF-19): M in 7 of 9 S4 configurations, M+ in 6, the fixed schedule in 6,
+  in three of them for 2.5 to 7 s, and not in the same ones as the window conductor; in seed 1
+  it costs M and M+ 70 and the fixed schedule 37 empty slots over 19 s. Withholding seals with
+  less than 150 ms of lead removes it on all three. M+ is in the loop where M is, except at
+  n = 190 with ML-DSA-sized votes (one seed, not traced). 60 s after the heal the fixed
+  schedule has 26 to 76 more blocks with payload than M+ where M+ is in the loop alone or for
+  longer, and as many within 4 elsewhere.
+- The first second after the heal does not grow with the length of the stall on any version.
+  With stub votes at n = 32, for K = 300, 2 000 and 10 000, it costs 15.0, 15.0, 15.1 Mbit/s
+  and 17.0, 14.2, 14.3 thousand messages per validator on M; 12.6, 13.1, 13.1 Mbit/s and 11.0,
+  9.2, 9.2 thousand on M+; 14.5, 14.2, 11.8 Mbit/s and 4.3, 4.2, 6.1 thousand on the fixed
+  schedule. With ML-DSA-sized votes it is 115 / 114 / 36 Mbit/s at n = 32, K = 300, since the
+  window conductor's backlog is signed per slot. `coda` messages in that second are 187 / 36 /
+  36 thousand (PF-18, fixed for the slots decided on the fast path, on M+ and on P alike).
+- At n = 190 with ML-DSA-sized votes all three recover from a 300-slot stall. M and M+ hand
+  their uplink 1 003 and 990 Mbit/s per validator for one second (the uplink carries 1 000) and
+  emit one block in it; the fixed schedule hands it 169 and emits the backlog in 0.7 s. During
+  the stall the rates are 227 / 227 / 66.5 Mbit/s per validator. With stub votes the first
+  second is 62 / 45 / 39 Mbit/s per validator.
+- A cut-off minority catches up through Chain Sync on all three (PF-N2), at the same bytes.
+  Recovery at n = 32, K = 300, means over seeds 1 to 3: 5.5 / 4.7 / 5.1 s; M+ and the fixed
+  schedule are equal in seeds 2 and 3, and M+ is 1.1 s shorter in seed 1. At n = 190 the window
+  conductor is 0.8 s shorter (4.4 / 4.4 / 5.2 s, one seed, not traced). At K = 1 000 and 2 000
+  it takes 15 to 83 s and the order changes (15.0 / 15.6 / 30.5 s and 82.7 / 57.8 / 50.8 s; one
+  seed each).
+- With 10 % loss (S3) M and the fixed schedule are equal within what one seed shows (221 and
+  223 non-empty slots, a latency p99 of 573 ms on both), and so are they in S6 in its three
+  variants (265 and 266 slots on time with the selective Coda leader), S7 and S8. M+ is worse
+  than both with 10 % loss (202 non-empty slots, a latency p99 of 616 ms) and with the
+  selective Coda leader (255 slots on time); one seed each, not traced.
+- The simulator's memory is equal within 6 % in the stall runs at n = 32, K = 300, higher for
+  the fixed schedule at K = 2 000 and 10 000 (2.1 / 2.1 / 2.3 GB, 6.4 / 6.4 / 7.2 GB) and lower
+  at n = 190 (5.8 / 5.6 / 5.0 GB with stub votes).
 
 Details, what is and is not comparable, limits and the records:
 `docs/pq-eval-fixed-schedule.md`, `docs/pq-eval-data/fixed-schedule/`.
@@ -830,8 +843,9 @@ Details, what is and is not comparable, limits and the records:
   with stub votes, seed 1, for K = 300, 2 000 and 10 000: the first second after the heal
   costs 14.5, 14.2 and 11.8 Mbit/s and 4.3, 4.2 and 6.1 thousand messages per validator, of
   them 1.1, 0.7 and 0.6 thousand `coda` messages (36, 24 and 20 thousand over all validators,
-  against the window conductor's 187, 130 and 130 thousand); at n = 190, K = 300, 1.7 million
-  `coda` messages against 8.4 million. What is left:
+  against the window conductor's 187, 130 and 130 thousand as it is, and 36, 20 and 20
+  thousand with the same two changes ported to it); at n = 190, K = 300, 1.7 million `coda`
+  messages against 8.4 million and 1.7 million. What is left:
   - The Coda messages of that second are those of the slots Coda decides: the 4 slots that had
     proposals when the stall began (inferred from the counts: with a withhold margin the second
     has 36 thousand `coda` messages and the rest of the run none). They repeat until the agreed
@@ -845,8 +859,10 @@ Details, what is and is not comparable, limits and the records:
     traced). The slots opened late send no Coda message.
   - Work that stays per slot is local: the commit, the log records, the execution and the
     ledger record of each slot.
-  - The window conductor has the base's rule for the slots of its open window; the change was
-    not measured on it.
+  - The window conductor has the base's rule for the slots of its open window. With the two
+    changes ported to it (§14, M+) its first second after the heal has 0.12 to 0.28 of its
+    `coda` messages and 0.60 to 0.69 of its messages, and the cost with ML-DSA-sized votes stays
+    (114 against 115 Mbit/s per validator at n = 32).
 - A late joiner opens up to `B` slots late and sends a range over every past slot before its
   first chain cert lets it jump (PF-N5). After the jump it sends no range that lies below the
   agreed cap and has no range in repeat
