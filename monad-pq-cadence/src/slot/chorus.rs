@@ -17,6 +17,35 @@
 //! and then applies every rule whose condition holds, in the order of the
 //! steps; no step enables an earlier one, so one pass is enough. The time
 //! guards read `now`, never which timer woke the instance.
+//!
+//! deviation(P-fallback-on-demand): a validator that finalized the slot, on
+//! any path, before it started the fallback starts it only once another
+//! validator sent it a Coda message for the slot. A validator that has not
+//! finalized starts it as in Alg. 1, so whoever needs the fallback asks for
+//! it with its first Coda message, and the others join within Δ. Without
+//! the rule every validator starts the fallback in every slot that it
+//! finalizes after `D + 2Δ`, also when all of them finalize on the fast
+//! path together and the halting gadget ends the slot one message later:
+//! after a stall that is every slot that was open in it.
+//!
+//! Safety: the input to Coda is the adoption of a clean set as before, only
+//! later, and Coda is safe whenever a validator gives its input. A Coda
+//! message is unsigned, and a forged one starts the fallback no earlier
+//! than it started without the rule.
+//!
+//! Termination: a slot ends at a validator when it finalized and holds a
+//! quorum of `Finalized`. If every correct validator finalized, their
+//! `Finalized` are that quorum and nobody needs the fallback. Otherwise a
+//! correct validator that has not finalized starts the fallback by the rule
+//! of Alg. 1, which reads the votes, the path votes and DA only and no
+//! Coda message. Its first Coda message is a broadcast that repeats until
+//! the agreed cap passes the slot, and it reaches every validator that
+//! still runs the slot within Δ. Coda counts the messages it receives
+//! before its input, so the message that asks is not lost. A validator
+//! that halted the slot does not answer: its `Finalized` repeats, and a
+//! quorum of them is behind its halt, f + 1 of them correct, which
+//! finalizes the others through the halting gadget. The request is not in
+//! the record: after a restart the next repeat asks again.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -80,6 +109,10 @@ pub struct QuantumChorus {
     // digests, the oldest first
     forgeries: BTreeMap<ValidatorIndex, VecDeque<[u8; 32]>>,
     coda_wake: Option<Timestamp>,
+    // Another validator sent a Coda message for the slot. Not in the
+    // record: the senders repeat their Coda messages until the agreed cap
+    // passes the slot.
+    asked: bool,
     outputs: VecDeque<PqSlotOutput<Self>>,
 }
 
@@ -225,7 +258,9 @@ impl QuantumChorus {
                         Choice::Empty => Entry::Excluded,
                     };
                     if self.context.may_name(*lane, named) {
+                        // counted before the own input, if this starts it
                         self.fallback.handle_message(now, sender, *lane, *message);
+                        self.asked = true;
                     }
                 }
                 true
@@ -271,6 +306,7 @@ impl QuantumChorus {
             pins: Pins::default(),
             forgeries: BTreeMap::new(),
             coda_wake: None,
+            asked: false,
             outputs: VecDeque::new(),
         }
     }
@@ -389,9 +425,15 @@ impl QuantumChorus {
         }
     }
 
-    // Steps 4 and 5, which start the fallback, also after finalizing
+    // Steps 4 and 5, which start the fallback.
+    // deviation(P-fallback-on-demand): after finalizing only once another
+    // validator sent a Coda message for the slot. The fallback runs until
+    // the halt from then on.
     fn adopt(&mut self, now: Timestamp) {
         if self.record.adopted.is_some() || now < self.after_deadline(2) {
+            return;
+        }
+        if self.record.finalized.is_some() && !self.asked {
             return;
         }
         if let Some(adopted) = self.every_lane(|lane| lane.adopt()) {

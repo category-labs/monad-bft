@@ -1863,6 +1863,124 @@ fn coda_decides_in_view_one_with_its_leader_offline() {
     }
 }
 
+fn completed_at(trace: &Trace, slot: u64) -> Option<Timestamp> {
+    let completed = SlotLifecycle::Completed { slot: Slot(slot) };
+    let mut lifecycle = trace.lifecycle.iter();
+    let found = lifecycle.find(|(_, event)| *event == completed);
+    found.map(|(time, _)| *time)
+}
+
+// deviation(P-fallback-on-demand). Validator 0 is Byzantine: its vote for
+// the root of lane 0 reaches nodes 2 and 3, which hold the root, and its
+// fast path vote for it reaches node 3 only; then it says nothing. Node 3
+// finalizes on the fast path, alone: fewer than f + 1 correct validators
+// did, so the halting gadget finalizes nobody. Nodes 1 and 2 need the
+// fallback and start it at D + 2Δ, and it has a quorum only with node 3,
+// which starts it when their first Coda messages arrive. All three halt,
+// and the next window opens.
+#[test]
+fn a_validator_that_finalized_alone_joins_the_fallback_of_the_others() {
+    let mut sim = Sim::new(4, 1);
+    assert_eq!(sim.index(0), ValidatorIndex::new_unchecked(0));
+    sim.drop = Box::new(|from, _, _| from == 0);
+    sim.plan(0, 0, vec![partial(0, 0, &[0, 2, 3])]);
+    let d = deadline(0);
+    sim.inject_vote(d, 0, &[2, 3], &[root(0, 0)]);
+    sim.inject_vote(d, 0, &[1], &[Entry::Excluded]);
+    sim.inject_path(d + LATENCY, 0, &[3], &[PathEntry::Fast(root(0, 0))]);
+    sim.start();
+    sim.run_until(deadline(12));
+    sim.check_invariants();
+
+    let first_coda = |id| {
+        let sent = coda_sent(sim.trace(id), 0, 0);
+        sent.first().map(|(time, _)| *time).expect("took part")
+    };
+    let (fast, _, metablock, path) = sim.commit(3, 0).expect("committed");
+    assert_eq!(*metablock, sim.full_metablock(0));
+    assert_eq!(*path, CommitPath::Fast);
+    for id in [1, 2] {
+        let (_, _, metablock, path) = sim.commit(id, 0).expect("committed");
+        assert_eq!(*metablock, sim.full_metablock(0), "node {id}");
+        assert_eq!(*path, CommitPath::Coda, "node {id}");
+        assert_eq!(first_coda(id), d + DELTA * 2, "node {id}");
+    }
+    // finalized before the adoption was due, and asked one latency after it
+    assert!(*fast < d + DELTA * 2);
+    assert_eq!(first_coda(3), d + DELTA * 2 + LATENCY);
+    for id in 1..4 {
+        assert_eq!(sim.adopted(id, 0, 0), Some(root(0, 0)), "node {id}");
+        let halted = completed_at(sim.trace(id), 0).expect("halted");
+        // the dummy view decides: three steps and Finalized after the request
+        assert!(
+            halted <= first_coda(3) + LATENCY * 4,
+            "node {id}: {halted:?}"
+        );
+        assert!(sim.commit(id, 8).is_some(), "node {id} kept going");
+    }
+}
+
+// deviation(P-fallback-on-demand). A stall of the whole network with the
+// four slots of window 1 open: every validator casts its vote and hears
+// nobody. The votes arrive after the heal, past D + 2Δ of every open slot:
+// one call casts the path vote, the next finalizes on the fast path and
+// finds the clean sets. Every validator finalizes so, nobody needs the
+// fallback, and no Coda message is sent for any slot.
+#[test]
+fn a_full_stall_heals_without_a_coda_message() {
+    let mut sim = Sim::new(4, 2);
+    sim.start();
+    let open = SLOTS_PER_WINDOW..2 * SLOTS_PER_WINDOW;
+    let stalled = deadline(open.start).saturating_sub_delta(TimestampDelta::from_millis(40));
+    sim.run_until(stalled);
+    for id in 0..4 {
+        for slot in open.clone() {
+            let opened = SlotLifecycle::Opened {
+                slot: Slot(slot),
+                deadline: deadline(slot),
+            };
+            let mut lifecycle = sim.trace(id).lifecycle.iter();
+            assert!(lifecycle.any(|(_, event)| *event == opened), "slot {slot}");
+            assert!(sent_votes(sim.trace(id), slot).0.is_empty(), "slot {slot}");
+        }
+    }
+    sim.drop = Box::new(|_, _, _| true);
+    let healed = deadline(open.end) + DELTA * 40;
+    sim.run_until(healed);
+    for id in 0..4 {
+        for slot in open.clone() {
+            assert_eq!(sent_votes(sim.trace(id), slot).0.len(), 1, "slot {slot}");
+            assert!(sim.commit(id, slot).is_none(), "slot {slot} is stalled");
+        }
+        let later = Slot(open.end);
+        let mut lifecycle = sim.trace(id).lifecycle.iter();
+        assert!(
+            !lifecycle
+                .any(|(_, e)| matches!(e, SlotLifecycle::Opened { slot, .. } if *slot >= later))
+        );
+    }
+    sim.drop = Box::new(|_, _, _| false);
+    sim.run_until(healed + INTERVAL * 20);
+    sim.check_invariants();
+    for id in 0..4 {
+        for slot in 0..open.end + SLOTS_PER_WINDOW {
+            let (_, _, metablock, path) = sim.commit(id, slot).expect("committed");
+            // the next window opens too late for the proposals of its
+            // first slot
+            if slot < open.end {
+                assert_eq!(*metablock, sim.full_metablock(slot), "slot {slot}");
+            }
+            assert_eq!(*path, CommitPath::Fast, "node {id}, slot {slot}");
+            assert!(completed_at(sim.trace(id), slot).is_some(), "slot {slot}");
+            for lane in 0..2 {
+                let sent = coda_sent(sim.trace(id), slot, lane);
+                assert!(sent.is_empty(), "node {id}, slot {slot}");
+                assert_eq!(sim.adopted(id, slot, lane), None, "node {id}, slot {slot}");
+            }
+        }
+    }
+}
+
 // Node 2 crashes at every stage of that fallback. check_invariants compares
 // what it sent in its two lives.
 #[test]
