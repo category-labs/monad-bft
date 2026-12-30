@@ -256,7 +256,10 @@ After every entry point the runtime *settles*: it drains the instances that were
 evaluates the book, steps the gate (open, then decline), and repeats until nothing changes. Then
 it signs and sends, once per kind and per run that grew, the own range from the start of the run
 to its end. During a stall this is one `RangeVote` per deadline, to every validator; after the
-heal the whole backlog of a validator is a constant number of messages per kind.
+heal the whole backlog of a validator is a constant number of messages per kind. No message
+waits for a batch: a range is sent in the step in which its newest slot's message is cast, which
+is the instant at which that slot's per-slot message would have been sent, and no timer collects
+slots into a range (`Runtime::settle`, `Runtime::send_ranges`).
 
 Cadence does not retransmit. Every message goes to Network with `RepeatUntil::CapAdvanced`, and
 the Network repeater repeats it until `CapAgreed` passes its slot (F-repeat), backing off without
@@ -412,6 +415,13 @@ Cadence is the only origin of `SlotLifecycle` (F-lifecycle-origin).
 - Every slot that Cadence decides commits, the empty ones included, because Chain Sync's log is
   dense (F-cs-dense): slot s is emitted only after every slot below it. A slot commits before it
   completes, and at most once per incarnation.
+- A commit carries no certificate, for an empty slot as for any other: certificates are local
+  counts (F-cert-local). A consumer that wants a proof that a slot finalized empty needs the
+  range messages that cover the slot from senders with the threshold's stake. Each is two
+  numbers (the bounds of the range) and, for `RangeVote` and `RangePathVote`, one signature
+  over them, however many slots it covers; `RangeFinalized` is unsigned (§6), so only range
+  votes and range path votes can serve as evidence for a third party. No such proof is
+  assembled or exported today.
 - `Opened` is emitted once per slot and incarnation. DA drops everything for a slot that is not
   opened, so a declined slot costs DA nothing, and a materialized slot gets its payloads only by
   pulls after its `Opened`.
@@ -461,7 +471,11 @@ Examples, computed from the formulas above and not measured (equal stake, Δ = 2
 `ℓ_Q` the halting latency of a slot once every correct validator takes part. If no correct
 validator takes part before `max(GST, D_s) + 2Δ`, the slot ends empty within `3Δ` (the declined
 mode waits for no data); otherwise all take part within `d_tot` of the first. This part is the
-specification's and does not depend on Coda or on Step 3. Here `ℓ_Q = 4Δ + ℓ_fb + 2Δ` is
+specification's and does not depend on Coda or on Step 3. In the formal model
+`ℓ_Q = 4Δ + ℓ_fb`, so its constant is `Λ = 9Δ + ℓ_fb = (14 + 9k)Δ`, 2Δ below the one of this
+implementation; `(14 + 9k)Δ` is the formal model's bound and not a default of the code. The
+protocol rules and their machine-checked proofs are maintained in the separate Quantum Cadence
+formalization repository (`quantum-cadence`), not in this one. Here `ℓ_Q = 4Δ + ℓ_fb + 2Δ` is
 derived from the slot consensus and from Coda as they are implemented, with
 `ℓ_fb = ((T_c + 5)·k + 5)Δ = (9k + 5)Δ` Coda's latency. That gives `Λ = (16 + 9k)Δ`, the
 value of the configuration, without slack.
@@ -544,7 +558,7 @@ Validation (a node refuses to start otherwise):
 |---|---|
 | τ > 0, `concurrency` > 0 | well-formed |
 | `lead` ≥ `L` | a proposal must not be sealed before its slot opens |
-| `B·τ ≥ lead + Δ` | below it, a slot that halts only at its deadline lets slot s + B open too late for its proposers, and every later slot is empty (FS-18) |
+| `B·τ ≥ lead + Δ` | below it, a slot that halts only at its deadline lets slot s + B open too late for its proposers, and every later slot is empty (FS-18). With τ = 100 ms, Δ = 200 ms and the default lead of 600 ms the limit is `B ≥ (600 + 200)/100 = 8` slots; the default `B` is far above it (74 at n = 4) |
 | `W ≥ 2B` | the book must cover the slots a full gate can leave behind |
 
 A warning is logged when `lead < L + clock_skew`. The premise of the timed claims,
@@ -871,6 +885,24 @@ Details, what is and is not comparable, limits and the records:
   (`runtime::tests::a_restart_replays_nothing_below_the_agreed_cap`, PF-10).
 - With validator sets that change, a range sent to another set of recipients is not replaced
   in the repeater (§7).
+
+### 15.1 Notes for future work
+
+Proposals. None is implemented, and none is part of the fixed schedule in its current form.
+
+- **Resending on evidence.** A validator could resend a per-slot vote only to a peer that shows
+  it lacks it, or that reappears after a silence, instead of on the repeater's clock. That would
+  remove most of what is still resent during a stall: the per-slot votes of the slots that were
+  open when the stall began (§7, §14).
+- **One ledger entry per run of empty slots** in place of one per slot. Today every empty slot
+  commits and leaves a log record, an emitted block, an execution and a ledger record of its
+  own (§10, §12).
+- **One signature over votes with content for several slots.** Votes that name roots travel per
+  slot, each with its own signature (§1, rule 3). If such votes were ever signed together, and
+  those signatures used in a certificate handed to other parties, each slot would need a Merkle
+  proof against the signed root, which is still smaller than a post-quantum signature per slot.
+  Certificates kept locally and evidence of equivocation would not need it. Range messages do
+  not need it either: a range is signed over its two bounds and has no content per slot (§6).
 
 ## 16. Relation to the prototype
 

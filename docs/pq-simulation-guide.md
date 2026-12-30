@@ -36,7 +36,8 @@ in the scenario harness, which the evaluation suite includes by path.
 ## The network to measure on
 
 - The protocol runs only on a global WAN. Report figures from `EVAL_NETWORK=global` (the default):
-  ten public-internet regions, stake heavy in Europe and North America, a fraction at the edges,
+  ten public-internet regions, stake heavy in Europe and North America, a fraction at the edges (45 % Europe: FRA, AMS, LON;
+  40 % North America: NYC, CHI, LAX; 15 % edge: Singapore, Tokyo, Sydney, São Paulo),
   Δ = 200 ms, τ = 100 ms. `mcp_testnet` (8 hosts, Δ = 150 ms) is a secondary data point. `lan`
   only checks that the suite runs; never report its numbers.
 - Δ must cover the longest one-way delay (188 ms on `global`). Δ = 150 ms leaves pairs outside

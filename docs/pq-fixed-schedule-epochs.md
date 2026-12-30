@@ -145,7 +145,7 @@ waits (§7).
 
 | Condition | Why | Mainnet-like values |
 |---|---|---|
-| `B ≤ D` | every slot the gate may open has a determined epoch | `B = 1 190` at n = 190 with equal stake, `D = 5 000` |
+| `B ≤ D` | every slot the gate may open has a determined epoch | `B = 1 190` at n = 190 with equal stake, `D = 5 000`. 1 190 is the node's default `⌈(lead + Λ)/τ⌉` with the implementation's `Λ = (16 + 9k)Δ = 118.4 s` (`k = 64`, `lead = 0.6 s`); with the formal model's `Λ = 9Δ + ℓ_fb = (14 + 9k)Δ = 118.0 s` the same formula gives 1 186 |
 | `D·τ ≥ lead + Λ + E` | the first slot of an epoch is opened on time: the boundary slot is halted by `Λ` after its deadline and the new set is known `E` later | `Λ = 118.4 s`, `lead = 0.6 s`, `D·τ = 500 s`: `E` may be 380 s |
 | `D + A − 1 < L` | the next boundary block comes strictly after the first block of the epoch, so `Snapshot` and `EpochChange` alternate and no epoch is skipped | `L = 50 000` |
 

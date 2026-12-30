@@ -186,7 +186,10 @@ With the two changes on both sides the differences are those of the conductors.
 ## 1. Setup
 
 **Network.** The global WAN (`EVAL_NETWORK=global`): ten public-internet regions, stake heavy in
-Europe and North America (`eu_na_heavy`), Δ = 200 ms, τ = 100 ms, jitter up to 3 ms, clock
+Europe and North America (`eu_na_heavy`: 45 % of the validators in Europe (Frankfurt, Amsterdam,
+London), 40 % in North America (New York, Chicago, Los Angeles) and 15 % at the edge (Singapore,
+Tokyo, Sydney, São Paulo); the longest one-way delay is 187.5 ms, Singapore to São Paulo),
+Δ = 200 ms, τ = 100 ms, jitter up to 3 ms, clock
 offsets normal(0, 4 ms) per validator, a 1 Gbit/s serial uplink per validator, no loss (S3 adds
 it). 5 lanes, seal lead L = Δ, repeater interval 2Δ backing off to 4Δ. Times are virtual time.
 All runs on seed 1, except S4 and S5 at n = 32, K = 300, stub votes, and the time series of S4
