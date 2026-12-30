@@ -84,10 +84,15 @@ impl<S: PqSlotConsensus> SlotManager<S> {
         None
     }
 
-    pub fn advance_cap(&mut self, cap: Slot) {
+    // the slots below the cap whose instances had not halted: the cap halts them
+    pub fn advance_cap(&mut self, cap: Slot) -> Vec<Slot> {
         self.cap = self.cap.max(cap);
+        let closed = &self.closed_slots;
+        let below = self.slots.range(..self.cap).map(|(slot, _)| *slot);
+        let halted = below.filter(|slot| !closed.contains(slot)).collect();
         self.slots = self.slots.split_off(&self.cap);
         self.closed_slots = self.closed_slots.split_off(&self.cap);
+        halted
     }
 
     // drops the instance once its outputs are drained

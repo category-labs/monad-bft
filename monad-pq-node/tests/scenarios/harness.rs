@@ -909,8 +909,7 @@ impl SimNode {
                 let first = *self.deadlines.entry(slot).or_insert(deadline);
                 assert_eq!(first, deadline, "node {:?} at {slot:?}", self.id);
             }
-            Observation::Lifecycle(SlotLifecycle::Completed { .. })
-            | Observation::BlockEntry(_) => {}
+            Observation::Lifecycle(SlotLifecycle::Halted { .. }) | Observation::BlockEntry(_) => {}
         }
     }
 
@@ -1132,7 +1131,7 @@ pub fn node_config(seed: u64, id: u64, validators: u64) -> Config {
             ..ProposalConfig::default()
         },
         leader_election: Default::default(),
-        // unused: the [pq] repeater interval applies (twice the delta)
+        // unused: the [pq] repeater gaps apply
         repeater: None,
         mempool: Default::default(),
         ledger: LedgerConfig {

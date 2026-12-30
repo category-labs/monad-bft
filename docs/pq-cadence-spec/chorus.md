@@ -1,6 +1,6 @@
 # Quantum Chorus: specification of the code
 
-This describes what the code does, read from the working copy of 2026-12-25 (commit 79dad54f5 plus uncommitted changes).
+This describes what the code does. It was read from the code of 2026-12-25 and corrected for the changes since.
 It takes nothing from design documents.
 Coda (the agreement protocol of the fallback) and the Conductor (deadlines and windows of slots) have specifications of their own; only the interface to them is given here.
 
@@ -29,7 +29,7 @@ Terms used throughout:
 |---|---|---|
 | Conductor (`runtime.rs`) | the slots to open with their deadlines; the cap below which to stop | "slot s halted" |
 | DA (`monad-mcp-da`), through the router | for a proposal of a lane: signed header received, own chunks received, resolved (valid or invalid) | `Pin`: get this proposal, these validators may have it; `Halt`: from now on get only this proposal of the lane, or none |
-| Network | messages with the node id of the sender | messages for all validators of the slot, repeated until the cap passes the slot |
+| Network | messages with the node id of the sender | messages for all validators of the slot. Vote, PathVote and Coda repeat until the slot halts here, Finalized until the cap passes the slot |
 | Coda, one instance per lane | messages to broadcast, a decision, a timer, a record to store | an input entry, messages of peers, the current time |
 | Store | the slot's record, at start | the slot's record, on each change |
 | Proposing | nothing directly | from each `Commit`: for each lane whether a proposal was included, and the path, but no pids (`monad-pq-node/src/router.rs:285-289`) |
@@ -37,7 +37,7 @@ Terms used throughout:
 | The node's recorder | nothing | each `Commit` with metablock and path, and each `SpeculativeCommit`, which no other component gets (`monad-pq-node/src/router.rs:279-284`, `293-295`) |
 
 Cadence, the component around Chorus and the Conductor, sends out four lifecycle events (`monad-pq-api/src/lifecycle.rs:23-33`).
-`Opened` and `Completed` mean that a slot was opened or has halted here.
+`Opened` and `Halted` mean that a slot was opened or has halted here. A cap that closes an open slot that has not halted also sends `Halted` for it (CHORUS-4).
 `CapAgreed` means that a chain certificate, a strong set of votes on the finalized chain, covers every slot below a cap.
 `ExecAgreed` means that the validators agreed on the execution of every slot below a cap.
 
@@ -48,7 +48,7 @@ What DA does with its inputs (in this list, paths are in `monad-mcp-da/src/` unl
 - Without any pin, DA pulls signed headers while the lane keeps no proposal. Once the chunks of one proposal came from validators with more than one third of the stake, DA asks up to three of these senders for the signed header, and again after 2 Delta. This has no lower time limit, so a header that the proposer did not deliver can still arrive before D and make the proposal a vote target (`proposer_rc/mod.rs:150-153`, `328-333`, `proposer_rc/unverified.rs:118-149`).
 - After a `Pin`, DA pulls the missing header and chunks from the named holders and from the proposer, which DA adds itself. It pulls no earlier than D + Delta and in rounds 2 Delta apart. A round asks every holder for the missing chunks that this holder owns, and the next three holders in turn also for the header and this node's own chunks. A holder that was not asked yet, whether from the first pin or a later one, is asked for all of this at once: when the pin arrives, or, for a pin before D + Delta, at the first DA pass or pin of the lane from then on. So the first pull goes to all holders of the first pin, not only to three. Pins add up; none removes an earlier one (DA's own `runtime.rs:48-56`, `slot_rc.rs:100-109`, `proposer_rc/mod.rs:97`, `302-319`, `proposer_rc/recovery.rs:28`, `78-108`, `144-159`).
 - After `Halt` DA drops the lane's other pins but keeps and serves what it holds (`proposer_rc/mod.rs:323-325`).
-- DA ignores `Completed`, is not told `CapAgreed`, and drops a slot when `ExecAgreed` passes it by a configured number of slots, 50 by default (DA's own `runtime.rs:145-190`, `monad-pq-api/src/lifecycle.rs:40-48`).
+- DA ignores `Halted`, is not told `CapAgreed`, and drops a slot when `ExecAgreed` passes it by a configured number of slots, 50 by default (DA's own `runtime.rs:145-190`, `monad-pq-api/src/lifecycle.rs:58-66`).
 
 From Coda two terms are used: a **view** is one numbered attempt to agree, starting with view 0; **EMPTY** is a decision for no input at all.
 
@@ -61,8 +61,8 @@ From Coda two terms are used: a **view** is one numbered attempt to agree, start
 | Validators | `MAX_VALIDATORS` | at most 300 (`monad-mcp-common/src/lib.rs:286`) |
 | Headers, and separately own-chunk reports, kept per lane for the vote | `MAX_TRACKED` | 8 (`slot/availability.rs:25`) |
 | Failed signature checks remembered per sender id | `MAX_FORGERIES` | 8 (`slot/chorus.rs:50`) |
-| Interval between repeats of a message | `repeater_interval_ms` | default 2 Delta (`monad-pq-node/src/config.rs:208-212`) |
-| Longest gap between repeats | `repeater_backoff_limit_ms` | default twice the interval, so 4 Delta (`config.rs:216-219`) |
+| Time from a send to the first repeat | `[pq].repeater_first_gap_ms` | default 2 Delta (`monad-pq-net/src/repeater.rs:29`, `monad-pq-node/src/config.rs:204-208`) |
+| Longest gap between two repeats, without the offset | `[pq].repeater_max_gap_ms` | default 8 Delta (`monad-pq-net/src/repeater.rs:30`) |
 
 All thresholds weigh stake, never the number of validators.
 T is the total stake of the slot's validators, an integer.
@@ -98,8 +98,8 @@ The fifth variant, `Window`, belongs to the Conductor.
 | `Finalized` (tag 3) | slot, metablock | no | this node finalized the metablock |
 | `Coda` (tag 4) | slot, list of (lane, Coda message) | no | everything the sender's Coda instances produced in one step, over all lanes |
 
-**Sender and recipients.** Every validator of the slot sends each kind, to all validators of the slot (`slot/chorus.rs:530`).
-The Network leaves the sender out of the wire recipients and hands the sender a copy, which Chorus drops (`monad-pq-net/src/network.rs:59-80`, CHORUS-7).
+**Sender and recipients.** Every validator of the slot sends each kind, to all validators of the slot (`slot/chorus.rs:542`).
+The Network leaves the sender out of the wire recipients and hands the sender a copy, which Chorus drops (`monad-pq-net/src/network.rs:58-79`, CHORUS-7).
 Vote, PathVote and Finalized have one content each per node and slot. The number of Coda messages is not fixed.
 
 **No chunks.** No message carries proposal data. A node learns whether a root decodes only from its own DA.
@@ -132,12 +132,13 @@ Finalized and Coda rely on the transport for the identity of the sender, which t
 - A Coda item is allowed if its lane exists and it names a root only on a lane with a proposer; EMPTY is treated as Excluded here.
 - A receiver does not check that a `Fast` entry of a peer is backed by a strong set of Votes. It checks something weaker before it uses the entry (CHORUS-26).
 
-**Repeats.** Each message is repeated until `CapAgreed` with a cap above the slot (`RepeatUntil::CapAdvanced`, `slot/chorus.rs:531`).
-Finalizing or halting does not end the repeats.
-The first three repeats without progress keep the interval; then the gap doubles up to the limit.
-A new own message for a slot sets the gap of that slot back to the interval.
-When a validator sends its first message on a slot for which this node has something to repeat, the gap is set back on every slot on which that validator was not heard yet, not only on this one (`monad-pq-net/src/repeater.rs:61-94`, `156-203`; `monad-pq-net/src/network.rs:143-154`).
-A message whose encoding is longer than 512 KiB is not repeated, because the transport drops it (`monad-pq-net/src/network.rs:90-100`, `monad-pq-net/src/wire.rs:77-93`).
+**Repeats.** Each message names the stage of its slot until which it is repeated (`SlotStage`, `slot/chorus.rs:542-553`).
+Vote, PathVote and `Coda` repeat until this node emits `Halted` for the slot. Once a correct node halts, the others can finalize from its `Finalized` (CHORUS-33).
+`Finalized` repeats until `CapAgreed` with a cap above the slot. A cap above the slot also ends the repeats of the other kinds.
+Finalizing does not end any repeat.
+The first repeat comes 2 Delta after the send. Each later gap is twice the one before, up to 8 Delta. Each gap gets an offset of at most one eighth of it, computed from the slot and the number of repeats.
+Nothing sets a gap back: neither a new own message nor a message of a peer. A message equal to a kept one, with the same recipients, is not kept twice. A message for a slot below the highest cap that the network was told is sent once and not kept (`monad-pq-net/src/repeater.rs:59-78`, `114-136`, `148-185`).
+A message whose encoding is longer than 512 KiB is not repeated, because the transport drops it (`monad-pq-net/src/network.rs:85-96`, `monad-pq-net/src/wire.rs:77-93`).
 
 ## 4. State
 
@@ -177,31 +178,31 @@ CHORUS-46 and CHORUS-47 were added after the first version and stand where they 
 
 **CHORUS-3. No instance, no effect.** When a message or DA event arrives for a slot that is not open, is halted, or is below the cap, then it is dropped and not stored for later. Messages come back through the peers' repeats. Chorus does not ask DA for a lost event. (`runtime.rs:117-133`; `slot_manager.rs:71`; the test `window_messages_go_to_the_conductor_and_the_others_to_their_slot` in `runtime.rs` pins the routing to an open slot; no test was found that pins the drop itself)
 
-**CHORUS-4. A cap closes slots.** When a chain certificate raises the agreed cap, then all instances, wakes and waiting records below the cap are dropped, `CapAgreed` is sent out and the stored records below the cap are deleted. A slot closed this way without having finalized gives no `Commit`. One that had not halted gives no `Completed` and sends DA no `Halt`. (`runtime.rs:136`, `274-282`; sim `a_chain_cert_closes_slots_and_forgets_their_records`, `a_chain_cert_jumps_a_lagging_node`)
+**CHORUS-4. A cap closes slots.** When a chain certificate raises the agreed cap, then all instances, wakes and waiting records below the cap are dropped, `CapAgreed` is sent out and the stored records below the cap are deleted. A slot closed this way without having finalized gives no `Commit`. For each open slot below the cap that had not halted, `Halted` is sent out after `CapAgreed`. Such a slot sends DA no `Halt` command. (`runtime.rs:136`, `274-286`; `slot_manager.rs:87-96`; test `a_cap_halts_the_open_slots_below_it_that_had_not_halted` in `runtime.rs`; sim `a_chain_cert_closes_slots_and_forgets_their_records`, `a_chain_cert_jumps_a_lagging_node`)
 
 **CHORUS-5. Epoch change.** When a new epoch handle arrives, then slots opened later use it, and open slots keep their validators and proposers. The recipients of a message are still computed from the newest handle, also for open slots. (`cadence.rs:181-187`; `runtime.rs:107`, `246-252`)
 
-**CHORUS-46. No recipients, no message.** When a slot's instance sends a message and the slot is outside the range of the newest epoch handle, then the runtime drops the message without a log line. The instance does not learn of it: the message stays counted and recorded as sent. The Network does the same for a slot outside the range of its own handle, with a debug log line. (`runtime.rs:246-250`; `monad-pq-net/src/network.rs:65-69`; no test was found)
+**CHORUS-46. No recipients, no message.** When a slot's instance sends a message and the slot is outside the range of the newest epoch handle, then the runtime drops the message without a log line. The instance does not learn of it: the message stays counted and recorded as sent. The Network does the same for a slot outside the range of its own handle, with a debug log line. (`runtime.rs:246-250`; `monad-pq-net/src/network.rs:64-68`; no test was found)
 
 ### 5.2 Receiving messages
 
 The checks run in the order of these rules.
 
-**CHORUS-6. Strangers.** When the sender is not a validator of the slot, then the message is dropped. (`slot/chorus.rs:153`; test `strangers_own_echoes_and_malformed_vectors_are_dropped`)
+**CHORUS-6. Strangers.** When the sender is not a validator of the slot, then the message is dropped. (`slot/chorus.rs:136`; test `strangers_own_echoes_and_malformed_vectors_are_dropped`)
 
-**CHORUS-7. Own copies, halted slot, wrong slot.** When the instance has halted, the sender is this node, or the slot number differs, then the message is dropped. An own message is counted when it is created, not when its copy comes back. (`slot/chorus.rs:157`; same test)
+**CHORUS-7. Own copies, halted slot, wrong slot.** When the instance has halted, the sender is this node, or the slot number differs, then the message is dropped. An own message is counted when it is created, not when its copy comes back. (`slot/chorus.rs:140`; same test)
 
-**CHORUS-8. The first valid Vote and PathVote of a sender count.** When a Vote arrives and no Vote of the sender has been counted, and it is well formed and its signature is valid, then it is counted on every lane. The same holds separately for PathVote. When one was counted already, any further one is dropped before its shape and signature are checked, whether equal or different. A conflicting pair is not recorded or reported. A malformed or badly signed vector does not use up the sender's place. (`slot/chorus.rs:199-216`; tests `a_repeated_forgery_is_verified_once_and_silences_nobody`, and `a_round_counts_the_first_vector_of_a_validator` in `slot/rounds.rs`)
+**CHORUS-8. The first valid Vote and PathVote of a sender count.** When a Vote arrives and no Vote of the sender has been counted, and it is well formed and its signature is valid, then it is counted on every lane. The same holds separately for PathVote. When one was counted already, any further one is dropped before its shape and signature are checked, whether equal or different. A conflicting pair is not recorded or reported. A malformed or badly signed vector does not use up the sender's place. (`slot/chorus.rs:182-199`; tests `a_repeated_forgery_is_verified_once_and_silences_nobody`, and `a_round_counts_the_first_vector_of_a_validator` in `slot/rounds.rs`)
 
-**CHORUS-9. Remember failed signatures.** When a signature check fails, then the BLAKE3 hash of the encoded message, signature included, is remembered under the sender's id. When the same bytes come again under that id, they are dropped without a check. With eight hashes stored, the oldest is replaced. (`slot/chorus.rs:238`; same test)
+**CHORUS-9. Remember failed signatures.** When a signature check fails, then the BLAKE3 hash of the encoded message, signature included, is remembered under the sender's id. When the same bytes come again under that id, they are dropped without a check. With eight hashes stored, the oldest is replaced. (`slot/chorus.rs:221`; same test)
 
-**CHORUS-10. The first Finalized of a sender counts.** When a `Finalized` arrives that is well formed, and none of the sender has been counted, then it is counted for exactly its metablock. (`slot/chorus.rs:217-220`; `halting.rs:38`; test `the_halting_gadget_finalizes_on_a_third_and_halts_on_two`)
+**CHORUS-10. The first Finalized of a sender counts.** When a `Finalized` arrives that is well formed, and none of the sender has been counted, then it is counted for exactly its metablock. (`slot/chorus.rs:200-203`; `halting.rs:38`; test `the_halting_gadget_finalizes_on_a_third_and_halts_on_two`)
 
-**CHORUS-11. Coda messages.** When a `Coda` message arrives, then each allowed item is handed to the Coda instance of its lane, in the order of the message, and the others are skipped one by one. This happens from the opening of the slot on, before the node has an input for Coda. (`slot/chorus.rs:221-232`; tests `a_lane_without_a_proposer_is_excluded_and_nobody_may_name_a_root_on_it` for skipped items, `an_adoption_after_the_dummy_view_gives_no_vote_there` for items before the input)
+**CHORUS-11. Coda messages.** When a `Coda` message arrives, then each allowed item is handed to the Coda instance of its lane, in the order of the message, and the others are skipped one by one. This happens from the opening of the slot on, before the node has an input for Coda. (`slot/chorus.rs:204-215`; tests `a_lane_without_a_proposer_is_excluded_and_nobody_may_name_a_root_on_it` for skipped items, `an_adoption_after_the_dummy_view_gives_no_vote_there` for items before the input)
 
-**CHORUS-12. No lateness rule.** When a message is accepted, then it counts whatever the time is. No first-round or second-round message is too early or too late while the instance runs. Only DA events have a time limit (CHORUS-14). (`slot/chorus.rs:192-236`)
+**CHORUS-12. No lateness rule.** When a message is accepted, then it counts whatever the time is. No first-round or second-round message is too early or too late while the instance runs. Only DA events have a time limit (CHORUS-14). (`slot/chorus.rs:175-219`)
 
-**CHORUS-13. When the pass runs.** When a Vote, PathVote or Finalized was counted, a `Coda` message arrived (even if every item was skipped), a DA event arrived for a lane with a proposer, or a wake fired, then all rules of 5.4 to 5.9 are tried once in the order given in 5.10. A dropped message does not start a pass. (`slot/chorus.rs:148-181`, `299` `advance`)
+**CHORUS-13. When the pass runs.** When a Vote, PathVote or Finalized was counted, a `Coda` message arrived (even if every item was skipped), a DA event arrived for a lane with a proposer, or a wake fired, then all rules of 5.4 to 5.9 are tried once in the order given in 5.10. A dropped message does not start a pass. (`slot/chorus.rs:131-164`, `282` `advance`)
 
 ### 5.3 DA events
 
@@ -209,15 +210,15 @@ The checks run in the order of these rules.
 
 **CHORUS-15. Verdicts.** When DA resolves a root, at any time, then the first verdict for that root is kept for the life of the instance. From then on a valid root stands for itself and an invalid root stands for Excluded; this is called the *checked* value below. Verdicts are not capped. (`slot/availability.rs:48-55`, `76` `checked`; tests `a_check_reads_the_first_verdict_however_late` in that file, and `decoded_junk_does_not_hide_the_root_of_the_quorum` for the missing cap)
 
-**CHORUS-16. Other lanes.** When a DA event names a vacant lane or one that does not exist, then it is ignored. (`slot/chorus.rs:176`; test `a_da_event_for_a_lane_out_of_range_is_ignored`)
+**CHORUS-16. Other lanes.** When a DA event names a vacant lane or one that does not exist, then it is ignored. (`slot/chorus.rs:159`; test `a_da_event_for_a_lane_out_of_range_is_ignored`)
 
 ### 5.4 The Vote
 
 **CHORUS-17. What a proposal needs.** When both the header and the own chunks of a root are on the lane's lists, and the lane has no vote target yet, then that root becomes the target and stays it. If a proposer sends several proposals, the first complete one wins. Decoding is not required, and a verdict "invalid" does not remove the target, even before the vote. (`slot/availability.rs:58-68`; test `the_first_complete_proposal_stays_the_target` in that file)
 
-**CHORUS-18. Vote at the deadline.** When now >= D and this node has no Vote in its record, then it creates, records, counts and sends one Vote: the target on each lane that has one, and Excluded on the others. (`slot/chorus.rs:329`; test `the_vote_is_cast_once_at_the_deadline_which_still_counts`)
+**CHORUS-18. Vote at the deadline.** When now >= D and this node has no Vote in its record, then it creates, records, counts and sends one Vote: the target on each lane that has one, and Excluded on the others. (`slot/chorus.rs:312`; test `the_vote_is_cast_once_at_the_deadline_which_still_counts`)
 
-**CHORUS-19. Vote early.** When now < D, every lane with a proposer has a target and there is at least one such lane, then the Vote is sent at once, with Excluded on vacant lanes. A slot with only vacant lanes votes at D. (`slot/chorus.rs:345` `has_every_proposal`; tests `a_node_votes_early_with_a_proposal_of_every_proposer`, `a_lane_without_a_proposer_is_excluded_and_nobody_may_name_a_root_on_it`)
+**CHORUS-19. Vote early.** When now < D, every lane with a proposer has a target and there is at least one such lane, then the Vote is sent at once, with Excluded on vacant lanes. A slot with only vacant lanes votes at D. (`slot/chorus.rs:328` `has_every_proposal`; tests `a_node_votes_early_with_a_proposal_of_every_proposer`, `a_lane_without_a_proposer_is_excluded_and_nobody_may_name_a_root_on_it`)
 
 Consequences at the deadline:
 
@@ -226,7 +227,7 @@ Consequences at the deadline:
 
 ### 5.5 The PathVote
 
-**CHORUS-20. When it is due.** When this node has no PathVote in its record, and either (a) now >= D + Delta and the validators whose Votes were counted, whatever these name, are strong, or (b) on every lane a strong set of Votes names the same entry, then the PathVote is due. Case (b) has no time condition: it can happen before D, and before this node has sent its own Vote. Without a strong set of Votes the PathVote waits without limit, also after D + 2 Delta. (`slot/chorus.rs:353-361`; test `a_path_vote_waits_for_the_round_or_for_matching_votes`)
+**CHORUS-20. When it is due.** When this node has no PathVote in its record, and either (a) now >= D + Delta and the validators whose Votes were counted, whatever these name, are strong, or (b) on every lane a strong set of Votes names the same entry, then the PathVote is due. Case (b) has no time condition: it can happen before D, and before this node has sent its own Vote. Without a strong set of Votes the PathVote waits without limit, also after D + 2 Delta. (`slot/chorus.rs:336-344`; test `a_path_vote_waits_for_the_round_or_for_matching_votes`)
 
 **CHORUS-21. Fast entry.** When the PathVote is due and a strong set of Votes names the same entry on a lane, then the path entry is `Fast` with it. The entry may be Excluded. DA's verdict is not needed and not read. (`slot/rounds.rs:83-86`; test `a_path_entry_is_fast_on_a_quorum_and_waits_for_a_candidate` in that file)
 
@@ -235,17 +236,17 @@ If at least one candidate is resolved as valid, the entry is `Fallback` with the
 If there is no candidate, or all are resolved as invalid, the entry is `Fallback(Excluded)`.
 (`slot/rounds.rs:87-97`, `177` `preferred`; test `a_decoded_candidate_goes_before_its_rival` in that file)
 
-**CHORUS-23. Wait for data, up to D + 2 Delta.** When the PathVote is due but a lane has no valid candidate and at least one unresolved one, then the whole PathVote waits, for all lanes. When now >= D + 2 Delta, each such lane gets `Fallback(Excluded)` and the PathVote is sent. (`slot/chorus.rs:362-366`; test `an_unresolved_candidate_holds_the_path_vote_until_two_delta`; sim `an_undecodable_f_plus_one_root_falls_back_to_bottom_after_the_bound`)
+**CHORUS-23. Wait for data, up to D + 2 Delta.** When the PathVote is due but a lane has no valid candidate and at least one unresolved one, then the whole PathVote waits, for all lanes. When now >= D + 2 Delta, each such lane gets `Fallback(Excluded)` and the PathVote is sent. (`slot/chorus.rs:345-349`; test `an_unresolved_candidate_holds_the_path_vote_until_two_delta`; sim `an_undecodable_f_plus_one_root_falls_back_to_bottom_after_the_bound`)
 
-**CHORUS-24. Once.** When the PathVote is complete, then it is recorded, counted and sent once and never changed. At exactly D + Delta it leaves with the first event that finds a strong set, so Votes handled later in the same instant do not influence it. (`slot/chorus.rs:367-370`; test `a_restart_repeats_every_message_and_makes_no_other`)
+**CHORUS-24. Once.** When the PathVote is complete, then it is recorded, counted and sent once and never changed. At exactly D + Delta it leaves with the first event that finds a strong set, so Votes handled later in the same instant do not influence it. (`slot/chorus.rs:350-353`; test `a_restart_repeats_every_message_and_makes_no_other`)
 
 ### 5.6 Speculative commit and fast path
 
-**CHORUS-25. Speculate.** When the own PathVote is `Fast` on every lane, DA has resolved every root in it, the slot is not finalized, and this process has not speculated on the slot, then `SpeculativeCommit` is given out with the checked values. It has no effect inside Chorus and can differ from the later `Commit` (P-fallback-wait, section 9). (`slot/chorus.rs:374`; tests `speculation_and_the_fast_path_wait_for_da`, `nothing_is_speculated_after_finalizing`)
+**CHORUS-25. Speculate.** When the own PathVote is `Fast` on every lane, DA has resolved every root in it, the slot is not finalized, and this process has not speculated on the slot, then `SpeculativeCommit` is given out with the checked values. It has no effect inside Chorus and can differ from the later `Commit` (P-fallback-wait, section 9). (`slot/chorus.rs:357`; tests `speculation_and_the_fast_path_wait_for_da`, `nothing_is_speculated_after_finalizing`)
 
 **CHORUS-26. Accepted path entries.** When a rule below says that a received path entry is *accepted*, it means this. A `Fallback` entry is always accepted. A `Fast` entry is accepted if a weak set of Votes names its value and, for a root, DA has resolved it. `Fast(Excluded)` therefore needs a weak set of Votes for Excluded. The test is repeated on every pass, so an entry can become accepted later. (`slot/rounds.rs:118` `accepts`; test `a_fast_entry_is_accepted_with_support_and_a_verdict` in that file)
 
-**CHORUS-27. Finalize on the fast path.** When on every lane a strong set of PathVotes has the same `Fast` value, and each value that is a root is named by a weak set of Votes and resolved by DA, then the slot is finalized with the checked values and path `Fast`. An invalid root becomes Excluded. For `Fast(Excluded)` no Votes are needed here, unlike in CHORUS-26. One lane that fails holds back the whole slot. There is no time condition, so this can happen before D. (`slot/chorus.rs:312`; `slot/rounds.rs:102` `fast_value`; test `the_fast_path_needs_path_votes_support_and_a_verdict` in `slot/rounds.rs`; sim `fast_path_commits_every_lane_after_speculating`, `an_invalid_encoding_is_excluded`)
+**CHORUS-27. Finalize on the fast path.** When on every lane a strong set of PathVotes has the same `Fast` value, and each value that is a root is named by a weak set of Votes and resolved by DA, then the slot is finalized with the checked values and path `Fast`. An invalid root becomes Excluded. For `Fast(Excluded)` no Votes are needed here, unlike in CHORUS-26. One lane that fails holds back the whole slot. There is no time condition, so this can happen before D. (`slot/chorus.rs:295`; `slot/rounds.rs:102` `fast_value`; test `the_fast_path_needs_path_votes_support_and_a_verdict` in `slot/rounds.rs`; sim `fast_path_commits_every_lane_after_speculating`, `an_invalid_encoding_is_excluded`)
 
 ### 5.7 Adoption and the fallback
 
@@ -260,27 +261,27 @@ The code itself does not build clean sets one by one. It computes directly what 
 
 **CHORUS-29. Which one is adopted.** When several entries are adoptable, then any root goes before Excluded. Among roots the one with the most stake of accepted entries naming it, Fast or Fallback, is taken, and a tie goes to the lowest pid. (`slot/rounds.rs:161-185`; tests in that file: `a_clean_set_that_adopts_a_root_is_preferred`, and `adoption_does_not_depend_on_the_order_of_arrival`, which checks the ranking by stake and pid for one fixed order of arrival and tries no other orders; sim `a_false_claim_of_exclusion_does_not_exclude_a_lane`)
 
-**CHORUS-30. Adopt and start Coda.** When now >= D + 2 Delta, nothing has been adopted and every lane has an adoptable entry, then the entries are recorded and given to the Coda instances, all lanes in one step. All PathVotes accepted by then are used. Lanes are not started one by one. The own Vote and PathVote are not required, and a slot that is finalized but not halted adopts too. If the instance of a lane has already left its first view, the input gives no vote there. (`slot/chorus.rs:393` `adopt`; `slot/fallback.rs:57`; tests `adoption_reads_everything_accepted_by_then`, `the_adopted_entries_start_every_lane_in_the_same_message`, `an_adoption_after_the_dummy_view_gives_no_vote_there`)
+**CHORUS-30. Adopt and start Coda.** When now >= D + 2 Delta, nothing has been adopted and every lane has an adoptable entry, then the entries are recorded and given to the Coda instances, all lanes in one step. All PathVotes accepted by then are used. Lanes are not started one by one. The own Vote and PathVote are not required, and a slot that is finalized but not halted adopts too. If the instance of a lane has already left its first view, the input gives no vote there. (`slot/chorus.rs:376` `adopt`; `slot/fallback.rs:57`; tests `adoption_reads_everything_accepted_by_then`, `the_adopted_entries_start_every_lane_in_the_same_message`, `an_adoption_after_the_dummy_view_gives_no_vote_there`)
 
-**CHORUS-31. Coda output.** When the Coda instances produced messages in a pass, then all of them go out in one `Coda` message, in lane order. When a Coda record changed, the new records of all lanes go into the slot's record. (`slot/chorus.rs:404` `collect_fallback`; `slot/fallback.rs:87`)
+**CHORUS-31. Coda output.** When the Coda instances produced messages in a pass, then all of them go out in one `Coda` message, in lane order. When a Coda record changed, the new records of all lanes go into the slot's record. (`slot/chorus.rs:387` `collect_fallback`; `slot/fallback.rs:87`)
 
-**CHORUS-32. Finalize through Coda.** When every lane's Coda instance has decided, then the slot is finalized with the decided entries and path `Coda`. EMPTY becomes Excluded. DA's verdict is not needed, and the node need not have adopted. (`slot/chorus.rs:317`; `slot/fallback.rs:107` `decision`; test `the_fallback_finalizes_once_every_lane_decided_and_empty_excludes`; sim `a_lane_that_decides_empty_is_excluded`)
+**CHORUS-32. Finalize through Coda.** When every lane's Coda instance has decided, then the slot is finalized with the decided entries and path `Coda`. EMPTY becomes Excluded. DA's verdict is not needed, and the node need not have adopted. (`slot/chorus.rs:300`; `slot/fallback.rs:107` `decision`; test `the_fallback_finalizes_once_every_lane_decided_and_empty_excludes`; sim `a_lane_that_decides_empty_is_excluded`)
 
 ### 5.8 Finalizing and halting
 
-**CHORUS-33. Finalize through the halting gadget.** When a weak set has sent `Finalized` with the same metablock, then this node finalizes it with path `HaltingGadget`. DA's verdict and own votes are not needed. If two metablocks had weak sets, the one whose first `Finalized` arrived earlier would be taken. (`slot/chorus.rs:320`; `halting.rs:43` `finalizable`; test `the_halting_gadget_finalizes_on_a_third_and_halts_on_two`; sim `a_node_missing_the_votes_finalizes_through_the_halting_gadget`)
+**CHORUS-33. Finalize through the halting gadget.** When a weak set has sent `Finalized` with the same metablock, then this node finalizes it with path `HaltingGadget`. DA's verdict and own votes are not needed. If two metablocks had weak sets, the one whose first `Finalized` arrived earlier would be taken. (`slot/chorus.rs:303`; `halting.rs:43` `finalizable`; test `the_halting_gadget_finalizes_on_a_third_and_halts_on_two`; sim `a_node_missing_the_votes_finalizes_through_the_halting_gadget`)
 
-**CHORUS-34. Finalize once, and echo.** When the slot is finalized for the first time, then in this order: metablock and path are recorded, the own `Finalized` is counted, `Finalized` is sent, every root of the metablock is pinned, and `Commit` is given out with metablock and path. Later results of the same or another path are ignored, without a comparison. A node that finalized through any path sends `Finalized`, so finalizing through the gadget is also the echo. After Coda or the gadget, a `Commit` can name a root that this node's DA has not resolved. (`slot/chorus.rs:418-438` `finalize`, `announce`; test `the_finalized_root_is_pinned_before_the_commit_and_gains_holders`)
+**CHORUS-34. Finalize once, and echo.** When the slot is finalized for the first time, then in this order: metablock and path are recorded, the own `Finalized` is counted, `Finalized` is sent, every root of the metablock is pinned, and `Commit` is given out with metablock and path. Later results of the same or another path are ignored, without a comparison. A node that finalized through any path sends `Finalized`, so finalizing through the gadget is also the echo. After Coda or the gadget, a `Commit` can name a root that this node's DA has not resolved. (`slot/chorus.rs:401-421` `finalize`, `announce`; test `the_finalized_root_is_pinned_before_the_commit_and_gains_holders`)
 
 **CHORUS-35. Finalized is not stopped.** When the slot is finalized but not halted, then all other rules continue: the node still votes, sends its PathVote, adopts and takes part in Coda. Only speculation ends. (test `the_fallback_finalizes_once_every_lane_decided_and_empty_excludes`)
 
-**CHORUS-36. Halt.** When the slot is finalized and the validators that sent `Finalized` with exactly this node's metablock, itself included, are strong, then the slot halts. In this order: the halted flag is set in the record, unresolved roots of the metablock are pinned with all other validators as holders, DA gets `Halt` for each lane with the lane's root or none, and the runtime gets `Halt`. A strong set for another metablock than the own one never halts the slot. (`slot/chorus.rs:440-467` `halt`, `complete`; test `the_halting_gadget_finalizes_on_a_third_and_halts_on_two`; sim `completion_waits_for_a_quorum_of_finalized`)
+**CHORUS-36. Halt.** When the slot is finalized and the validators that sent `Finalized` with exactly this node's metablock, itself included, are strong, then the slot halts. In this order: the halted flag is set in the record, unresolved roots of the metablock are pinned with all other validators as holders, DA gets `Halt` for each lane with the lane's root or none, and the runtime gets `Halt`. A strong set for another metablock than the own one never halts the slot. (`slot/chorus.rs:423-450` `halt`, `complete`; test `the_halting_gadget_finalizes_on_a_third_and_halts_on_two`; sim `completion_waits_for_a_quorum_of_finalized`)
 
-**CHORUS-37. After the halt.** When the instance halted, then the runtime sends `Completed`, tells the Conductor and drops the instance once its outputs are drained. A node that halts before its Vote or PathVote never sends it. Its earlier messages keep repeating until the cap passes the slot. (`runtime.rs:263-267`; `slot_manager.rs:94-104`; test `the_halting_gadget_finalizes_on_a_third_and_halts_on_two` checks that nothing is sent after the halt, sim `completion_waits_for_a_quorum_of_finalized` checks when `Completed` is sent; no test was found for the repeats after the halt)
+**CHORUS-37. After the halt.** When the instance halted, then the runtime sends `Halted`, tells the Conductor and drops the instance once its outputs are drained. A node that halts before its Vote or PathVote never sends it. The repeats of its Vote, PathVote and `Coda` messages end with `Halted`. Its `Finalized` keeps repeating until the cap passes the slot. (`runtime.rs:263-267`; `slot_manager.rs:99-109`; test `the_halting_gadget_finalizes_on_a_third_and_halts_on_two` checks that nothing is sent after the halt, sim `completion_waits_for_a_quorum_of_finalized` checks when `Halted` is sent, test `each_kind_of_message_repeats_until_its_stage` checks the stage of each kind, and `a_message_until_the_cap_repeats_after_the_halt_and_stops_at_the_cap` in `monad-pq-net/src/network.rs` the repeats after the halt)
 
 ### 5.9 Pins
 
-**CHORUS-38. What is pinned.** When a pass ends, then every unresolved root of these kinds is pinned: after the own Vote, the roots in that Vote and every candidate of any lane; after finalizing, the roots of the metablock. Before the own Vote only a finalized root is pinned. (`slot/chorus.rs:481` `pin_unresolved`; tests `pins_follow_the_voters_until_the_root_is_resolved`, `a_rival_that_reaches_a_third_after_the_path_vote_is_pinned`)
+**CHORUS-38. What is pinned.** When a pass ends, then every unresolved root of these kinds is pinned: after the own Vote, the roots in that Vote and every candidate of any lane; after finalizing, the roots of the metablock. Before the own Vote only a finalized root is pinned. (`slot/chorus.rs:493` `pin_unresolved`; tests `pins_follow_the_voters_until_the_root_is_resolved`, `a_rival_that_reaches_a_third_after_the_path_vote_is_pinned`)
 
 **CHORUS-39. Who is named as holder.** When a root is pinned, then its holders depend on where the pin is made. The *named holders* of a root are the validators that named it in a Vote or in a PathVote, Fast or Fallback, and, for a root of the finalized metablock, those that sent the same `Finalized`.
 
@@ -288,15 +289,15 @@ The code itself does not build clean sets one by one. It computes directly what 
 - At the moment of finalizing (CHORUS-34): the named holders, whatever the time is. If the root is unresolved, the end of the same pass can widen them.
 - At the halt (CHORUS-36), for unresolved roots: all other validators, whatever the time is.
 
-This node is never a holder. (`slot/chorus.rs:472`, `494-502`, `433-436`, `457-460`, `509` `named_by`; tests `path_voters_are_holders_before_anything_is_finalized`, `everyone_is_a_holder_from_two_delta_once_the_path_vote_is_out`)
+This node is never a holder. (`slot/chorus.rs:484`, `506-514`, `416-419`, `440-443`, `521` `named_by`; tests `path_voters_are_holders_before_anything_is_finalized`, `everyone_is_a_holder_from_two_delta_once_the_path_vote_is_out`)
 
 **CHORUS-40. When a pin is sent.** When a root is pinned for the first time, then `Pin` goes to DA, even with no holders. Later it is sent again only if a holder is new, and it then lists all holders named so far. The pins made at the moment of finalizing (CHORUS-34) are sent also for resolved roots. (`slot/pins.rs:28`; test `a_pin_is_sent_again_only_with_new_holders` in that file)
 
 ### 5.10 Order of the rules
 
-**CHORUS-41. One pass.** When a pass runs, then the rules are tried once, in this order: Vote; PathVote; speculation; fast path; adoption; Coda output; finalizing through Coda; finalizing through the halting gadget; pins; halt; Coda wake. So if several ways to finalize are open in the same pass, Fast goes before Coda and Coda before HaltingGadget. (`slot/chorus.rs:308-326` `apply_rules`)
+**CHORUS-41. One pass.** When a pass runs, then the rules are tried once, in this order: Vote; PathVote; speculation; fast path; adoption; Coda output; finalizing through Coda; finalizing through the halting gadget; pins; halt; Coda wake. So if several ways to finalize are open in the same pass, Fast goes before Coda and Coda before HaltingGadget. (`slot/chorus.rs:291-309` `apply_rules`)
 
-**CHORUS-42. Record first.** When a call changed the record, then the new record is placed before all other outputs of that call. (`slot/chorus.rs:547` `save`)
+**CHORUS-42. Record first.** When a call changed the record, then the new record is placed before all other outputs of that call. (`slot/chorus.rs:566` `save`)
 
 **CHORUS-43. Order between events.** When several wakes are due, then they fire by due time, and for equal times in the order in which they were scheduled. Every rule sees the real current time, not the planned one. The Conductor's timer goes before all slot wakes. The order between a message and a wake of the same instant is not specified by the code: the node waits for both without a preference. (`runtime.rs:152-168`; `timers.rs:47-62`; `monad-pq-node/src/async_node.rs:70-82`)
 
@@ -306,10 +307,9 @@ This node is never a holder. (`slot/chorus.rs:472`, `494-502`, `433-436`, `457-4
 
 **CHORUS-47. A refused slot loses its waiting record.** When a slot with a waiting record is to be opened but refused for lack of an epoch (CHORUS-1), then the record has already been taken from the waiting ones and is dropped from memory. The slot does not run in this process: the Conductor offers the slots of a window once per process, so a later epoch handle does not open it. The slot also never completes here, so the completion cap stops at it until a chain certificate passes it. The record in the store stays, and the next start reads it again. Only the Conductor prevents a second opening. If the slot were offered again in the same process, the runtime would open it with an empty record, and the node could send a second, different Vote. (`runtime.rs:218-222`, with a todo at `105-106`; `conductor.rs:416-426`, `508-527`; no test was found)
 
-**CHORUS-45. Resume.** When a slot resumes, then in this order: the recorded Vote is counted and sent, the recorded PathVote is counted and sent, the Coda instances are rebuilt and their recorded messages sent, and for a finalized slot CHORUS-34 is repeated with the recorded path, `Commit` included.
-If the slot was halted, the halt steps of CHORUS-36 follow and nothing else.
-Otherwise the wakes at D + Delta and D + 2 Delta are scheduled again and one pass runs.
-(`slot/chorus.rs:115` `resume`; tests `a_restart_repeats_every_message_and_makes_no_other`, `a_restart_schedules_the_steps_again_until_the_halt`, `a_restart_replays_the_commit_and_the_halt`, `what_the_fallback_sends_while_it_recovers_is_stored_first`)
+**CHORUS-45. Resume.** When a slot that had not halted resumes, then in this order: the recorded Vote is counted and sent, the recorded PathVote is counted and sent, the Coda instances are rebuilt and their recorded messages sent, and for a finalized slot CHORUS-34 is repeated with the recorded path, `Commit` included. Then the wakes at D + Delta and D + 2 Delta are scheduled again and one pass runs.
+When a halted slot resumes, then CHORUS-34 is repeated with the recorded path, `Commit` included, and the halt steps of CHORUS-36 follow. So it sends only its `Finalized` again: no Vote, no PathVote and no Coda message.
+(`slot/chorus.rs:115` `resume`, `453` `resume_halted`, `460` `resume_open`; tests `a_restart_repeats_every_message_and_makes_no_other`, `a_restart_schedules_the_steps_again_until_the_halt`, `a_restart_replays_the_commit_and_the_halt`, `what_the_fallback_sends_while_it_recovers_is_stored_first`)
 
 ### 5.12 Equivocation, seen across the rules
 
@@ -387,12 +387,12 @@ A wake cannot be cancelled one by one. A wake that is no longer needed starts a 
 | Wake | Set | Effect | Ends |
 |---|---|---|---|
 | D | when the slot opens, unless the Conductor already counts it as complete (`runtime.rs:223`) | a pass: the Vote | fires once; dropped when the cap passes the slot |
-| D + Delta | when the slot opens, and at a resume that is not halted (`slot/chorus.rs:554`) | a pass: the PathVote | same |
+| D + Delta | when the slot opens, and at a resume that is not halted (`slot/chorus.rs:573`) | a pass: the PathVote | same |
 | D + 2 Delta | same | a pass: giving up on roots, adoption, wide pins | same |
-| Coda | at the end of a pass, when the earliest timer of all Coda instances changed (`slot/chorus.rs:561`) | the instances that are due expire (`slot/fallback.rs:79`), then a pass | replaced by a new wake; the old one stays and has no effect |
+| Coda | at the end of a pass, when the earliest timer of all Coda instances changed (`slot/chorus.rs:580`) | the instances that are due expire (`slot/fallback.rs:79`), then a pass | replaced by a new wake; the old one stays and has no effect |
 
 The first three only make sure that a pass runs; any other event at or after the same time has the same effect.
-Coda's timers are different: they expire only through the Coda wake, never through a message (`slot/chorus.rs:169`).
+Coda's timers are different: they expire only through the Coda wake, never through a message (`slot/chorus.rs:152`).
 Wakes for halted slots find no instance.
 A wake whose time is past, after a late opening or a restart, fires at the next call for due timers.
 The repeats of messages have a timer of their own in the Network (section 3).
@@ -409,7 +409,7 @@ This build does not meet the condition that sender ids are authentic (F-cadence-
 | Two strong sets share more than floor(T/3) of the stake; a weak set contains a correct validator. | B <= floor(T/3) | arithmetic of section 2 |
 | A node sends at most one distinct Vote, PathVote and Finalized per slot, also across restarts. | the store keeps what it was given, and the Conductor offers a slot once per process (CHORUS-47) | `check_no_conflicting_messages` (sim), `a_restart_repeats_every_message_and_makes_no_other` |
 | A message leaves only after the record that contains it was handed to the store. The exception is a Coda message of a view that the same call left; the record then no longer contains it. | the driver applies what `poll_persists` returns before it sends | CHORUS-42, section 8; `is_persisted` checks each message (sim) |
-| `Commit` comes before `Completed`, and `Completed` only after a strong set of matching Finalized. | none | sim `check_invariants` |
+| A `Commit` comes before the `Halted` of its slot. A slot that halts without a cap above it has a `Commit` and a strong set of matching Finalized. | none | sim `check_invariants` |
 | Once a weak set has announced a metablock to a node, that node finalizes. One finalized node alone is not enough for this, unless it holds a weak share of the stake itself. | messages arrive | CHORUS-33 |
 | All correct nodes halt after all of them finalized. | correct stake > floor(2T/3), messages arrive | sim `completion_waits_for_a_quorum_of_finalized` |
 | A slot finishes. | correct stake > floor(2T/3), messages arrive in the end, every root that correct nodes named resolves, Coda finishes | sim runs with silent validators, loss and restarts; it fails without the condition on roots (F-da-replay) |
@@ -431,10 +431,10 @@ The slot rules are also compared step by step with a second implementation writt
 
 ## 8. Persistence and recovery
 
-**The record.** One record per slot, `SlotPersist` (`persist.rs:68-79`), under the key `Slot(slot)`.
+**The record.** One record per slot, `SlotPersist` (`persist.rs:69-80`), under the key `Slot(slot)`.
 It holds the Vote, the PathVote, the adopted entries, the finalized metablock with its path, the halted flag and one Coda record per lane.
 It is written whole on every change.
-It is an RLP list of six items, where a missing value is the empty list; the paths are 0 Fast, 1 Coda, 2 HaltingGadget, 3 ChainSync (`persist.rs:113-206`). Chorus never writes path 3.
+It is an RLP list of six items, where a missing value is the empty list; the paths are 0 Fast, 1 Coda, 2 HaltingGadget, 3 ChainSync (`persist.rs:114-207`). Chorus never writes path 3.
 Test: `records_round_trip` in `persist.rs`.
 
 **When it is written.** In every pass that made the Vote or PathVote, adopted, changed a Coda record, finalized or halted, and at a resume that changed any of these.
@@ -450,14 +450,14 @@ When data reaches the disk is up to the store; Cadence does not wait for a confi
 
 | Restored | Not restored |
 |---|---|
-| own Vote and PathVote, with the same entries, signed again | Votes, PathVotes and Finalized of other validators; repeats bring them back |
+| own Vote and PathVote, with the same entries, signed again. A halted slot sends only its `Finalized` again | Votes, PathVotes and Finalized of other validators; repeats bring them back until the sender halts, and `Finalized` until the cap |
 | adopted entries; Coda's messages, view, timer and decision | Coda messages of others, except the counted first votes that Coda keeps in its own record |
 | finalized metablock and path, halted flag | DA events and verdicts; Chorus does not ask for them |
 | | pins; they are made again from the record and from new messages |
 | | the memory of failed signatures |
 | | whether the slot was speculated on; `SpeculativeCommit` can be given out again |
 
-`Commit`, `Completed` and `Opened` are given out again, so a consumer can see each of them more than once.
+`Commit`, `Halted` and `Opened` are given out again, so a consumer can see each of them more than once.
 `CapAgreed` is not given out again for the recovered cap.
 Because verdicts are lost, a restarted node that is not finalized can finish through the fast path only after its DA resolves the roots again. Finalizing through Coda or the halting gadget needs no verdict.
 Tests: sim `a_crash_between_vote_and_path_vote_sends_no_second_vote`, `a_crash_inside_coda_recovers_its_votes`, `a_restart_reopens_from_the_agreed_cap_and_replays_halted_slots`.
@@ -474,7 +474,8 @@ The ids are those of `docs/pq-node-api/findings.md`. Each entry was compared wit
 | F-da-header-lost | DA uses chunks only with the signed header, which it does not relay. If the only correct holder of the header crashes, the others have chunks that they cannot use, and the slot does not finish. | ignored test `a_crash_does_not_lose_the_only_signed_header` (`scenarios/campaign.rs`) |
 | F-instant-order | Messages and wakes of one instant have no fixed order (CHORUS-43). A proposal that takes exactly Delta can miss the Vote, and at D + Delta the PathVote leaves with the first strong set. | ignored test `a_proposal_that_takes_delta_is_included` (`scenarios/findings.rs`) |
 | F-epoch-recipients | The recipients of a slot's message are computed from the newest epoch handle, not from the slot's own validators. This is wrong for slots that are open across a change of validators. | `runtime.rs:246-252` |
-| F-repeat-overload | Every message of every slot above the cap repeats. After a long stall this can exceed a narrow uplink and delay the recovery. | ignored test `a_long_stall_of_a_full_window_recovers_on_a_narrow_uplink` (`scenarios/wan.rs`) |
+| F-repeat-overload | Vote, PathVote and Coda of every slot that has not halted repeat, and Finalized of every slot above the cap. After a long stall this can exceed a narrow uplink and delay the recovery. A stall of a full window on a 12 Mbit/s uplink with 4 validators recovers. More validators were not measured again. | test `a_long_stall_of_a_full_window_recovers_on_a_narrow_uplink` (`scenarios/wan.rs`), which passes |
+| F-repeat-after-cut | The gap between repeats doubles up to 8 Delta, and nothing sets it back. A message lost in a network cut can therefore arrive up to 9 Delta and one hop after the cut. The first slots after a cut can then miss proposals that the reliable links of the paper would include. | ignored test `the_first_timely_slot_includes_the_proposals_of_the_paper` (`scenarios/findings.rs`) |
 
 **Limits that follow from the design of the code**
 
@@ -487,7 +488,7 @@ The ids are those of `docs/pq-node-api/findings.md`. Each entry was compared wit
 | F-cadence-unsigned | `Finalized` and `Coda` have no signature. Whoever can forge the sender ids of a weak set makes a node finalize a false metablock. That is possible today: the transport gives a message the id of its session, but the secret key of a session is computed from the node's number alone, so anyone can compute the key of every node (F-transport-auth). | `monad-pq-net/src/transport/sessions.rs:299-305`; ignored test `finalized_forged_from_f_plus_one_senders_changes_nothing` (`scenarios/spoofing.rs`) |
 | F-da-cap | Chorus ignores the ninth and later header, and the ninth and later own-chunk report, of a lane, and sets no limit on verdicts. With this DA neither matters: it reports at most two proposals of a lane that are not pinned, and before the own Vote only a finalized root is pinned, so eight cannot be reached before the Vote. The bound on verdicts is in section 4. | CHORUS-14, CHORUS-15; `monad-mcp-da/src/proposer_rc/mod.rs:42`, `211` |
 | F-dedup-first | A second, conflicting vector of a validator is dropped unread, so equivocation leaves no evidence. More than eight different forgeries under one id cause repeated checks. | CHORUS-8, CHORUS-9 |
-| F-recover-replay | `Commit` and `Completed` can be given out more than once. | CHORUS-45 |
+| F-recover-replay | `Commit` and `Halted` can be given out more than once. | CHORUS-45 |
 | F-cap-not-replayed | After a restart `CapAgreed` is not sent for the recovered cap. | `cadence.rs:103-124` |
 | F-halted-without-pathvote | A node that restarts late can halt a slot without ever sending its PathVote. | CHORUS-37 |
 | F-early-commit | With all proposals early, a slot commits before its deadline. | CHORUS-19, 20, 27 |
@@ -500,4 +501,4 @@ The ids are those of `docs/pq-node-api/findings.md`. Each entry was compared wit
 - A slot that a cap closes before it halted leaves its pins active in DA until DA drops the slot (CHORUS-4, section 1).
 - A slot opened or restarted after D cannot support any proposal with its Vote (CHORUS-18). This node's DA has none at that moment either: it drops messages for a slot that is not open and stores nothing across a restart (`monad-mcp-da/src/runtime.rs:94-98`, `119-135`). What DA gets afterwards comes too late for the Vote.
 - A slot that is refused at its opening is lost for this process, with its record (CHORUS-47), and messages of a slot outside the newest epoch handle are lost without a trace in the instance (CHORUS-46). Neither happens with the present epoch code. The node has one epoch that never ends, its handle covers every slot below the highest possible cap (`monad-mcp-epoch/src/handle.rs:38-44`, `manager.rs:26-47` in the same folder), and the election starts at the first epoch and reports a bad configuration when it is built (`monad-mcp-epoch/src/election/schedule.rs:436-485`, `526-611`).
-- D + Delta and D + 2 Delta are computed without an overflow check (`slot/chorus.rs:280`).
+- D + Delta and D + 2 Delta are computed without an overflow check (`slot/chorus.rs:263`).

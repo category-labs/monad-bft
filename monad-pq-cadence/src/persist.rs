@@ -18,7 +18,8 @@
 //! agreements need keys of their own that `Forget { below: Slot(cap) }` never
 //! drops, so they sort last.
 //! deviation(P-persist-received): received messages are not persisted (Alg. 1
-//! persists them); peers' repeats, alive until CapAgreed, deliver them again.
+//! persists them); peers repeat their votes and Coda until they halt, and
+//! their Finalized, which halts this node too, until CapAgreed.
 
 use alloy_rlp::{Decodable, EMPTY_LIST_CODE, Encodable, Header};
 use bytes::BufMut;

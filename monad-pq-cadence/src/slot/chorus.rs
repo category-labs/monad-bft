@@ -27,7 +27,7 @@ use monad_mcp_common::{SlotRecipients, SlotScoped as _};
 use monad_mcp_epoch::stub::{EpochHandle, SlotOutOfBound};
 use monad_pq_api::{
     ChorusDACommand, ChorusDAEvent, CommitPath, Entry, Lane, Lanes, Metablock, NodeId, Outbound,
-    ProposalId, RepeatUntil, Slot, Timestamp, ValidatorIndex, ValidatorSet,
+    ProposalId, Qos, Slot, SlotStage, Timestamp, ValidatorIndex, ValidatorSet,
 };
 use monad_pq_coda::Choice;
 
@@ -114,28 +114,11 @@ impl PqSlotConsensus for QuantumChorus {
     // messages are the ones sent before
     fn resume(&mut self, now: Timestamp) {
         let first = self.outputs.len();
-        let me = self.context.me;
         let record = self.record.clone();
-        if let Some(entries) = record.vote {
-            self.votes.add(me, &entries);
-            self.send_vote(entries);
-        }
-        if let Some(entries) = record.path_vote {
-            self.path_votes.add(me, &entries);
-            self.send_path_vote(entries);
-        }
-        if let Some(lanes) = record.coda {
-            self.fallback = Fallback::recover(&self.context, &lanes, now);
-            self.collect_fallback();
-        }
-        if let Some((metablock, path)) = record.finalized {
-            self.announce(metablock, path);
-        }
         if record.halted {
-            self.complete();
+            self.resume_halted(record);
         } else {
-            self.schedule_steps();
-            self.apply_rules(now);
+            self.resume_open(now, record);
         }
         // the fallback may have sent something new while it recovered
         self.save(first);
@@ -465,6 +448,35 @@ impl QuantumChorus {
         }
         self.push(PqSlotOutput::Halt);
     }
+
+    // a halted node owes the others only its Finalized
+    fn resume_halted(&mut self, record: SlotPersist) {
+        if let Some((metablock, path)) = record.finalized {
+            self.announce(metablock, path);
+        }
+        self.complete();
+    }
+
+    fn resume_open(&mut self, now: Timestamp, record: SlotPersist) {
+        let me = self.context.me;
+        if let Some(entries) = record.vote {
+            self.votes.add(me, &entries);
+            self.send_vote(entries);
+        }
+        if let Some(entries) = record.path_vote {
+            self.path_votes.add(me, &entries);
+            self.send_path_vote(entries);
+        }
+        if let Some(lanes) = record.coda {
+            self.fallback = Fallback::recover(&self.context, &lanes, now);
+            self.collect_fallback();
+        }
+        if let Some((metablock, path)) = record.finalized {
+            self.announce(metablock, path);
+        }
+        self.schedule_steps();
+        self.apply_rules(now);
+    }
 }
 
 // pins
@@ -528,9 +540,16 @@ impl QuantumChorus {
     }
 
     fn broadcast(&mut self, message: CadenceWireMsg) {
-        let repeat = RepeatUntil::CapAdvanced(self.context.slot);
+        let slot = self.context.slot;
+        let until = match message {
+            // conservative: keeps the halting bound of the paper
+            CadenceWireMsg::Finalized { .. } => SlotStage::CapAgreed(slot),
+            // once this node halts, the others finalize from its Finalized
+            _ => SlotStage::Halted(slot),
+        };
+        let qos = Qos::default().repeat_until(until);
         let outbound: Outbound<_, SlotRecipients> = Outbound::broadcast(message);
-        self.push(PqSlotOutput::Send(outbound.repeat_until(repeat)));
+        self.push(PqSlotOutput::Send(outbound.with_qos(qos)));
     }
 
     fn send_vote(&mut self, entries: Metablock) {

@@ -36,7 +36,7 @@ pub enum CadenceOutput<C> {
     DACommand(Slot, ChorusDACommand),
     // every path-vote entry fast (Alg. 1, line speculate)
     SpeculativeCommit(Slot, Metablock),
-    // the slot's final metablock, before its Completed; replayed with the same
+    // the slot's final metablock, before its Halted; replayed with the same
     // value after recovery, so consumers must be idempotent (F-recover-replay)
     Commit(Slot, Metablock, CommitPath),
 }

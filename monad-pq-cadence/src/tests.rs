@@ -31,9 +31,8 @@ use monad_mcp_common::{
 use monad_mcp_epoch::stub::election::FixedProposerSchedule;
 use monad_pq_api::{
     ChorusDACommand, ChorusDAEvent, CommitPath, Component, Entry, EpochHandle, Inbound, Lane,
-    Lanes, Metablock, NodeId, ProposalDAEvent, ProposalId, Recipients, RepeatUntil,
-    SignedProposalHeader, Slot, SlotLifecycle, Timestamp, TimestampDelta, ValidatorIndex,
-    ValidatorSet,
+    Lanes, Metablock, NodeId, ProposalDAEvent, ProposalId, Recipients, SignedProposalHeader, Slot,
+    SlotLifecycle, SlotStage, Timestamp, TimestampDelta, ValidatorIndex, ValidatorSet,
     cadence::{CadenceInput, CadenceOutput},
     chain_sync::{ChainCert, ChainHash, ChainVote},
     persist::PersistStore,
@@ -212,17 +211,16 @@ struct Trace {
     da: Vec<(Slot, ChorusDACommand)>,
     // Finalized deliveries per slot, by sender
     finalized_from: BTreeMap<Slot, BTreeSet<u64>>,
-    // the stake of finalized_from and the node itself at its Completed:
-    // its own Finalized counts and is not a delivery when it completes
-    // from the others'
-    finalized_at_completion: BTreeMap<Slot, u64>,
+    // the stake of finalized_from and the node itself at its Halted: its own
+    // Finalized counts and is not a delivery when it halts from the others'
+    finalized_at_halt: BTreeMap<Slot, u64>,
 }
 
 struct Node {
     cadence: Option<Cadence>,
     store: Store,
-    // messages repeated until CapAgreed
-    live: Vec<(Slot, Recipients, CadenceWireMsg)>,
+    // messages repeated until their stage
+    live: Vec<(SlotStage, Recipients, CadenceWireMsg)>,
     da: SimDa,
     trace: Trace,
 }
@@ -546,9 +544,9 @@ impl Sim {
                 );
                 let node = &mut self.nodes[id as usize];
                 node.trace.sent.push((now, outbound.message.clone()));
-                if let Some(RepeatUntil::CapAdvanced(slot)) = outbound.qos.repeat_until {
+                if let Some(until) = outbound.qos.repeat_until {
                     node.live
-                        .push((slot, outbound.to.clone(), outbound.message.clone()));
+                        .push((until, outbound.to.clone(), outbound.message.clone()));
                 }
                 self.send(id, &outbound.to, outbound.message);
             }
@@ -557,11 +555,17 @@ impl Sim {
                 trace.lifecycle.push((now, event));
                 match event {
                     SlotLifecycle::Opened { slot, deadline } => self.da_opened(id, slot, deadline),
-                    SlotLifecycle::Completed { slot } => self.completed(id, slot),
+                    SlotLifecycle::Halted { slot } => {
+                        let stage = SlotStage::Halted(slot);
+                        self.nodes[id as usize]
+                            .live
+                            .retain(|(until, _, _)| *until != stage);
+                        self.halted(id, slot);
+                    }
                     SlotLifecycle::CapAgreed { cap } => {
                         self.nodes[id as usize]
                             .live
-                            .retain(|(slot, _, _)| *slot >= cap);
+                            .retain(|(until, _, _)| until.slot() >= cap);
                     }
                     SlotLifecycle::ExecAgreed { .. } => {}
                 }
@@ -596,16 +600,16 @@ impl Sim {
         }
     }
 
-    // the stake of the Finalized a node completed a slot with. Out of line:
+    // the stake of the Finalized a node halted a slot with. Out of line:
     // inlined into handle_output, it made every output about 4 % dearer.
     #[inline(never)]
-    fn completed(&mut self, id: u64, slot: Slot) {
+    fn halted(&mut self, id: u64, slot: Slot) {
         let trace = &self.nodes[id as usize].trace;
         let from = trace.finalized_from.get(&slot).into_iter().flatten();
         let others: Vec<u64> = from.copied().filter(|from| *from != id).collect();
         let stake = self.stake(&others) + self.stake_of[id as usize];
         let trace = &mut self.nodes[id as usize].trace;
-        trace.finalized_at_completion.insert(slot, stake);
+        trace.finalized_at_halt.insert(slot, stake);
     }
 
     fn send(&mut self, from: u64, to: &Recipients, message: CadenceWireMsg) {
@@ -879,8 +883,9 @@ impl Sim {
         })
     }
 
-    // per slot: Commit before Completed, Completed after a quorum of Finalized,
-    // one metablock and one deadline over all nodes, no conflicting messages
+    // per slot: Commit before Halted, Halted after a quorum of Finalized or
+    // on a cap, one metablock and one deadline over all nodes, no conflicting
+    // messages
     fn check_invariants(&self) {
         let mut decided: BTreeMap<Slot, Metablock> = BTreeMap::new();
         let mut deadlines: BTreeMap<Slot, Timestamp> = BTreeMap::new();
@@ -899,32 +904,41 @@ impl Sim {
             for (time, slot, metablock, _) in first_commits {
                 let agreed = decided.entry(*slot).or_insert_with(|| metablock.clone());
                 assert_eq!(agreed, metablock, "disagreement at {slot:?}");
-                let completed = trace
+                let halted = trace
                     .lifecycle
                     .iter()
-                    .find(|(_, event)| *event == SlotLifecycle::Completed { slot: *slot });
-                if let Some((done, _)) = completed {
-                    assert!(
-                        time <= done,
-                        "node {id}: Completed before Commit at {slot:?}"
-                    );
+                    .find(|(_, event)| *event == SlotLifecycle::Halted { slot: *slot });
+                if let Some((done, _)) = halted {
+                    assert!(time <= done, "node {id}: Halted before Commit at {slot:?}");
                 }
             }
-            for (_, event) in &trace.lifecycle {
-                if let SlotLifecycle::Completed { slot } = event {
-                    assert!(
-                        trace.commits.iter().any(|c| c.1 == *slot),
-                        "node {id}: Completed without Commit at {slot:?}"
-                    );
-                    let stake = trace.finalized_at_completion[slot];
-                    assert!(
-                        stake > self.quorum_stake,
-                        "node {id}: Completed {slot:?} after Finalized of stake {stake}"
-                    );
-                }
+            for slot in halted_by_finalized(trace) {
+                assert!(
+                    trace.commits.iter().any(|c| c.1 == slot),
+                    "node {id}: Halted without Commit at {slot:?}"
+                );
+                let stake = trace.finalized_at_halt[&slot];
+                assert!(
+                    stake > self.quorum_stake,
+                    "node {id}: Halted {slot:?} after Finalized of stake {stake}"
+                );
             }
         }
     }
+}
+
+// the halts that no earlier cap explains
+fn halted_by_finalized(trace: &Trace) -> Vec<Slot> {
+    let mut cap = Slot::FIRST;
+    let mut halted = Vec::new();
+    for (_, event) in &trace.lifecycle {
+        match *event {
+            SlotLifecycle::CapAgreed { cap: agreed } => cap = cap.max(agreed),
+            SlotLifecycle::Halted { slot } if slot >= cap => halted.push(slot),
+            _ => {}
+        }
+    }
+    halted
 }
 
 fn describe(output: &CadenceOutput<CadenceWireMsg>) -> String {
@@ -1112,8 +1126,8 @@ fn fast_path_commits_every_lane_after_speculating() {
                 .clone();
             assert!(spec_time <= time);
             assert_eq!(speculated, metablock);
-            let completed = SlotLifecycle::Completed { slot: Slot(slot) };
-            assert!(sim.trace(id).lifecycle.iter().any(|(_, e)| *e == completed));
+            let halted = SlotLifecycle::Halted { slot: Slot(slot) };
+            assert!(sim.trace(id).lifecycle.iter().any(|(_, e)| *e == halted));
         }
         // early voting: every lane reached, so the vote precedes the deadline
         let (votes, _) = sent_votes(sim.trace(id), 0);
@@ -1372,7 +1386,7 @@ fn a_node_missing_the_votes_finalizes_through_the_halting_gadget() {
     let (_, _, metablock, path) = sim.commit(3, 0).expect("committed");
     assert_eq!(*path, CommitPath::HaltingGadget);
     assert_eq!(*metablock, sim.full_metablock(0));
-    assert!(sim.trace(3).finalized_at_completion[&Slot(0)] > sim.quorum_stake);
+    assert!(sim.trace(3).finalized_at_halt[&Slot(0)] > sim.quorum_stake);
     for id in 0..3 {
         assert_eq!(sim.commit(id, 0).unwrap().3, CommitPath::Fast);
     }
@@ -1389,10 +1403,10 @@ fn completion_waits_for_a_quorum_of_finalized() {
     sim.run_until(deadline(3));
     sim.check_invariants();
     assert!(sim.commit(0, 0).is_some());
-    let completed = SlotLifecycle::Completed { slot: Slot(0) };
-    assert!(!sim.trace(0).lifecycle.iter().any(|(_, e)| *e == completed));
+    let halted = SlotLifecycle::Halted { slot: Slot(0) };
+    assert!(!sim.trace(0).lifecycle.iter().any(|(_, e)| *e == halted));
     for id in 1..4 {
-        assert!(sim.trace(id).lifecycle.iter().any(|(_, e)| *e == completed));
+        assert!(sim.trace(id).lifecycle.iter().any(|(_, e)| *e == halted));
     }
 }
 
@@ -1489,8 +1503,8 @@ fn a_restart_reopens_from_the_agreed_cap_and_replays_halted_slots() {
             .all(|(_, m)| m.slot() >= Slot(2))
     );
     // slot 2 halted before the crash and lies above the cap: it is reopened,
-    // its own messages are re-sent unchanged, and its commit and completion
-    // are replayed with the same metablock
+    // only its Finalized is re-sent, and its commit and completion are
+    // replayed with the same metablock
     assert!(committed_before.contains(&Slot(2)));
     let restarted = |(t, _): &&(Timestamp, SlotLifecycle)| *t > crash;
     let after: Vec<SlotLifecycle> = trace
@@ -1504,7 +1518,7 @@ fn a_restart_reopens_from_the_agreed_cap_and_replays_halted_slots() {
             .iter()
             .any(|e| matches!(e, SlotLifecycle::Opened { slot: Slot(2), .. }))
     );
-    assert!(after.contains(&SlotLifecycle::Completed { slot: Slot(2) }));
+    assert!(after.contains(&SlotLifecycle::Halted { slot: Slot(2) }));
     let replays = trace
         .commits
         .iter()
@@ -1516,8 +1530,8 @@ fn a_restart_reopens_from_the_agreed_cap_and_replays_halted_slots() {
             .iter()
             .any(|(_, m)| m.slot() == Slot(2) && kind(m))
     };
-    assert!(resent(|m| matches!(m, CadenceWireMsg::Vote { .. })));
-    assert!(resent(|m| matches!(m, CadenceWireMsg::PathVote { .. })));
+    assert!(!resent(|m| matches!(m, CadenceWireMsg::Vote { .. })));
+    assert!(!resent(|m| matches!(m, CadenceWireMsg::PathVote { .. })));
     assert!(resent(|m| matches!(m, CadenceWireMsg::Finalized { .. })));
     // every slot that halted before the crash keeps its one vote
     for slot in committed_before.iter().filter(|s| **s >= Slot(2)) {
@@ -1559,7 +1573,7 @@ fn a_chain_cert_closes_slots_and_forgets_their_records() {
         sim.nodes[0]
             .live
             .iter()
-            .all(|(slot, _, _)| *slot >= Slot(3))
+            .all(|(until, _, _)| until.slot() >= Slot(3))
     );
     // a repeated cert changes nothing
     let len = sim.trace(0).lifecycle.len();
@@ -1913,11 +1927,19 @@ fn a_crash_anywhere_inside_coda_sends_no_conflicting_message() {
         let sent = coda_sent(sim.trace(2), 0, 0);
         let (before, after): (Vec<_>, Vec<_>) = sent.into_iter().partition(|(t, _)| *t <= crash);
         assert_eq!(before.is_empty(), stored.is_empty());
-        for message in &stored {
-            assert!(
-                after.iter().any(|(_, again)| again == message),
-                "crash at D + {offset}: {message:?} is not repeated"
-            );
+        let halted = SlotLifecycle::Halted { slot: Slot(0) };
+        let lifecycle = &sim.trace(2).lifecycle;
+        let halted_before = lifecycle
+            .iter()
+            .any(|(t, event)| *t <= crash && *event == halted);
+        // a halted node owes the others only its Finalized
+        if !halted_before {
+            for message in &stored {
+                assert!(
+                    after.iter().any(|(_, again)| again == message),
+                    "crash at D + {offset}: {message:?} is not repeated"
+                );
+            }
         }
         let mut commits = sim.trace(2).commits.iter();
         let committed = commits.any(|c| c.1 == Slot(0) && c.0 <= crash);

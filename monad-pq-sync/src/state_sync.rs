@@ -43,7 +43,7 @@ pub struct StateSyncConfig {
     pub statesync_to_live: u64,
     pub request_retry: TimestampDelta,
     // the latest own vote is resent this long after the last send.
-    // deviation(F-ss-repeat): no RepeatUntil ends at ExecAgreed
+    // deviation(F-ss-repeat): no SlotStage ends at ExecAgreed
     pub vote_refresh: TimestampDelta,
     // votes kept below the latest certificate's slot
     pub vote_window: u64,

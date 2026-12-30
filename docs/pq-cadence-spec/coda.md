@@ -1,6 +1,6 @@
 # Coda, as implemented
 
-This document says what the code does, and nothing else. It describes the working copy of 2026-12-25: commit `79dad54f5` plus the uncommitted changes in `monad-pq-coda` and `monad-pq-cadence`. Where the code leaves something open, the text says "not specified by the code".
+This document says what the code does, and nothing else. It was read from the code of 2026-12-25 and corrected for the changes since. Where the code leaves something open, the text says "not specified by the code".
 
 File names are shortened as follows.
 
@@ -60,7 +60,7 @@ A `Rule` (`rule.rs:33`) sets the type of the values and says which values the vo
 |---|---|---|
 | Δ | `CodaConfig::delta`, set by the caller; the node's default is 150 ms, marked "todo" there | `coda.rs:42`, `monad-mcp-node/src/config.rs:276` |
 | Timer of the dummy view | 2Δ | `DUMMY_TIMEOUT`, `coda.rs:33` |
-| Timer of a numbered view | 5Δ | `TIMEOUT`, `coda.rs:34` |
+| Timer of a numbered view | 5Δ | `VIEW_TIMEOUT`, `coda.rs:34`. The node's configuration reads it too |
 | The same while the leader is silent | 2Δ | `SILENT_LEADER_TIMEOUT`, `coda.rs:35` |
 | Future views kept per sender | 2 | `lowest_kept`, `coda.rs:339` |
 | CANDIDATE and SAFE values per sender and view | 4 and 4 (`Exact`); n and 2n (`InRange`) | `rule.rs:103`, `rule.rs:133` |
@@ -102,11 +102,11 @@ The **source view** of a message is the view it is stored and discarded with. Fo
 
 **Repetition.** Coda sends each message once. The caller attaches a repeat rule, and the network repeats the message (`monad-pq-net/src/repeater.rs`).
 
-- A slot message repeats until a chain certificate with a cap above the slot (`broadcast`, `chorus.rs:530`).
-- A window message repeats until the cap is above the last slot of the next window (`drain_agreements`, `conductor.rs:485`).
-- Leaving a view, deciding or halting withdraws nothing: messages of old views keep repeating.
-- By default the gap between repeats is 2Δ, and it grows to 4Δ while the slot makes no progress (`monad-pq-node/src/config.rs:208`, `repeater.rs:87`).
-- A wire message above 512 KiB never leaves the validator: the transport drops it, and the network does not repeat it (`fits`, `monad-pq-net/src/wire.rs:87`; `deliver`, `network.rs:82`). Cadence does not split the message that bundles the lanes of a slot. Test: `the_longest_message_crosses_and_a_longer_one_is_dropped_at_the_sender` (`monad-pq-net/src/transport/tests.rs`).
+- A slot message repeats until this validator halts the slot, or until a cap above the slot (`SlotStage::Halted`, `broadcast`, `chorus.rs:542`).
+- A window message repeats until the cap is above the last slot of the next window (`SlotStage::CapAgreed`, `drain_agreements`, `conductor.rs:485`). The halt of the window agreement does not end it.
+- Leaving a view or deciding withdraws nothing: messages of old views keep repeating. The halt of the slot ends the repeats of all its Coda messages.
+- By default the first repeat comes 2Δ after the send. Each later gap is twice the one before, up to 8Δ, plus an offset of at most an eighth of the gap. Nothing sets a gap back (`RepeaterConfig::new`, `repeater.rs:45`; `due`, `repeater.rs:67`).
+- A wire message above 512 KiB never leaves the validator: the transport drops it, and the network does not repeat it (`fits`, `monad-pq-net/src/wire.rs:87`; `deliver`, `network.rs:81`). Cadence does not split the message that bundles the lanes of a slot. Test: `the_longest_message_crosses_and_a_longer_one_is_dropped_at_the_sender` (`monad-pq-net/src/transport/tests.rs`).
 
 ## 4. State
 
@@ -236,16 +236,16 @@ At an expiry the order is: VOTE-1, then SAFE for each qualifying CANDIDATE value
 ### 5.7 Use in a slot
 
 - **CODA-47, creation.** When a slot opens, then Quantum Chorus creates one instance for each lane, also for a lane without a proposer. Coda messages for a slot that is not open are dropped. `Fallback::new`, `fallback.rs:41`; `receive`, `runtime.rs:112`.
-- **CODA-48, input.** When Quantum Chorus adopts a metablock, at the slot deadline + 2Δ or later and at most once for each slot, then every lane gets its entry as input in the same call. This also happens after the slot is finalized, but not after it halted. `adopt`, `chorus.rs:393`; `Fallback::start`, `fallback.rs:57`. Test: `the_adopted_entries_start_every_lane_in_the_same_message` (`chorus/tests.rs`).
-- **CODA-49, sending.** When a call of the slot made lanes send, then their messages go out as one `Coda` message, ordered by lane and then by sending order. `collect_fallback`, `chorus.rs:404`; `drain`, `fallback.rs:87`.
-- **CODA-50, receiving.** When a `Coda` message arrives, then its lane messages are handled in list order. A lane message is dropped if the lane is outside the slot, or if it names a proposal id on a lane without a proposer; the rest of the wire message still counts. Messages from nodes outside the validator table are dropped. `record_message`, `chorus.rs:221`; `may_name`, `context.rs:98`.
-- **CODA-51, decision.** When every lane has decided, then the slot is finalized with these entries on the path `Coda`, unless it is finalized already. EMPTY and `Excluded` both exclude the lane. One undecided lane holds back all. The slot reads `decided()` and ignores the `Decide` output. `decision`, `fallback.rs:107`; `apply_rules`, `chorus.rs:317`. Test: `the_fallback_finalizes_once_every_lane_decided_and_empty_excludes` (`chorus/tests.rs`).
-- **CODA-52, timer.** After each call the slot schedules a wake for the earliest due time over its lanes, if that time changed and there is one. An earlier wake is not cancelled. A Coda wake fires every lane that is due and then runs the rules of the slot, so an outdated wake fires no lane but still runs those rules. No other call of the slot fires a lane. After the halt a wake does nothing. `schedule_coda`, `chorus.rs:561`; `handle_timer`, `chorus.rs:165`; `handle_due`, `fallback.rs:79`.
-- **CODA-53, without Coda.** The slot can also finalize on its fast path, or on a weak set of matching `Finalized` messages, without any decision of Coda. The instances then go on until the halt. `apply_rules`, `chorus.rs:308`.
-- **CODA-54, restart.** When a slot with a Coda record is resumed, then all lanes are rebuilt and their messages are sent again, also if the slot had halted. A record is resumed only when the Conductor has opened the window of its slot; until then it waits, sends nothing, and messages for the slot are dropped. Records below the recovered cap are dropped at the start, and a later chain certificate drops the waiting ones below it. `resume`, `chorus.rs:115`; `Fallback::recover`, `fallback.rs:48`; `open_slots`, `runtime.rs:207`; `start`, `cadence.rs:103`.
+- **CODA-48, input.** When Quantum Chorus adopts a metablock, at the slot deadline + 2Δ or later and at most once for each slot, then every lane gets its entry as input in the same call. This also happens after the slot is finalized, but not after it halted. `adopt`, `chorus.rs:376`; `Fallback::start`, `fallback.rs:57`. Test: `the_adopted_entries_start_every_lane_in_the_same_message` (`chorus/tests.rs`).
+- **CODA-49, sending.** When a call of the slot made lanes send, then their messages go out as one `Coda` message, ordered by lane and then by sending order. `collect_fallback`, `chorus.rs:387`; `drain`, `fallback.rs:87`.
+- **CODA-50, receiving.** When a `Coda` message arrives, then its lane messages are handled in list order. A lane message is dropped if the lane is outside the slot, or if it names a proposal id on a lane without a proposer; the rest of the wire message still counts. Messages from nodes outside the validator table are dropped. `record_message`, `chorus.rs:204`; `may_name`, `context.rs:98`.
+- **CODA-51, decision.** When every lane has decided, then the slot is finalized with these entries on the path `Coda`, unless it is finalized already. EMPTY and `Excluded` both exclude the lane. One undecided lane holds back all. The slot reads `decided()` and ignores the `Decide` output. `decision`, `fallback.rs:107`; `apply_rules`, `chorus.rs:300`. Test: `the_fallback_finalizes_once_every_lane_decided_and_empty_excludes` (`chorus/tests.rs`).
+- **CODA-52, timer.** After each call the slot schedules a wake for the earliest due time over its lanes, if that time changed and there is one. An earlier wake is not cancelled. A Coda wake fires every lane that is due and then runs the rules of the slot, so an outdated wake fires no lane but still runs those rules. No other call of the slot fires a lane. After the halt a wake does nothing. `schedule_coda`, `chorus.rs:580`; `handle_timer`, `chorus.rs:148`; `handle_due`, `fallback.rs:79`.
+- **CODA-53, without Coda.** The slot can also finalize on its fast path, or on a weak set of matching `Finalized` messages, without any decision of Coda. The instances then go on until the halt. `apply_rules`, `chorus.rs:291`.
+- **CODA-54, restart.** When a slot that had not halted is resumed with a Coda record, then all lanes are rebuilt and their messages are sent again. A halted slot rebuilds no lane and sends no Coda message: it sends only its `Finalized` again. A record is resumed only when the Conductor has opened the window of its slot; until then it waits, sends nothing, and messages for the slot are dropped. Records below the recovered cap are dropped at the start, and a later chain certificate drops the waiting ones below it. `resume`, `chorus.rs:115`; `resume_open`, `chorus.rs:460`; `Fallback::recover`, `fallback.rs:48`; `open_slots`, `runtime.rs:207`; `start`, `cadence.rs:103`.
 - **CODA-55, table.** An instance keeps the validator table of the time it was created. `coda_config`, `context.rs:113`.
 - **CODA-56, late entry.** When other validators bring a lane above view 0 before this one adopts, then CODA-3 applies: no VOTE-1 in view 0. Test: `an_adoption_after_the_dummy_view_gives_no_vote_there` (`chorus/tests.rs`).
-- **CODA-57, stop.** When a strong set sent `Finalized` for the metablock this validator finalized, then the slot halts: its instances handle nothing more and are dropped, and their messages keep repeating. A chain certificate above the slot drops them too. `halt`, `chorus.rs:440`; `drop_closed` and `advance_cap`, `slot_manager.rs:87-104`.
+- **CODA-57, stop.** When a strong set sent `Finalized` for the metablock this validator finalized, then the slot halts: its instances handle nothing more and are dropped. Their messages stop repeating at the halt, because they repeat until `Halted` of the slot. A chain certificate above the slot drops them too. `halt`, `chorus.rs:423`; `drop_closed` and `advance_cap`, `slot_manager.rs:87-109`.
 
 ### 5.8 Use for the first deadline of a window
 
@@ -399,13 +399,13 @@ The following properties come from the rules by argument, not from a check in th
 
 ## 8. Persistence and recovery
 
-**What is written.** The record of section 4, whole, whenever a call changed it. For a slot, all lanes are written together inside the slot's record (`SlotPersist.coda`, `persist.rs:78`). For windows, all live windows are written together under one key (`WindowsPersist`, `persist.rs:62`), each with its Coda record, its deadline and whether it halted. Received messages are not written, except the votes in `counted`.
+**What is written.** The record of section 4, whole, whenever a call changed it. For a slot, all lanes are written together inside the slot's record (`SlotPersist.coda`, `persist.rs:79`). For windows, all live windows are written together under one key (`WindowsPersist`, `persist.rs:63`), each with its Coda record, its deadline and whether it halted. Received messages are not written, except the votes in `counted`.
 
 **Encoding.** `[started, view, timer_start, expired, entry_value, sent, counted, decided]` in RLP. The optional fields are lists of zero or one item, and a counted vote is `[validator index, value]` (`message.rs:207-285`). There is no version field. An index of 300 or more does not decode.
 
 **When.** Before any new message or decision of the same call leaves the validator.
 
-1. The slot puts its record in front of the outputs of the call (`save`, `chorus.rs:547`). The Conductor hands out the windows record before its other outputs (`poll`, `conductor.rs:369`).
+1. The slot puts its record in front of the outputs of the call (`save`, `chorus.rs:566`). The Conductor hands out the windows record before its other outputs (`poll`, `conductor.rs:369`).
 2. Cadence holds back all outputs of a call until its records are taken (`collect`, `cadence.rs:126`; `poll_persists`, `cadence.rs:219`).
 3. The node appends the records to the store after each call, and syncs the store once before it releases its own outputs (`monad-pq-node/src/node.rs:144`, `node.rs:354`; `monad-pq-node/src/persist.rs:222`). A failed write or sync stops the process.
 
@@ -420,17 +420,17 @@ Every row was checked against the code. The identifiers are from `docs/pq-node-a
 | Id | Limit | Where |
 |---|---|---|
 | F-instant-order | The network node picks between a received message and a due timer in no fixed order, so CODA-38 can go either way. A leader's SAFE that arrives exactly at entry + 2Δ may come too late. The finding itself is about votes in Quantum Chorus; the same loop drives Coda. | `tokio::select!`, `monad-pq-node/src/async_node.rs:70` |
-| F-coda-repeat-interval, F-repeat-backoff | By default a lost message is repeated 2Δ to 4Δ after it was last sent. That is as long as, or longer than, the 2Δ timers, so one lost message can cost a view. Configuration warnings compare with 5Δ only. (The 4Δ view timeout in the text of the finding is out of date.) | `monad-pq-node/src/config.rs:161`, `config.rs:208` |
+| F-coda-repeat-interval, F-repeat-after-cut | By default the first repeat of a lost message comes 2Δ after its send. That is as long as the 2Δ timers, so one lost message can cost a view. Later gaps grow to 8Δ, and up to 9Δ with the offset, so a message lost in a long cut comes again late. The configuration warns only when the first gap is above the 5Δ view timeout. | `monad-pq-node/src/config.rs:160-171`, `monad-pq-net/src/repeater.rs:29-30` |
 | F-coda-leader-count | Leaders rotate by index, not by stake. Many light faulty validators can lead most views, which costs time. | `coda.rs:47` |
-| F-coda-view-hidden | A commit through Coda does not say which view decided. | `chorus.rs:317` |
+| F-coda-view-hidden | A commit through Coda does not say which view decided. | `chorus.rs:300` |
 | F-cadence-unsigned, F-spoofing | Coda, `Finalized` and window messages are unsigned. Whoever can speak as a weak set of validators can make a validator finalize a well-formed metablock or a window deadline of its choice, and can steer Coda. | `wire: message.rs:155`, `window.rs:211` |
 | F-transport-auth | The transport authenticates a session, but the key of a node is derived from its public id, so today anyone can compute it. | `monad-pq-net/src/transport/sessions.rs:301` |
-| P-persist-received | Received messages are lost in a restart, except `counted`. Recovery needs the peers' repeats, and those end at the chain certificate. | `persist.rs:20`, CODA-44 |
-| F-repeat, F-repeat-overload | Every message of every open slot and live window repeats, also those of views that were left. No code bounds this traffic, and the finding measures a slow recovery on a slow uplink. | `repeater.rs:214`, section 3 |
-| F-repeat-minority | When a chain certificate closes a slot, its Coda messages stop repeating. A validator that was cut off cannot finish the instance and needs Chain Sync. | `repeater.rs:214` |
+| P-persist-received | Received messages are lost in a restart, except `counted`. Recovery needs the peers' repeats, and those end when the peer halts the slot. | `persist.rs:20`, CODA-44 |
+| F-repeat, F-repeat-overload | Every Coda message of every slot that has not halted repeats, also those of views that were left, and every message of every live window. No code bounds this traffic. The finding measured a slow recovery on a slow uplink. The scenario of a full window on a 12 Mbit/s uplink passes. | `repeater.rs:148-165`, section 3 |
+| F-repeat-minority | When the other validators halt a slot, its Coda messages stop repeating, and a chain certificate ends the repeats of `Finalized`. A validator that was cut off cannot finish the instance. It finalizes from `Finalized` before the certificate, and needs Chain Sync after it. | `repeater.rs:148-165` |
 | F-epoch-recipients | A slot message goes to as many validators as the current epoch table has, while the instance keeps the table of its creation. They differ after an epoch change. | `runtime.rs:246`, `context.rs:113` |
 | F-persist-key | The record changed shape and has no version field, so a store from before the rewrite must not be reused. | `message.rs:244` |
-| No id | One correct input and the f faulty validators can be enough for a decision, for every n = 3f + 1 of equal stake, in a window and in a lane of a slot. Validators answer before they have an input (CODA-1). Equal VOTE-1 of these f + 1 in view 0 make everyone send CANDIDATE. The timer of view 0 runs only where there is an input, so the first SAFE come from that one validator and the faulty ones. That is weak support, so the others relay SAFE and enter view 1, where they vote without an input. The decision is still the input of a correct validator, and agreement is not affected. The general claim is shown by argument and a review probe; no test in the repository. The ignored test `a_decision_takes_more_than_f_correct_inputs` states the opposite, and covers only a window with n = 4. | CODA-21, CODA-28, CODA-32, CODA-33; `monad-pq-cadence/src/conductor/long_runs.rs:1934` |
+| No id | One correct input and the f faulty validators can be enough for a decision, for every n = 3f + 1 of equal stake, in a window and in a lane of a slot. Validators answer before they have an input (CODA-1). Equal VOTE-1 of these f + 1 in view 0 make everyone send CANDIDATE. The timer of view 0 runs only where there is an input, so the first SAFE come from that one validator and the faulty ones. That is weak support, so the others relay SAFE and enter view 1, where they vote without an input. The decision is still the input of a correct validator, and agreement is not affected. The general claim is shown by argument and a review probe; no test in the repository. The ignored test `a_decision_takes_more_than_f_correct_inputs` states the opposite, and covers only a window with n = 4. | CODA-21, CODA-28, CODA-32, CODA-33; `monad-pq-cadence/src/conductor/long_runs.rs:1932` |
 | No id | One restart can end a view early for everybody. The restarted validator falls back to the 2Δ timer (CODA-46), and once it hears a strong set of CANDIDATE again it sends SAFE for the next view. If the f faulty validators echo that SAFE, it has weak support, so all others relay it and enter the next view before their own timers fire. This costs at most time; it does not affect safety. Shown by argument and a review probe; no test in the repository. | CODA-21, CODA-33, CODA-46 |
 
 The other findings about Coda name no open defect. These describe behaviour that is specified above:

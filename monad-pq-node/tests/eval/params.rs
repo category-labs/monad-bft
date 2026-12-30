@@ -199,12 +199,12 @@ pub struct Params {
     // threads; unset: parallel on the default pool from PARALLEL_FROM_N
     // validators on, else sequential. Results do not depend on it.
     pub threads: Option<usize>,
-    // [pq].repeater_interval_ms (unset: the node's default, twice delta);
+    // [pq].repeater_first_gap_ms (unset: the node's default, twice delta);
     // EVAL_REPEATER_MS
-    pub repeater_ms: Option<u64>,
-    // [pq].repeater_backoff_limit_ms (unset: the node's default, twice the
-    // interval); EVAL_REPEATER_BACKOFF_MS
-    pub repeater_backoff_ms: Option<u64>,
+    pub repeater_first_gap_ms: Option<u64>,
+    // [pq].repeater_max_gap_ms (unset: the node's default, 8 delta);
+    // EVAL_REPEATER_BACKOFF_MS
+    pub repeater_max_gap_ms: Option<u64>,
     // every occupied lane carries a proposal of exactly this many bytes
     // (unset: random payloads of at most 4 KiB); EVAL_PAYLOAD_BYTES
     pub payload_bytes: Option<usize>,
@@ -343,11 +343,11 @@ impl Params {
                 .ok()
                 .filter(|v| !v.is_empty())
                 .map(|v| v.trim().parse().expect("MCP_SIM_THREADS")),
-            repeater_ms: std::env::var("EVAL_REPEATER_MS")
+            repeater_first_gap_ms: std::env::var("EVAL_REPEATER_MS")
                 .ok()
                 .filter(|v| !v.is_empty())
                 .map(|v| v.trim().parse().expect("EVAL_REPEATER_MS")),
-            repeater_backoff_ms: std::env::var("EVAL_REPEATER_BACKOFF_MS")
+            repeater_max_gap_ms: std::env::var("EVAL_REPEATER_BACKOFF_MS")
                 .ok()
                 .filter(|v| !v.is_empty())
                 .map(|v| v.trim().parse().expect("EVAL_REPEATER_BACKOFF_MS")),

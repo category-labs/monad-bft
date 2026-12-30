@@ -4,7 +4,7 @@
 # Timing (loopback RTT is ~0.1 ms, so delta is a safety margin, not a
 # network bound): delta 50 ms and slot_interval 100 ms, as the mcp explorer
 # e2e; propose_before_deadline 200 ms (two slots of lead, the mcp demo's
-# value: 500 adds ~400 ms per tx); the repeater at 2 delta (the [pq]
+# value: 500 adds ~400 ms per tx); the first repeat after 2 delta (the [pq]
 # default, well under Coda's 5 delta view timeout). Override with
 # PQ_DELTA_MS, PQ_SLOT_MS, PQ_LEAD_MS, PQ_REPEAT_MS, PQ_ROTATION_SLACK
 # (0 leaves one lane always vacant: e2e.sh's all-lanes wait then times out
@@ -113,7 +113,7 @@ EOF
             cat << EOF
 
 [pq]
-repeater_interval_ms = $repeat_ms
+repeater_first_gap_ms = $repeat_ms
 persist_dir = "$run_dir/persist-$i"
 EOF
         } > "$run_dir/node-$i.toml"

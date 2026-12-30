@@ -40,13 +40,20 @@ pub use monad_mcp_cadence::stub::{
     types::{ProposalId, SignedProposalHeader},
 };
 pub use monad_mcp_common::{
-    Inbound, Lane, Lanes, Outbound, Proposal, ProposalScope, Qos, Recipients, RepeatUntil, Slot,
-    Timestamp, TimestampDelta, ValidatorIndex, ValidatorSet, WirePriority, stub::NodeId,
+    Inbound, Lane, Lanes, Proposal, ProposalScope, Recipients, Slot, Timestamp, TimestampDelta,
+    ValidatorIndex, ValidatorSet, WirePriority, stub::NodeId,
 };
 pub use monad_mcp_epoch::stub::EpochHandle;
 pub use monad_mcp_ledger::Tx;
 
-pub use self::{lifecycle::SlotLifecycle, persist::PersistCommand};
+pub use self::{
+    lifecycle::{SlotLifecycle, SlotStage},
+    network::Qos,
+    persist::PersistCommand,
+};
+
+// A message on its way out, under the PQ delivery contract unless Q says otherwise.
+pub type Outbound<M, R = Recipients, Q = Qos> = monad_mcp_common::Outbound<M, R, Q>;
 
 // A metablock: one entry per proposer lane. Coda's EMPTY never leaves
 // Cadence: it is mapped to Excluded before a commit (Alg. 1, line

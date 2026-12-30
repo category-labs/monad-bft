@@ -43,8 +43,8 @@ use bytes::Bytes;
 use monad_mcp_common::spec::ProposalHeader as _;
 use monad_pq_api::{
     Component, Entry, EpochHandle, Inbound, Lane, Lanes, Metablock, NodeId, Outbound,
-    PersistCommand, ProposalId, ProposalScope, Qos, Recipients, RepeatUntil, SignedProposalHeader,
-    Slot, SlotLifecycle, Timestamp, TimestampDelta, ValidatorSet,
+    PersistCommand, ProposalId, ProposalScope, Qos, Recipients, SignedProposalHeader, Slot,
+    SlotLifecycle, SlotStage, Timestamp, TimestampDelta, ValidatorSet,
     chain_sync::{
         BlockEntry, ChainCert, ChainHash, ChainSyncInput, ChainSyncMessage, ChainSyncOutput,
         ChainVote,
@@ -337,7 +337,7 @@ impl ChainSync {
     }
 
     fn handle_lifecycle(&mut self, event: SlotLifecycle) {
-        // Opened, Completed and ExecAgreed carry nothing the log needs: a
+        // Opened, Halted and ExecAgreed carry nothing the log needs: a
         // slot's data are overdue relative to its acceptance, deviation(F-cs-lifecycle)
         if let SlotLifecycle::CapAgreed { cap } = event {
             self.prune_votes(cap);
@@ -595,10 +595,7 @@ impl ChainSync {
             self.latest_vote = Some(vote);
         }
         self.last_vote_at = Some(now);
-        let qos = Qos {
-            repeat_until: Some(RepeatUntil::CapAdvanced(slot)),
-            ..Qos::default()
-        };
+        let qos = Qos::default().repeat_until(SlotStage::CapAgreed(slot));
         self.outbox.push_back(ChainSyncOutput::Send(Outbound {
             to: Recipients::Validators(slot, electorate.everyone()),
             message: ChainSyncMessage::ChainVote(vote),

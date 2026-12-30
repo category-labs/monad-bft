@@ -29,7 +29,7 @@ use crate::harness::{
 
 const SEED: u64 = 0x1055;
 const SLOTS: u64 = 60;
-// Random loss alone rarely stalls a slot past the repeat interval (2 delta),
+// Random loss alone rarely stalls a slot past the first repeat (2 delta),
 // so the first copy of every Cadence message of these slots is lost too.
 const FIRST_COPIES_LOST: Range<u64> = 20..22;
 

@@ -70,8 +70,8 @@ thread count, either domain layout). Run large jobs under a memory cap
 | `EVAL_PAYLOAD_BYTES` | unset | every occupied lane carries a proposal of exactly this many bytes (the node's `source = "fixed"`; 1 to 1 048 576, the most the DA scheme encodes) instead of the random payloads of at most 4 KiB; `params.payload_bytes`. See [Proposal size](#proposal-size) |
 | `EVAL_CUTOFF` | `remote` | the validators S5 cuts off: `remote` (the f most remote) or `regions:SGP+TYO` (every validator in these regions of the table: a regional outage); at least one and at most f, else the run panics. The variant name gains `-<regions>`. See [Partitions](#partitions) |
 | `EVAL_SAMPLE_MS` | unset | a `sample` checkpoint in `phases` every this many ms of virtual time from the genesis deadline; every checkpoint then carries `sent_bytes_by_node`, the bytes each validator sent so far: traffic over time and its peaks; `params.sample_ms` |
-| `EVAL_REPEATER_MS` | unset: 2Δ | `[pq].repeater_interval_ms`; unset keeps the node's default, twice Δ. It must stay well below Coda's view timeout of 4Δ |
-| `EVAL_REPEATER_BACKOFF_MS` | unset: twice the interval | `[pq].repeater_backoff_limit_ms`: the longest gap between the repeats of a slot without progress; the interval itself turns the back-off off. The default, 4Δ, is as long as Coda's view timeout, so a lost message can cost a view |
+| `EVAL_REPEATER_MS` | unset: 2Δ | `[pq].repeater_first_gap_ms`: the gap from a send to its first repeat; unset keeps the node's default, twice Δ. It must stay well below Coda's view timeout of 4Δ |
+| `EVAL_REPEATER_BACKOFF_MS` | unset: 8Δ | `[pq].repeater_max_gap_ms`: the longest gap between two repeats; the gap doubles up to it and nothing resets it. The first gap itself turns the back-off off |
 | `EVAL_OUT` | unset | directory for the JSON records; unset: stdout only |
 | `EVAL_LABEL` | `unlabeled` | stored in every record, e.g. `baseline` |
 | `MCP_SIM_THREADS` | unset | `0`: the sequential engine; `k`: the parallel engine on `k` threads (domains: `EVAL_DOMAINS`); unset: parallel on the default pool from n = 32 on, else sequential. Recorded as `params.engine`; compare wall times only between runs on the same engine |
@@ -125,7 +125,7 @@ link; jitter U[0, 3 ms] per message; a 1 Gbit/s serial uplink per validator
 node sends at high priority (a high-priority message waits behind at most
 one other); clock offsets normal(0, 4 ms) per validator (the node reads sim
 time plus its offset; the times in the records are sim time); no loss (S3
-adds it). τ = 100 ms; the seal lead is Δ; the repeater interval 2Δ, backing off to 4Δ.
+adds it). τ = 100 ms; the seal lead is Δ; the first repeat after 2Δ, the gap doubling up to 8Δ.
 
 Modelled: latency by geography, jitter, uplink bandwidth and queueing, clock
 offsets, loss, partitions. Not modelled: CPU time of any kind (signatures,
@@ -262,7 +262,8 @@ ledger of the metrics is the node's emitted blocks.
 - From the node's lifecycle events (`adapter.rs`): `nodes[].max_open` (most
   slot instances open at once; Cadence opens windows of 100 slots),
   `opened`, `opened_late` (opened after their deadline), `completed` (halted
-  on a quorum of Finalized), `closed_unhalted` (closed by CapAgreed before
+  on a quorum of Finalized; the node's `Halted` after a CapAgreed that
+  covers the slot is not counted), `closed_unhalted` (closed by CapAgreed before
   they halted, which is common: a slot's chain cert often precedes its
   quorum of Finalized), `closed_uncommitted` (closed by CapAgreed without a
   Cadence commit here: skipped, to come by Chain Sync), `cap_jumps` (caps
@@ -375,7 +376,7 @@ the suite's throughput figures under faults.
   below its anchor: they count as `gaps` and `backlog_missing`.
 - A restart recovers from the node's persisted stores; there is no boot
   guard. A late node starts with empty stores.
-- Lifecycle: Opened, Completed, CapAgreed (closes slots), ExecAgreed. The
+- Lifecycle: Opened, Halted, CapAgreed (closes slots), ExecAgreed. The
   node reports no entry into Coda and no deciding view: `coda_views` is read
   from the wire, and there is no `max_fallback`.
 - The node emits no evidence records: an equivocation is visible in
@@ -385,8 +386,8 @@ the suite's throughput figures under faults.
   held back, they follow a commit.
 - `withhold_before_deadline` is 0 as in the node's default and its scripts,
   not just below the seal lead; `EVAL_WITHHOLD_MS` sets it.
-- The repeater interval is the node's 2Δ unless `EVAL_REPEATER_MS` is set,
-  and its back-off limit twice that unless `EVAL_REPEATER_BACKOFF_MS` is;
+- The repeater's first gap is the node's 2Δ unless `EVAL_REPEATER_MS` is
+  set, and its max gap the node's 8Δ unless `EVAL_REPEATER_BACKOFF_MS` is;
   there is no certificate retention to set.
 
 ## What the suite needs from the node (keep these working)
@@ -402,8 +403,8 @@ the suite's throughput figures under faults.
   Observed}`; `LedgerRecord` (`entry`, `path`, `proposers`);
   `router::{Router, NodeRouter, Effect, Routed, Sink, Observation}`.
 - `Config` (`node`, with `node.proposal.source` and `max_payload_bytes` for
-  the fixed proposal size, `pq.repeater_interval_ms`,
-  `pq.repeater_backoff_limit_ms`, `repeater()`).
+  the fixed proposal size, `pq.repeater_first_gap_ms`,
+  `pq.repeater_max_gap_ms`, `repeater()`).
 - `adapter.rs` is the file that knows the node: how lifecycle events and
   commit paths read (`life_of`, `path_name`), the signature size model, the
   DA scheme, node knobs (`tune`).

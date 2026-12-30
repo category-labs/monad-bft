@@ -331,8 +331,14 @@ impl Model {
             self.count("tolerated: a crash lost a chunk before the vote");
         }
         let state = &mut self.state;
-        let vote = state.vote_sent.as_deref().map(vote_message);
-        let path_vote = state.path_vote_sent.as_deref().map(path_vote_message);
+        // a halted node owes the others only its Finalized
+        let (vote, path_vote) = match state.halted {
+            true => (None, None),
+            false => (
+                state.vote_sent.as_deref().map(vote_message),
+                state.path_vote_sent.as_deref().map(path_vote_message),
+            ),
+        };
         let finalized = state.finalized.clone();
         let messages = [vote, path_vote, finalized.clone().map(Message::Finalized)];
         let messages = messages.into_iter().flatten().map(Output::Broadcast);
@@ -695,12 +701,17 @@ impl<'a> Lockstep<'a> {
                 self.wakes = vec![(at(D), None)];
                 self.ours = QuantumChorus::recover(self.case.context(), at(D), record);
                 self.model.forget();
+                let halted = self.model.state.halted;
                 for coda in &mut self.codas {
                     let record = coda.persistent().clone();
                     if !record.sent.is_empty() {
                         self.model.count("a Coda that sent something restarts");
                     }
                     *coda = Coda::recover(self.case.coda_config(), record, at(now));
+                    // Coda messages repeat only until the halt
+                    if halted {
+                        while coda.poll().is_some() {}
+                    }
                 }
                 self.ours.resume(at(now));
                 self.judge(now)?;

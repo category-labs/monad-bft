@@ -22,8 +22,8 @@
 use std::collections::BTreeSet;
 
 use monad_pq_api::{
-    CommitPath, Entry, Inbound, Metablock, NodeId, Outbound, Proposal, ProposalScope, Recipients,
-    Slot, SlotLifecycle, Timestamp,
+    CommitPath, Entry, Inbound, Metablock, NodeId, Outbound, Proposal, ProposalScope, Qos,
+    Recipients, Slot, SlotLifecycle, Timestamp,
     cadence::{CadenceInput, CadenceOutput},
     chain_sync::{BlockEntry, ChainSyncInput, ChainSyncOutput},
     da::{DAInput, DAMessage, DAOutput, Scheme},
@@ -255,7 +255,7 @@ fn route_cadence<W>(output: CadenceOutput<CadenceWireMsg>, sink: &mut impl Sink<
             sink.send(Routed::Network(NetworkInput::Send(outbound)));
         }
         CadenceOutput::Lifecycle(event) => {
-            // not drawn: Lifecycle; the repeater ends at CapAgreed (F-repeat)
+            // not drawn: Lifecycle; the repeater ends at Halted and CapAgreed
             sink.send(Routed::Network(NetworkInput::Lifecycle(event)));
             // not drawn: Lifecycle
             sink.send(Routed::Da(DAInput::Lifecycle(event)));
@@ -322,6 +322,8 @@ fn route_da<W>(output: DAOutput, sink: &mut impl Sink<Routed<W>>) {
                 DAMessage::Dissemination(message) => AppMessage::Chunk(message),
                 DAMessage::Pull(message) => AppMessage::Pull(message),
             };
+            // sent once: late data is pulled
+            let qos = Qos::default().with_priority(qos.priority);
             let outbound = Outbound { to, message, qos };
             sink.send(Routed::Network(NetworkInput::Send(outbound)));
         }

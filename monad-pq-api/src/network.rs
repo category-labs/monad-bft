@@ -14,11 +14,33 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use crate::{
-    EpochHandle, Inbound, NodeId, Outbound, SlotLifecycle, WirePriority,
+    EpochHandle, Inbound, NodeId, Outbound, SlotLifecycle, SlotStage, WirePriority,
     chain_sync::ChainSyncMessage,
     da::{Dissemination, Pull, SignedHeaderMsg},
     state_sync::StateSyncMessage,
 };
+
+// The delivery contract of a message.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Qos {
+    pub priority: WirePriority,
+    // None: the message is sent once
+    pub repeat_until: Option<SlotStage>,
+}
+
+impl Qos {
+    pub fn with_priority(self, priority: WirePriority) -> Self {
+        Self { priority, ..self }
+    }
+
+    pub fn repeat_until(self, stage: SlotStage) -> Self {
+        let repeat_until = Some(stage);
+        Self {
+            repeat_until,
+            ..self
+        }
+    }
+}
 
 // what the transport takes: the node ids of the recipients, without this node
 pub type WireOutbound<W> = Outbound<W, Vec<NodeId>, WirePriority>;

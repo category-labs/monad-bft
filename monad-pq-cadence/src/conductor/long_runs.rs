@@ -26,9 +26,7 @@ use std::{
 
 use alloy_rlp::{Decodable, encode};
 use monad_mcp_epoch::stub::EpochHandle;
-use monad_pq_api::{
-    NodeId, Recipients, RepeatUntil, Slot, Timestamp, TimestampDelta, ValidatorSet,
-};
+use monad_pq_api::{NodeId, Recipients, Slot, SlotStage, Timestamp, TimestampDelta, ValidatorSet};
 use monad_pq_coda::{CodaMessage, CodaPersist, DUMMY_VIEW, Step, View};
 use monad_pq_test_util::epoch_of;
 
@@ -1124,7 +1122,7 @@ impl World {
                     assert_eq!(outbound.to, Recipients::Validators(slot, everyone));
                     // the input to the next window needs this one
                     let until = Slot(slot.get() + 2 * size - 1);
-                    let expected = Some(RepeatUntil::CapAdvanced(until));
+                    let expected = Some(SlotStage::CapAgreed(until));
                     assert_eq!(outbound.qos.repeat_until, expected, "the last reader");
                     self.check_statement(id, slot.get() / size, &message, &before);
                     self.broadcast(id, slot, &message);

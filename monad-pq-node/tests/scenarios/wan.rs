@@ -266,10 +266,7 @@ fn a_long_stall_with_large_votes_recovers_on_a_narrow_uplink() {
 }
 
 // The worst case is a stall just after a window opened, with 110 slots open.
-// With 12 Mbit/s the repeats of their votes alone are more than the uplink
-// carries, and the next window is not open 30 s after the heal.
 #[test]
-#[ignore = "F-repeat-overload: after a stall the repeats of a full window of open slots exceed a narrow uplink, and the next window opens more than 30 s after the heal"]
 fn a_long_stall_of_a_full_window_recovers_on_a_narrow_uplink() {
     let stall = Stall {
         from: 90,

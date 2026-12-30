@@ -15,11 +15,10 @@
 
 use std::collections::VecDeque;
 
-use monad_mcp_common::{SlotScoped, spec::ValidatorData as _};
+use monad_mcp_common::spec::ValidatorData as _;
 use monad_pq_api::{
-    Component, EpochHandle, Inbound, NodeId, Outbound, Qos, Recipients, RepeatUntil, Slot,
-    Timestamp, WirePriority,
-    network::{AppMessage, NetworkInput, NetworkOutput, WireInbound},
+    Component, EpochHandle, Inbound, NodeId, Outbound, Qos, Recipients, Timestamp, WirePriority,
+    network::{AppMessage, NetworkInput, NetworkOutput, WireInbound, WireOutbound},
 };
 
 pub use crate::repeater::RepeaterConfig;
@@ -83,22 +82,19 @@ impl<C, W> Network<C, W> {
     where
         W: Clone + PartialEq + Fits,
     {
-        // deviation(F-repeat): both events end at the cap; see the repeater
-        let slot = qos.repeat_until.map(|until| match until {
-            RepeatUntil::Commit(slot) | RepeatUntil::CapAdvanced(slot) => slot,
-        });
         // a message the transport drops is not repeated: it would be dropped
         // and warned of at every tick
         let repeatable = message.fits();
-        if let (Some(slot), Some(repeater), true) = (slot, &mut self.repeater, repeatable) {
-            let repeat = Outbound {
+        let until = qos.repeat_until.filter(|_| repeatable);
+        if let (Some(until), Some(repeater)) = (until, &mut self.repeater) {
+            let repeat = WireOutbound {
                 to: to.clone(),
                 message: message.clone(),
                 qos: WirePriority::Regular,
             };
-            repeater.record(now, slot, repeat);
+            repeater.record(now, until, repeat);
         }
-        let to_wire = Outbound {
+        let to_wire = WireOutbound {
             to,
             message,
             qos: qos.priority,
@@ -119,37 +115,15 @@ impl<C, W> Network<C, W> {
 
     fn receive(&mut self, inbound: WireInbound<W>)
     where
-        C: SlotScoped,
         W: Wire<AppMessage<C>>,
     {
         let Inbound { sender, message } = inbound;
         match W::from_wire(message) {
             Ok(message) => {
-                if let AppMessage::Cadence(cadence) = &message {
-                    self.heard(cadence.slot(), sender);
-                }
                 let received = Inbound { sender, message };
                 self.outbox.push_back(NetworkOutput::Received(received));
             }
             Err(error) => tracing::debug!(?sender, ?error, "malformed message"),
-        }
-    }
-
-    // deviation(F-repeat-backoff): the first Cadence message of a validator
-    // on a slot is progress, whatever it says: the peer reaches this node
-    // (again), so the slots it was not heard on go back to the interval.
-    // The message is not verified here; a forged one costs one reset per
-    // validator and slot, to the rate every slot had without the back-off.
-    fn heard(&mut self, slot: Slot, sender: NodeId) {
-        let Some(repeater) = &mut self.repeater else {
-            return;
-        };
-        if sender == self.node_id || !repeater.is_new_peer(slot, &sender) {
-            return;
-        }
-        let validators = self.epoch_handle.validators_at(slot).ok();
-        if validators.is_some_and(|table| table.index_of(&sender).is_some()) {
-            repeater.heard(slot, sender);
         }
     }
 
@@ -182,7 +156,7 @@ fn node_ids(to: &Recipients, epoch_handle: &EpochHandle) -> Option<Vec<NodeId>> 
     Some(nodes)
 }
 
-impl<C: SlotScoped, W: Wire<AppMessage<C>>> Component for Network<C, W> {
+impl<C, W: Wire<AppMessage<C>>> Component for Network<C, W> {
     type Input = NetworkInput<AppMessage<C>, W>;
     type Output = NetworkOutput<AppMessage<C>, W>;
     // the repeater is not persisted: Cadence re-sends from its own recovered
@@ -200,9 +174,6 @@ impl<C: SlotScoped, W: Wire<AppMessage<C>>> Component for Network<C, W> {
                 }
             }
             NetworkInput::Epoch(epoch_handle) => self.epoch_handle = epoch_handle,
-        }
-        if let Some(repeater) = &mut self.repeater {
-            repeater.arm(now);
         }
     }
 
@@ -223,7 +194,7 @@ impl<C: SlotScoped, W: Wire<AppMessage<C>>> Component for Network<C, W> {
 mod tests {
     use bytes::Bytes;
     use monad_mcp_common::{TimestampDelta, ValidatorSet};
-    use monad_pq_api::{SlotLifecycle, ValidatorIndex};
+    use monad_pq_api::{Slot, SlotLifecycle, SlotStage, ValidatorIndex};
 
     use super::*;
     use crate::{
@@ -231,7 +202,7 @@ mod tests {
         wire::WireMessage,
     };
 
-    const INTERVAL: TimestampDelta = TimestampDelta::from_millis(5_000);
+    const FIRST_GAP: TimestampDelta = TimestampDelta::from_millis(5_000);
     const SLOT: Slot = Slot(3);
 
     type Msg = AppMessage<Dummy>;
@@ -249,8 +220,8 @@ mod tests {
     // node 0 of three validators, with a repeater
     fn network<W>() -> Network<Dummy, W> {
         let repeater = RepeaterConfig {
-            interval: INTERVAL,
-            backoff_limit: INTERVAL.checked_mul(4).unwrap(),
+            first_gap: FIRST_GAP,
+            max_gap: FIRST_GAP.checked_mul(4).unwrap(),
         };
         Network::new(node(0), epoch(3)).with_repeater(repeater)
     }
@@ -266,6 +237,16 @@ mod tests {
             message: message(value),
             qos: Qos::default(),
         }
+    }
+
+    fn repeated_until(to: Recipients, value: u64, until: SlotStage) -> Outbound<Msg> {
+        let qos = Qos::default().repeat_until(until);
+        outbound(to, value).with_qos(qos)
+    }
+
+    fn high(to: Recipients, value: u64) -> Outbound<Msg> {
+        let qos = Qos::default().with_priority(WirePriority::High);
+        outbound(to, value).with_qos(qos)
     }
 
     fn ids(ids: &[u64]) -> Vec<NodeId> {
@@ -345,7 +326,7 @@ mod tests {
     #[test]
     fn a_message_to_this_node_only_loops_back() {
         let mut network: Bytes_ = network();
-        let high = outbound(Recipients::Node(node(0)), 1).with_priority(WirePriority::High);
+        let high = high(Recipients::Node(node(0)), 1);
         network.handle(at(0), NetworkInput::Send(high));
         assert_eq!(summary(outputs(&mut network)), summary(vec![own(1)]));
         assert_eq!(network.next_due(), None);
@@ -431,7 +412,7 @@ mod tests {
     #[test]
     fn a_prioritized_message_keeps_its_priority_on_the_wire() {
         let mut network: Bytes_ = network();
-        let request = outbound(nodes(&[2]), 1).with_priority(WirePriority::High);
+        let request = high(nodes(&[2]), 1);
         network.handle(at(0), NetworkInput::Send(request));
         let outputs = outputs(&mut network);
         let [NetworkOutput::ToWire(sent)] = outputs.as_slice() else {
@@ -440,43 +421,76 @@ mod tests {
         assert_eq!(sent.qos, WirePriority::High);
     }
 
-    // a slot's broadcast repeats after the slot halts, and stops at the cap
+    // the repeat due, and what it sent
+    fn repeat_due(network: &mut Bytes_) -> Vec<NetworkOutput<Msg, WireMessage>> {
+        let due = network.next_due().expect("armed");
+        network.handle_due(due);
+        outputs(network)
+    }
+
     #[test]
-    fn a_repeat_stops_at_cap_agreed_and_not_at_completed() {
-        for until in [RepeatUntil::Commit(SLOT), RepeatUntil::CapAdvanced(SLOT)] {
-            let mut network: Bytes_ = network();
-            let vote = outbound(validators(&[0, 1]), 1).repeat_until(until);
-            network.handle(at(0), NetworkInput::Send(vote));
-            assert_eq!(
-                summary(outputs(&mut network)),
-                summary(vec![to_wire(ids(&[1]), wire(1)), own(1)])
-            );
+    fn a_message_until_the_halt_repeats_until_its_slot_halts() {
+        let mut network: Bytes_ = network();
+        let vote = repeated_until(validators(&[0, 1]), 1, SlotStage::Halted(SLOT));
+        network.handle(at(0), NetworkInput::Send(vote));
+        assert_eq!(
+            summary(outputs(&mut network)),
+            summary(vec![to_wire(ids(&[1]), wire(1)), own(1)])
+        );
+        assert!(network.next_due() >= Some(at(5_000)));
+        assert_eq!(
+            summary(repeat_due(&mut network)),
+            summary(vec![to_wire(ids(&[1]), wire(1))])
+        );
 
-            assert_eq!(network.next_due(), Some(at(5_000)));
-            network.handle_due(at(5_000));
-            assert_eq!(
-                summary(outputs(&mut network)),
-                summary(vec![to_wire(ids(&[1]), wire(1))])
-            );
+        // another slot halts, then this one
+        let other = SlotLifecycle::Halted { slot: Slot(4) };
+        network.handle(at(6_000), NetworkInput::Lifecycle(other));
+        assert_eq!(repeat_due(&mut network).len(), 1);
+        let halted = SlotLifecycle::Halted { slot: SLOT };
+        network.handle(at(20_000), NetworkInput::Lifecycle(halted));
+        assert_eq!(network.next_due(), None);
+    }
 
-            // the slot halts locally, and the repeats go on
-            let completed = SlotLifecycle::Completed { slot: SLOT };
-            network.handle(at(6_000), NetworkInput::Lifecycle(completed));
-            network.handle_due(at(10_000));
-            assert_eq!(outputs(&mut network).len(), 1);
+    // a slot's Finalized repeats after the slot halts, and stops at the cap
+    #[test]
+    fn a_message_until_the_cap_repeats_after_the_halt_and_stops_at_the_cap() {
+        let mut network: Bytes_ = network();
+        let finalized = repeated_until(validators(&[0, 1]), 1, SlotStage::CapAgreed(SLOT));
+        network.handle(at(0), NetworkInput::Send(finalized));
+        outputs(&mut network);
 
-            // a cap at the slot does not stop it, one past does
-            let cap = SlotLifecycle::CapAgreed { cap: SLOT };
-            network.handle(at(11_000), NetworkInput::Lifecycle(cap));
-            network.handle_due(at(15_000));
-            assert_eq!(outputs(&mut network).len(), 1);
+        let halted = SlotLifecycle::Halted { slot: SLOT };
+        network.handle(at(1_000), NetworkInput::Lifecycle(halted));
+        assert_eq!(repeat_due(&mut network).len(), 1);
 
-            let cap = SlotLifecycle::CapAgreed { cap: Slot(4) };
-            network.handle(at(16_000), NetworkInput::Lifecycle(cap));
-            network.handle_due(at(20_000));
-            assert!(outputs(&mut network).is_empty());
-            assert_eq!(network.next_due(), None);
+        // a cap at the slot does not stop it, one past does
+        let cap = SlotLifecycle::CapAgreed { cap: SLOT };
+        network.handle(at(11_000), NetworkInput::Lifecycle(cap));
+        assert_eq!(repeat_due(&mut network).len(), 1);
+
+        let cap = SlotLifecycle::CapAgreed { cap: Slot(4) };
+        network.handle(at(40_000), NetworkInput::Lifecycle(cap));
+        assert_eq!(network.next_due(), None);
+    }
+
+    // a message of a peer is no reason to repeat sooner
+    #[test]
+    fn a_received_message_does_not_move_a_repeat() {
+        let mut network: Bytes_ = network();
+        let vote = repeated_until(validators(&[0, 1, 2]), 1, SlotStage::Halted(SLOT));
+        network.handle(at(0), NetworkInput::Send(vote));
+        for _ in 0..3 {
+            repeat_due(&mut network);
         }
+        let due = network.next_due();
+
+        let from_peer = WireInbound {
+            sender: node(1),
+            message: wire(SLOT.0),
+        };
+        network.handle(at(36_000), NetworkInput::FromWire(from_peer));
+        assert_eq!(network.next_due(), due);
     }
 
     #[test]
@@ -487,19 +501,12 @@ mod tests {
             let mut network: Bytes_ = network();
             let large = WireMessage::Cadence(Bytes::from(vec![0; len]));
             assert_eq!(large.fits(), repeats);
-            let to = ids(&[1]);
-            let qos = Qos::default();
-            let vote = Outbound {
-                to,
-                message: large,
-                qos,
-            };
-            let vote = vote.repeat_until(RepeatUntil::CapAdvanced(SLOT));
+            let qos = Qos::default().repeat_until(SlotStage::CapAgreed(SLOT));
             // a raw wire message cannot be sent through `Send`; deliver directly
-            network.deliver(at(0), vote.to, vote.message, vote.qos);
+            network.deliver(at(0), ids(&[1]), large, qos);
             assert_eq!(outputs(&mut network).len(), 1);
-            let completed = SlotLifecycle::Completed { slot: SLOT };
-            network.handle(at(0), NetworkInput::Lifecycle(completed));
+            let halted = SlotLifecycle::Halted { slot: SLOT };
+            network.handle(at(0), NetworkInput::Lifecycle(halted));
             assert_eq!(network.next_due().is_some(), repeats);
         }
     }
@@ -511,55 +518,8 @@ mod tests {
         assert_eq!(network.next_due(), None);
 
         let mut bare: Bytes_ = Network::new(node(0), epoch(3));
-        let vote = outbound(nodes(&[1]), 1).repeat_until(RepeatUntil::Commit(SLOT));
+        let vote = repeated_until(nodes(&[1]), 1, SlotStage::Halted(SLOT));
         bare.handle(at(0), NetworkInput::Send(vote));
         assert_eq!(bare.next_due(), None);
-    }
-
-    // deviation(F-repeat-backoff)
-    #[test]
-    fn the_first_cadence_message_of_a_validator_ends_the_back_off_of_its_slot() {
-        let from = |sender: u64, message: WireMessage| {
-            NetworkInput::FromWire(WireInbound {
-                sender: node(sender),
-                message,
-            })
-        };
-        let mut network: Bytes_ = network();
-        let vote = outbound(validators(&[0, 1, 2]), 1).repeat_until(RepeatUntil::CapAdvanced(SLOT));
-        network.handle(at(0), NetworkInput::Send(vote));
-        // the interval four times, then twice it, then the limit
-        for due in [5_000, 10_000, 15_000, 20_000, 30_000] {
-            assert_eq!(network.next_due(), Some(at(due)));
-            network.handle_due(at(due));
-        }
-        assert_eq!(network.next_due(), Some(at(50_000)));
-        outputs(&mut network);
-
-        // no progress: this node's id, a node outside the table, another
-        // slot, another kind of message, a malformed message
-        let other_slot = wire(SLOT.0 + 1);
-        let chain_sync = WireMessage::ChainSync(wire(SLOT.0).payload().clone());
-        let junk = WireMessage::Cadence(Bytes::from_static(b"junk"));
-        network.handle(at(31_000), from(0, wire(SLOT.0)));
-        network.handle(at(31_000), from(7, wire(SLOT.0)));
-        network.handle(at(31_000), from(1, other_slot));
-        network.handle(at(31_000), from(1, chain_sync));
-        network.handle(at(31_000), from(1, junk));
-        assert_eq!(network.next_due(), Some(at(50_000)));
-
-        // a validator on the slot: back to the interval after the last send
-        network.handle(at(32_000), from(1, wire(SLOT.0)));
-        assert_eq!(network.next_due(), Some(at(35_000)));
-        // its next message is no progress
-        for due in [35_000, 40_000, 45_000, 50_000, 60_000] {
-            network.handle(at(due - 1), from(1, wire(SLOT.0)));
-            assert_eq!(network.next_due(), Some(at(due)));
-            network.handle_due(at(due));
-        }
-        assert_eq!(network.next_due(), Some(at(80_000)));
-        // the other validator, late: the repeat is due at once
-        network.handle(at(70_000), from(2, wire(SLOT.0)));
-        assert_eq!(network.next_due(), Some(at(65_000)));
     }
 }

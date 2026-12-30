@@ -24,7 +24,7 @@ f is the largest number of faulty validators, Δ the longest message delay. "The
 | 2 | A node gives up on missing proposal data at 2Δ after the deadline, whatever the votes say. | P-fallback-wait | A speculative commit can be reversed with nobody at fault. An earlier version waited until 3Δ and for f+1 votes against the proposal. Nothing uses speculative commits yet. | Decision: restore the earlier rule, together with Data Availability persistence |
 | 3 | Votes carry no data chunks, unlike Algorithm 1 of the paper. | P-no-chunks | f+1 votes do not guarantee that the data can be recovered. | Decision |
 | 4 | No evidence of misbehaviour is kept: signatures are discarded and a conflicting vote is dropped. Signed bytes name no chain or epoch. | | A validator that votes both ways cannot be shown to have done so. | Missing feature |
-| 5 | Coda's messages of earlier views keep repeating, though the sheet asks to stop them. | F-coda-abandon | More traffic in a slot that is already in trouble. | To fix |
+| 5 | Coda's messages of earlier views keep repeating until the slot halts, though the sheet asks to stop them. | F-coda-abandon | More traffic in a slot that is already in trouble. | To fix |
 | 6 | After a restart Coda's view timer falls from 5Δ to 2Δ. | F-coda-restart-timer | One restart and f faulty validators can end a view early for everybody. Time only. | To fix |
 | 7 | Transactions of a slot that only Chain Sync committed are not settled: the event comes after the mempool has already released the slot. | F-cs-settle | Transactions of an excluded proposal are lost from that mempool, those of an included one can be proposed twice. | To fix |
 | 8 | Thresholds weigh stake, the paper and the sheet count validators. | F-coda-stake | None with equal stake and n = 3f+1. | The stake form needs a proof |
@@ -33,6 +33,7 @@ f is the largest number of faulty validators, Δ the longest message delay. "The
 | 11 | The window parameters are not checked against each other. | | With the defaults about 2 s are left for the next agreement; our simulation estimates the slowest one at 3.45 s for 8 validators. The normal case takes about 0.45 s. | To fix: a warning at start |
 | 12 | Data Availability stores nothing. | F-da-replay | A restart of all validators can lose a proposal's data and stop the chain. | Known, put off |
 | 13 | Vote signatures are a stand-in that anybody can compute. | | Votes can be forged. | Known; needed before any open network |
+| 14 | The gap between two repeats doubles up to 8Δ, and nothing sets it back. | F-repeat-after-cut | A message lost in a cut arrives up to 9Δ and one hop after the cut. The first slots after a cut can miss proposals that the paper's reliable links would include. | Decision: a reset would need the repeater to read consensus |
 
 Point 1 in detail: in two cases a chain vote is cast for blocks that are not held.
 
@@ -43,5 +44,5 @@ For slots below a State Sync hand-over a vote is not repeated (CS-14). A certifi
 
 ## Limits of these texts
 
-- Each specification was checked against the code by a second reader.
+- Each specification was checked against the code of 2026-12-25 by a second reader. The corrections for the changes since were checked by their author only.
 - Claims shown only by a reviewer's probe, not by a test in the repository, are marked.

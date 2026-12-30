@@ -27,7 +27,7 @@ use std::{
 use bytes::{BufMut, Bytes, BytesMut};
 use monad_mcp_common::spec::ProposalHeader as _;
 use monad_pq_api::{
-    Component, NodeId, Outbound, ProposalScope, Recipients, Slot, Timestamp,
+    Component, NodeId, Outbound, ProposalScope, Qos, Recipients, Slot, Timestamp,
     cadence::CadenceOutput,
     da::{DAInput, DAMessage, DAOutbound, DAOutput, Scheme},
     network::{AppMessage, NetworkInput},
@@ -97,6 +97,7 @@ impl Equivocator {
                         continue;
                     }
                     let to = Recipients::Nodes(to);
+                    let qos = Qos::default().with_priority(qos.priority);
                     let outbound = Outbound { to, message, qos };
                     sink.send(Routed::Network(NetworkInput::Send(outbound)));
                 }

@@ -69,6 +69,8 @@ struct Node {
     chorus: QuantumChorus,
     epoch: EpochHandle,
     sent: Vec<CadenceWireMsg>,
+    // the stage each sent message repeats until
+    stages: Vec<SlotStage>,
     da: Vec<ChorusDACommand>,
     commits: Vec<(Metablock, CommitPath)>,
     speculative: Vec<Metablock>,
@@ -94,6 +96,7 @@ impl Node {
             chorus,
             epoch,
             sent: Vec::new(),
+            stages: Vec::new(),
             da: Vec::new(),
             commits: Vec::new(),
             speculative: Vec::new(),
@@ -119,10 +122,11 @@ impl Node {
                 PqSlotOutput::ScheduleAt(at, timer) => self.wakes.push((at, timer)),
                 PqSlotOutput::Send(outbound) => {
                     assert_eq!(outbound.to, SlotRecipients::Broadcast);
-                    let repeat = Some(RepeatUntil::CapAdvanced(SLOT));
-                    assert_eq!(outbound.qos.repeat_until, repeat);
+                    let stage = outbound.qos.repeat_until.expect("repeated");
+                    assert_eq!(stage.slot(), SLOT);
                     self.assert_stored(&before, &outbound.message);
                     self.sent.push(outbound.message);
+                    self.stages.push(stage);
                 }
                 PqSlotOutput::Local(command) => self.da.push(command),
                 PqSlotOutput::SpeculativeCommit(metablock) => self.speculative.push(metablock),
@@ -232,6 +236,15 @@ impl Node {
         self.sent.iter().filter(|message| kind(message)).count()
     }
 
+    // without consecutive repeats
+    fn stages_of(&self, kind: fn(&CadenceWireMsg) -> bool) -> Vec<SlotStage> {
+        let sent = self.sent.iter().zip(&self.stages);
+        let of_kind = sent.filter(|(message, _)| kind(message));
+        let mut stages: Vec<SlotStage> = of_kind.map(|(_, stage)| *stage).collect();
+        stages.dedup();
+        stages
+    }
+
     fn pins_of(&self, wanted: ProposalId) -> Vec<ValidatorSet> {
         let pins = self.da.iter().filter_map(|command| match command {
             ChorusDACommand::Pin { pid, holders, .. } if *pid == wanted => Some(*holders),
@@ -251,6 +264,10 @@ fn is_path_vote(message: &CadenceWireMsg) -> bool {
 
 fn is_finalized(message: &CadenceWireMsg) -> bool {
     matches!(message, CadenceWireMsg::Finalized { .. })
+}
+
+fn is_coda(message: &CadenceWireMsg) -> bool {
+    matches!(message, CadenceWireMsg::Coda { .. })
 }
 
 const OUT_FAST: PathEntry = PathEntry::Fast(OUT);
@@ -483,6 +500,32 @@ fn the_adopted_entries_start_every_lane_in_the_same_message() {
         .map(|m| (usize::from(m.lane), m.message.step, m.message.view))
         .collect();
     assert_eq!(steps, [(0, Step::Vote1, 0), (1, Step::Vote1, 0)]);
+}
+
+// the others finalize from Finalized once this node halts, so the votes and
+// Coda end at the halt; Finalized ends at the cap
+#[test]
+fn each_kind_of_message_repeats_until_its_stage() {
+    let mut node = Node::new(4, 2);
+    for from in 1..4 {
+        node.vote(D, from, &[OUT, OUT]);
+        node.path(D + 60, from, &[OUT_FALLBACK, OUT_FALLBACK]);
+    }
+    node.wake(D + 2 * DELTA);
+    for from in 1..4 {
+        node.coda(D + 2 * DELTA, from, 0, Step::Vote2, Choice::Empty);
+        node.coda(D + 2 * DELTA, from, 1, Step::Vote2, Choice::Empty);
+    }
+    for from in 1..4 {
+        node.finalized(D + 2 * DELTA, from, &[OUT, OUT]);
+    }
+    assert!(node.chorus.is_halted());
+
+    let halted = SlotStage::Halted(SLOT);
+    assert_eq!(node.stages_of(is_vote), [halted]);
+    assert_eq!(node.stages_of(is_path_vote), [halted]);
+    assert_eq!(node.stages_of(is_coda), [halted]);
+    assert_eq!(node.stages_of(is_finalized), [SlotStage::CapAgreed(SLOT)]);
 }
 
 #[test]
@@ -889,19 +932,14 @@ fn what_the_fallback_sends_while_it_recovers_is_stored_first() {
         counted: counted.to_vec(),
         ..CodaPersist::default()
     };
-    let finalized = Some((lanes(vec![OUT]), CommitPath::HaltingGadget));
-    for (halted, finalized) in [(false, None), (true, finalized)] {
-        let stored = SlotPersist {
-            adopted: Some(lanes(vec![OUT])),
-            coda: Some(lanes(vec![coda.clone()])),
-            finalized,
-            halted,
-            ..SlotPersist::default()
-        };
-        let node = Node::in_epoch(epoch_with(4, 1), stored).restarted(D + 3 * DELTA);
-        let sent = &node.stored.coda.as_ref().unwrap()[Lane::new_unchecked(0)].sent;
-        assert!(sent.iter().any(|message| message.step == Step::Vote2));
-    }
+    let stored = SlotPersist {
+        adopted: Some(lanes(vec![OUT])),
+        coda: Some(lanes(vec![coda])),
+        ..SlotPersist::default()
+    };
+    let node = Node::in_epoch(epoch_with(4, 1), stored).restarted(D + 3 * DELTA);
+    let sent = &node.stored.coda.as_ref().unwrap()[Lane::new_unchecked(0)].sent;
+    assert!(sent.iter().any(|message| message.step == Step::Vote2));
 }
 
 // The peers are in view 1 of the fallback before this node adopts: its entry
@@ -958,7 +996,12 @@ fn a_restart_replays_the_commit_and_the_halt() {
     let halted = node.restarted(D + 1);
     assert!(halted.chorus.is_halted());
     assert_eq!((halted.commits.len(), halted.halts), (1, 1));
-    assert_eq!(halted.sent, node.sent);
+    // a halted node owes the others only its Finalized
+    let finalized_only = node
+        .sent
+        .iter()
+        .filter(|message| matches!(message, CadenceWireMsg::Finalized { .. }));
+    assert_eq!(halted.sent, finalized_only.cloned().collect::<Vec<_>>());
     // the restarted DA may not hold it
     assert_eq!(halted.pins_of(pid(0, 0)).last(), Some(&holders(&[1, 2, 3])));
     assert!(matches!(

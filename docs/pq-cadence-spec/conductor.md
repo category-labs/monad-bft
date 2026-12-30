@@ -1,6 +1,6 @@
 # Conductor: specification of the code
 
-This describes what the code does, read from the working copy of 2026-12-25.
+This describes what the code does. It was read from the code of 2026-12-25 and corrected for the changes since.
 It takes nothing from design documents.
 Coda (the agreement protocol) and Quantum Chorus (the slot consensus) have specifications of their own; only the interface to them is given here.
 
@@ -12,7 +12,7 @@ Test names without a file are in the test module of `conductor.rs`.
 
 Time is divided into numbered slots, starting at slot 0.
 Slots are grouped into windows of equal length, starting at window 0.
-Every slot has a deadline, an absolute time at which a started slot votes at the latest. It votes earlier once it has a proposal from every proposer (`slot/chorus.rs:329-341`). A slot that starts after its deadline votes when its timer fires (COND-20).
+Every slot has a deadline, an absolute time at which a started slot votes at the latest. It votes earlier once it has a proposal from every proposer (`slot/chorus.rs:312-324`). A slot that starts after its deadline votes when its timer fires (COND-20).
 
 The Conductor runs inside each validator and decides three things:
 
@@ -41,10 +41,10 @@ What the Conductor takes and gives:
 | Chain Sync, through the node's router | a chain certificate with a cap | the lifecycle events |
 | Network | window messages with the sender's node id | window messages to broadcast, with the event that ends their repeats |
 | Store | the persisted records, at start | records to write |
-| Other components | the validator table of a slot, from the epoch handle | the lifecycle events `Opened`, `Completed`, `CapAgreed` |
+| Other components | the validator table of a slot, from the epoch handle | the lifecycle events `Opened`, `Halted`, `CapAgreed` |
 
-Chain Sync emits `ChainCert` when votes for one cap and one chain hash reach a strong quorum and the cap is above the last one it certified (`monad-pq-sync/src/chain_sync/mod.rs:613-621`).
-The router passes it to Cadence (`monad-pq-node/src/router.rs:356-358`).
+Chain Sync emits `ChainCert` when votes for one cap and one chain hash reach a strong quorum and the cap is above the last one it certified (`monad-pq-sync/src/chain_sync/mod.rs:610-618`).
+The router passes it to Cadence (`monad-pq-node/src/router.rs:358-360`).
 Cadence, not Chain Sync, emits `CapAgreed` (`runtime.rs:280`), and does not count the signers again (`cadence.rs:193-196`).
 The router sends every lifecycle event to Network, Data Availability, Proposing, Chain Sync, State Sync, Epoch and the node's recorder, in this order (`router.rs:257-273`).
 
@@ -60,7 +60,7 @@ The router sends every lifecycle event to Network, Data Availability, Proposing,
 | Windows past the completion cap's window whose messages are accepted | | `WINDOWS_AHEAD`, a constant | 2 |
 
 The first four are in the `[cadence]` table of the node's configuration file; G is at the top level (`monad-mcp-node/src/config.rs:62-67, 256-283`).
-The field `lag_threshold` of that table is not used (`monad-pq-node/src/config.rs:195-203`).
+The field `lag_threshold` of that table is not used (`monad-pq-node/src/config.rs:191-199`).
 
 Checks:
 
@@ -104,26 +104,18 @@ Encoding is RLP, a list format (`message.rs:232-331`, `monad-pq-coda/src/message
 - a slot equal to the largest 64-bit number, an unknown tag, or trailing bytes make the message invalid.
 
 **Sender and recipients.** A validator of the window sends to all validators in the table of the window's first slot (`conductor.rs:490-500`).
-The network turns this set into node ids with its own current epoch handle, once, when the message is sent (`monad-pq-net/src/network.rs:112-118, 171-177`). Repeats go to the same node ids.
+The network turns this set into node ids with its own current epoch handle, once, when the message is sent (`monad-pq-net/src/network.rs:108-114, 145-151`). Repeats go to the same node ids.
 It leaves out the sender itself and hands it a copy, which rule COND-11 ignores.
 
 **Signature.** Window messages are not signed; `signature_valid` returns true for them (`message.rs:146-157`).
 The sender is the node id that the transport reports.
 
-**Repeats.** A window message for window v is sent with `RepeatUntil::CapAdvanced(last slot of window v + 1)` (`conductor.rs:493-499`).
-The network repeats it until this validator emits `CapAgreed` with a cap above that slot (`monad-pq-net/src/repeater.rs:214-222`).
-By default the first four gaps are 2 Delta and every later one is 4 Delta (`monad-pq-node/src/config.rs:208-224`, `repeater.rs:61, 87-93`).
+**Repeats.** A window message for window v is sent with `SlotStage::CapAgreed(last slot of window v + 1)` (`conductor.rs:493-498`).
+The network repeats it until this validator emits `CapAgreed` with a cap above that slot (`monad-pq-net/src/repeater.rs:159-165`). The halt of the agreement on v does not end it.
+The first repeat comes 2 Delta after the send. Each later gap is twice the one before, up to 8 Delta, and gets an offset of at most an eighth of the gap (`monad-pq-node/src/config.rs:204-208`, `repeater.rs:29-30, 59-78`). Nothing sets a gap back, also not a message of a peer.
 Test: `a_window_is_kept_until_the_cap_passes_the_next_one`.
 
-The repeater keeps one entry per slot, for the messages of all components. The messages of window v are in the entry of the last slot of window v + 1. The slot messages of that slot are in the same entry, and so is this validator's Chain Sync vote for the cap just above it (`monad-pq-sync/src/chain_sync/mod.rs:590-606`).
-The gaps of an entry start again at 2 Delta in two cases (`repeater.rs:158-203`):
-
-- this validator adds a new message to the entry, of any of these kinds;
-- a Cadence message of another validator arrives for a slot that has an entry here, and that sender was not heard on this entry yet. This resets every entry on which that sender was not heard yet.
-
-An incoming message of window v is looked up under the first slot of v, not under the entry that holds the own messages of v (`network.rs:128-130`). It therefore resets something only if this validator has an own message filed under the first slot of v. Slot messages are filed there only after v has opened here. A Chain Sync vote can be filed there earlier.
-
-The repeater sends a message for a slot below its cap once and does not repeat it (`repeater.rs:163-165`). This cannot happen to a window message: the last slot of v + 1 is never below the agreed cap while v is live.
+The repeater sends a message for a slot below the highest cap that it was told once and does not keep it (`repeater.rs:118-121`). This cannot happen to a window message: the last slot of v + 1 is never below the agreed cap while v is live.
 
 **When a message is accepted or dropped**: rules COND-8 to COND-12.
 
@@ -283,10 +275,10 @@ There is no other limit and no counter; the bound does not depend on the clock.
 Code: `conductor.rs:404-413`.
 Test: `a_validator_that_completes_nothing_opens_no_more_than_the_paper_allows` (long runs). Both conductor simulations also assert the bound (`conductor.rs:1013-1014`; `World::check_open` in the long runs).
 
-**COND-24.** When a slot halts, then its instance is dropped once its outputs are taken, `Completed { slot }` is emitted, and the slot counts as complete. The completion cap then moves up over every complete slot without a gap.
-Committing a metablock does not complete a slot; only the halt does. The own repeated messages of the slot go on.
+**COND-24.** When a slot halts, then its instance is dropped once its outputs are taken, `Halted { slot }` is emitted, and the slot counts as complete. The completion cap then moves up over every complete slot without a gap.
+Committing a metablock does not complete a slot; only the halt does. The repeats of the own Vote, PathVote and Coda messages of the slot end at the halt. Those of its `Finalized` go on.
 Code: `runtime.rs:263-267`; `conductor.rs:178-197, 292-302`.
-Tests: `a_completion_out_of_order_does_not_pass_the_sync_boundary` (only the move of the completion cap), `completion_waits_for_a_quorum_of_finalized` (`tests.rs`; a commit without the halt emits no `Completed`).
+Tests: `a_completion_out_of_order_does_not_pass_the_sync_boundary` (only the move of the completion cap), `completion_waits_for_a_quorum_of_finalized` (`tests.rs`; a commit without the halt emits no `Halted`).
 
 **COND-25.** When a completion is reported for a slot below the completion cap, then it is ignored. When its window is not open, it is ignored with a warning.
 Code: `conductor.rs:293-299`.
@@ -317,10 +309,11 @@ Code: `handle_chain_cert`, `conductor.rs:306-321`; `jump_to`, 184-191; `cadence.
 Tests: `a_chain_cert_closes_once_and_a_huge_one_opens_nothing`, `a_completion_out_of_order_does_not_pass_the_sync_boundary`, `a_window_is_kept_until_the_cap_passes_the_next_one`.
 
 **COND-29.** When the agreed cap becomes C, then every slot below C is closed: its instance, its timers and any waiting record are removed, `CapAgreed { cap: C }` is emitted, and the store is told to forget the slot records below C.
-From then on a closed slot emits nothing. If it had not halted, `Completed` never comes, and `Commit` comes only if it was emitted before. A slot below C that has not started does not emit `Opened` any more.
+For each slot below C that was started and had not halted, `Halted { slot }` is emitted after `CapAgreed`, in slot order. Such a slot does not count as complete through this event. The completion cap moved past it already (COND-28).
+From then on a closed slot emits nothing else. `Commit` comes only if it was emitted before. A slot below C that has not started does not emit `Opened` any more.
 `CapAgreed` comes before any `Opened` of the same call.
-Code: `runtime.rs:274-282`.
-Tests: `a_chain_cert_closes_slots_and_forgets_their_records`, `a_chain_cert_jumps_a_lagging_node` (`tests.rs`).
+Code: `runtime.rs:274-286`; `slot_manager.rs:87-96`.
+Tests: `a_chain_cert_closes_slots_and_forgets_their_records`, `a_chain_cert_jumps_a_lagging_node` (`tests.rs`), `a_cap_halts_the_open_slots_below_it_that_had_not_halted` (`runtime.rs`).
 
 **COND-30.** When a certificate passes windows whose agreement did not finish here, then, with a = window(C):
 
@@ -347,7 +340,7 @@ Test: `a_state_cert_is_passed_through_as_exec_agreed` (`tests.rs`).
 
 **COND-33.** The Conductor uses the time for two things only: the term `now + Delta` of the input, and the timers of its Coda instances. No window message is accepted or dropped because of the clock, and no window opens because of it.
 The runtime around it uses the time for the timers of slots, and passes `now` to the slot with every slot message, Data Availability event and timer. There it does decide. For example, a header or own chunks that arrive after the deadline do not count for the vote, and a message at or after the deadline can trigger the vote before the timer does. The specification of Quantum Chorus has the rules.
-Code: `conductor.rs:481`; `runtime.rs:120, 130, 160-165`; `slot/chorus.rs:179, 335, 358, 362, 394`; `slot/availability.rs:39-52`.
+Code: `conductor.rs:481`; `runtime.rs:120, 130, 160-165`; `slot/chorus.rs:162, 318, 341, 345, 377`; `slot/availability.rs:39-52`.
 The binary reads the system clock once at its start and then adds the elapsed monotonic time (`monad-pq-node/src/clock.rs:28-41`). Later corrections of the system clock have no effect until a restart. The code does not measure or correct the offset between validators.
 
 **COND-34.** When a timer's time is equal to `now` or earlier, then it is due. `handle_due(now)` runs in this order:
@@ -375,7 +368,7 @@ Tests: `fires_by_due_time_then_arming_order` (`timers.rs`), `the_timer_of_an_agr
 Code: `cadence.rs:103-124`; `conductor.rs:224-267`; `window.rs:66-92`.
 Tests: `recovery_opens_the_windows_above_the_trimmed_ones`, `recovery_opens_the_halted_windows_only_with_their_agreed_deadline`, `a_crash_at_any_call_keeps_the_deadlines_and_the_votes`, `a_restart_with_every_validator_down_resumes_an_agreement`.
 
-**COND-37.** When a stored slot record belongs to a window that is not open, then the record waits, and the slot is started from it once the window opens. Records of complete slots are started too, so that their messages, `Commit` and `Completed` are repeated; no deadline timer is set for them. A waiting record below a later agreed cap is dropped.
+**COND-37.** When a stored slot record belongs to a window that is not open, then the record waits, and the slot is started from it once the window opens. Records of complete slots are started too, so that their `Finalized`, `Commit` and `Halted` are repeated; no deadline timer is set for them. A waiting record below a later agreed cap is dropped.
 Code: `runtime.rs:57-59, 193-238, 276`.
 Tests in `runtime.rs`: `a_record_waits_for_its_window_and_the_slot_resumes_from_it`, `a_record_waits_until_its_halted_window_may_open`, `the_records_of_a_complete_window_are_replayed_too`, `a_waiting_record_below_a_later_cap_is_dropped`.
 
@@ -483,17 +476,17 @@ The node does not check that its own parameters satisfy such a relation.
 | `Slot(s)` | the record of the slot consensus, with a `halted` flag | by the slot consensus |
 
 Coda's record is described in its specification. It contains the own messages, whether the input was given, and the first votes behind an own CANDIDATE or VOTE-2.
-The stored formats are RLP lists (`persist.rs:208-321`).
+The stored formats are RLP lists (`persist.rs:209-322`).
 
 **Order.** All records of a call are handed over before any output of that call is released (`cadence.rs:167-169, 219-222`). The node then syncs its stores to disk before anything leaves the node (`monad-pq-node/src/node.rs:352-359`). Components inside the node can see an output before that sync.
 A new input, vote, deadline or halt of a window is therefore on disk before the message that reveals it is sent.
 
-**Chain certificate.** The commands come in this order: the agreed cap, the list of windows if one was dropped or changed, and the removal of slot records below the cap (`runtime.rs:136-142, 274-286`). A crash after the first leaves old windows in the store; they are skipped at start (COND-36).
+**Chain certificate.** The commands come in this order: the agreed cap, the list of windows if one was dropped or changed, and the removal of slot records below the cap (`runtime.rs:136-142, 274-290`). A crash after the first leaves old windows in the store; they are skipped at start (COND-36).
 Tests: `a_chain_cert_is_written_before_the_windows_it_drops` (`runtime.rs`), `a_crash_at_any_call_between_chain_certs_rejoins`.
 
 **Window and slots.** The halt of a window is handed over before the records of its slots (asserted in the tests of `runtime.rs`).
 
-**Removal.** `Forget` removes slot records only. The keys `Conductor` and `Windows` sort after every slot (`persist.rs:30-35`).
+**Removal.** `Forget` removes slot records only. The keys `Conductor` and `Windows` sort after every slot (`persist.rs:31-36`).
 
 **Not restored after a restart:**
 
@@ -504,7 +497,7 @@ Tests: `a_chain_cert_is_written_before_the_windows_it_drops` (`runtime.rs`), `a_
 - messages that had arrived for windows without a record.
 
 Without a store, or with an empty one, the validator starts at window 0 with agreed cap 0.
-Without `[pq].persist_dir` the binary runs only if `[pq].ephemeral = true` is set (`monad-pq-node/src/config.rs:99-111`).
+Without `[pq].persist_dir` the binary runs only if `[pq].ephemeral = true` is set (`monad-pq-node/src/config.rs:100-112`).
 
 ## 9. Known limits and defects
 
@@ -520,8 +513,9 @@ Below, f is the largest number of validators that is not a weak quorum, with equ
 | F-instant-order | The order of a message and a timer at the same instant is not fixed (COND-35). |
 | F-skew | Deadlines are absolute times read on each validator's own clock. The code has no check of clock offsets. |
 | F-cs-vote-limit | Chain Sync needs room for at least 2W - p + 1 votes per validator. The defect was fixed by raising the default to 512. Still open: the configuration does not check W and p against it. |
-| F-repeat-overload | After a long stall the repeats of up to 2W - p open slots can exceed a narrow uplink and delay the next window. Ignored test: `a_long_stall_of_a_full_window_recovers_on_a_narrow_uplink`. |
-| F-repeat-minority | A certificate ends the repeats of the closed slots, so a validator that missed them can pass them only through Chain Sync. |
+| F-repeat-overload | After a long stall the repeats of up to 2W - p open slots can exceed a narrow uplink and delay the next window. The Vote and PathVote of a slot stop repeating at its halt, and the slowest repeat comes every 8 Delta. The test `a_long_stall_of_a_full_window_recovers_on_a_narrow_uplink` passes, with 4 validators. |
+| F-repeat-after-cut | The repeat gap doubles up to 8 Delta and nothing sets it back. A window message lost in a cut can arrive up to 9 Delta and one hop after the cut ends. |
+| F-repeat-minority | Each halt ends the repeats of the Vote, PathVote and Coda messages of its slot, and a certificate ends those of `Finalized`. After the certificate, a validator that missed the slots can pass them only through Chain Sync. |
 | F-cs-vote-lost | Chain Sync does not persist its votes. After a restart a certificate may never form, and then the Conductor of a validator that is behind gets no cap. Ignored test: `the_chain_goes_on_if_the_validator_at_the_higher_cap_restarts`. |
 | F-epoch-recipients | The recipients of slot messages come from the current epoch handle, not from the one the slot started with. |
 | F-start | Without a call to `recovered`, Cadence has no timer until an input arrives. |
@@ -532,16 +526,15 @@ These ids mark deliberate choices that the rules above already describe. They ar
 |---|---|---|
 | F-conductor-cap | The deadlines are agreed, and only a chain certificate makes a validator jump. `lag_threshold` is unused (also F-config-unused). | sections 1, 2 and 5 |
 | F-cert-local, F-statecert | Cadence does not count the signers of a certificate again. A state certificate only becomes `ExecAgreed`. | section 1, COND-32 |
-| F-lifecycle-origin | `Completed` means the halt of the slot. `CapAgreed` comes only from a chain certificate. | COND-24, COND-29 |
+| F-lifecycle-origin | `Halted` means the halt of the slot, or a cap past a started slot that had not halted. `CapAgreed` comes only from a chain certificate. | COND-24, COND-29 |
 | F-persist-gate, F-persist-log | Outputs wait for the records of their call, and leave the node after a sync to disk. | section 8 |
-| F-repeat, F-repeat-backoff | Repeats end at `CapAgreed`, not at `Completed`, and their gap grows without progress. | section 3 |
-| F-recover-replay | A restart emits `Opened`, `Commit` and `Completed` again for slots above the agreed cap. | COND-37 |
+| F-repeat, F-repeat-backoff | Window messages repeat until `CapAgreed` passes the next window, not until the halt of the agreement. Their gap grows from 2 Delta to 8 Delta and nothing sets it back. | section 3 |
+| F-recover-replay | A restart emits `Opened`, `Commit` and `Halted` again for slots above the agreed cap. | COND-37 |
 
 Limits found in the code that have no finding id:
 
 - **Few correct inputs.** An agreement can decide after at most f correct validators gave an input, because a validator votes in later views without one. Ignored test: `a_decision_takes_more_than_f_correct_inputs` (long runs).
 - **Epoch changes.** None of this can happen while the epoch is static. The process panics if this node is not a validator of a window or slot (COND-39). A new handle does not trigger COND-21. At start, stored windows outside the handle are skipped and are lost at the next write. A slot outside the handle is skipped although its window counts as open. The code marks the first three with `todo` (`conductor.rs:136, 269-270`; also `runtime.rs:105-106`).
 - **Unbounded windows.** Without chain certificates the list of live windows, which is rewritten whole, grows with each completed window.
-- **Back-off of window messages.** The first message of a peer for window v brings the own messages of v back to the short gap only if this validator has something to repeat under the first slot of v (section 3). While the agreement on v runs, that is usually not so. A message of that peer for another slot with an entry can do it.
 - **Very late timers.** For a time that is more than 64 bits of nanoseconds after the start of the process, such as `NEVER`, the binary's `Clock::instant_of` returns the present instant (`monad-pq-node/src/clock.rs:44-49`). If that is the earliest timer, the wait ends at once, `handle_due` does nothing, and the loop repeats without a pause.
 - **Unchecked parameters.** See section 2.

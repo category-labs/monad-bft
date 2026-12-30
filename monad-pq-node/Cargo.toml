@@ -26,6 +26,8 @@ monad-mcp-node = { path = "../monad-mcp-node", features = ["enable_stub"] }
 monad-mcp-proposing = { workspace = true, features = ["enable_stub"] }
 monad-pq-api = { path = "../monad-pq-api" }
 monad-pq-cadence = { path = "../monad-pq-cadence" }
+# its view timeout, which the first repeat must stay below
+monad-pq-coda = { path = "../monad-pq-coda" }
 monad-pq-da = { path = "../monad-pq-da" }
 monad-pq-discovery = { path = "../monad-pq-discovery" }
 monad-pq-epoch = { path = "../monad-pq-epoch" }
@@ -41,8 +43,6 @@ tempfile = { workspace = true }
 
 # enable_hollow, for scenarios that opt into the hollow scheme
 monad-mcp-node = { path = "../monad-mcp-node", features = ["enable_stub", "enable_hollow"] }
-# Coda's messages, to name and inspect them on the wire
-monad-pq-coda = { path = "../monad-pq-coda" }
 monad-sim = { workspace = true }
 monad-sim-swarm = { workspace = true }
 

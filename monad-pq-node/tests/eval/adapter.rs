@@ -31,8 +31,9 @@ pub const RUNTIME: &str = "pq-components";
 pub enum Life {
     // an instance exists for the slot, which runs against `deadline`
     Opened { slot: Slot, deadline: Timestamp },
-    // the instance halted
-    Completed { slot: Slot },
+    // the instance halted: on a quorum of Finalized, or after the CapAgreed
+    // that stops it, whose slot is then below the cap
+    Halted { slot: Slot },
     // every slot below `cap` is closed, completed here or not (CapAgreed,
     // from a chain cert)
     Closed { cap: Slot },
@@ -45,7 +46,7 @@ pub fn life_of(observation: &Observation) -> Option<Life> {
     };
     match *event {
         SlotLifecycle::Opened { slot, deadline } => Some(Life::Opened { slot, deadline }),
-        SlotLifecycle::Completed { slot } => Some(Life::Completed { slot }),
+        SlotLifecycle::Halted { slot } => Some(Life::Halted { slot }),
         SlotLifecycle::CapAgreed { cap } => Some(Life::Closed { cap }),
         SlotLifecycle::ExecAgreed { .. } => None,
     }

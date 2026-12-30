@@ -212,10 +212,7 @@ fn a_vote_follows_the_metablock_tip() {
         send.to,
         Recipients::Validators(Slot(1), monad_pq_api::ValidatorSet::full(4))
     );
-    assert_eq!(
-        send.qos.repeat_until,
-        Some(RepeatUntil::CapAdvanced(Slot(1)))
-    );
+    assert_eq!(send.qos.repeat_until, Some(SlotStage::CapAgreed(Slot(1))));
 }
 
 #[test]

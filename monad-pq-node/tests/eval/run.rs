@@ -94,10 +94,10 @@ pub struct Scenario {
     pub lead_ms: u64,
     // a seal with less lead than this is withheld
     pub withhold_ms: u64,
-    // [pq].repeater_interval_ms; None: the node's default (twice delta)
-    pub repeater_ms: Option<u64>,
-    // [pq].repeater_backoff_limit_ms; None: twice the interval
-    pub repeater_backoff_ms: Option<u64>,
+    // [pq].repeater_first_gap_ms; None: the node's default (twice delta)
+    pub repeater_first_gap_ms: Option<u64>,
+    // [pq].repeater_max_gap_ms; None: the node's default (8 delta)
+    pub repeater_max_gap_ms: Option<u64>,
     pub net: NetModel,
     // how stall / cut-off groups are chosen
     pub split: Split,
@@ -160,8 +160,8 @@ impl Scenario {
             tau_ms: params.tau_ms,
             lead_ms: params.seal_lead_ms.unwrap_or(params.delta_ms),
             withhold_ms: params.withhold_ms,
-            repeater_ms: params.repeater_ms,
-            repeater_backoff_ms: params.repeater_backoff_ms,
+            repeater_first_gap_ms: params.repeater_first_gap_ms,
+            repeater_max_gap_ms: params.repeater_max_gap_ms,
             net: NetModel::from_params(params),
             split: params.split,
             threads: params.threads,
@@ -230,20 +230,20 @@ impl Scenario {
             node.proposal.source = SourceKind::Fixed;
             node.proposal.max_payload_bytes = Some(bytes);
         }
-        config.pq.repeater_interval_ms = self.repeater_ms;
-        config.pq.repeater_backoff_limit_ms = self.repeater_backoff_ms;
+        config.pq.repeater_first_gap_ms = self.repeater_first_gap_ms;
+        config.pq.repeater_max_gap_ms = self.repeater_max_gap_ms;
         adapter::tune(&mut config);
         config
     }
 
-    // the repeater interval the nodes run with
-    pub fn repeater_interval_ms(&self) -> u64 {
-        self.config(0).repeater().interval.as_millis()
+    // the gap from a send to its first repeat that the nodes run with
+    pub fn first_gap_ms(&self) -> u64 {
+        self.config(0).repeater().first_gap.as_millis()
     }
 
-    // the longest gap between the repeats of a slot without progress
-    pub fn repeater_backoff_ms(&self) -> u64 {
-        self.config(0).repeater().backoff_limit.as_millis()
+    // the longest gap between two repeats
+    pub fn max_gap_ms(&self) -> u64 {
+        self.config(0).repeater().max_gap.as_millis()
     }
 
     // the validators placed over the network's regions, seeded by the
@@ -532,7 +532,7 @@ impl ProbeLog {
     fn observe(&mut self, now: Timestamp, life: Life) {
         if let Some(from) = self.rebooted_from.as_mut() {
             match life {
-                Life::Opened { slot, .. } | Life::Completed { slot } => *from = (*from).min(slot.0),
+                Life::Opened { slot, .. } | Life::Halted { slot } => *from = (*from).min(slot.0),
                 Life::Closed { .. } => {
                     if *from != u64::MAX {
                         self.cap = self.cap.max(*from);
@@ -552,7 +552,7 @@ impl ProbeLog {
                     self.max_open = self.max_open.max(self.open.len());
                 }
             }
-            Life::Completed { slot } => {
+            Life::Halted { slot } => {
                 self.open.remove(&slot);
                 if slot.0 >= self.cap && self.completed.insert(slot) {
                     self.completed_count += 1;

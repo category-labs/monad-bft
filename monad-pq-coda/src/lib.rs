@@ -29,7 +29,7 @@ mod rule;
 mod tests;
 
 pub use self::{
-    coda::{Coda, CodaConfig, CodaOutput},
+    coda::{Coda, CodaConfig, CodaOutput, VIEW_TIMEOUT},
     message::{Choice, CodaMessage, CodaPersist, CountedVote, DUMMY_VIEW, Step, View},
     quorum::{MultiPool, Quorums, StrongAgreement, VotePool, WeakAgreement},
     rule::{CodaValue, Exact, InRange, Rule},

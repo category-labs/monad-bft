@@ -65,7 +65,7 @@ pub struct Runtime<S: PqSlotConsensus> {
 impl<S: PqSlotConsensus<Message = CadenceWireMsg>> Runtime<S> {
     // Rebuilds the slots of the persisted records under a conductor that was
     // recovered from the same store: the slots it opens, and the halted ones
-    // it does not, whose broadcasts still repeat until CapAgreed. Without
+    // it does not, whose Finalized still repeats until CapAgreed. Without
     // records this is a start from genesis.
     pub fn start(
         slot_manager: SlotManager<S>,
@@ -262,7 +262,7 @@ impl<S: PqSlotConsensus<Message = CadenceWireMsg>> Runtime<S> {
             // deviation(F-lifecycle-origin): completion is the halt
             PqSlotOutput::Halt => {
                 self.slot_manager.close(slot);
-                self.push(RuntimeOutput::Lifecycle(SlotLifecycle::Completed { slot }));
+                self.push(RuntimeOutput::Lifecycle(SlotLifecycle::Halted { slot }));
                 self.conductor.handle_slot_completed(now, slot);
             }
         }
@@ -272,12 +272,16 @@ impl<S: PqSlotConsensus<Message = CadenceWireMsg>> Runtime<S> {
         match output {
             ConductorOutput::OpenSlots(slots) => self.open_slots(now, slots),
             ConductorOutput::CloseSlots { cap } => {
-                self.slot_manager.advance_cap(cap);
+                let halted = self.slot_manager.advance_cap(cap);
                 self.unopened = self.unopened.split_off(&cap);
                 self.timers.retain(|wake| match wake {
                     Wake::Deadline(slot) | Wake::Slot(slot, _) => *slot >= cap,
                 });
                 self.push(RuntimeOutput::Lifecycle(SlotLifecycle::CapAgreed { cap }));
+                // every opened slot halts once, so a reader can pair them
+                for slot in halted {
+                    self.push(RuntimeOutput::Lifecycle(SlotLifecycle::Halted { slot }));
+                }
                 self.push(RuntimeOutput::ForgetBelow(cap));
             }
             ConductorOutput::Send(outbound) => self.push(RuntimeOutput::Message(outbound)),
@@ -694,6 +698,32 @@ mod tests {
         let windows = position(|output| matches!(output, RuntimeOutput::PersistWindows(_)));
         assert!(cap < windows);
         assert!(store.windows.windows.iter().all(|record| record.window > 1));
+    }
+
+    fn halts_and_caps(outputs: &[RuntimeOutput<StubSlot>]) -> Vec<SlotLifecycle> {
+        let events = outputs.iter().filter_map(|output| match output {
+            RuntimeOutput::Lifecycle(SlotLifecycle::Opened { .. }) => None,
+            RuntimeOutput::Lifecycle(event) => Some(*event),
+            _ => None,
+        });
+        events.collect()
+    }
+
+    #[test]
+    fn a_cap_halts_the_open_slots_below_it_that_had_not_halted() {
+        let mut store = Store::default();
+        let mut runtime = start(1, &store, at(0));
+        drain(&mut runtime, &mut store);
+        runtime.handle_due(at(200));
+        let outputs = drain(&mut runtime, &mut store);
+        let halted = |slot| SlotLifecycle::Halted { slot: Slot(slot) };
+        assert_eq!(halts_and_caps(&outputs), vec![halted(0)]);
+
+        // after the cap, as a reader that pairs Opened and Halted needs it
+        runtime.handle_chain_cert(at(250), Slot(3));
+        let outputs = drain(&mut runtime, &mut store);
+        let cap = SlotLifecycle::CapAgreed { cap: Slot(3) };
+        assert_eq!(halts_and_caps(&outputs), vec![cap, halted(1), halted(2)]);
     }
 
     #[test]

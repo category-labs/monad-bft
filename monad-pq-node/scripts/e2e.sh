@@ -114,7 +114,7 @@ alive
 
 extra=$(jq -cn --argjson d "$delta_ms" --argjson s "$slot_ms" --argjson l "$lead_ms" \
     --argjson r "$repeat_ms" --argjson k "$num_lanes" \
-    '{params: {delta_ms: $d, slot_interval_ms: $s, propose_before_deadline_ms: $l, repeater_interval_ms: $r, num_lanes: $k}}')
+    '{params: {delta_ms: $d, slot_interval_ms: $s, propose_before_deadline_ms: $l, repeater_first_gap_ms: $r, num_lanes: $k}}')
 python3 -I "$scripts_dir/check.py" --run-dir "$run_dir" --nodes "$nodes" --txs "$run_dir/txs.jsonl" \
     --explorer "$explorer_url" --wait 15 --extra "$extra" "${udp_bound[@]}" || status=1
 

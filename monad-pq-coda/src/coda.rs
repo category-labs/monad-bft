@@ -31,7 +31,7 @@ use super::{
 
 // The timer of a view, in units of Delta. The last one is rule C.
 const DUMMY_TIMEOUT: u64 = 2;
-const TIMEOUT: u64 = 5;
+pub const VIEW_TIMEOUT: u64 = 5;
 const SILENT_LEADER_TIMEOUT: u64 = 2;
 
 #[derive(Clone)]
@@ -201,7 +201,7 @@ impl<R: Rule> Coda<R> {
             {
                 SILENT_LEADER_TIMEOUT
             }
-            Some(_) => TIMEOUT,
+            Some(_) => VIEW_TIMEOUT,
         };
         start.checked_add_deltas(self.config.delta, deltas)
     }

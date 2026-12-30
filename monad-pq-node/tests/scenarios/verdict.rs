@@ -54,7 +54,7 @@ pub struct Timeline {
     pub reopened: BTreeSet<Timestamp>,
     pub committed: BTreeMap<Slot, Timestamp>,
     // halted
-    pub completed: BTreeMap<Slot, Timestamp>,
+    pub halted: BTreeMap<Slot, Timestamp>,
     pub emitted: BTreeMap<Slot, Timestamp>,
     // its own signed header left
     pub proposed: BTreeMap<Slot, Timestamp>,
@@ -118,7 +118,7 @@ impl Timeline {
 
     // when the Conductor counts the slot as complete
     fn done(&self, slot: Slot) -> Option<Timestamp> {
-        let halted = self.completed.get(&slot).copied();
+        let halted = self.halted.get(&slot).copied();
         halted.into_iter().chain(self.closed(slot)).min()
     }
 
@@ -195,8 +195,8 @@ pub fn timed(node: SimNode, id: NodeId, epoch: EpochHandle, timelines: Timelines
                     }
                     timeline.opened.entry(*slot).or_insert(now);
                 }
-                SlotLifecycle::Completed { slot } => {
-                    timeline.completed.entry(*slot).or_insert(now);
+                SlotLifecycle::Halted { slot } => {
+                    timeline.halted.entry(*slot).or_insert(now);
                 }
                 SlotLifecycle::CapAgreed { cap } => {
                     timeline.agreed.entry(*cap).or_insert(now);
@@ -274,6 +274,8 @@ pub struct Timing {
     // Byzantine leaders in a row: from view 1 on, and from any view on
     pub first_run: u64,
     pub longest_run: u64,
+    // the longest gap between two repeats of a message
+    pub repeat: TimestampDelta,
     pub sync: ChainSyncConfig,
 }
 
@@ -299,9 +301,8 @@ impl Timing {
         self.sum(2, 1) + self.coda(self.first_run)
     }
 
-    // the longest gap between two repeats of a message
     fn repeat(&self) -> TimestampDelta {
-        self.sum(4, 0)
+        self.repeat
     }
 
     // Once every message arrives: VOTE, a round of DA pulls that waits for its
@@ -725,7 +726,7 @@ impl Judge<'_> {
             opened: BTreeMap::new(),
             reopened: BTreeSet::new(),
             committed: BTreeMap::new(),
-            completed: BTreeMap::new(),
+            halted: BTreeMap::new(),
             emitted: BTreeMap::new(),
             proposed: BTreeMap::new(),
             agreed: BTreeMap::new(),

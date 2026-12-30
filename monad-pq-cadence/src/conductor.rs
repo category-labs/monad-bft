@@ -34,7 +34,7 @@ use std::{
 use monad_mcp_common::{spec::ValidatorData as _, stub::ValidatorData};
 use monad_mcp_epoch::stub::{EpochHandle, SlotOutOfBound};
 use monad_pq_api::{
-    NodeId, Outbound, Qos, Recipients, RepeatUntil, Slot, Timestamp, TimestampDelta, ValidatorSet,
+    NodeId, Outbound, Qos, Recipients, Slot, SlotStage, Timestamp, TimestampDelta, ValidatorSet,
 };
 use monad_pq_coda::{CodaConfig, Quorums};
 use tracing::{info, trace, warn};
@@ -491,12 +491,12 @@ impl Conductor {
                         let slot = self.config.first_slot(*window);
                         let everyone = ValidatorSet::full(live.validators.len());
                         let last_reader = self.config.last_slot(window.saturating_add(1));
+                        let until = SlotStage::CapAgreed(last_reader);
                         let outbound = Outbound {
                             to: Recipients::Validators(slot, everyone),
                             message: CadenceWireMsg::Window { slot, message },
-                            qos: Qos::default(),
+                            qos: Qos::default().repeat_until(until),
                         };
-                        let outbound = outbound.repeat_until(RepeatUntil::CapAdvanced(last_reader));
                         self.outputs.push_back(ConductorOutput::Send(outbound));
                     }
                 }
@@ -944,8 +944,8 @@ mod tests {
                         panic!("not a window message");
                     };
                     assert_eq!(outbound.to, Recipients::Validators(slot, everyone));
-                    let Some(RepeatUntil::CapAdvanced(until)) = outbound.qos.repeat_until else {
-                        panic!("sent once");
+                    let Some(SlotStage::CapAgreed(until)) = outbound.qos.repeat_until else {
+                        panic!("not repeated until a cap");
                     };
                     let node = &mut self.nodes[id as usize];
                     let window = slot.get() / W;
