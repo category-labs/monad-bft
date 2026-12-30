@@ -32,9 +32,9 @@ Terms used throughout:
 | Network | messages with the node id of the sender | messages for all validators of the slot. Vote, PathVote and Coda repeat until the slot halts here, Finalized until the cap passes the slot |
 | Coda, one instance per lane | messages to broadcast, a decision, a timer, a record to store | an input entry, messages of peers, the current time |
 | Store | the slot's record, at start | the slot's record, on each change |
-| Proposing | nothing directly | from each `Commit`: for each lane whether a proposal was included, and the path, but no pids (`monad-pq-node/src/router.rs:285-289`) |
-| Chain Sync | nothing directly | from each `Commit`: the metablock, without the path (`monad-pq-node/src/router.rs:290-292`) |
-| The node's recorder | nothing | each `Commit` with metablock and path, and each `SpeculativeCommit`, which no other component gets (`monad-pq-node/src/router.rs:279-284`, `293-295`) |
+| Proposing | nothing directly | from each `Commit`: for each lane whether a proposal was included, and the path, but no pids (`monad-pq-node/src/router.rs:281-285`) |
+| Chain Sync | nothing directly | from each `Commit`: the metablock, without the path (`monad-pq-node/src/router.rs:286-288`) |
+| The node's recorder | nothing | each `Commit` with metablock and path, and each `SpeculativeCommit`, which no other component gets (`monad-pq-node/src/router.rs:275-280`, `289-291`) |
 
 Cadence, the component around Chorus and the Conductor, sends out four lifecycle events (`monad-pq-api/src/lifecycle.rs:23-33`).
 `Opened` and `Halted` mean that a slot was opened or has halted here. A cap that closes an open slot that has not halted also sends `Halted` for it (CHORUS-4).
@@ -61,7 +61,7 @@ From Coda two terms are used: a **view** is one numbered attempt to agree, start
 | Validators | `MAX_VALIDATORS` | at most 300 (`monad-mcp-common/src/lib.rs:286`) |
 | Headers, and separately own-chunk reports, kept per lane for the vote | `MAX_TRACKED` | 8 (`slot/availability.rs:25`) |
 | Failed signature checks remembered per sender id | `MAX_FORGERIES` | 8 (`slot/chorus.rs:50`) |
-| Time from a send to the first repeat | `[pq].repeater_first_gap_ms` | default 2 Delta (`monad-pq-net/src/repeater.rs:29`, `monad-pq-node/src/config.rs:204-208`) |
+| Time from a send to the first repeat | `[pq].repeater_first_gap_ms` | default 2 Delta (`monad-pq-net/src/repeater.rs:29`, `monad-pq-node/src/config.rs:203-207`) |
 | Longest gap between two repeats, without the offset | `[pq].repeater_max_gap_ms` | default 8 Delta (`monad-pq-net/src/repeater.rs:30`) |
 
 All thresholds weigh stake, never the number of validators.
@@ -441,7 +441,7 @@ Test: `records_round_trip` in `persist.rs`.
 
 **Before what.** Within a call the record comes first (CHORUS-42).
 Cadence then holds back every output of the call, for all slots, until the driver takes the write commands with `poll_persists`. A call without writes releases its outputs at once (`cadence.rs:126-170`, `219-222`).
-The node applies the commands to its store before it reads the outputs (`monad-pq-node/src/node.rs:122-149`).
+The node applies the commands to its store before it reads the outputs (`monad-pq-node/src/node.rs:121-148`).
 When data reaches the disk is up to the store; Cadence does not wait for a confirmation.
 
 **When it is deleted.** When a chain certificate raises the cap above the slot (CHORUS-4). A halted slot keeps its record until then.

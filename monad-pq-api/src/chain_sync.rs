@@ -53,7 +53,7 @@ pub enum ChainSyncOutput {
     Send(Outbound<ChainSyncMessage>),
     // to Cadence, on matching chain votes of more than 2/3 of the stake (F-quorum)
     ChainCert(ChainCert),
-    // to Translation, in slot order without gaps
+    // to the Ledger, in slot order without gaps
     BlockEntry(BlockEntry),
 }
 

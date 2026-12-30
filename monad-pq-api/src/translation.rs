@@ -15,18 +15,7 @@
 
 use bytes::Bytes;
 
-use crate::{
-    Lane, ProposalId, Slot,
-    chain_sync::{BlockEntry, ChainHash},
-};
-
-pub enum TranslationInput {
-    BlockEntry(BlockEntry),
-}
-
-pub enum TranslationOutput {
-    Block(ExecutionBlock),
-}
+use crate::{Lane, ProposalId, Slot, chain_sync::ChainHash};
 
 // placeholder: the identity merge keeps the included proposals in lane
 // order, without decryption or reordering

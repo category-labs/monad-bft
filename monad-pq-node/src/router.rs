@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! The wiring of the eleven components: what each emits (`Effect`, named
+//! The wiring of the ten components: what each emits (`Effect`, named
 //! by source) goes to which input (`Routed`, named by destination). Each
 //! send is tagged with its edge of the diagram (E1..E22 of
 //! docs/pq-node-api/notion-snapshot.md), "not drawn: Lifecycle/EpochHandle"
@@ -33,7 +33,6 @@ use monad_pq_api::{
     network::{AppMessage, NetworkInput, NetworkOutput},
     proposing::{ProposingInput, ProposingOutput},
     state_sync::{StateSyncInput, StateSyncOutput},
-    translation::{TranslationInput, TranslationOutput},
     transport::{TransportInput, TransportOutput},
 };
 use monad_pq_cadence::CadenceWireMsg;
@@ -48,7 +47,6 @@ pub enum Effect<W> {
     Da(DAOutput),
     Proposing(ProposingOutput),
     ChainSync(ChainSyncOutput),
-    Translation(TranslationOutput),
     Ledger(LedgerOutput),
     StateSync(StateSyncOutput),
     Epoch(EpochOutput),
@@ -63,7 +61,6 @@ pub enum Routed<W> {
     Da(DAInput),
     Proposing(ProposingInput),
     ChainSync(ChainSyncInput),
-    Translation(TranslationInput),
     Ledger(LedgerInput),
     StateSync(StateSyncInput),
     Epoch(EpochInput),
@@ -162,7 +159,6 @@ impl<W> Router<W> for NodeRouter {
                 };
                 route_chain_sync(output, fresh, sink)
             }
-            Effect::Translation(output) => route_translation(output, sink),
             Effect::Ledger(output) => route_ledger(output, sink),
             Effect::StateSync(output) => {
                 // no BlockEntry comes for the slots up to an anchor
@@ -359,21 +355,14 @@ fn route_chain_sync<W>(output: ChainSyncOutput, fresh: bool, sink: &mut impl Sin
             sink.send(Routed::Cadence(CadenceInput::ChainCert(cert)));
         }
         ChainSyncOutput::BlockEntry(entry) => {
-            // E13
-            let input = TranslationInput::BlockEntry(entry.clone());
-            sink.send(Routed::Translation(input));
+            // E13 and E14: the Ledger translates, deviation(F-ledger-translates)
+            let input = LedgerInput::BlockEntry(entry.clone());
+            sink.send(Routed::Ledger(input));
             // added: F-ledger-meta, the ledger dir (rpc, explorer) and log line
             if fresh {
                 sink.send(Routed::Observer(Observation::BlockEntry(entry)));
             }
         }
-    }
-}
-
-fn route_translation<W>(output: TranslationOutput, sink: &mut impl Sink<Routed<W>>) {
-    match output {
-        // E14
-        TranslationOutput::Block(block) => sink.send(Routed::Ledger(LedgerInput::Block(block))),
     }
 }
 
@@ -471,7 +460,6 @@ mod tests {
                 Routed::Da(_) => "da",
                 Routed::Proposing(_) => "proposing",
                 Routed::ChainSync(_) => "chain-sync",
-                Routed::Translation(_) => "translation",
                 Routed::Ledger(_) => "ledger",
                 Routed::StateSync(_) => "state-sync",
                 Routed::Epoch(_) => "epoch",
@@ -562,7 +550,7 @@ mod tests {
             destinations(Effect::ChainSync(ChainSyncOutput::BlockEntry(
                 entry.clone()
             ))),
-            ["proposing", "translation", "observer"]
+            ["proposing", "ledger", "observer"]
         );
         // after Cadence's Commit the entry does not settle again
         let mut router = NodeRouter::new(Scheme::D33LeanSig);
@@ -574,7 +562,7 @@ mod tests {
         router.route(Timestamp::GENESIS, block, &mut sink);
         assert!(matches!(
             &sink[..],
-            [Routed::Translation(_), Routed::Observer(_)]
+            [Routed::Ledger(_), Routed::Observer(_)]
         ));
         assert!(router.committed.is_empty());
         let peers = PeerTable::default();
@@ -652,7 +640,7 @@ mod tests {
         sink.clear();
         let again = Effect::ChainSync(ChainSyncOutput::BlockEntry(entry(50)));
         router.route(Timestamp::GENESIS, again, &mut sink);
-        assert!(matches!(&sink[..], [Routed::Translation(_)]));
+        assert!(matches!(&sink[..], [Routed::Ledger(_)]));
     }
 
     #[test]

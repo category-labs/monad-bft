@@ -38,15 +38,15 @@ These terms are used throughout:
 | Data Availability (DA) | `Resolved(scope, header, bytes or None)`: the content of one proposal, or that it is invalid | nothing |
 | Network | messages with the sender's node id | messages to send |
 | State Sync | `Anchor { slot, chain_hash, certified }` | nothing directly. It learns the chain hash from executed blocks |
-| Translation, then the Ledger | nothing | `BlockEntry { slot, entries, proposals, chain_hash }` |
+| Ledger, which translates a block when it executes it | nothing | `BlockEntry { slot, entries, proposals, chain_hash }` |
 | Epoch | a handle with the validator table of each slot | nothing |
 | Store | the records, at start | records to write |
 
 The router (`monad-pq-node/src/router.rs`) connects them:
 
-- A `Commit` of Cadence goes to Proposing first, then to Chain Sync (285-296).
-- A `ChainCert` goes to Cadence (358-360). Cadence emits `CapAgreed` if the cap is new (COND-29 in `conductor.md`).
-- Every `BlockEntry` goes to Translation. If the slot is above the last one the router settled, it is also recorded, and Proposing is told that the slot is final if no `Commit` was seen for it (121-141, 361-369). The router keeps this last slot in memory only and never lowers it. Within one process a block at or below it is therefore neither recorded nor settled, even if it differs from the first one after a downward anchor (CS-38, CS-39). After a restart the blocks that leave again (CS-44) are recorded again, and settled again if no `Commit` was seen in the new process.
+- A `Commit` of Cadence goes to Proposing first, then to Chain Sync (281-292).
+- A `ChainCert` goes to Cadence (354-356). Cadence emits `CapAgreed` if the cap is new (COND-29 in `conductor.md`).
+- Every `BlockEntry` goes to the Ledger. If the slot is above the last one the router settled, it is also recorded, and Proposing is told that the slot is final if no `Commit` was seen for it (118-138, 357-365). The router keeps this last slot in memory only and never lowers it. Within one process a block at or below it is therefore neither recorded nor settled, even if it differs from the first one after a downward anchor (CS-38, CS-39). After a restart the blocks that leave again (CS-44) are recorded again, and settled again if no `Commit` was seen in the new process.
 
 **Who serves what.** Chain Sync serves metablocks and proposals. State Sync serves only execution state.
 State Sync takes over when a weak quorum voted for a state more than `live_to_statesync` (3000) slots above the local execution. It applies a state that a strong quorum voted and that is at most `statesync_to_live` (2000) slots behind, and then sends the anchor (`monad-pq-sync/src/state_sync.rs:409-423`).
@@ -69,9 +69,9 @@ State Sync also sends an anchor with `certified: false` for the first state the 
 | Most votes kept per validator | `max_votes_per_validator` | 512 | no |
 | Most ranges asked for in one round; twice as many stay open | `MAX_OUTSTANDING`, a constant (`mod.rs:177`) | 4 | no |
 
-Code: `mod.rs:58-114`, `monad-pq-node/src/config.rs:211-223, 315-327`. An unknown key in the section is an error. `[cadence].lag_threshold` is a different, unused parameter.
+Code: `mod.rs:58-114`, `monad-pq-node/src/config.rs:210-222, 310-322`. An unknown key in the section is an error. `[cadence].lag_threshold` is a different, unused parameter.
 
-**Checks at the start of the binary** (`Config::validate`, `monad-pq-node/src/config.rs:100-173`; test `the_sync_thresholds_are_checked` there). Tests that build a node directly skip them.
+**Checks at the start of the binary** (`Config::validate`, `monad-pq-node/src/config.rs:99-172`; test `the_sync_thresholds_are_checked` there). Tests that build a node directly skip them.
 
 - `retention` and `metablock_batch` must be positive.
 - min(`retention`, `max_catch_up`) must be at least `statesync_to_live` + `vote_window`, which is 2064.
@@ -292,7 +292,7 @@ Code: `mod.rs:858-866` (`blame_responder`). Test: `one_liar_among_the_voters_is_
 ### Serving others
 
 **CS-26.** When a `MetablockReq` arrives, then the answer has the first `metablock_batch` accepted metablocks in the range. Gaps are skipped. Commits of Cadence that are not chained yet are included; pulled metablocks that are not accepted are not. If there are none, nothing is sent.
-Chain Sync serves any sender, validator or not, and has no limit on the rate. In the binary, the transport only passes on messages of nodes in the peer table, which is the configured validator list (`monad-pq-net/src/transport/sessions.rs:156-159`, `monad-pq-net/src/transport/mod.rs:174-190`, `monad-pq-node/src/config.rs:265-274`). See F-transport-auth for how little that protects today.
+Chain Sync serves any sender, validator or not, and has no limit on the rate. In the binary, the transport only passes on messages of nodes in the peer table, which is the configured validator list (`monad-pq-net/src/transport/sessions.rs:156-159`, `monad-pq-net/src/transport/mod.rs:174-190`, `monad-pq-node/src/config.rs:260-269`). See F-transport-auth for how little that protects today.
 Code: `mod.rs:783-803` (`serve_metablocks`). Test: `only_held_data_is_served`.
 
 **CS-27.** When a `ProposalReq` arrives, then the answer has the header and the content of that proposal id at that slot and lane, if it is known: from an emitted slot that is still kept, or from a resolution of a slot that is not emitted yet. "Invalid" is answered only for a proposal that is known to be invalid. If the id is unknown, nothing is sent.
@@ -379,7 +379,7 @@ Code: `mod.rs:1293-1346` (`next_due`, `handle_due`).
 - the vote for the chain tip is cast when the epoch handle arrives, which in the node is the first input.
 
 With an empty store the validator starts at slot 0.
-Code: `mod.rs:1352-1410` (`recover`, `recovered`), `monad-pq-node/src/node.rs:300-321`. Test: `the_log_resumes_after_a_restart`.
+Code: `mod.rs:1352-1410` (`recover`, `recovered`), `monad-pq-node/src/node.rs:297-317`. Test: `the_log_resumes_after_a_restart`.
 
 **CS-45.** When the first stored record is not slot 0 and has no chain hash, then the log is **frozen**: nothing is chained, accepted from a pull, voted for the tip or emitted until an anchor arrives. Votes are still counted, echoed and certified, and stored metablocks are still served.
 Metablocks are still requested. If the responders are silent, that is every `pull_retry`. If they answer, the whole span is fetched, kept without effect, and fetched again about every `responder_timeout`, when the responder is replaced for lack of progress (probe).
@@ -466,7 +466,7 @@ Decoding fails if the proposals do not fit the metablock or the encoding is not 
 **When.** A record is written when the metablock is accepted, again when the slot is chained, and again when it is emitted. Several of these in one call give one write.
 In one call the removals come before the writes (`mod.rs:1215-1228`).
 
-**Order with outputs.** The node hands the records of a call to the store before it takes an output of that call, and it syncs the stores to disk before anything leaves the node (`monad-pq-node/src/node.rs:352-359`). Components inside the node can see an output before that sync.
+**Order with outputs.** The node hands the records of a call to the store before it takes an output of that call, and it syncs the stores to disk before anything leaves the node (`monad-pq-node/src/node.rs:348-355`). Components inside the node can see an output before that sync.
 A vote of CS-4 therefore leaves only after the slots that this validator committed or pulled below the cap are on disk. Slots up to an anchor are not: right after CS-38 or CS-39 the validator votes for cap a + 1 with the hash of the anchor, certified or not, with nothing on disk behind it. The anchor is not stored either. An echo has nothing behind it in any case (CS-12, CS-14).
 No vote is stored.
 

@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 monad-mcp-ledger = { workspace = true }
 monad-pq-api = { path = "../monad-pq-api" }
+monad-pq-translation = { path = "../monad-pq-translation" }
 
 [dev-dependencies]
 alloy-rlp = { workspace = true }

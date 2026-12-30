@@ -13,10 +13,10 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! The Quantum Cadence validator: the eleven components of the "PQ Node
-//! Components & API" page wired through one router (`router`), stepped in
-//! place (`Node`, deterministic, for the sim) or over the real clock and
-//! UDP (`run`, the binary).
+//! The Quantum Cadence validator: the components of the "PQ Node Components
+//! & API" page, with Translation inside the Ledger, wired through one router
+//! (`router`), stepped in place (`Node`, deterministic, for the sim) or over
+//! the real clock and UDP (`run`, the binary).
 
 mod async_node;
 mod clock;

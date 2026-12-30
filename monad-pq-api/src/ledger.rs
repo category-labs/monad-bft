@@ -15,11 +15,16 @@
 
 use alloy_rlp::{RlpDecodable, RlpEncodable};
 
-use crate::{Slot, chain_sync::ChainHash, translation::ExecutionBlock};
+use crate::{
+    Slot,
+    chain_sync::{BlockEntry, ChainHash},
+};
 
+// deviation(F-ledger-translates): Translation is part of the Ledger
 pub enum LedgerInput {
-    Block(ExecutionBlock),
-    // from State Sync; the ledger emits an updated Executed once applied
+    // from Chain Sync
+    BlockEntry(BlockEntry),
+    // from State Sync: applied and reported only if ahead of the executed cap
     ApplyState(ExecStateData),
 }
 

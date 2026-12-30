@@ -244,8 +244,9 @@ fn a_crash_right_after_the_anchor_resumes_from_the_kept_stores() {
 }
 
 // The Ledger store lost, Chain Sync's log kept (from slot ~100): the Ledger
-// waits for slot 0 with a full pending buffer, and the synced state (1.5 s
-// old) lies below Chain Sync's emit tip: the stale anchor re-emits after it.
+// keeps the re-emitted log while it waits for slot 0, and the synced state
+// (1.5 s old) lies below Chain Sync's emit tip: the stale anchor re-emits
+// after it.
 #[test]
 fn a_restart_without_the_ledger_store_resyncs_the_ledger() {
     const CRASH: u64 = 1_300;

@@ -39,7 +39,6 @@ use monad_pq_cadence::{
     conductor::{ConductorConfig, InvalidConductorConfig},
 };
 use monad_pq_coda::VIEW_TIMEOUT;
-use monad_pq_ledger::LedgerConfig;
 use monad_pq_net::{
     network::RepeaterConfig,
     transport::{NetworkConfig, dataplane::DataplaneVariant},
@@ -230,10 +229,6 @@ impl Config {
         set_ms(&mut config.request_retry, section.request_retry_ms);
         set_ms(&mut config.vote_refresh, section.vote_refresh_ms);
         config
-    }
-
-    pub fn ledger(&self) -> LedgerConfig {
-        LedgerConfig::default()
     }
 
     // The sessions accept at most 8 peers at one IP address by default. A

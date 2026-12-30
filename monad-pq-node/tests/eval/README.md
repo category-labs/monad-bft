@@ -194,10 +194,10 @@ the last measured deadline.
 
 A node has two events per slot. Cadence *commits* the slot's metablock
 (`CommitPath` fast, coda or gadget). Chain Sync *emits* its `BlockEntry`, in
-slot order and with the payloads of the included lanes, to translation and
-the ledger; a slot Cadence did not commit here is emitted with path
-`chain-sync`. A slot is *finalized* at a node once it is emitted there: the
-ledger of the metrics is the node's emitted blocks.
+slot order and with the payloads of the included lanes, to the ledger, which
+translates and executes it; a slot Cadence did not commit here is emitted
+with path `chain-sync`. A slot is *finalized* at a node once it is emitted
+there: the ledger of the metrics is the node's emitted blocks.
 
 - `slots.finalized_all` / `finalized_any`: slots every / some correct node
   emitted. `nonempty` / `empty`: of those, with at least one included lane /

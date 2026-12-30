@@ -44,9 +44,9 @@ What the Conductor takes and gives:
 | Other components | the validator table of a slot, from the epoch handle | the lifecycle events `Opened`, `Halted`, `CapAgreed` |
 
 Chain Sync emits `ChainCert` when votes for one cap and one chain hash reach a strong quorum and the cap is above the last one it certified (`monad-pq-sync/src/chain_sync/mod.rs:610-618`).
-The router passes it to Cadence (`monad-pq-node/src/router.rs:358-360`).
+The router passes it to Cadence (`monad-pq-node/src/router.rs:354-356`).
 Cadence, not Chain Sync, emits `CapAgreed` (`runtime.rs:280`), and does not count the signers again (`cadence.rs:193-196`).
-The router sends every lifecycle event to Network, Data Availability, Proposing, Chain Sync, State Sync, Epoch and the node's recorder, in this order (`router.rs:257-273`).
+The router sends every lifecycle event to Network, Data Availability, Proposing, Chain Sync, State Sync, Epoch and the node's recorder, in this order (`router.rs:253-269`).
 
 ## 2. Parameters and thresholds
 
@@ -60,13 +60,13 @@ The router sends every lifecycle event to Network, Data Availability, Proposing,
 | Windows past the completion cap's window whose messages are accepted | | `WINDOWS_AHEAD`, a constant | 2 |
 
 The first four are in the `[cadence]` table of the node's configuration file; G is at the top level (`monad-mcp-node/src/config.rs:62-67, 256-283`).
-The field `lag_threshold` of that table is not used (`monad-pq-node/src/config.rs:191-199`).
+The field `lag_threshold` of that table is not used (`monad-pq-node/src/config.rs:190-198`).
 
 Checks:
 
 - W and p are non-zero by type.
 - `ConductorConfig::new` rejects p >= W, so p is at most W - 1 and W is at least 2 (`conductor.rs:66-81`; test `a_sync_boundary_on_the_last_slot_is_rejected` in the long runs).
-- The check runs when the node is built (`monad-pq-node/src/node.rs:201-203`), not in `Config::validate`.
+- The check runs when the node is built (`monad-pq-node/src/node.rs:199-201`), not in `Config::validate`.
 - The code does not check that I or Delta is positive, that G is in the future, or any relation between W, p, I and Delta.
 
 Formulas (`conductor.rs:83-118`):
@@ -112,7 +112,7 @@ The sender is the node id that the transport reports.
 
 **Repeats.** A window message for window v is sent with `SlotStage::CapAgreed(last slot of window v + 1)` (`conductor.rs:493-498`).
 The network repeats it until this validator emits `CapAgreed` with a cap above that slot (`monad-pq-net/src/repeater.rs:159-165`). The halt of the agreement on v does not end it.
-The first repeat comes 2 Delta after the send. Each later gap is twice the one before, up to 8 Delta, and gets an offset of at most an eighth of the gap (`monad-pq-node/src/config.rs:204-208`, `repeater.rs:29-30, 59-78`). Nothing sets a gap back, also not a message of a peer.
+The first repeat comes 2 Delta after the send. Each later gap is twice the one before, up to 8 Delta, and gets an offset of at most an eighth of the gap (`monad-pq-node/src/config.rs:203-207`, `repeater.rs:29-30, 59-78`). Nothing sets a gap back, also not a message of a peer.
 Test: `a_window_is_kept_until_the_cap_passes_the_next_one`.
 
 The repeater sends a message for a slot below the highest cap that it was told once and does not keep it (`repeater.rs:118-121`). This cannot happen to a window message: the last slot of v + 1 is never below the agreed cap while v is live.
@@ -160,7 +160,7 @@ Test: `on_time_every_window_has_its_natural_deadline`.
 
 **COND-2.** Cadence starts at the driver's call to `recovered`, or at the first input other than a new epoch handle, or at the first `handle_due`.
 Code: `cadence.rs:95-101, 179-217, 240-243`.
-The node calls `recovered` before anything else (`node.rs:300-321`).
+The node calls `recovered` before anything else (`node.rs:297-317`).
 
 ### Input to the agreement on the next window
 
@@ -378,7 +378,7 @@ Code: `conductor.rs:271-273`; `runtime.rs:107-110`; `cadence.rs:181-187, 103-124
 The node's Epoch component sends one handle, the one the node was built with, and never another (`monad-pq-epoch/src/lib.rs:53-59`).
 
 **COND-39.** When this validator is not in the validator table of a window whose agreement it must create or restore, or of a slot that it must start, then the process panics. For a window, one accepted message of a validator is enough, up to two windows past the window of the completion cap.
-The binary cannot reach this today: building the node fails if the node is not in the table of slot 0 (`monad-pq-node/src/node.rs:194-199`), and one table holds for all slots (`monad-mcp-epoch/src/handle.rs:36-56`).
+The binary cannot reach this today: building the node fails if the node is not in the table of slot 0 (`monad-pq-node/src/node.rs:192-197`), and one table holds for all slots (`monad-mcp-epoch/src/handle.rs:36-56`).
 Code: `conductor.rs:136-139`; `slot/context.rs:57-59`.
 
 **COND-40.** When a stored record is given to Cadence after its start, then the process panics. When a record's value does not match its key, then it is skipped with a warning.
@@ -478,7 +478,7 @@ The node does not check that its own parameters satisfy such a relation.
 Coda's record is described in its specification. It contains the own messages, whether the input was given, and the first votes behind an own CANDIDATE or VOTE-2.
 The stored formats are RLP lists (`persist.rs:209-322`).
 
-**Order.** All records of a call are handed over before any output of that call is released (`cadence.rs:167-169, 219-222`). The node then syncs its stores to disk before anything leaves the node (`monad-pq-node/src/node.rs:352-359`). Components inside the node can see an output before that sync.
+**Order.** All records of a call are handed over before any output of that call is released (`cadence.rs:167-169, 219-222`). The node then syncs its stores to disk before anything leaves the node (`monad-pq-node/src/node.rs:348-355`). Components inside the node can see an output before that sync.
 A new input, vote, deadline or halt of a window is therefore on disk before the message that reveals it is sent.
 
 **Chain certificate.** The commands come in this order: the agreed cap, the list of windows if one was dropped or changed, and the removal of slot records below the cap (`runtime.rs:136-142, 274-290`). A crash after the first leaves old windows in the store; they are skipped at start (COND-36).
@@ -497,7 +497,7 @@ Tests: `a_chain_cert_is_written_before_the_windows_it_drops` (`runtime.rs`), `a_
 - messages that had arrived for windows without a record.
 
 Without a store, or with an empty one, the validator starts at window 0 with agreed cap 0.
-Without `[pq].persist_dir` the binary runs only if `[pq].ephemeral = true` is set (`monad-pq-node/src/config.rs:100-112`).
+Without `[pq].persist_dir` the binary runs only if `[pq].ephemeral = true` is set (`monad-pq-node/src/config.rs:99-111`).
 
 ## 9. Known limits and defects
 

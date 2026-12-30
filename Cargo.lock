@@ -6186,6 +6186,7 @@ dependencies = [
  "alloy-rlp",
  "monad-mcp-ledger",
  "monad-pq-api",
+ "monad-pq-translation",
 ]
 
 [[package]]
@@ -6232,7 +6233,6 @@ dependencies = [
  "monad-pq-net",
  "monad-pq-proposing",
  "monad-pq-sync",
- "monad-pq-translation",
  "monad-sim",
  "monad-sim-swarm",
  "rapidhash",

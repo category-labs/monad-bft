@@ -13,24 +13,16 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! The Translation of the Quantum Cadence validator, behind
-//! `monad_pq_api::Component`.
-
-use std::collections::VecDeque;
+//! The translation of the Quantum Cadence validator, which the Ledger calls
+//! on each block it executes.
 
 use monad_pq_api::{
-    Component, Timestamp,
     chain_sync::BlockEntry,
-    translation::{ExecutionBlock, ExecutionLane, TranslationInput, TranslationOutput},
+    translation::{ExecutionBlock, ExecutionLane},
 };
 
 /// placeholder: the identity merge; no decryption, no reordering. The
 /// included lanes go to execution in lane order, excluded lanes are dropped.
-#[derive(Default)]
-pub struct Translation {
-    outbox: VecDeque<TranslationOutput>,
-}
-
 pub fn translate(entry: BlockEntry) -> ExecutionBlock {
     let BlockEntry {
         slot,
@@ -50,23 +42,6 @@ pub fn translate(entry: BlockEntry) -> ExecutionBlock {
         slot,
         chain_hash,
         lanes,
-    }
-}
-
-impl Component for Translation {
-    type Input = TranslationInput;
-    type Output = TranslationOutput;
-    type PersistK = ();
-    type PersistV = ();
-
-    fn handle(&mut self, _now: Timestamp, input: TranslationInput) {
-        let TranslationInput::BlockEntry(entry) = input;
-        self.outbox
-            .push_back(TranslationOutput::Block(translate(entry)));
-    }
-
-    fn poll(&mut self) -> Option<TranslationOutput> {
-        self.outbox.pop_front()
     }
 }
 
@@ -93,11 +68,7 @@ mod tests {
             proposals,
             chain_hash: ChainHash([7; 32]),
         };
-        let mut translation = Translation::default();
-        translation.handle(Timestamp::GENESIS, TranslationInput::BlockEntry(entry));
-        let Some(TranslationOutput::Block(block)) = translation.poll() else {
-            panic!("one block per entry");
-        };
+        let block = translate(entry);
         assert_eq!(block.slot, Slot(4));
         assert_eq!(block.chain_hash, ChainHash([7; 32]));
         let lanes: Vec<(Lane, Option<Bytes>)> = block
@@ -113,6 +84,5 @@ mod tests {
                 (Lane::new_unchecked(2), None),
             ]
         );
-        assert!(translation.poll().is_none());
     }
 }

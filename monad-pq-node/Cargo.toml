@@ -35,7 +35,6 @@ monad-pq-ledger = { path = "../monad-pq-ledger" }
 monad-pq-net = { path = "../monad-pq-net" }
 monad-pq-proposing = { path = "../monad-pq-proposing" }
 monad-pq-sync = { path = "../monad-pq-sync" }
-monad-pq-translation = { path = "../monad-pq-translation" }
 
 [dev-dependencies]
 serde_json = { workspace = true }

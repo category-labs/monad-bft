@@ -56,7 +56,6 @@ use monad_pq_sync::{
     chain_sync::{ChainSync, LogRecord},
     state_sync::StateSync,
 };
-use monad_pq_translation::Translation;
 
 use super::{
     RunError,
@@ -157,7 +156,6 @@ struct Parts<W> {
     da: Part<Da, Unit>,
     proposing: Part<Proposing, Unit>,
     chain_sync: Part<ChainSync, Box<dyn Store<Slot, LogRecord>>>,
-    translation: Part<Translation, Unit>,
     ledger: Part<Ledger, Box<dyn Store<Slot, ExecState>>>,
     state_sync: Part<StateSync, Unit>,
 }
@@ -234,8 +232,7 @@ impl<W> Node<NodeRouter, W> {
             da: Part::new(da, Unit::default()),
             proposing: Part::new(proposing, Unit::default()),
             chain_sync: Part::new(ChainSync::new(config.chain_sync(), me), chain_sync_store),
-            translation: Part::new(Translation::default(), Unit::default()),
-            ledger: Part::new(Ledger::new(config.ledger()), ledger_store),
+            ledger: Part::new(Ledger::default(), ledger_store),
             state_sync: Part::new(StateSync::new(config.state_sync(), me), Unit::default()),
         };
         let conductor = config.conductor().expect("checked with the cadence config");
@@ -314,7 +311,6 @@ impl<R: Router<W>, W: Wire<NodeMessage>> Node<R, W> {
         parts.da.recovered(now);
         parts.proposing.recovered(now);
         parts.chain_sync.recovered(now);
-        parts.translation.recovered(now);
         parts.ledger.recovered(now);
         parts.state_sync.recovered(now);
         self.step(now);
@@ -406,9 +402,6 @@ impl<W: Wire<NodeMessage>> Parts<W> {
         if let Some(output) = self.chain_sync.poll() {
             return Some(Effect::ChainSync(output));
         }
-        if let Some(output) = self.translation.poll() {
-            return Some(Effect::Translation(output));
-        }
         if let Some(output) = self.ledger.poll() {
             return Some(Effect::Ledger(output));
         }
@@ -430,7 +423,6 @@ impl<W: Wire<NodeMessage>> Parts<W> {
             self.da.next_due(),
             self.proposing.next_due(),
             self.chain_sync.next_due(),
-            self.translation.next_due(),
             self.ledger.next_due(),
             self.state_sync.next_due(),
         ]
@@ -447,7 +439,6 @@ impl<W: Wire<NodeMessage>> Parts<W> {
         self.da.handle_if_due(now);
         self.proposing.handle_if_due(now);
         self.chain_sync.handle_if_due(now);
-        self.translation.handle_if_due(now);
         self.ledger.handle_if_due(now);
         self.state_sync.handle_if_due(now);
     }
@@ -471,7 +462,6 @@ impl<W: Wire<NodeMessage>> Sink<Routed<W>> for NodeSink<'_, W> {
             Routed::Da(input) => parts.da.handle(now, input),
             Routed::Proposing(input) => parts.proposing.handle(now, input),
             Routed::ChainSync(input) => parts.chain_sync.handle(now, input),
-            Routed::Translation(input) => parts.translation.handle(now, input),
             Routed::Ledger(input) => parts.ledger.handle(now, input),
             Routed::StateSync(input) => parts.state_sync.handle(now, input),
             Routed::Epoch(input) => parts.epoch.handle(now, input),
