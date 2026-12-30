@@ -34,6 +34,7 @@ use monad_pq_api::{
     TimestampDelta,
     chain_sync::ChainSyncConfig,
     da::Scheme,
+    state_sync::StateSyncConfig,
     transport::{NameRecord, PeerTable},
 };
 use monad_pq_cadence::{
@@ -46,7 +47,6 @@ use monad_pq_net::{
     network::RepeaterConfig,
     transport::{NetworkConfig, dataplane::DataplaneVariant},
 };
-use monad_pq_sync::state_sync::StateSyncConfig;
 use serde::Deserialize;
 
 pub type ConfigError = Box<dyn std::error::Error + Send + Sync>;
@@ -138,6 +138,11 @@ impl Config {
                     .into(),
             );
         }
+        let state_sync = self.state_sync();
+        let durations = [state_sync.vote_refresh, state_sync.request_timeout];
+        if state_sync.recent_votes == 0 || durations.contains(&zero) {
+            return Err("[pq.state_sync] recent_votes and the durations must be positive".into());
+        }
         let view_timeout = self
             .node
             .cadence
@@ -215,9 +220,10 @@ impl Config {
 
     pub fn state_sync(&self) -> StateSyncConfig {
         let section = &self.pq.state_sync;
-        let mut config = StateSyncConfig::default();
-        set_ms(&mut config.request_retry, section.request_retry_ms);
+        let mut config = StateSyncConfig::new(self.node.cadence.delta);
         set_ms(&mut config.vote_refresh, section.vote_refresh_ms);
+        set(&mut config.recent_votes, section.recent_votes);
+        set_ms(&mut config.request_timeout, section.request_timeout_ms);
         config
     }
 
@@ -313,8 +319,9 @@ pub struct ChainSyncSection {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StateSyncSection {
-    pub request_retry_ms: Option<u64>,
     pub vote_refresh_ms: Option<u64>,
+    pub recent_votes: Option<usize>,
+    pub request_timeout_ms: Option<u64>,
 }
 
 #[cfg(test)]
@@ -432,6 +439,37 @@ vote_refresh_ms = 700
         assert_eq!(relative.pq.persist_dir, Some(dir.path().join("p")));
         let absolute = load("persist_dir = \"/abs/p\"").expect("loads");
         assert_eq!(absolute.pq.persist_dir, Some(PathBuf::from("/abs/p")));
+    }
+
+    // the defaults scale with the delta; zero counts or durations are refused
+    #[test]
+    fn the_state_sync_bounds_are_checked() {
+        let without = CONFIG.split("[pq]").next().expect("a prefix");
+        let load = |pq: &str| {
+            let config = Config::from_toml(&format!("{without}\n[pq]\nephemeral = true\n{pq}\n"))?;
+            config.validate().map(|()| config)
+        };
+        let defaults = load("").expect("valid defaults");
+        let state_sync = defaults.state_sync();
+        let delta = defaults.node.cadence.delta;
+        assert_eq!(state_sync.vote_refresh, delta.checked_mul(2).unwrap());
+        assert_eq!(state_sync.request_timeout, delta.checked_mul(10).unwrap());
+        assert_eq!(state_sync.recent_votes, 32);
+        for zero in [
+            "recent_votes = 0",
+            "vote_refresh_ms = 0",
+            "request_timeout_ms = 0",
+        ] {
+            assert!(load(&format!("[pq.state_sync]\n{zero}")).is_err(), "{zero}");
+        }
+        let set =
+            load("[pq.state_sync]\nrecent_votes = 8\nrequest_timeout_ms = 900").expect("valid");
+        assert_eq!(set.state_sync().recent_votes, 8);
+        assert_eq!(
+            set.state_sync().request_timeout,
+            TimestampDelta::from_millis(900)
+        );
+        assert!(load("[pq.state_sync]\nrequest_retry_ms = 500").is_err());
     }
 
     // the defaults scale with the delta; zero counts or durations are refused

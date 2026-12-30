@@ -19,11 +19,11 @@ use monad_pq_api::{NodeId, Timestamp, TimestampDelta};
 use rand::seq::SliceRandom as _;
 use rand_chacha::ChaCha8Rng;
 
-// One thing asked of the holders, one holder at a time (rules 1, 3 and 5 of
-// section 5.5). It ends when no holder is left that has not failed, and the
-// next one starts afresh.
+// One thing asked of the holders, one holder at a time: a metablock pull, a
+// proposal request or a state download. It ends when no holder is left that
+// has not failed, and the next one starts afresh.
 #[derive(Default)]
-pub(super) struct Asking {
+pub(crate) struct Asking {
     // the holder asked, and when; None: no request is open
     open: Option<(NodeId, Timestamp)>,
     failed: BTreeSet<NodeId>,
@@ -31,7 +31,7 @@ pub(super) struct Asking {
 
 impl Asking {
     // a random holder that has not failed
-    pub(super) fn choose(&self, holders: &[NodeId], rng: &mut ChaCha8Rng) -> Option<NodeId> {
+    pub(crate) fn choose(&self, holders: &[NodeId], rng: &mut ChaCha8Rng) -> Option<NodeId> {
         let fresh: Vec<NodeId> = holders
             .iter()
             .filter(|holder| !self.failed.contains(holder))
@@ -40,20 +40,20 @@ impl Asking {
         fresh.choose(rng).copied()
     }
 
-    pub(super) fn ask(&mut self, holder: NodeId, now: Timestamp) {
+    pub(crate) fn ask(&mut self, holder: NodeId, now: Timestamp) {
         self.open = Some((holder, now));
     }
 
-    pub(super) fn is_open(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         self.open.is_some()
     }
 
-    pub(super) fn is_open_to(&self, node: &NodeId) -> bool {
+    pub(crate) fn is_open_to(&self, node: &NodeId) -> bool {
         self.open.is_some_and(|(asked, _)| asked == *node)
     }
 
-    // rule 5: a validator that no longer holds what it was asked does not answer
-    pub(super) fn fail_unless_holder(&mut self, holds: impl FnOnce(&NodeId) -> bool) {
+    // a validator that no longer holds what it was asked does not answer
+    pub(crate) fn fail_unless_holder(&mut self, holds: impl FnOnce(&NodeId) -> bool) {
         let Some((asked, _)) = self.open else {
             return;
         };
@@ -63,19 +63,19 @@ impl Asking {
     }
 
     // a wrong answer, or none within the timeout
-    pub(super) fn fail(&mut self, holder: NodeId) {
+    pub(crate) fn fail(&mut self, holder: NodeId) {
         self.failed.insert(holder);
         if self.is_open_to(&holder) {
             self.open = None;
         }
     }
 
-    pub(super) fn due(&self, timeout: TimestampDelta) -> Option<Timestamp> {
+    pub(crate) fn due(&self, timeout: TimestampDelta) -> Option<Timestamp> {
         let (_, asked_at) = self.open?;
         Some(asked_at + timeout)
     }
 
-    pub(super) fn expire(&mut self, now: Timestamp, timeout: TimestampDelta) {
+    pub(crate) fn expire(&mut self, now: Timestamp, timeout: TimestampDelta) {
         let Some((holder, asked_at)) = self.open else {
             return;
         };

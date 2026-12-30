@@ -33,10 +33,10 @@ use monad_mcp_common::spec::ProposalHeader as _;
 use monad_mcp_node::da;
 use monad_pq_api::{
     NodeId, Slot, Timestamp,
-    chain_sync::{ChainHash, ChainSyncMessage},
+    chain_sync::ChainSyncMessage,
     da::Scheme,
     ledger::{ExecState, ExecStateData, StateRoot},
-    state_sync::{StateSyncMessage, StateSyncRequest, StateSyncResponse},
+    state_sync::StateSyncMessage,
 };
 use monad_pq_net::wire::{Wire, WireMessage};
 use monad_pq_node::{NodeOutput, router::NodeMessage};
@@ -156,11 +156,14 @@ fn corpus() -> BTreeMap<&'static str, Vec<WireMessage>> {
     let state = ExecState {
         slot: Slot(7),
         state_root: StateRoot([2; 32]),
-        chain_hash: ChainHash([1; 32]),
     };
-    let request = StateSyncMessage::StateReq(StateSyncRequest { slot: Slot(300) });
+    let asked = ExecState {
+        slot: Slot(300),
+        ..state
+    };
+    let request = StateSyncMessage::StateReq { state: asked };
     let data = ExecStateData { state };
-    let response = StateSyncMessage::StateResp(StateSyncResponse { data });
+    let response = StateSyncMessage::StateResp { state, data };
     let mut built = Vec::new();
     for message in [request, response] {
         built.push(WireMessage::StateSync(alloy_rlp::encode(message).into()));

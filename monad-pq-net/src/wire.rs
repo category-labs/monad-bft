@@ -267,7 +267,7 @@ mod tests {
         chain_sync::{ChainHash, ChainPrefix, ChainSyncMessage, ChainVote},
         da::{Pull, Scheme},
         ledger::{ExecState, ExecStateData, StateRoot},
-        state_sync::{StateSyncMessage, StateSyncResponse},
+        state_sync::StateSyncMessage,
     };
 
     use super::*;
@@ -302,9 +302,9 @@ mod tests {
         let state = ExecState {
             slot: Slot(7),
             state_root: StateRoot([2; 32]),
-            chain_hash: ChainHash([1; 32]),
         };
-        let response = StateSyncResponse {
+        let response = StateSyncMessage::StateResp {
+            state,
             data: ExecStateData { state },
         };
         let scope = ProposalScope::new(Slot(5), Lane::new_unchecked(1));
@@ -332,10 +332,7 @@ mod tests {
                     slots: Slot(1)..Slot(9),
                 }),
             ),
-            (
-                WireAppTag::StateSync,
-                AppMessage::StateSync(StateSyncMessage::StateResp(response)),
-            ),
+            (WireAppTag::StateSync, AppMessage::StateSync(response)),
             (
                 WireAppTag::ChainSync,
                 AppMessage::ChainSync(ChainSyncMessage::ProposalReq { scope, pid: pid() }),

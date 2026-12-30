@@ -13,22 +13,40 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use alloy_rlp::{RlpDecodable, RlpEncodable};
-
 use crate::{
-    EpochHandle, Inbound, NodeId, Outbound, Slot, SlotLifecycle, ValidatorSet,
-    chain_sync::ChainHash,
-    ledger::{ExecState, ExecStateData, StateRoot},
+    EpochHandle, Inbound, NodeId, Outbound, Slot, SlotLifecycle, TimestampDelta,
+    ledger::{ExecState, ExecStateData},
 };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StateVote(pub ExecState);
+
+// stub until QUASI: accepted as checked
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StateCert {
+    pub state: ExecState,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum StateSyncMessage {
+    Vote(StateVote),
+    StateReq {
+        state: ExecState,
+    },
+    StateResp {
+        state: ExecState,
+        data: ExecStateData,
+    },
+}
 
 pub enum StateSyncInput {
     // for counting by stake
     Epoch(EpochHandle),
-    // ExecAgreed prunes the votes
-    Lifecycle(SlotLifecycle),
+    // from the ledger
     Executed(ExecState),
     // from Chain Sync: a state is needed while the executed cap is below it
     BlockFloor(Slot),
+    Cert(StateCert),
     // deviation(F-statesync-sender): the page's Received(StateSyncMessage)
     // has no sender, so a StateReq could not be answered
     Received(Inbound<StateSyncMessage, NodeId>),
@@ -38,66 +56,29 @@ pub enum StateSyncOutput {
     // deviation(F-statesync-sender): the page's Send(StateSyncMessage) has
     // no recipients
     Send(Outbound<StateSyncMessage>),
-    // to Cadence, which emits ExecAgreed; gated behind local execution
-    StateCert(StateCert),
-    // to Ledger
+    // ExecAgreed
+    Lifecycle(SlotLifecycle),
+    // to the ledger
     ApplyState(ExecStateData),
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum StateSyncMessage {
-    // echoed on f+1
-    StateVote(StateVote),
-    StateReq(StateSyncRequest),
-    StateResp(StateSyncResponse),
+#[derive(Clone, Debug)]
+pub struct StateSyncConfig {
+    pub vote_refresh: TimestampDelta,
+    // recent votes kept for each validator
+    pub recent_votes: usize,
+    pub request_timeout: TimestampDelta,
 }
 
-// deviation(F-statevote): the sender's ExecState; a quorum certifies (slot,
-// root, R_slot).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, RlpEncodable, RlpDecodable)]
-pub struct StateVote {
-    pub slot: Slot,
-    pub state_root: StateRoot,
-    pub chain_hash: ChainHash,
-}
-
-impl StateVote {
-    // the slots executed, slot + 1, as ExecState::executed
-    pub fn executed(&self) -> u64 {
-        self.slot.get().saturating_add(1)
-    }
-}
-
-impl From<ExecState> for StateVote {
-    fn from(state: ExecState) -> Self {
-        let ExecState {
-            slot,
-            state_root,
-            chain_hash,
-        } = state;
+impl StateSyncConfig {
+    // delta: the assumed maximum message delay. deviation(F-ss-defaults):
+    // only the refresh interval is a fixed value, the rest are guesses
+    pub fn new(delta: TimestampDelta) -> Self {
+        let deltas = |count: u64| delta.checked_mul(count).expect("in range");
         Self {
-            slot,
-            state_root,
-            chain_hash,
+            vote_refresh: deltas(2),
+            recent_votes: 32,
+            request_timeout: deltas(10),
         }
     }
-}
-
-// a local count of matching state votes of more than 2/3 of the stake
-// (F-cert-local). Cadence's ExecAgreed cap is vote.slot + 1.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct StateCert {
-    pub vote: StateVote,
-    pub signers: ValidatorSet,
-}
-
-// a state executed through `slot` or later
-#[derive(Clone, Copy, PartialEq, Eq, Debug, RlpEncodable, RlpDecodable)]
-pub struct StateSyncRequest {
-    pub slot: Slot,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct StateSyncResponse {
-    pub data: ExecStateData,
 }

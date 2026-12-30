@@ -15,10 +15,7 @@
 
 use alloy_rlp::{RlpDecodable, RlpEncodable};
 
-use crate::{
-    Slot,
-    chain_sync::{BlockEntry, ChainHash},
-};
+use crate::{Slot, chain_sync::BlockEntry};
 
 // deviation(F-ledger-translates): Translation is part of the Ledger
 pub enum LedgerInput {
@@ -29,6 +26,7 @@ pub enum LedgerInput {
 }
 
 pub enum LedgerOutput {
+    // to State Sync and Proposing
     Executed(ExecState),
 }
 
@@ -37,19 +35,18 @@ pub enum LedgerOutput {
 )]
 pub struct StateRoot(pub [u8; 32]);
 
-// deviation(F-execstate-cap): `slot` is the last executed slot (inclusive),
-// chain_hash is R_slot; before slot 0 executes there is no ExecState.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, RlpEncodable, RlpDecodable)]
+// the state after executing slot; before slot 0 executes there is none.
+// Ordered by slot first, so that recent votes count it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, RlpEncodable, RlpDecodable)]
 pub struct ExecState {
     pub slot: Slot,
     pub state_root: StateRoot,
-    pub chain_hash: ChainHash,
 }
 
 impl ExecState {
-    // the slots executed, slot + 1: the cap of CapAgreed/ExecAgreed
-    pub fn executed(&self) -> u64 {
-        self.slot.get().saturating_add(1)
+    // the executed cap: every slot below it is executed
+    pub fn cap(&self) -> Slot {
+        self.slot.checked_next().expect("slot overflow")
     }
 }
 

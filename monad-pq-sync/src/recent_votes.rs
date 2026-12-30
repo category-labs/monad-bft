@@ -80,6 +80,26 @@ impl<P> RecentVotes<P> {
         self.by_validator.get(from)?.back().copied()
     }
 
+    // the nodes whose recent votes include `point`
+    pub(crate) fn voters(&self, point: &P) -> Vec<NodeId>
+    where
+        P: Ord,
+    {
+        let Some(voters) = self.voters.get(point) else {
+            return Vec::new();
+        };
+        voters.iter().copied().collect()
+    }
+
+    pub(crate) fn voted(&self, from: &NodeId, point: &P) -> bool
+    where
+        P: Ord,
+    {
+        self.voters
+            .get(point)
+            .is_some_and(|voters| voters.contains(from))
+    }
+
     // the highest point that validators with more than a third of the stake
     // voted exactly
     pub(crate) fn agreed(&self, electorate: &Electorate) -> Option<P>
@@ -170,9 +190,13 @@ mod tests {
         assert_eq!(votes.highest_agreed_in(6.., &electorate), None);
         assert!(votes.is_agreed(&4, &electorate));
         assert!(!votes.is_agreed(&3, &electorate));
+        assert_eq!(votes.voters(&5), [NodeId::dummy(0), NodeId::dummy(1)]);
+        assert!(votes.voted(&NodeId::dummy(1), &5));
+        assert!(!votes.voted(&NodeId::dummy(2), &5));
         // a non-validator does not count
         vote(&mut votes, 7, &[9]);
         assert_eq!(votes.agreed(&electorate), Some(5));
+        assert!(votes.voters(&8).is_empty());
         vote(&mut votes, 3, &[6]);
         assert_eq!(votes.agreed(&electorate), Some(6));
     }

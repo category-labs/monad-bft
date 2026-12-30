@@ -244,7 +244,10 @@ impl<W> Node<NodeRouter, W> {
             proposing: Part::new(proposing, Unit::default()),
             chain_sync: Part::new(chain_sync, chain_sync_store),
             ledger: Part::new(Ledger::default(), ledger_store),
-            state_sync: Part::new(StateSync::new(config.state_sync(), me), Unit::default()),
+            state_sync: Part::new(
+                StateSync::new(config.state_sync(), me, stream(2)),
+                Unit::default(),
+            ),
         };
         let conductor = config.conductor().expect("checked with the cadence config");
         Ok(Self {

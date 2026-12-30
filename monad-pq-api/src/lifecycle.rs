@@ -16,8 +16,7 @@
 use crate::{Slot, Timestamp};
 
 // What happens to a slot, as the components see it. Opened and Halted come
-// from Cadence, CapAgreed from Chain Sync, ExecAgreed from Cadence when a
-// StateCert reaches it.
+// from Cadence, CapAgreed from Chain Sync, ExecAgreed from State Sync.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SlotLifecycle {
     Opened { slot: Slot, deadline: Timestamp },
@@ -26,8 +25,7 @@ pub enum SlotLifecycle {
     Halted { slot: Slot },
     // more than 2/3 of the stake has block entries for every slot below cap
     CapAgreed { cap: Slot },
-    // agreement on execution of every slot strictly below cap (safe to prune
-    // data); from a state cert
+    // more than 2/3 of the stake executed every slot below cap
     ExecAgreed { cap: Slot },
 }
 

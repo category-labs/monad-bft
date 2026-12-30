@@ -19,7 +19,6 @@
 //! end. From the recent votes of the validators it derives the agreed head,
 //! CapAgreed and the holders it pulls from, and it stores none of them.
 
-mod asking;
 mod log;
 mod record;
 #[cfg(test)]
@@ -46,11 +45,10 @@ use rand_chacha::ChaCha8Rng;
 
 pub use self::record::LogRecord;
 use self::{
-    asking::Asking,
     log::{Log, ValidProposal},
     votes::ChainVotes,
 };
-use crate::{quorum::Electorate, refresher::Refresher};
+use crate::{asking::Asking, quorum::Electorate, refresher::Refresher};
 
 // a final metablock at or above the log end
 struct Pending {

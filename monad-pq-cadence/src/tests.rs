@@ -1623,41 +1623,6 @@ fn an_agreed_cap_jumps_a_lagging_node() {
 }
 
 #[test]
-fn a_state_cert_is_passed_through_as_exec_agreed() {
-    use monad_pq_api::{
-        chain_sync::ChainHash,
-        ledger::StateRoot,
-        state_sync::{StateCert, StateVote},
-    };
-
-    let mut sim = Sim::new(4, 1);
-    sim.start();
-    // a vote names the last executed slot: slot 4 agrees on the cap 5
-    let cert = |slot| StateCert {
-        vote: StateVote {
-            slot: Slot(slot),
-            state_root: StateRoot::default(),
-            chain_hash: ChainHash::default(),
-        },
-        signers: ValidatorSet::full(4),
-    };
-    sim.with_node(0, |cadence| {
-        cadence.handle(at(1), CadenceInput::StateCert(cert(4)))
-    });
-    sim.with_node(0, |cadence| {
-        cadence.handle(at(2), CadenceInput::StateCert(cert(3)))
-    });
-    let exec: Vec<_> = sim
-        .trace(0)
-        .lifecycle
-        .iter()
-        .filter(|(_, e)| matches!(e, SlotLifecycle::ExecAgreed { .. }))
-        .collect();
-    assert_eq!(exec.len(), 1);
-    assert_eq!(exec[0].1, SlotLifecycle::ExecAgreed { cap: Slot(5) });
-}
-
-#[test]
 fn eight_validators_five_lanes_commit_fast() {
     let mut sim = Sim::new(8, 5);
     sim.start();

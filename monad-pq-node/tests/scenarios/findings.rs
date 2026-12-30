@@ -230,7 +230,7 @@ fn state_vote_slot(message: &WireMessage) -> Option<Slot> {
         return None;
     };
     match alloy_rlp::decode_exact(bytes) {
-        Ok(StateSyncMessage::StateVote(vote)) => Some(vote.slot),
+        Ok(StateSyncMessage::Vote(vote)) => Some(vote.0.slot),
         _ => None,
     }
 }

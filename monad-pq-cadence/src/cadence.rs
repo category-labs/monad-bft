@@ -193,13 +193,8 @@ impl Component for Cadence {
             CadenceInput::Lifecycle(SlotLifecycle::CapAgreed { cap }) => {
                 self.runtime(now).handle_cap_agreed(now, cap);
             }
-            // its own events, routed back to every reader
+            // its own events and ExecAgreed, routed back to every reader
             CadenceInput::Lifecycle(_) => {}
-            CadenceInput::StateCert(cert) => {
-                // the vote's slot is the last executed one: the cap is the next
-                let cap = cert.vote.slot.checked_next().unwrap_or(Slot::MAX_CAP);
-                self.runtime(now).handle_state_cert(cap)
-            }
         }
         self.collect();
     }

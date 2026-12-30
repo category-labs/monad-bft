@@ -271,10 +271,8 @@ fn route_lifecycle<W>(event: SlotLifecycle, sink: &mut impl Sink<Routed<W>>) {
     sink.send(Routed::Da(DAInput::Lifecycle(event)));
     // not drawn: Lifecycle
     sink.send(Routed::Proposing(ProposingInput::Lifecycle(event)));
-    // not drawn: Lifecycle
+    // not drawn: Lifecycle; ExecAgreed bounds the trim of Chain Sync
     sink.send(Routed::ChainSync(ChainSyncInput::Lifecycle(event)));
-    // not drawn: Lifecycle
-    sink.send(Routed::StateSync(StateSyncInput::Lifecycle(event)));
     // not drawn: Lifecycle
     sink.send(Routed::Epoch(EpochInput::Lifecycle(event)));
     // not drawn: Lifecycle to Ledger/Execution; LedgerInput has no
@@ -381,10 +379,8 @@ fn route_state_sync<W>(output: StateSyncOutput, sink: &mut impl Sink<Routed<W>>)
             let outbound = outbound.map(AppMessage::StateSync);
             sink.send(Routed::Network(NetworkInput::Send(outbound)));
         }
-        // E20
-        StateSyncOutput::StateCert(cert) => {
-            sink.send(Routed::Cadence(CadenceInput::StateCert(cert)));
-        }
+        // E20 is now ExecAgreed, to every reader of Lifecycle
+        StateSyncOutput::Lifecycle(event) => route_lifecycle(event, sink),
         // E16
         StateSyncOutput::ApplyState(data) => {
             sink.send(Routed::Ledger(LedgerInput::ApplyState(data)));
@@ -452,14 +448,13 @@ mod tests {
     }
 
     #[test]
-    fn a_lifecycle_event_reaches_every_reader_but_the_ledger() {
+    fn a_lifecycle_event_reaches_every_reader_but_the_ledger_and_state_sync() {
         let readers = [
             "network",
             "cadence",
             "da",
             "proposing",
             "chain-sync",
-            "state-sync",
             "epoch",
             "observer",
         ];
@@ -474,6 +469,11 @@ mod tests {
         let cap = SlotLifecycle::CapAgreed { cap: Slot(3) };
         assert_eq!(
             destinations(Effect::ChainSync(ChainSyncOutput::Lifecycle(cap))),
+            readers
+        );
+        let executed = SlotLifecycle::ExecAgreed { cap: Slot(3) };
+        assert_eq!(
+            destinations(Effect::StateSync(StateSyncOutput::Lifecycle(executed))),
             readers
         );
     }
@@ -501,7 +501,6 @@ mod tests {
         let state = ExecState {
             slot: Slot(3),
             state_root: StateRoot::default(),
-            chain_hash: ChainHash::default(),
         };
         assert_eq!(
             destinations(Effect::Ledger(LedgerOutput::Executed(state))),

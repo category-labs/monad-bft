@@ -51,9 +51,7 @@ impl Ledger {
 
     // the slot executed next
     fn executed_cap(&self) -> Slot {
-        self.state.map_or(Slot::FIRST, |state| {
-            state.slot.checked_next().expect("slot overflow")
-        })
+        self.state.map_or(Slot::FIRST, |state| state.cap())
     }
 
     fn on_block_entry(&mut self, entry: BlockEntry) {
@@ -75,7 +73,6 @@ impl Ledger {
             let state = ExecState {
                 slot: block.slot,
                 state_root: execute(root, &block),
-                chain_hash: block.chain_hash,
             };
             self.state = Some(state);
             self.outbox.push_back(LedgerOutput::Executed(state));
@@ -87,8 +84,7 @@ impl Ledger {
     }
 
     fn apply(&mut self, data: ExecStateData) {
-        // a state at slot s caps at s + 1, so this one is not ahead
-        if data.state.slot < self.executed_cap() {
+        if data.state.cap() <= self.executed_cap() {
             return;
         }
         self.state = Some(data.state);
@@ -164,7 +160,6 @@ mod tests {
         let state = ExecState {
             slot: Slot(slot),
             state_root: StateRoot([9; 32]),
-            chain_hash: block(slot).chain_hash,
         };
         ExecStateData { state }
     }
@@ -195,10 +190,9 @@ mod tests {
     fn the_root_is_a_function_of_the_chain_hashes_in_order() {
         let in_order = run(&[0, 1, 2]);
         assert_eq!(in_order.len(), 3);
-        // the last executed slot, inclusive, with its chain hash
+        // the last executed slot, inclusive
         assert_eq!(in_order[0].slot, Slot(0));
         assert_eq!(in_order[2].slot, Slot(2));
-        assert_eq!(in_order[2].chain_hash, block(2).chain_hash);
         // a gap holds execution, a replay is ignored
         assert_eq!(run(&[1, 0, 0, 2]), in_order);
 
@@ -221,8 +215,8 @@ mod tests {
         assert!(executed(&mut ledger).is_empty());
     }
 
-    // State Sync's anchor: the applied state is at slot 5, execution goes on
-    // at slot 6 and drops what lies below
+    // the applied state is at slot 5, execution goes on at slot 6 and drops
+    // what lies below
     #[test]
     fn a_synced_state_skips_the_blocks_below_it() {
         let mut ledger = Ledger::default();
@@ -239,7 +233,7 @@ mod tests {
         let root = execute(applied.state_root, &translate(block(6)));
         assert_eq!(states[1].state_root, root);
         assert_eq!(states.len(), 2);
-        // a stale state is ignored, and so are blocks at or below the anchor
+        // a stale state is ignored, and so are blocks at or below its slot
         ledger.handle(Timestamp::GENESIS, LedgerInput::ApplyState(data));
         for slot in [3, 5] {
             ledger.handle(Timestamp::GENESIS, LedgerInput::BlockEntry(block(slot)));

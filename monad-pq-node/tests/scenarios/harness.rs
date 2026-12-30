@@ -45,7 +45,7 @@ use monad_pq_api::{
     Timestamp, TimestampDelta, WirePriority,
     chain_sync::{BlockEntry, ChainSyncMessage},
     da::Scheme,
-    ledger::ExecState,
+    ledger::{ExecState, LedgerInput},
     network::{WireInbound, WireOutbound},
     persist::PersistStore,
     state_sync::StateSyncMessage,
@@ -258,9 +258,9 @@ pub fn wire_kind(message: &WireMessage) -> &'static str {
             Err(_) => "chain-sync-malformed",
         },
         WireMessage::StateSync(bytes) => match StateSyncMessage::decode(&mut &bytes[..]) {
-            Ok(StateSyncMessage::StateVote(_)) => "state-vote",
-            Ok(StateSyncMessage::StateReq(_)) => "state-req",
-            Ok(StateSyncMessage::StateResp(_)) => "state-resp",
+            Ok(StateSyncMessage::Vote(_)) => "state-vote",
+            Ok(StateSyncMessage::StateReq { .. }) => "state-req",
+            Ok(StateSyncMessage::StateResp { .. }) => "state-resp",
             Err(_) => "state-sync-malformed",
         },
     }
@@ -439,6 +439,71 @@ pub enum TieOrder {
     // the model of the paper
     MessagesFirst,
     TimersFirst,
+}
+
+// A validator whose Ledger gets the block of `slot` only at its first route
+// at or after `until`: its execution stops below `slot` until then.
+struct LateBlock {
+    inner: NodeRouter,
+    slot: Slot,
+    until: Timestamp,
+    held: Option<BlockEntry>,
+}
+
+struct HoldBlock<'a, S> {
+    sink: &'a mut S,
+    slot: Slot,
+    held: &'a mut Option<BlockEntry>,
+}
+
+impl<W, S: Sink<Routed<W>>> Sink<Routed<W>> for HoldBlock<'_, S> {
+    fn send(&mut self, routed: Routed<W>) {
+        match routed {
+            Routed::Ledger(LedgerInput::BlockEntry(entry)) if entry.slot == self.slot => {
+                *self.held = Some(entry);
+            }
+            routed => self.sink.send(routed),
+        }
+    }
+}
+
+impl<W> Router<W> for LateBlock {
+    fn route(&mut self, now: Timestamp, effect: Effect<W>, sink: &mut impl Sink<Routed<W>>) {
+        if now < self.until {
+            let mut holding = HoldBlock {
+                sink,
+                slot: self.slot,
+                held: &mut self.held,
+            };
+            self.inner.route(now, effect, &mut holding);
+            return;
+        }
+        if let Some(entry) = self.held.take() {
+            sink.send(Routed::Ledger(LedgerInput::BlockEntry(entry)));
+        }
+        self.inner.route(now, effect, sink);
+    }
+}
+
+// the factory of a validator of this config whose Ledger gets the block of
+// `slot` late (see `LateBlock`)
+pub fn late_block(
+    config: impl Fn() -> Config + Send + 'static,
+    slot: Slot,
+    until: Timestamp,
+) -> Factory {
+    Box::new(move |stores| {
+        let config = config();
+        let node: Node = Node::new(&config, stores).expect("config builds");
+        let router = LateBlock {
+            inner: NodeRouter::new(config.node.proposal.encoding_scheme),
+            slot,
+            until,
+            held: None,
+        };
+        let node: Box<dyn Validator> = Box::new(node.map_router(|_| router));
+        node
+    })
 }
 
 pub struct SimNode {
@@ -710,7 +775,7 @@ impl SimNode {
         self.agreed_cap
     }
 
-    // the highest ExecAgreed (from a state cert) this node saw
+    // the highest ExecAgreed (from State Sync) this node saw
     pub fn exec_cap(&self) -> Slot {
         self.exec_cap
     }

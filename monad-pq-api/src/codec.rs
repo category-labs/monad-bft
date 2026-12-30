@@ -26,8 +26,8 @@ use bytes::{BufMut, Bytes};
 use crate::{
     Entry, Metablock, ProposalId, ProposalScope, SignedProposalHeader, Slot,
     chain_sync::{ChainPrefix, ChainSyncMessage, ChainVote},
-    ledger::ExecStateData,
-    state_sync::{StateSyncMessage, StateSyncRequest, StateSyncResponse, StateVote},
+    ledger::{ExecState, ExecStateData},
+    state_sync::{StateSyncMessage, StateVote},
 };
 
 // a metablock is a `Lanes<Entry>` list: an included lane is its 32-byte
@@ -188,17 +188,18 @@ impl StateSyncMessage {
     fn fields(&self) -> Vec<u8> {
         let mut fields = Vec::new();
         match self {
-            Self::StateVote(vote) => {
+            Self::Vote(StateVote(state)) => {
                 put(&mut fields, &STATE_VOTE);
-                put(&mut fields, vote);
+                put(&mut fields, state);
             }
-            Self::StateReq(request) => {
+            Self::StateReq { state } => {
                 put(&mut fields, &STATE_REQ);
-                put(&mut fields, request);
+                put(&mut fields, state);
             }
-            Self::StateResp(response) => {
+            Self::StateResp { state, data } => {
                 put(&mut fields, &STATE_RESP);
-                put(&mut fields, response);
+                put(&mut fields, state);
+                put(&mut fields, data);
             }
         }
         fields
@@ -219,42 +220,18 @@ impl Decodable for StateSyncMessage {
     fn decode(buf: &mut &[u8]) -> Result<Self> {
         decode_tagged(buf, |tag, payload| {
             let message = match tag {
-                STATE_VOTE => Self::StateVote(StateVote::decode(payload)?),
-                STATE_REQ => Self::StateReq(StateSyncRequest::decode(payload)?),
-                STATE_RESP => Self::StateResp(StateSyncResponse::decode(payload)?),
+                STATE_VOTE => Self::Vote(StateVote(ExecState::decode(payload)?)),
+                STATE_REQ => Self::StateReq {
+                    state: ExecState::decode(payload)?,
+                },
+                STATE_RESP => Self::StateResp {
+                    state: ExecState::decode(payload)?,
+                    data: ExecStateData::decode(payload)?,
+                },
                 _ => return Err(Error::Custom("unknown StateSyncMessage tag")),
             };
             Ok(message)
         })
-    }
-}
-
-// a list of the one field, as a derive would give
-impl Encodable for StateSyncResponse {
-    fn encode(&self, out: &mut dyn BufMut) {
-        let mut fields = Vec::new();
-        put(&mut fields, &self.data);
-        encode_list_of(&fields, out);
-    }
-
-    fn length(&self) -> usize {
-        self.data.length()
-            + Header {
-                list: true,
-                payload_length: self.data.length(),
-            }
-            .length()
-    }
-}
-
-impl Decodable for StateSyncResponse {
-    fn decode(buf: &mut &[u8]) -> Result<Self> {
-        let mut payload = Header::decode_bytes(buf, true)?;
-        let data = ExecStateData::decode(&mut payload)?;
-        if !payload.is_empty() {
-            return Err(Error::UnexpectedLength);
-        }
-        Ok(Self { data })
     }
 }
 
@@ -266,11 +243,7 @@ mod tests {
     use monad_pq_test_util::{epoch_of, pid};
 
     use super::*;
-    use crate::{
-        Lane, Lanes,
-        chain_sync::ChainHash,
-        ledger::{ExecState, StateRoot},
-    };
+    use crate::{Lane, Lanes, chain_sync::ChainHash, ledger::StateRoot};
 
     fn metablock(slot_seed: u8, lanes: usize, excluded: &[usize]) -> Metablock {
         let entries = (0..lanes)
@@ -294,7 +267,6 @@ mod tests {
         ExecState {
             slot: Slot(11),
             state_root: StateRoot([4; 32]),
-            chain_hash: ChainHash([5; 32]),
         }
     }
 
@@ -425,47 +397,58 @@ mod tests {
 
     #[test]
     fn state_sync_messages_roundtrip() {
-        let response = StateSyncResponse {
-            data: ExecStateData { state: state() },
+        let other = ExecState {
+            slot: Slot(12),
+            ..state()
         };
-        roundtrip(&response);
         let messages = [
-            StateSyncMessage::StateVote(state_vote()),
-            StateSyncMessage::StateReq(StateSyncRequest { slot: Slot(11) }),
-            StateSyncMessage::StateResp(response),
+            StateSyncMessage::Vote(StateVote(state())),
+            StateSyncMessage::StateReq { state: state() },
+            StateSyncMessage::StateResp {
+                state: state(),
+                data: ExecStateData { state: state() },
+            },
+            // a response whose data is not the state it names still decodes
+            StateSyncMessage::StateResp {
+                state: state(),
+                data: ExecStateData { state: other },
+            },
         ];
         for message in messages {
             roundtrip(&message);
         }
     }
 
-    // the inclusive slot, root and R_slot, in that order; slot 0 is a state
+    // the inclusive slot and the root, in that order; slot 0 is a state
     // (slot 0 executed), not "nothing executed"
     #[test]
-    fn exec_state_and_state_vote_carry_the_inclusive_slot_and_chain_hash() {
-        for slot in [0, 11, u32::MAX as u64] {
+    fn an_exec_state_carries_the_inclusive_slot_and_its_cap_is_the_next() {
+        for slot in [0, 11, u32::MAX as u64, Slot::MAX.get()] {
             let state = ExecState {
                 slot: Slot(slot),
                 ..state()
             };
             roundtrip(&state);
-            let vote = StateVote::from(state);
-            assert_eq!(
-                (vote.slot, vote.state_root, vote.chain_hash),
-                (state.slot, state.state_root, state.chain_hash)
-            );
-            roundtrip(&vote);
-            assert_eq!(alloy_rlp::encode(vote), alloy_rlp::encode(state));
-            assert_eq!(state.executed(), slot + 1);
+            assert_eq!(state.cap(), Slot(slot + 1));
         }
         let bytes = alloy_rlp::encode(state());
         let mut fields = Vec::new();
         put(&mut fields, &Slot(11));
         put(&mut fields, &StateRoot([4; 32]));
-        put(&mut fields, &ChainHash([5; 32]));
         let mut expected = Vec::new();
         encode_list_of(&fields, &mut expected);
         assert_eq!(bytes, expected);
+    }
+
+    // the slot is compared first, then the root
+    #[test]
+    fn an_exec_state_orders_by_its_slot_first() {
+        let at = |slot: u64, byte: u8| ExecState {
+            slot: Slot(slot),
+            state_root: StateRoot([byte; 32]),
+        };
+        assert!(at(4, 9) < at(5, 0));
+        assert!(at(5, 0) < at(5, 1));
     }
 
     #[test]
@@ -538,16 +521,18 @@ mod tests {
 
         // the tag 1 as a one-byte string, 0x81 0x01, instead of 0x01
         let mut fields = vec![0x81, 0x01];
-        put(&mut fields, &state_vote());
+        put(&mut fields, &state());
         assert!(alloy_rlp::decode_exact::<StateSyncMessage>(&list(&fields)).is_err());
         let mut fields = Vec::new();
         put(&mut fields, &STATE_VOTE);
-        put(&mut fields, &state_vote());
+        put(&mut fields, &state());
         assert!(alloy_rlp::decode_exact::<StateSyncMessage>(&list(&fields)).is_ok());
-    }
 
-    fn state_vote() -> StateVote {
-        StateVote::from(state())
+        // a response without its data
+        let mut fields = Vec::new();
+        put(&mut fields, &STATE_RESP);
+        put(&mut fields, &state());
+        assert!(alloy_rlp::decode_exact::<StateSyncMessage>(&list(&fields)).is_err());
     }
 
     // a metablock response is one message of the transport, which fragments

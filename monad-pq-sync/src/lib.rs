@@ -19,6 +19,7 @@
 pub mod chain_sync;
 pub mod state_sync;
 
+mod asking;
 mod quorum;
 mod recent_votes;
 mod refresher;

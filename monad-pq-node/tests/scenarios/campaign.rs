@@ -818,7 +818,7 @@ const FAILING: [Listed; 5] = [
     // F-instant-order
     ("late-fast", &[(20_268, 7), (40_930, 8)]),
     // a vote that arrives after a newer one becomes the latest, so CapAgreed is late
-    ("silent", &[(18, 1)]),
+    ("silent", &[(18, 2)]),
 ];
 
 // The seeds that met a finding when it was looked at. Another one is to be
@@ -826,6 +826,7 @@ const FAILING: [Listed; 5] = [
 const KNOWN: [Listed; 1] = [(
     "F-cap-not-replayed",
     &[
+        (18, 1),
         (862, 1),
         (1_020, 1),
         (1_095, 1),

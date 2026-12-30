@@ -15,7 +15,7 @@
 
 use crate::{
     ChorusDACommand, ChorusDAEvent, CommitPath, EpochHandle, Inbound, Metablock, NodeId, Outbound,
-    Slot, SlotLifecycle, state_sync::StateCert,
+    Slot, SlotLifecycle,
 };
 
 // C is the Cadence wire message (Quantum Chorus + Coda + conductor), which
@@ -26,8 +26,6 @@ pub enum CadenceInput<C> {
     DAEvent(Slot, ChorusDAEvent),
     // CapAgreed: halt every open slot below cap, and emit Halted for each
     Lifecycle(SlotLifecycle),
-    // state cert formed: emit ExecAgreed
-    StateCert(StateCert),
 }
 
 pub enum CadenceOutput<C> {

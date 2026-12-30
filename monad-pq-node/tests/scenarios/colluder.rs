@@ -1124,11 +1124,9 @@ impl Colluder {
                 let mut said = alloy_rlp::decode_exact(bytes).expect("own");
                 let wrong = StateRoot([0xEE; 32]);
                 match &mut said {
-                    StateSyncMessage::StateVote(vote) => vote.state_root = wrong,
-                    StateSyncMessage::StateResp(response) => {
-                        response.data.state.state_root = wrong;
-                    }
-                    StateSyncMessage::StateReq(_) => {}
+                    StateSyncMessage::Vote(vote) => vote.0.state_root = wrong,
+                    StateSyncMessage::StateResp { data, .. } => data.state.state_root = wrong,
+                    StateSyncMessage::StateReq { .. } => {}
                 }
                 message = WireMessage::StateSync(alloy_rlp::encode(said).into());
             }

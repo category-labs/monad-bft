@@ -63,7 +63,6 @@ impl Component for Epoch {
 mod tests {
     use monad_pq_api::{
         Slot,
-        chain_sync::ChainHash,
         ledger::{ExecState, StateRoot},
     };
     use monad_pq_test_util::epoch_of;
@@ -76,7 +75,6 @@ mod tests {
         let executed = ExecState {
             slot: Slot(2),
             state_root: StateRoot::default(),
-            chain_hash: ChainHash::default(),
         };
         epoch.handle(Timestamp::GENESIS, EpochInput::Executed(executed));
         let Some(EpochOutput::Sealed(handle)) = epoch.poll() else {

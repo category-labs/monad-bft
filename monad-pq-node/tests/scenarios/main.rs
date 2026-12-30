@@ -21,6 +21,7 @@ mod coda;
 mod colluder;
 mod equivocation;
 mod equivocator;
+mod execution;
 mod fast;
 mod findings;
 mod harness;

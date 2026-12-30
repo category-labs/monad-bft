@@ -59,7 +59,6 @@ pub struct Runtime<S: PqSlotConsensus> {
     unopened: BTreeMap<Slot, S::Persist>,
     timers: Timers<Wake<S::Timer>>,
     outputs: VecDeque<RuntimeOutput<S>>,
-    exec_cap: Slot,
 }
 
 impl<S: PqSlotConsensus<Message = CadenceWireMsg>> Runtime<S> {
@@ -79,7 +78,6 @@ impl<S: PqSlotConsensus<Message = CadenceWireMsg>> Runtime<S> {
             unopened: records,
             timers: Timers::default(),
             outputs: VecDeque::new(),
-            exec_cap: Slot::FIRST,
         };
         // over all windows at once, so that the slots open in their order
         let mut slots = BTreeMap::new();
@@ -139,14 +137,6 @@ impl<S: PqSlotConsensus<Message = CadenceWireMsg>> Runtime<S> {
             self.push(RuntimeOutput::PersistAgreedCap(cap));
         }
         self.step(now);
-    }
-
-    // deviation(F-statecert): a pure pass-through to ExecAgreed
-    pub fn handle_state_cert(&mut self, cap: Slot) {
-        if cap > self.exec_cap {
-            self.exec_cap = cap;
-            self.push(RuntimeOutput::Lifecycle(SlotLifecycle::ExecAgreed { cap }));
-        }
     }
 
     pub fn handle_due(&mut self, now: Timestamp) {
