@@ -11,12 +11,12 @@
 - `monad-pq-coda`: Coda (Alg. 2), signature-free view-based agreement, standalone.
 - The former `monad-pq-components` is split into one crate per component: `monad-pq-da` and `monad-pq-proposing` (adapters over mcp; Proposing adds a tx channel, `TxIngress`), `monad-pq-sync` (Chain Sync, State Sync, and what they share: the stake-weighted counting in `quorum.rs`, `RecentVotes`, the `Refresher` and `Asking`), and the placeholders `monad-pq-ledger`, `monad-pq-epoch` and `monad-pq-discovery`. `monad-pq-translation` is a pure function that the Ledger calls, not a component (F-ledger-translates). `monad-pq-test-util` holds dev-only test helpers.
 - `monad-pq-net`: Network (ser/de, loopback, repeater, recipients) and the Transport (authenticated sessions, leanudp fragments, a UDP dataplane; F-transport-auth).
-- `monad-pq-node`: the node (one router arm per edge, file stores, the mcp ledger dir, the binary). It has 137 of the 532 tests of the monad-pq crates, 99 of them sim scenarios (section 9). On an earlier version of the code, `scripts/e2e.sh` ran it at n = 1, 4 and 8, with kill -9 restarts at n = 4 and 8.
+- `monad-pq-node`: the node (one router arm per edge, file stores, the mcp ledger dir, the binary). It has 137 of the 535 tests of the monad-pq crates, 99 of them sim scenarios (section 9). On an earlier version of the code, `scripts/e2e.sh` ran it at n = 1, 4 and 8, with kill -9 restarts at n = 4 and 8.
 1. No component forms a certificate. `ChainCert { prefix }` and `StateCert { state }` are stub inputs that the receiver takes as checked (F-cert-local). An agreed point is one that validators with more than a third of the stake voted exactly among their recent votes, or a cert (P-cs-f1, F-ss-floor). Every quorum and f+1 is stake-weighted (stake > floor(2T/3) and > floor(T/3)); "2f+1" read as n − f is the equal-stake case, argued, not proved, for n ≠ 3f+1 (F-quorum, P-quorum, F-coda-stake).
 2. `SlotLifecycle` has three origins. Opened and Halted come from Cadence, CapAgreed from Chain Sync, and ExecAgreed from State Sync (F-lifecycle-origin). Every reused mcp component maps it with one function, `to_mcp` (F-lifecycle-map). The Ledger and State Sync have no Lifecycle input (F-ledger-lifecycle, F-ss-unused).
 3. DA and Proposing have no Epoch input. By code reading, DA would panic at the next epoch (F-epoch-inputs).
 4. Chain Sync commits slots without Cadence but has no Commit output (F-cs-path). The router keeps the Cadence commits that have no BlockEntry yet, and settles every other BlockEntry with `CommitPath::ChainSync` (F-cs-settle). BlockEntry lacks deadline, commit time and path (F-ledger-meta).
-5. Facts repeat until a slot stage, and positions are refreshed. Nothing echoes (F-repeat, F-cs-repeat, F-ss-repeat). A node that cannot fetch the end of its log restarts the log at the agreed head and emits `BlockFloor`. State Sync then downloads an agreed state while the executed cap is below the floor (F-cs-jump, F-ss-floor). There is no `Anchor`. Open: a laggard between validators that stopped at two caps agrees no prefix, since only the latest vote is refreshed, and the chain can stop (F-cs-repeat).
+5. Facts repeat until a slot stage, and positions are refreshed. Nothing echoes (F-repeat, F-cs-repeat, F-ss-repeat). The latest vote of a validator is its highest point, not the last one received (F-vote-order). A node that cannot fetch the end of its log restarts the log at the agreed head and emits `BlockFloor`. State Sync then downloads an agreed state while the executed cap is below the floor (F-cs-jump, F-ss-floor). There is no `Anchor`. Open: a laggard between validators that stopped at two caps agrees no prefix, since only the latest vote is refreshed, and the chain can stop (F-cs-repeat).
 6. `ChorusDAEvent` carries no chunks and no holder count, so "f+1 positive ⇒ decodable" breaks (F-da-wait, P-no-chunks). `ProposalResp` carries the proposer's `SignedProposalHeader`, so one response is checked against its pid (F-cs-proposal-check). A proposal over 400 KiB is invalid, so a `ProposalResp` fits one transport message (F-proposal-size).
 7. The persistence trait states no output gate and no serialization bound; it also lacks an end-of-recovery call, a per-node sync barrier and "at least once" replay (F-persist-gate, F-cs-persist, F-recover-done, F-persist-log, F-recover-replay). Chain Sync keeps its log in a `LogRecord` store. A restarted node rebuilds its log, emits its blocks again and votes its log end (F-cs-persist). State Sync persists nothing (F-ss-unused).
 8. Transport jobs the page lists but does not specify are load-bearing for PQ. The transport now has authenticated sessions and leanudp fragments up to 512 KiB (F-transport-auth). The handshake keys are stubs derived from the node id.
@@ -104,7 +104,7 @@ Status values: as specified · adapted (exists, but its type or meaning changed)
   ```
   - A message with a stage repeats until its slot reaches that stage. `Halted{s}` drops the messages tagged `Halted(s)`, and `CapAgreed{cap}` drops every message of a slot below cap (`monad-pq-net/src/repeater.rs:138-165`; F-repeat, P-repeat-alive).
   - The first repeat comes 2 Delta after the send. The gap then doubles up to 8 Delta, with an offset of at most an eighth of the gap. Nothing resets the gap (`monad-pq-net/src/repeater.rs:28-78`; F-repeat-backoff).
-  - A message without a stage goes out once. Chain and state votes go out once, and their components refresh them (F-cs-repeat, F-ss-repeat).
+  - A message without a stage goes out once. Chain and state votes go out once, and their components refresh them (F-cs-repeat, F-ss-repeat). Votes can arrive out of order, so the latest vote of a validator is its highest point (F-vote-order).
   - `WireOutbound` is over `Vec<NodeId>` (`monad-pq-api/src/network.rs:46`; F-net-recipients).
   - The in-memory `W` needs `Clone + PartialEq` (F-wire-bounds).
 - **Unused:** `Opened`, `ExecAgreed` (`monad-pq-net/src/repeater.rs:138-146`).
@@ -208,7 +208,7 @@ pub enum ChainSyncOutput { Send(Outbound<ChainSyncMessage>), Lifecycle(SlotLifec
 - **Decisions:**
   - The log is dense above its floor. A slot that Cadence never opened is overdue at once (F-cs-dense).
   - The vote is the log end, and it moves only when a block entry is emitted (F-cs-vote-point). `held_from` names the first slot whose block entry the voter serves.
-  - The agreed head is a prefix that validators with more than 1/3 of the stake voted exactly among their recent votes, or the prefix of a cert (P-cs-f1). `RecentVotes` keeps 32 votes for each validator and weighs them at each count with the table at the log end (F-count-not-stake, F-cs-epoch).
+  - The agreed head is a prefix that validators with more than 1/3 of the stake voted exactly among their recent votes, or the prefix of a cert (P-cs-f1). `RecentVotes` keeps the 32 highest points of each validator, and the highest is its latest vote (F-vote-order). It weighs them at each count with the table at the log end (F-count-not-stake, F-cs-epoch).
   - `CapAgreed` is the highest cap that the latest votes of more than 2/3 of the stake reach (`monad-pq-sync/src/chain_sync/mod.rs:503-513`; F-lifecycle-origin).
   - One metablock pull opens once the next slot is overdue. Its target is the highest agreed prefix that a holder of the next slot reaches, and it asks a random such holder for the range up to the target. The response carries its prior (F-cs-lag-trigger, F-cs-anchor). One response carries the whole range, up to 512 KiB (F-cs-range).
   - A proposal counts if its header is authentic and the bytes re-encode to its pid, also under a hollow header (F-cs-proposal-check). A node answers only with bytes that its log holds, so there is no `None` answer (F-cs-none).
@@ -358,6 +358,7 @@ pub enum StateSyncOutput { Send(Outbound<StateSyncMessage>), Lifecycle(SlotLifec
 - The first repeat comes after 2 Delta, and the gap doubles up to 8 Delta. Nothing resets the gap (F-repeat-backoff).
 - DA's messages go out once, and late data is pulled (`router.rs:312-313`).
 - Chain and state votes go out once. A `Refresher` sends the latest vote again 2 Delta after the last send (F-cs-repeat, F-ss-repeat).
+- A vote can arrive after a higher vote of the same validator. The latest vote of a validator is its highest point, not the last one received, and `held_from` belongs to the latest vote (F-vote-order).
 - `a_long_stall_of_a_full_window_recovers_on_a_narrow_uplink` passes now (F-repeat-overload). The repeats are still not bounded by the uplink, and n = 190 was not measured again.
 - A partitioned minority gets no repeats after the heal and recovers through Chain Sync (F-repeat-minority; the 3|1 scenario).
 - One-shot Coda has no `Abandon`. Its messages end at `Halted` like the other slot messages (F-coda-abandon, F-cadence-abandon).
@@ -653,7 +654,7 @@ pub enum PersistCommand<K, V> { Persist(K, V), Forget { below: K } }   // K may 
 ## 9. Results
 
 ### Tests and gates
-`cargo test --all-features` runs 499 tests of the 13 monad-pq crates: 499 pass and 32 are ignored. The table counts the `#[test]` and `#[tokio::test]` attributes in each crate, 532 in all. With the Chain Sync store, `campaign::a_crash_after_the_pull_is_harmless` and `campaign::a_restart_takes_the_view_timer_up_again` pass and are no longer ignored. On an earlier version of the code, a count of 207 passed under cargotest (nextest, release, all features).
+`cargo test --all-features` runs 502 tests of the 13 monad-pq crates: 502 pass and 32 are ignored. The table counts the `#[test]` and `#[tokio::test]` attributes in each crate, 535 in all. With the Chain Sync store, `campaign::a_crash_after_the_pull_is_harmless` and `campaign::a_restart_takes_the_view_timer_up_again` pass and are no longer ignored. On an earlier version of the code, a count of 207 passed under cargotest (nextest, release, all features).
 
 | Crate | Tests |
 |---|---|
@@ -666,7 +667,7 @@ pub enum PersistCommand<K, V> { Persist(K, V), Forget { below: K } }   // K may 
 | ledger | 8 |
 | net | 52 |
 | proposing | 5 |
-| sync | 65 |
+| sync | 68 |
 | test-util | 0 |
 | translation | 1 |
 | node | 26 unit + 99 sim scenarios + 11 eval + 1 loopback |
@@ -723,7 +724,7 @@ Added after the table above; the counts above do not include them. Each asserts 
 | File | Test | n | Result | What it shows |
 |---|---|---|---|---|
 | sweep.rs | `a_randomized_adversarial_sweep` | 4..8 | pass | 48 seeded runs with up to f faulty validators (mute, silent proposer, liar, equivocator), loss, a partition, a crash and restart and skewed clocks before a GST: agreement always, every correct validator live after it; each run equal on the parallel engine (F-node-sweep) |
-| sweep.rs | `a_long_randomized_adversarial_sweep` | 4..8 | ignored (long) | the same for 2000 seeds, or `SWEEP_SEEDS`. In release, seeds 0..2000 do not all pass: seed 308 fails. Link jitter reorders the chain votes of one holder, so its older vote becomes the latest. A validator then restarts its log and skips 13 blocks. Open |
+| sweep.rs | `a_long_randomized_adversarial_sweep` | 4..8 | ignored (long) | the same for 2000 seeds, or `SWEEP_SEEDS`. In release, seeds 0..2000 pass (F-vote-order) |
 | sweep.rs | `the_unchained_restart_runs_are_live` | 4..8 | pass | the seeds in which the crashed validator had emitted no block: its store holds no entry, so it boots at genesis and pulls the chain (F-cs-unchained-restart) |
 | sweep.rs | `more_than_f_faults_are_caught` | 4 | pass | with f + 1 mute validators, the liveness check reports every other validator stuck |
 | sweep.rs | `the_seeds_cover_every_fault` | - | pass | the cases are a function of the seed, and the 48 seeds reach every fault, no run |
@@ -911,6 +912,7 @@ Every result in this subsection is from an earlier version of the code, before F
 | F-tx-ingress | txs enter through `TxIngress`, fed by a UDP socket, no `AppMessage::Tx`, no Forward | 4 Proposing, 5.18 |
 | F-udp-laneless | a laneless validator holds a direct tx up to about 3 s at n = 8, open again since F-tx-ingress (forwarding had fixed it; two entries) | 5.18, 9 |
 | F-validator-unused | items never built or consumed in the node (S: `CommitPath::ChainSync` now built by the router, F-cs-settle) | 3 |
+| F-vote-order | (R) the latest vote of a validator is its highest point, not the last one received. `RecentVotes` keeps the depth highest points, and `held_from` belongs to the latest vote | 1, 4 Network, 4 Chain Sync, 5.10 |
 | F-wire-bounds | in-memory W bounds | 4 Network |
 | P-clean | (X) no set is frozen, adoption reads every entry accepted by D + 2 Delta | 7 |
 | P-coda-before-start | an instance takes part from its creation, `start` only gives the dummy-view vote | 7 |

@@ -699,15 +699,51 @@ fn a_holder_that_does_not_answer_delays_the_restart_by_one_request_timeout() {
     assert_eq!(floors(&outputs), vec![20]);
 }
 
-// Validator 2 restarted at genesis after it voted 5, validator 3 is behind:
-// with the node, three of four do not hold slot 0, but validator 1 serves it.
+// The holders' votes for 15 arrive after their votes for 20.
+#[test]
+fn a_vote_that_arrives_after_a_higher_one_does_not_end_the_pull() {
+    let mut sync = node(0);
+    for from in [1, 2] {
+        vote_from(&mut sync, from, chain_vote(20, 0));
+    }
+    let requests = metablock_requests(&drain(&mut sync));
+    let [(asked, ref range)] = requests[..] else {
+        panic!("one request: {requests:?}");
+    };
+    assert_eq!(*range, 0..20);
+    for from in [1, 2] {
+        vote_from(&mut sync, from, chain_vote(15, 0));
+    }
+    sync.handle_due(after_ms(1));
+    let requests = metablock_requests(&drain(&mut sync));
+    assert!(requests.is_empty(), "{requests:?}");
+    assert!([1, 2].contains(&asked));
+}
+
+// held_from belongs to the latest vote, and at one prefix it only rises
+#[test]
+fn a_late_vote_does_not_lower_held_from() {
+    let mut sync = node(0);
+    vote_from(&mut sync, 1, chain_vote(20, 10));
+    vote_from(&mut sync, 1, chain_vote(20, 0));
+    vote_from(&mut sync, 1, chain_vote(15, 0));
+    let slot_5 = Slot(5)..Slot(6);
+    assert!(!sync.votes.holds(&NodeId::dummy(1), &slot_5));
+    assert!(sync.votes.holds(&NodeId::dummy(1), &(Slot(10)..Slot(20))));
+}
+
+// A cert names the head 5, and validators 2 and 3 are behind: with the node,
+// three of four do not hold slot 0, but validator 1 serves it.
 #[test]
 fn a_holder_of_the_log_end_that_answers_prevents_a_restart() {
     let mut sync = node(0);
-    vote_from(&mut sync, 2, chain_vote(5, 0));
+    vote_from(&mut sync, 1, chain_vote(5, 0));
+    let cert = ChainCert {
+        prefix: prefix_to(5),
+    };
+    sync.handle(T0, ChainSyncInput::Cert(cert));
     vote_from(&mut sync, 2, chain_vote(0, 0));
     vote_from(&mut sync, 3, chain_vote(0, 0));
-    vote_from(&mut sync, 1, chain_vote(5, 0));
     let outputs = drain(&mut sync);
     assert_eq!(floors(&outputs), vec![0]);
     assert_eq!(metablock_requests(&outputs), vec![(1, 0..5)]);
@@ -755,8 +791,8 @@ fn holders_below_the_head_block_a_restart_and_are_pulled_from() {
     assert_eq!(*range, 0..15);
 }
 
-// Validators 1 and 2 voted 21 before 20, and faulty validator 6 claims 21
-// from 21: the head is 21, and no holder of slot 0 reaches it.
+// A cert names the head 21, and faulty validator 6 claims 21 from 21: five
+// holders serve every slot up to 20, and none of them reaches the head.
 #[test]
 fn a_head_that_no_holder_of_the_log_end_reaches_does_not_restart_the_log() {
     let mut sync = node_of(0, 7, config());
@@ -766,10 +802,11 @@ fn a_head_that_no_holder_of_the_log_end_reaches_does_not_restart_the_log() {
         deadline,
     };
     sync.handle(T0, ChainSyncInput::Lifecycle(opened));
+    let cert = ChainCert {
+        prefix: prefix_to(21),
+    };
+    sync.handle(T0, ChainSyncInput::Cert(cert));
     vote_from(&mut sync, 6, chain_vote(21, 21));
-    for from in 1..3 {
-        vote_from(&mut sync, from, chain_vote(21, 0));
-    }
     for from in 1..6 {
         vote_from(&mut sync, from, chain_vote(20, 0));
     }

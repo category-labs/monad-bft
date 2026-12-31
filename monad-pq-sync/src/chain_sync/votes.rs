@@ -41,10 +41,20 @@ impl ChainVotes {
         }
     }
 
-    // true if the latest prefix of `from` changed
+    // True if the latest prefix of `from` changed. held_from belongs to the
+    // latest vote: a new prefix replaces it, and at the same prefix it only rises.
     pub(super) fn record(&mut self, from: NodeId, vote: ChainVote) -> bool {
-        self.held_from.insert(from, vote.held_from);
-        self.prefixes.record(from, vote.prefix)
+        let moved = self.prefixes.record(from, vote.prefix);
+        if self.prefixes.latest(&from) != Some(vote.prefix) {
+            return moved;
+        }
+        let held_from = self.held_from.entry(from).or_insert(vote.held_from);
+        if moved {
+            *held_from = vote.held_from;
+        } else {
+            *held_from = (*held_from).max(vote.held_from);
+        }
+        moved
     }
 
     pub(super) fn record_cert(&mut self, prefix: ChainPrefix) {

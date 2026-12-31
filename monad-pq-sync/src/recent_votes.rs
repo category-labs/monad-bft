@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     ops::RangeBounds,
 };
 
@@ -22,11 +22,13 @@ use monad_pq_api::{NodeId, ValidatorSet};
 
 use super::quorum::Electorate;
 
-// The last `depth` votes of each validator, newest last. Stake is read from
-// the electorate at each count, so a vote stays a vote of its node.
+// The `depth` highest points of each validator. A position only moves
+// forward, so the highest is the latest, in whatever order the votes
+// arrive. Stake is read from the electorate at each count, so a vote stays
+// a vote of its node.
 pub(crate) struct RecentVotes<P> {
     depth: usize,
-    by_validator: BTreeMap<NodeId, VecDeque<P>>,
+    by_validator: BTreeMap<NodeId, BTreeSet<P>>,
     // Invariant: a node is a voter of a point iff the point is among its votes.
     voters: BTreeMap<P, BTreeSet<NodeId>>,
 }
@@ -40,44 +42,33 @@ impl<P> RecentVotes<P> {
         }
     }
 
-    // A vote equal to a kept one becomes the newest again: a refresh, or a
-    // point the validator votes again after a restart. True if the latest
-    // vote of `from` changed.
+    // true if the vote is a new latest of `from`
     pub(crate) fn record(&mut self, from: NodeId, vote: P) -> bool
     where
         P: Copy + Ord,
     {
         let votes = self.by_validator.entry(from).or_default();
-        if votes.back() == Some(&vote) {
+        if !votes.insert(vote) {
             return false;
         }
-        match votes.iter().position(|kept| *kept == vote) {
-            Some(kept) => {
-                votes.remove(kept);
-            }
-            None => {
-                self.voters.entry(vote).or_default().insert(from);
-            }
-        }
-        votes.push_back(vote);
-        if votes.len() <= self.depth {
-            return true;
-        }
-        let evicted = votes.pop_front().expect("over the depth");
-        if let Some(voters) = self.voters.get_mut(&evicted) {
-            voters.remove(&from);
-            if voters.is_empty() {
-                self.voters.remove(&evicted);
+        self.voters.entry(vote).or_default().insert(from);
+        if votes.len() > self.depth {
+            let evicted = votes.pop_first().expect("over the depth");
+            if let Some(voters) = self.voters.get_mut(&evicted) {
+                voters.remove(&from);
+                if voters.is_empty() {
+                    self.voters.remove(&evicted);
+                }
             }
         }
-        true
+        votes.last() == Some(&vote)
     }
 
     pub(crate) fn latest(&self, from: &NodeId) -> Option<P>
     where
-        P: Copy,
+        P: Copy + Ord,
     {
-        self.by_validator.get(from)?.back().copied()
+        self.by_validator.get(from)?.last().copied()
     }
 
     // the nodes whose recent votes include `point`
@@ -143,7 +134,7 @@ impl<P> RecentVotes<P> {
     {
         let mut latest = Vec::new();
         for (node, votes) in &self.by_validator {
-            let (Some(voter), Some(vote)) = (electorate.index_of(node), votes.back()) else {
+            let (Some(voter), Some(vote)) = (electorate.index_of(node), votes.last()) else {
                 continue;
             };
             latest.push((*vote, voter));
@@ -233,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn a_validator_keeps_its_last_depth_votes_and_a_repeat_is_the_newest() {
+    fn a_validator_keeps_its_highest_depth_votes_and_the_highest_is_the_latest() {
         let electorate = electorate(4);
         let mut votes = RecentVotes::new(2);
         vote(&mut votes, 0, &[1, 2, 3]);
@@ -243,15 +234,25 @@ mod tests {
         assert_eq!(votes.latest(&NodeId::dummy(0)), Some(3));
         // a refresh of the latest vote changes nothing
         assert!(!votes.record(NodeId::dummy(0), 3));
-        // a restarted validator votes 2 again, then 1
-        assert!(votes.record(NodeId::dummy(0), 2));
-        assert_eq!(votes.latest(&NodeId::dummy(0)), Some(2));
-        vote(&mut votes, 0, &[1]);
-        assert_eq!(votes.latest(&NodeId::dummy(0)), Some(1));
-        assert_eq!(votes.agreed(&electorate), Some(1));
+        // a vote below the kept ones, as from a validator that lost its
+        // store, is dropped
+        assert!(!votes.record(NodeId::dummy(0), 1));
+        assert!(!votes.voted(&NodeId::dummy(0), &1));
         assert_eq!(votes.latest(&NodeId::dummy(5)), None);
-        // 3 was evicted at validator 0 with the vote for 1
         vote(&mut votes, 1, &[3]);
-        assert_eq!(votes.agreed(&electorate), Some(1));
+        assert_eq!(votes.agreed(&electorate), Some(3));
+    }
+
+    // the network delivers 2 after 3
+    #[test]
+    fn a_vote_that_arrives_after_a_higher_one_stays_below_it() {
+        let electorate = electorate(4);
+        let mut votes = RecentVotes::new(4);
+        assert!(votes.record(NodeId::dummy(0), 3));
+        assert!(!votes.record(NodeId::dummy(0), 2));
+        assert_eq!(votes.latest(&NodeId::dummy(0)), Some(3));
+        // it still counts toward an agreed point
+        vote(&mut votes, 1, &[2]);
+        assert_eq!(votes.agreed(&electorate), Some(2));
     }
 }

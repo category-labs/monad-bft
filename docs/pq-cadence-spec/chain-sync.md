@@ -27,7 +27,7 @@ These terms are used throughout:
 - **Log end**: the prefix through the last entry of the log, or the floor prefix if the log is empty.
 - **Pending slot**: a slot at or above the log end with a final metablock, from Cadence or pulled, whose block entry is not in the log yet.
 - **Next**: the first slot after the log end and after the pending slots that follow it without a gap.
-- **Vote**: `ChainVote { prefix, held_from }`, the log end and the floor of a validator. The **latest vote** of a validator is the last vote received from it.
+- **Vote**: `ChainVote { prefix, held_from }`, the log end and the floor of a validator. The **latest vote** of a validator is its highest prefix among its recent votes, with the floor that came with that prefix.
 - **Weak quorum**: validators with more than floor(T/3) of the total stake T. **Strong quorum**: validators with more than floor(2T/3) (`quorum.rs:68-76`). With four validators of equal stake these are two and three validators.
 - **Agreed prefix**: a prefix that a weak quorum has among its recent votes, or the prefix of a cert. **Agreed head**: the highest agreed prefix.
 - **Holder** of a slot range: a validator whose latest vote has a floor at or below the start of the range and a cap at or above its end. **Non-holder** of a slot: a validator whose latest vote does not hold that slot. A validator without a vote is neither.
@@ -68,7 +68,7 @@ The Ledger keeps every block entry at or above its executed cap. It takes a stat
 |---|---|---|---|
 | Block entries kept below the log end for serving, unless `ExecAgreed` is lower | `keep` | 4000 | `keep` |
 | Time between two sends of the same vote | `vote_refresh` | 2 Delta | `vote_refresh_ms` |
-| Distinct prefixes kept for each validator | `recent_votes` | 32 | `recent_votes` |
+| Highest prefixes kept for each validator | `recent_votes` | 32 | `recent_votes` |
 | Time after the deadline of a slot from which it is overdue | `pull_after` | 10 Delta | `pull_after_ms` |
 | Time that an ask waits for its answer | `request_timeout` | 10 Delta | `request_timeout_ms` |
 | Most proposal asks open at once | `max_proposal_requests` | 16 | `max_proposal_requests` |
@@ -84,7 +84,7 @@ Formulas:
 
 - **Overdue**: slot s is overdue at time t if no deadline of s is known, or t >= deadline(s) + `pull_after` (`mod.rs:153-158`).
 - **Bound of the trim** = min(log end cap - `keep`, the cap of the last `ExecAgreed`), at least 0 (`mod.rs:483-495`).
-- **Reach of slot s** = the highest cap among the latest votes of the holders of s (`votes.rs:116-125`).
+- **Reach of slot s** = the highest cap among the latest votes of the holders of s (`votes.rs:126-135`).
 
 ## 3. Messages
 
@@ -122,7 +122,7 @@ The sender is the node id that the transport reports (see F-transport-auth in se
 | `pending` | the final metablocks of slots at or above the log end, and whether each was pulled | none of its own | no |
 | `proposals` | valid proposals of slots at or above the log end, with their headers. A lane can have several proposal ids | none of its own | only once in the log |
 | `deadlines`, `overdue_at` | the deadlines of opened slots at or above the log end, and the times at which slots become overdue | | no |
-| `votes` | the recent prefixes of each validator, the floor of its last vote, and the highest cert | `recent_votes` prefixes for each validator | no |
+| `votes` | the highest prefixes of each validator, the floor of its latest vote, and the highest cert | `recent_votes` prefixes for each validator | no |
 | `exec_agreed` | the cap of the last `ExecAgreed` | | no |
 | `cap_announced` | the cap of the last `CapAgreed` emitted | | no |
 | `refresher` | the last vote sent, and when it was sent | | no |
@@ -184,32 +184,31 @@ Code: `refresher.rs:43-59`, `mod.rs:682-687`. Test: `the_latest_position_is_sent
 
 ### Votes and what they show
 
-**CS-9.** When a `Vote` arrives, then it is dropped without a log line if there is no epoch handle or the sender is not in the validator table at the log end. Otherwise its prefix is recorded among the recent votes of the sender (CS-10), and its floor replaces the floor kept for the sender. Then CS-21 runs. If the latest prefix of the sender changed, `CapAgreed` is checked (CS-12).
+**CS-9.** When a `Vote` arrives, then it is dropped without a log line if there is no epoch handle or the sender is not in the validator table at the log end. Otherwise its prefix is recorded among the recent votes of the sender (CS-10). If the prefix is then the latest of the sender, its floor is kept: it replaces the kept floor when the latest prefix changed, and otherwise only a higher floor replaces it. A vote below the latest prefix leaves the floor as it is. Then CS-21 runs. If the latest prefix of the sender changed, `CapAgreed` is checked (CS-12).
 A vote is accepted for any cap, however high.
-Code: `mod.rs:263-275`, `votes.rs:45-48`.
+Code: `mod.rs:263-275`, `votes.rs:44-58`. Tests: `a_late_vote_does_not_lower_held_from`, `a_vote_that_arrives_after_a_higher_one_does_not_end_the_pull`.
 
 **CS-10.** When a prefix of a validator is recorded, then:
 
-- if it is the newest of that validator, nothing changes;
-- if it is one of its kept prefixes, it becomes the newest;
-- otherwise it is added as the newest, and the oldest is dropped if more than `recent_votes` are kept.
+- if it is one of the kept prefixes of that validator, nothing changes;
+- otherwise it is added, and if more than `recent_votes` prefixes are kept, the lowest is dropped. That can be the new one.
 
-The latest vote of a validator is its newest prefix with the last floor received. So the latest vote is the last vote received, also if the network delivered an older vote after a newer one.
-Code: `recent_votes.rs:46-81`. Test: `a_validator_keeps_its_last_depth_votes_and_a_repeat_is_the_newest` (`recent_votes.rs`).
+The latest vote of a validator is its highest kept prefix, with the floor of CS-9. A vote that the network delivers after a higher one stays below it, and still counts toward an agreed prefix (CS-11).
+Code: `recent_votes.rs:25-72`. Tests: `a_validator_keeps_its_highest_depth_votes_and_the_highest_is_the_latest`, `a_vote_that_arrives_after_a_higher_one_stays_below_it` (`recent_votes.rs`).
 
 **CS-11.** A prefix is **agreed** when the validators that have it among their recent votes are a weak quorum, or when it is the prefix of the highest cert received. The **agreed head** is the highest agreed prefix.
 Counts weigh the validators of the table at the log end. Hashes are compared exactly.
-Code: `recent_votes.rs:105-136`, `votes.rs:54-61`. Tests: `the_agreed_point_is_the_highest_that_more_than_a_third_voted_exactly`, `stake_not_count_decides` (`recent_votes.rs`), `the_agreed_head_and_cap_agreed_come_from_recent_votes`.
+Code: `recent_votes.rs:96-127`, `votes.rs:64-71`. Tests: `the_agreed_point_is_the_highest_that_more_than_a_third_voted_exactly`, `stake_not_count_decides` (`recent_votes.rs`), `the_agreed_head_and_cap_agreed_come_from_recent_votes`.
 
 **CS-12.** When `CapAgreed` is checked, then its cap is the highest cap c such that the validators whose latest vote has a cap of at least c are a strong quorum. The own vote counts. Hashes are not compared. If c is above the cap of the last `CapAgreed` of this process, `CapAgreed { cap: c }` is emitted.
 It is checked when an epoch handle arrives, when the latest vote of a validator changes, and when the own vote changes.
-Code: `recent_votes.rs:140-160`, `votes.rs:76-79`, `mod.rs:504-514`. Tests: `two_thirds_reach_the_point_of_their_lowest_latest_vote` (`recent_votes.rs`), `the_agreed_head_and_cap_agreed_come_from_recent_votes`.
+Code: `recent_votes.rs:131-151`, `votes.rs:86-89`, `mod.rs:504-514`. Tests: `two_thirds_reach_the_point_of_their_lowest_latest_vote` (`recent_votes.rs`), `the_agreed_head_and_cap_agreed_come_from_recent_votes`.
 
 **CS-13.** A validator **holds** the slots from a to b - 1 when its latest vote has a floor at or below a and a cap at or above b. A validator is a **non-holder** of slot s when it has a latest vote and that vote does not hold s. A validator behind s is therefore a non-holder.
-Code: `votes.rs:82-138`.
+Code: `votes.rs:92-148`.
 
 **CS-14.** When a `Cert` arrives, then its prefix is kept if it is higher than the one kept. It counts as agreed (CS-11). No component of the node sends one.
-Code: `mod.rs:725`, `votes.rs:50-52`.
+Code: `mod.rs:725`, `votes.rs:60-62`.
 
 ### Pulling metablocks
 
@@ -218,7 +217,7 @@ Code: `mod.rs:518-529`.
 
 **CS-16.** When no pull runs and next is overdue, then the **target** is computed: the highest agreed prefix with a cap above next and at most the reach of next (section 2), or the cert if its cap lies in that interval. Without a holder of next there is no reach. If there is no target, no pull opens. Otherwise a pull opens from next to the target. It keeps its start and target until it ends.
 A slot that Cadence never opened here is overdue at once, so it is pulled at any distance (F-cs-dense, F-cs-short-lag).
-Code: `mod.rs:518-542`, `votes.rs:65-73`. Tests: `a_slot_is_pulled_only_once_it_is_overdue`, `a_pull_targets_the_highest_agreed_prefix_that_a_holder_reaches`, `a_cert_above_the_log_end_is_pulled_once_the_slot_is_overdue`; scenario `findings::a_slot_that_a_certificate_closed_is_pulled`.
+Code: `mod.rs:518-542`, `votes.rs:75-83`. Tests: `a_slot_is_pulled_only_once_it_is_overdue`, `a_pull_targets_the_highest_agreed_prefix_that_a_holder_reaches`, `a_cert_above_the_log_end_is_pulled_once_the_slot_is_overdue`; scenario `findings::a_slot_that_a_certificate_closed_is_pulled`.
 
 **CS-17.** When a pull runs and no ask is open, then a holder of the slots from the start to the target cap is chosen at random among those that did not fail in this pull, and asked with `MetablockReq { start..target cap }`. Each ask names the same range. A next that moves does not change it. If no holder is left, the pull ends.
 Code: `mod.rs:546-564`, `asking.rs:34-45`. Tests: `a_moving_next_does_not_send_a_second_request`, `colluders_cannot_keep_the_only_holder_from_being_asked`, `a_voter_that_was_away_keeps_its_place`; scenario `campaign::a_new_voter_does_not_give_a_silent_responder_another_turn`.
@@ -330,7 +329,9 @@ progress(now):
 
 on_vote(sender, vote):
     if sender not in table(log end): return
-    record vote.prefix among the recent votes of sender; held_from[sender] = vote.held_from
+    moved = record vote.prefix among the highest prefixes of sender
+    if vote.prefix is the latest of sender:
+        held_from[sender] = vote.held_from if moved, else max(held_from[sender], vote.held_from)
     fail every open ask whose holder no longer holds what it was asked
     if the latest prefix of sender changed: announce CapAgreed if it rose
 
@@ -415,7 +416,7 @@ Ids refer to `docs/pq-node-api/findings.md`. Each entry was checked against the 
 |---|---|
 | F-cs-repeat | Only the latest vote is sent again (CS-8). A validator that missed the votes of the moves sees one prefix of each validator. When the correct validators stop at two caps, for example when one alone emitted the last slot, no prefix is agreed. Such a laggard neither pulls nor restarts. With one validator of 4 silent, `CapAgreed` needs it, so the chain stops. Ignored tests: `a_laggard_catches_up_with_validators_at_two_caps`; scenarios `findings::a_validator_one_window_behind_two_caps_catches_up`, `findings::a_validator_windows_behind_two_caps_catches_up`, `findings::the_chain_goes_on_if_the_validator_at_the_lower_cap_restarts`, `findings::a_validator_past_the_state_sync_limit_behind_two_states_catches_up`. |
 | F-cs-vote-lost | After the validator at the higher cap restarts, a validator behind agrees no prefix, and the chain stops. It looks like F-cs-repeat, but it is not traced. Ignored scenario: `findings::the_chain_goes_on_if_the_validator_at_the_higher_cap_restarts`. |
-| F-cs-vote-limit | Each validator keeps the last 32 prefixes of each other validator, not the highest. A validator whose log end moved more than 32 times since a prefix that it shares with another holder has pushed that prefix out, and a laggard that hears both agrees no prefix. At W = 100 and p = 60 that is 140 moves. Ignored test: `a_vote_per_open_slot_does_not_evict_the_one_at_the_lower_cap`. With 142 recent votes it passes: `recent_votes_over_the_open_slots_keep_the_one_at_the_lower_cap`. The configuration does not check `recent_votes` against the window. |
+| F-cs-vote-limit | Each validator keeps the 32 highest prefixes of each other validator. A validator whose log end moved more than 32 times since a prefix that it shares with another holder has pushed that prefix out, and a laggard that hears both agrees no prefix. At W = 100 and p = 60 that is 140 moves. Ignored test: `a_vote_per_open_slot_does_not_evict_the_one_at_the_lower_cap`. With 142 recent votes it passes: `recent_votes_over_the_open_slots_keep_the_one_at_the_lower_cap`. The configuration does not check `recent_votes` against the window. |
 | F-cs-serial-pull | One holder is asked at a time, and each silent one costs `request_timeout`, 1.5 s by default. Asks for proposals are the same for each lane. Ignored scenario: `findings::a_pull_does_not_wait_for_every_silent_voter`. |
 | F-cs-range | One response carries the whole range of a pull. About 3000 full metablocks fit the 512 KiB of the transport. With the default `keep` of 4000, a node between about 3100 and 4000 slots behind, with full metablocks, gets no answer. Every holder it asks fails, and it restarts once validators with two-thirds of the stake show that they do not hold its log end. |
 | F-cs-epoch | Every count uses the validator table at the log end (CS-30). A node far behind weighs the votes with an old table. Nothing changes while the epoch is static. |
@@ -445,7 +446,7 @@ These ids mark deliberate choices that the rules above already describe:
 
 Limits found in the code that have no finding id:
 
-- **Votes in the wrong order.** The latest vote of a validator is the last one received (CS-10). A validator that catches up sends several votes within a short time, and the network can deliver an older one last. A holder then seems to no longer hold a range, its ask fails at once (CS-21), and the log can restart although holders exist. `CapAgreed` can come late.
+- **A validator that lost its store.** It votes lower prefixes than before, and the others keep its higher vote as the latest (CS-10). Until its log end passes that vote, it counts toward `CapAgreed` and as a holder of slots that it no longer holds. An ask to it then fails only at its timeout (CS-20).
 - **Serving without limits.** Any node that the transport lets through (CS-25) gets metablocks and proposals as often as it asks. A small request can cause an answer of up to 512 KiB.
 - **An included proposal that is never valid.** Chain Sync takes only valid proposals (CS-4), so a committed lane whose proposal DA finds invalid stops the log at that slot. Only a faulty strong quorum can commit such a lane.
 - **Pending slots without a bound.** Commits of Cadence and resolutions of DA are kept at any distance above the log end (CS-3, CS-4).

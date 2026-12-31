@@ -237,12 +237,14 @@ fn exec_agreed_follows_the_slot_that_the_latest_votes_of_two_thirds_reach() {
     // roots are not compared
     vote_from(&mut sync, 3, state(8, 2));
     assert_eq!(exec_agreed(&drain(&mut sync)), vec![8]);
-    // a lower latest vote does not take the cap back
+    // a lower vote that arrives late is not the latest, and takes nothing back
     vote_from(&mut sync, 3, state(2, 1));
     assert!(exec_agreed(&drain(&mut sync)).is_empty());
     vote_from(&mut sync, 7, state(20, 1));
     assert!(exec_agreed(&drain(&mut sync)).is_empty());
+    // 9 (own), 9 and 8 reach slot 8
     executed(&mut sync, state(9, 1));
+    assert_eq!(exec_agreed(&drain(&mut sync)), vec![9]);
     vote_from(&mut sync, 2, state(9, 1));
     assert_eq!(exec_agreed(&drain(&mut sync)), vec![10]);
 }

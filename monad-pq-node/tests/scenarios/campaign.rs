@@ -809,7 +809,7 @@ impl Totals {
 type Listed = (&'static str, &'static [(u64, usize)]);
 
 // The seeds that fail, and nothing excuses it.
-const FAILING: [Listed; 5] = [
+const FAILING: [Listed; 4] = [
     // F-da-header-lost: the only correct holder of a withheld chunk share
     // restarts after the deadline
     ("late-recovery", &[(30_155, 2), (40_556, 2)]),
@@ -817,8 +817,6 @@ const FAILING: [Listed; 5] = [
     ("no-window", &[(30_155, 2), (40_556, 2)]),
     // F-instant-order
     ("late-fast", &[(20_268, 7), (40_930, 8)]),
-    // a vote that arrives after a newer one becomes the latest, so CapAgreed is late
-    ("silent", &[(18, 2)]),
 ];
 
 // The seeds that met a finding when it was looked at. Another one is to be
@@ -826,7 +824,7 @@ const FAILING: [Listed; 5] = [
 const KNOWN: [Listed; 1] = [(
     "F-cap-not-replayed",
     &[
-        (18, 1),
+        (715, 1),
         (862, 1),
         (1_020, 1),
         (1_095, 1),
